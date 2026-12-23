@@ -1220,6 +1220,9 @@ fn relaxed_turbo_words_match_two_way_baselines() {
         // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
         let words_ref =
             unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words) };
+        if sse {
+            assert_eq!(xmm_gate_count(words_ref), 1, "MOVDQU load and store");
+        }
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for word in words_ref {
             for byte in word.to_le_bytes() {
@@ -1269,6 +1272,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // for MOVDQU and CMPXCHG16B. Scalar and branch words are unchanged.
     // BG189 uses the first byte for the aligned CMPXCHG16B probe.
     // MOVDQU can still cross the page and keeps its last-byte check.
+    // BG231 drops the second XMM gate in the MOVDQU pair. Alignment
+    // absorbs the size difference in the build without a frame pointer.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1292,8 +1297,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (208, 0x8872_be6c_04b4_0594),
-            (204, 0x2f5e_3752_0601_e98e),
+            (208, 0x24f1_263b_0d8e_187a),
+            (200, 0x41aa_1a7e_a6bf_c93f),
         ),
         (
             "locked",
@@ -1368,6 +1373,7 @@ fn tso_scalar_sse_and_fence_templates_emit_expected_barriers() {
     // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
     let words = unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words_count) };
 
+    assert_eq!(xmm_gate_count(words), 1, "MOVDQU load and store");
     // The scalar MOVs load straight into and store straight from RAX's pinned host register
     // (`jit::PIN`); the SSE forms below still go through x9/x10.
     let rax = super::jit::PIN[Register::Rax as usize];
@@ -28311,33 +28317,147 @@ fn bg58_register_gate_reuse_matches_general() {
     }
 }
 
-#[test]
-fn bg58_register_gate_codegen_is_scoped() {
+fn xmm_gate_count(words: &[u32]) -> usize {
     use od_jit::arm64::a64;
-    for (second, expected) in [
-        (&[0x66, 0x0f, 0x6f, 0xc1][..], 1), // copy
-        (&[0x66, 0x0f, 0xfe, 0xc1], 1),     // register paddd
-        (&[0x66, 0x0f, 0x72, 0xe0, 1], 1),  // psrad
-        (&[0x66, 0x0f, 0x72, 0xd0, 1], 2),  // psrld, not whitelisted
-        (&[0x66, 0x0f, 0xfe, 0x03], 2),     // paddd xmm0,[rbx]
+    let load = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
+    // A plain reload of the array base need not check the gate again.
+    words
+        .windows(2)
+        .filter(|w| w[0] == load && w[1] & 0xff00_001f == 0xb400_0010)
+        .count()
+}
+
+#[test]
+fn xmm_gate_runs_once_with_register_and_memory_operands() {
+    for second in [
+        &[0x66, 0x0f, 0x6f, 0xc1][..],   // copy
+        &[0x66, 0x0f, 0xfe, 0xc1],       // paddd xmm0,xmm1
+        &[0x66, 0x0f, 0x72, 0xe0, 1],    // psrad
+        &[0x66, 0x0f, 0x72, 0xd0, 1],    // psrld
+        &[0x66, 0x0f, 0xfe, 0x03],       // paddd xmm0,[rbx]
+        &[0x66, 0x0f, 0x6e, 0x03],       // movd xmm0,[rbx]
+        &[0x66, 0x48, 0x0f, 0x6e, 0x03], // movq xmm0,[rbx]
+        &[0x66, 0x0f, 0x6e, 0xc3],       // movd xmm0,ebx
+        &[0x66, 0x0f, 0xdf, 0xc1],       // pandn xmm0,xmm1
+        &[0x0f, 0x55, 0x03],             // andnps xmm0,[rbx]
     ] {
-        let mut code = vec![0x66, 0x0f, 0x6f, 0xc1];
-        code.extend_from_slice(second);
-        code.push(0xf4);
-        let mut m = Machine::new(0xb59);
+        for prior in [false, true] {
+            let mut code = Vec::new();
+            if prior {
+                code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0xc1]); // movdqa xmm0,xmm1
+            }
+            code.extend_from_slice(second);
+            code.push(0xf4);
+            let mut m = Machine::new(231);
+            m.code(CODE, &code);
+            m.sse(29);
+            m.state.gpr[RBX as usize] = DATA;
+            put(&m.bus, DATA, &[0; 16]);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
+            let n = if prior { 2 } else { 1 };
+            let _ = run_turbo(&mut m, engine.get(), n);
+            assert_eq!(engine.get().stats.retired, n, "{code:02x?}");
+            let words = engine.get().generated_words_for_test();
+            assert_eq!(xmm_gate_count(&words), 1, "{code:02x?}");
+        }
+    }
+}
+
+#[test]
+fn xmm_gate_survives_spill_and_rechecks_before_cached_access() {
+    let code = [
+        0x48, 0xff, 0xc0, // inc rax
+        0x66, 0x0f, 0xef, 0xc1, // pxor xmm0,xmm1, dirty home
+        0x66, 0x0f, 0xf4, 0x03, // pmuludq xmm0,[rbx], spills homes
+        0x66, 0x0f, 0xf4, 0xc1, // pmuludq xmm0,xmm1, needs x16
+        0xf4,
+    ];
+    let prepare = |m: &mut Machine| {
         m.code(CODE, &code);
-        m.sse(29);
+        m.sse(231);
+        m.state.idtr = None;
+        m.state.gpr[RAX as usize] = 41;
         m.state.gpr[RBX as usize] = DATA;
-        put(&m.bus, DATA, &[0; 16]);
-        let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
-        let _ = run_turbo(&mut m, engine.get(), 2);
-        let words = engine.get().generated_words_for_test();
-        let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
-        let count = words
-            .windows(2)
-            .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
-            .count();
-        assert_eq!(count, expected, "second={second:02x?}");
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.xmm[0] = [0; 16];
+        sse.xmm[1] = 3u64.to_le_bytes().repeat(2).try_into().unwrap();
+        put(&m.bus, DATA, &11u64.to_le_bytes().repeat(2));
+    };
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut m = Machine::new(231);
+        let mut reference = Machine::new(231);
+        prepare(&mut m);
+        prepare(&mut reference);
+        let initial = (m.state.clone(), m.fp.clone(), m.defined);
+        let mut engine = Engine::fresh(&m, order);
+        for (entry, open) in [true, false, true].into_iter().enumerate() {
+            for guest in [&mut reference, &mut m] {
+                (guest.state, guest.fp, guest.defined) = initial.clone();
+                if !open {
+                    guest.state.cr4 = guest.state.cr4.map(|cr4| cr4 & !CR4_OSFXSR);
+                    guest.state.gpr[RBX as usize] = UNMAPPED;
+                }
+            }
+            engine.get().stats = super::TurboStats::default();
+            let left = run_reference(&mut reference, 5);
+            let right = run_turbo(&mut m, engine.get(), 5);
+            assert_eq!(
+                difference(&reference, &m, &view(&left), &view(&right)),
+                None
+            );
+            let stats = engine.get().stats;
+            assert_eq!(m.state.gpr[RAX as usize], 42);
+            if entry != 0 {
+                assert_eq!(stats.compiled_blocks, 0);
+            }
+            if open {
+                assert_eq!(stats.retired, 4);
+                let xmm = m.fp.as_ref().unwrap().sse.xmm[0];
+                assert_eq!(xmm.as_slice(), 99u64.to_le_bytes().repeat(2));
+            } else {
+                assert_eq!(stats.retired, 1);
+                assert_eq!(stats.helper_reads, 0);
+            }
+        }
+        assert_eq!(xmm_gate_count(&engine.get().generated_words_for_test()), 1);
+    }
+}
+
+#[test]
+fn movd_movq_xmm_to_pinned_and_unpinned_registers() {
+    let value = 0xfedc_ba98_8765_4321u64;
+    for wide in [false, true] {
+        let mut asm = Asm::new(CODE);
+        // R9 has a pin only when x29 is not the host frame pointer.
+        let regs = [RCX, R8, R9, R12];
+        for dst in regs {
+            asm.enc(&[0x66], wide, false, &[0x0f, 0x7e], 0, Rm::R(dst), &[]);
+        }
+        let code = asm.bytes;
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(231);
+            m.fp.as_mut().unwrap().sse.xmm[0][..8].copy_from_slice(&value.to_le_bytes());
+            for dst in regs {
+                m.state.gpr[dst as usize] = u64::MAX;
+            }
+        };
+        let (relaxed, tso) = Case::new("MOVD/MOVQ XMM to GPR", 231, &prepare)
+            .program(&code)
+            .budget(4)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 4);
+            assert_eq!(out.stats.general_steps, 0);
+            for dst in regs {
+                assert_eq!(
+                    out.state.gpr[dst as usize],
+                    if wide { value } else { value & 0xffff_ffff }
+                );
+            }
+        }
     }
 }
 
@@ -28730,41 +28850,6 @@ fn movd_cross_page_and_fault_preserve_dirty_homes() {
                 );
             }
         }
-    }
-}
-
-#[test]
-fn movd_gate_codegen_is_scoped() {
-    use od_jit::arm64::a64;
-    let movd = &[0x66, 0x0f, 0x6e, 0x03][..];
-    let movq = &[0x66, 0x48, 0x0f, 0x6e, 0x03][..];
-    let movd_reg = &[0x66, 0x0f, 0x6e, 0xc3][..];
-    for (prior, second, expected) in [
-        (false, movd, 1),
-        (true, movd, 1),
-        (true, movq, 2),
-        (true, movd_reg, 2),
-    ] {
-        let mut code = Vec::new();
-        if prior {
-            code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0xc1]);
-        }
-        code.extend_from_slice(second);
-        code.push(0xf4);
-        let mut m = Machine::new(0xb87);
-        m.code(CODE, &code);
-        m.sse(29);
-        m.state.gpr[RBX as usize] = DATA;
-        put(&m.bus, DATA, &[0; 16]);
-        let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
-        let _ = run_turbo(&mut m, engine.get(), if prior { 2 } else { 1 });
-        let words = engine.get().generated_words_for_test();
-        let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
-        let count = words
-            .windows(2)
-            .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
-            .count();
-        assert_eq!(count, expected, "prior={prior} code={second:02x?}");
     }
 }
 
@@ -29219,18 +29304,25 @@ fn resident_loop_deterministic_kick_at_resident_backedge() {
 fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
     use od_jit::arm64::a64;
 
-    // PMULLD, PCMPEQQ and PCMPGTQ are SSE4.x.
-    // Their register forms currently share the Vector emitter. PXOR and the PS/PD
-    // logical spellings decode through Logic and must use the ordinary path.
+    // Integer and floating-point bitwise spellings share the Vector
+    // emitter. A register copy still takes the ordinary block path.
     let cases: &[(&str, &[u8], bool)] = &[
         ("pmulld", &[0x66, 0x0f, 0x38, 0x40], true),
         ("pcmpeqq", &[0x66, 0x0f, 0x38, 0x29], true),
         ("pcmpgtq", &[0x66, 0x0f, 0x38, 0x37], true),
-        ("pxor", &[0x66, 0x0f, 0xef], false),
-        ("andps", &[0x0f, 0x54], false),
-        ("andpd", &[0x66, 0x0f, 0x54], false),
-        ("xorps", &[0x0f, 0x57], false),
-        ("xorpd", &[0x66, 0x0f, 0x57], false),
+        ("pand", &[0x66, 0x0f, 0xdb], true),
+        ("pandn", &[0x66, 0x0f, 0xdf], true),
+        ("por", &[0x66, 0x0f, 0xeb], true),
+        ("pxor", &[0x66, 0x0f, 0xef], true),
+        ("andps", &[0x0f, 0x54], true),
+        ("andpd", &[0x66, 0x0f, 0x54], true),
+        ("andnps", &[0x0f, 0x55], true),
+        ("andnpd", &[0x66, 0x0f, 0x55], true),
+        ("orps", &[0x0f, 0x56], true),
+        ("orpd", &[0x66, 0x0f, 0x56], true),
+        ("xorps", &[0x0f, 0x57], true),
+        ("xorpd", &[0x66, 0x0f, 0x57], true),
+        ("movaps", &[0x0f, 0x28], false),
     ];
     for &(name, opcode, resident) in cases {
         for alias in [false, true] {
@@ -29426,11 +29518,7 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
                     }
                 );
             }
-            let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
-            let xmm = words
-                .windows(2)
-                .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
-                .count();
+            let xmm = xmm_gate_count(&words);
             let mxcsr = words
                 .windows(2)
                 .filter(|w| {

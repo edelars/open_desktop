@@ -1,0 +1,78 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5761,8 +5761,10 @@ struct Ctx<'e> {
+     /// Per-block re-entry after a helper or full path: MUL/FMA and ADD/SUB.
+     packed_env: [Option<usize>; 2],
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
++    /// The XMM gate is fixed for a run, even across helpers and XMM spills.
++    xmm_checked: bool,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+     vex_checked: bool,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+@@ -8540,17 +8542,23 @@ impl<'e> Ctx<'e> {
+             emit_restore_deferred_fpsr(&mut self.asm);
+             self.deferred_fpsr_may_be_live = false;
+         }
+         let at = |xmm: u8| 16 * i32::from(xmm);
+-        // A resident home proves a previous gate on this linear block. These forms reload
+-        // x16 when needed and never consume the gate's pointer.
+-        let can_reuse_gate = matches!(
++        // Only the first SSE instruction can fail the XMM gate. Keep the
++        // base load for later templates that consume x16 directly. Pending
++        // chains and the forms below reload it themselves when necessary.
++        let loads_own_base = matches!(
+             form,
+             SseForm::Vector {
+                 src: Sse3Source::Register(_),
+                 ..
+             } | SseForm::Copy { .. }
+                 | SseForm::PackedInt { .. }
++                | SseForm::Pmuludq {
++                    src: Sse3Source::Memory(_),
++                    ..
++                }
++                | SseForm::Pmuludq { vex: Some(_), .. }
+                 | SseForm::Mpsadbw { .. }
+                 | SseForm::ShiftImm {
+                     kind: XmmShift::Arith { bits: 16 | 32 },
+                     ..
+@@ -8562,13 +8570,13 @@ impl<'e> Ctx<'e> {
+         ) || bounded_packed
+             || defer_approx
+             || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape))
+             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+-        let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+-        // Pending chains prove the run-wide XMM gate even with no resident
+-        // home. Their templates all reload x16 when they need the base.
+-        if !can_reuse_gate && !self.packed_fp_entry().is_some_and(|p| p.carry) {
++        if !self.xmm_checked {
+             self.xmm_gate();
++            self.xmm_checked = true;
++        } else if !loads_own_base && !self.packed_fp_entry().is_some_and(|p| p.carry) {
++            self.xmm_reload();
+         }
+         // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
+         // every other SSE form is memory-backed and reads/writes the context array
+         // directly, so the file is flushed and invalidated before it runs.
+@@ -19774,8 +19782,9 @@ fn emit_decoded_prefix(
+         fma_inputs: None,
+         packed_result: None,
+         packed_env: [None; 2],
+         fma_range_next: None,
++        xmm_checked: false,
+         vex_checked: false,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,
+         block_page: rip >> 12,
+@@ -19791,8 +19800,9 @@ fn emit_decoded_prefix(
+     ctx.asm.tbnz_to(20, 63, budget_exit);
+     let resident_entry = resident_loop.map(|(valid, dirty)| {
+         // The first gate fails before any homes are live or marked dirty.
+         ctx.xmm_gate();
++        ctx.xmm_checked = true;
+         ctx.exit_here = None;
+         for xmm in 0..16u8 {
+             if valid & (1 << xmm) != 0 {
+                 ctx.asm

@@ -1407,16 +1407,6 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     }
 }
 
-/// S7-32: a bitwise operation of the SSE templates on two XMM registers (DEST op SRC).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum XmmLogic {
-    And,
-    /// (NOT DEST) AND SRC.
-    Andn,
-    Or,
-    Xor,
-}
-
 /// S7-32: the SSE forms with a template: the ones the FP member of the CPL0 set runs on its XMM
 /// registers with the gate of the member (`#UD` for CR0.EM = 1 or CR4.OSFXSR = 0, then `#NM` for
 /// CR0.TS = 1) and nothing else that depends on the state: no flag, no MXCSR bit, no SIMD
@@ -1446,13 +1436,6 @@ enum SseForm {
     Copy { dst: u8, src: u8 },
     /// MOVD/MOVQ xmm, r/m32/r/m64: the value zero-extended to 128 bits.
     FromInteger { dst: u8, src: Operand },
-    /// PAND/PANDN/POR/PXOR, ANDPS/ANDNPS/ORPS/XORPS and their PD spellings; a memory source is a
-    /// 16-byte aligned operand (ANDPS & co.).
-    Logic {
-        op: XmmLogic,
-        dst: u8,
-        src: Sse3Source,
-    },
     /// PADDQ, qword-wise wrapping addition.
     Paddq { dst: u8, src: u8 },
     /// PUNPCKLDQ: DEST := DEST[31:0], SRC[31:0], DEST[63:32], SRC[63:32] (dwords, low first).
@@ -2147,6 +2130,16 @@ enum VecKind {
     Xor,
 }
 
+fn vec_logic(kind: SseLogicPermuteKind) -> Option<VecKind> {
+    match kind {
+        SseLogicPermuteKind::And => Some(VecKind::And),
+        SseLogicPermuteKind::Andn => Some(VecKind::Andn),
+        SseLogicPermuteKind::Or => Some(VecKind::Or),
+        SseLogicPermuteKind::Xor => Some(VecKind::Xor),
+        _ => None,
+    }
+}
+
 /// REG-PIN stage 4: the [`VecKind`] of an integer SSE2 operation, if it has one.
 fn vec_kind(kind: Sse2IntKind) -> Option<VecKind> {
     use Sse2IntKind as K;
@@ -2451,7 +2444,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
         form,
         SseForm::Copy { .. }
             | SseForm::FromInteger { .. }
-            | SseForm::Logic { .. }
             | SseForm::Paddq { .. }
             | SseForm::Punpckldq { .. }
             | SseForm::Punpcklqdq { .. }
@@ -2539,13 +2531,6 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             aligned,
             xmm,
             mem,
-        })
-    };
-    let logic = |op: XmmLogic, dst: u8, src: u8| {
-        Some(SseForm::Logic {
-            op,
-            dst,
-            src: Sse3Source::Register(src),
         })
     };
     use Sse2IntKind as K;
@@ -2672,19 +2657,19 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         Operation::PandRegister {
             destination,
             source,
-        } => logic(XmmLogic::And, destination, source),
+        } => vector(K::Pand, destination, source),
         Operation::PandnRegister {
             destination,
             source,
-        } => logic(XmmLogic::Andn, destination, source),
+        } => vector(K::Pandn, destination, source),
         Operation::PorRegister {
             destination,
             source,
-        } => logic(XmmLogic::Or, destination, source),
+        } => vector(K::Por, destination, source),
         Operation::PxorRegister {
             destination,
             source,
-        } => logic(XmmLogic::Xor, destination, source),
+        } => vector(K::Pxor, destination, source),
         Operation::AndpsRegister {
             destination,
             source,
@@ -2692,7 +2677,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         | Operation::AndpdRegister {
             destination,
             source,
-        } => logic(XmmLogic::And, destination, source),
+        } => vector(K::Pand, destination, source),
         Operation::AndnpsRegister {
             destination,
             source,
@@ -2700,7 +2685,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         | Operation::AndnpdRegister {
             destination,
             source,
-        } => logic(XmmLogic::Andn, destination, source),
+        } => vector(K::Pandn, destination, source),
         Operation::OrpsRegister {
             destination,
             source,
@@ -2708,7 +2693,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         | Operation::OrpdRegister {
             destination,
             source,
-        } => logic(XmmLogic::Or, destination, source),
+        } => vector(K::Por, destination, source),
         Operation::XorpsRegister {
             destination,
             source,
@@ -2716,7 +2701,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         | Operation::XorpdRegister {
             destination,
             source,
-        } => logic(XmmLogic::Xor, destination, source),
+        } => vector(K::Pxor, destination, source),
         Operation::SseLogicPermute {
             kind,
             destination,
@@ -2728,15 +2713,8 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             {
                 return None;
             }
-            let logic = match kind {
-                SseLogicPermuteKind::And => Some(XmmLogic::And),
-                SseLogicPermuteKind::Andn => Some(XmmLogic::Andn),
-                SseLogicPermuteKind::Or => Some(XmmLogic::Or),
-                SseLogicPermuteKind::Xor => Some(XmmLogic::Xor),
-                _ => None,
-            };
-            if let Some(op) = logic {
-                return Some(SseForm::Logic {
+            if let Some(op) = vec_logic(kind) {
+                return Some(SseForm::Vector {
                     op,
                     dst: destination,
                     src: source,
@@ -3379,14 +3357,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             }
             // The bitwise VEX forms run through the `VexVector` NEON lanes like the
             // integer logic forms; the shuffles/unpacks through the GP lane picks.
-            let op = match kind {
-                SseLogicPermuteKind::And => Some(VecKind::And),
-                SseLogicPermuteKind::Andn => Some(VecKind::Andn),
-                SseLogicPermuteKind::Or => Some(VecKind::Or),
-                SseLogicPermuteKind::Xor => Some(VecKind::Xor),
-                _ => None,
-            };
-            if let Some(op) = op {
+            if let Some(op) = vec_logic(kind) {
                 return Some(SseForm::VexVector {
                     op,
                     bits,
@@ -5762,6 +5733,8 @@ struct Ctx<'e> {
     packed_env: [Option<usize>; 2],
     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
     fma_range_next: Option<(usize, u16)>,
+    /// The XMM gate is fixed for a run, even across helpers and XMM spills.
+    xmm_checked: bool,
     /// The first VEX gate dominates subsequent VEX instructions in this block.
     vex_checked: bool,
     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
@@ -8541,15 +8514,26 @@ impl<'e> Ctx<'e> {
             self.deferred_fpsr_may_be_live = false;
         }
         let at = |xmm: u8| 16 * i32::from(xmm);
-        // A resident home proves a previous gate on this linear block. These forms reload
-        // x16 when needed and never consume the gate's pointer.
-        let can_reuse_gate = matches!(
+        // Only the first SSE instruction can fail the XMM gate. Keep the
+        // base load for later templates that consume x16 directly. Pending
+        // chains and the forms below reload it themselves when necessary.
+        let loads_own_base = matches!(
             form,
-            SseForm::Vector {
-                src: Sse3Source::Register(_),
-                ..
-            } | SseForm::Copy { .. }
+            SseForm::Vector { .. }
+                | SseForm::ToGpr { .. }
+                | SseForm::Pcmpistri { .. }
+                | SseForm::PcmpistriMemory { .. }
+                | SseForm::PcmpStrx { .. }
+                | SseForm::FromInteger { .. }
+                | SseForm::Pshufd { .. }
+                | SseForm::MoveMask { .. }
+                | SseForm::Copy { .. }
                 | SseForm::PackedInt { .. }
+                | SseForm::Pmuludq {
+                    src: Sse3Source::Memory(_),
+                    ..
+                }
+                | SseForm::Pmuludq { vex: Some(_), .. }
                 | SseForm::Mpsadbw { .. }
                 | SseForm::ShiftImm {
                     kind: XmmShift::Arith { bits: 16 | 32 },
@@ -8561,13 +8545,12 @@ impl<'e> Ctx<'e> {
                 | SseForm::VexMove128 { bits: 256, .. }
         ) || bounded_packed
             || defer_approx
-            || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape))
-            || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
-        let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
-        // Pending chains prove the run-wide XMM gate even with no resident
-        // home. Their templates all reload x16 when they need the base.
-        if !can_reuse_gate && !self.packed_fp_entry().is_some_and(|p| p.carry) {
+            || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape));
+        if !self.xmm_checked {
             self.xmm_gate();
+            self.xmm_checked = true;
+        } else if !loads_own_base && !self.packed_fp_entry().is_some_and(|p| p.carry) {
+            self.xmm_reload();
         }
         // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
         // every other SSE form is memory-backed and reads/writes the context array
@@ -9331,36 +9314,6 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
                 self.xmm_mark_dirty(dst);
             }
-            SseForm::Logic { op, dst, src } => {
-                // x9:x10 the destination, x14:x15 the source (TURBO_SSE S3: from the homes).
-                match src {
-                    Sse3Source::Register(src) => {
-                        self.xmm_ensure(src);
-                        self.xmm_pair_gpr(14, 15, src);
-                    }
-                    Sse3Source::Memory(mem) => {
-                        self.address(&mem, false);
-                        self.aligned128();
-                        self.host128(false);
-                        self.xmm_reload();
-                        self.asm.emit(a64::ldp(14, 15, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
-                        }
-                    }
-                }
-                self.xmm_ensure(dst);
-                self.xmm_pair_gpr(T0, T1, dst);
-                for (d, s) in [(T0, 14), (T1, 15)] {
-                    self.asm.emit(match op {
-                        XmmLogic::And => a64::and_reg(true, d, d, s),
-                        XmmLogic::Andn => a64::bic_reg(true, d, s, d),
-                        XmmLogic::Or => a64::orr_reg(true, d, d, s),
-                        XmmLogic::Xor => a64::eor_reg(true, d, d, s),
-                    });
-                }
-                self.xmm_store_pair_home(dst, T0, T1);
-            }
             SseForm::Paddq { dst, src } => {
                 self.xmm_ensure(dst);
                 self.xmm_pair_gpr(T0, T1, dst);
@@ -9438,12 +9391,15 @@ impl<'e> Ctx<'e> {
             SseForm::ToGpr { src, dst, dword } => {
                 // A 32-bit move zero-extends: MOVD r32, xmm clears bits 63:32 of the register.
                 self.xmm_ensure(src);
-                if dword {
-                    self.asm.emit(a64::fmov_w_s(T0, Self::xmm_home(src)));
+                let rd = pin(dst).unwrap_or(T0);
+                self.asm.emit(if dword {
+                    a64::fmov_w_s(rd, Self::xmm_home(src))
                 } else {
-                    self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+                    a64::fmov_x_d(rd, Self::xmm_home(src))
+                });
+                if rd == T0 {
+                    self.store_gpr64(T0, dst);
                 }
-                self.store_gpr64(T0, dst);
             }
             SseForm::LoadPart {
                 xmm,
@@ -10197,30 +10153,31 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
                     }
                     match src {
-                        Sse3Source::Register(r) => {
-                            asm.words.extend_from_slice(&[
-                                a64::ldp(14, 15, 16, at(r)),
-                                a64::ldp(T0, T1, 16, at(src1)),
-                                a64::uxtw(14, 14),
-                                a64::uxtw(15, 15),
-                                a64::uxtw(T0, T0),
-                                a64::uxtw(T1, T1),
-                            ]);
-                        }
+                        Sse3Source::Register(r) => asm.emit(a64::ldp(14, 15, 16, at(r))),
                         Sse3Source::Memory(_) => {
-                            // Keep the full guest load. Only the register operand
-                            // can use zero-extending word loads across the barrier.
                             asm.emit(a64::ldp(14, 15, 13, (lane * 16) as i32));
                             if self.memory_order == super::MemoryOrder::Tso {
                                 asm.emit(0xD503_39BF); // DMB ISHLD
                             }
-                            asm.words.extend_from_slice(&[
-                                a64::uxtw(14, 14),
-                                a64::uxtw(15, 15),
-                                a64::ldr_imm(4, T0, 16, at(src1) as u32),
-                                a64::ldr_imm(4, T1, 16, at(src1) as u32 + 8),
-                            ]);
                         }
+                    }
+                    // Keep paired loads for destructive legacy operations.
+                    // VEX memory forms can load the two source dwords directly.
+                    if vex.is_some() && matches!(src, Sse3Source::Memory(_)) {
+                        asm.words.extend_from_slice(&[
+                            a64::uxtw(14, 14),
+                            a64::uxtw(15, 15),
+                            a64::ldr_imm(4, T0, 16, at(src1) as u32),
+                            a64::ldr_imm(4, T1, 16, at(src1) as u32 + 8),
+                        ]);
+                    } else {
+                        asm.words.extend_from_slice(&[
+                            a64::ldp(T0, T1, 16, at(src1)),
+                            a64::uxtw(14, 14),
+                            a64::uxtw(15, 15),
+                            a64::uxtw(T0, T0),
+                            a64::uxtw(T1, T1),
+                        ]);
                     }
                     asm.words.extend_from_slice(&[
                         a64::mul(true, T0, T0, 14),
@@ -19775,6 +19732,7 @@ fn emit_decoded_prefix(
         packed_result: None,
         packed_env: [None; 2],
         fma_range_next: None,
+        xmm_checked: false,
         vex_checked: false,
         deferred_fpsr_may_be_live: true,
         defined: Defined::IDENTITY,
@@ -19792,6 +19750,7 @@ fn emit_decoded_prefix(
     let resident_entry = resident_loop.map(|(valid, dirty)| {
         // The first gate fails before any homes are live or marked dirty.
         ctx.xmm_gate();
+        ctx.xmm_checked = true;
         ctx.exit_here = None;
         for xmm in 0..16u8 {
             if valid & (1 << xmm) != 0 {
