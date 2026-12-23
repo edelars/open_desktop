@@ -25731,8 +25731,6 @@ mod tests {
             &[0xf3, 0x45, 0x0f, 0x52][..], // truncated ModR/M
             &[0xf3, 0x0f][..],
             &[0xf3][..],
-            &[0xc5, 0xf8, 0x52, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x52, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x52, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -27034,6 +27032,58 @@ mod tests {
     }
 
     #[test]
+    fn vex_rcp_and_rsqrt_decode_separately_from_legacy_forms() {
+        let rax = Sse3Source::Memory(MemoryOperand {
+            segment: MemorySegment::Flat,
+            base: AddressBase::Register(Register::Rax),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            address_size: OperandSize::Qword,
+            size: OperandSize::Qword,
+        });
+        for (opcode, kind) in [(0x52, SseFpMiscKind::Rsqrt), (0x53, SseFpMiscKind::Rcp)] {
+            for (modrm, source) in [(0xc1, Sse3Source::Register(1)), (0x00, rax)] {
+                for (prefix, shape) in [
+                    (&[0xc5, 0xf8][..], SseFpShape::Packed32),
+                    (&[0xc4, 0xe1, 0x78], SseFpShape::Packed32),
+                    (&[0xc5, 0xfa], SseFpShape::Scalar32),
+                    (&[0xc4, 0xe1, 0x7a], SseFpShape::Scalar32),
+                ] {
+                    let bytes = [prefix, &[opcode, modrm]].concat();
+                    let decoded = Memory::new(&bytes).decode().unwrap();
+                    assert!(decoded.vex.is_some());
+                    assert_eq!(decoded.length as usize, bytes.len());
+                    assert_eq!(
+                        decoded.operation,
+                        Operation::VexFpMisc {
+                            kind,
+                            shape,
+                            bits: 128,
+                            destination: 0,
+                            src1: 0,
+                            source,
+                            immediate: 0,
+                        },
+                        "{bytes:02x?}"
+                    );
+                }
+                // Invalid pp (66/F2) and a non-reserved vvvv on the packed form.
+                for pp in [0xf9, 0xfb, 0xf0] {
+                    let bytes = [0xc5, pp, opcode, modrm];
+                    assert!(
+                        matches!(
+                            Memory::new(&bytes).decode(),
+                            Err(DecodeError::Invalid { .. })
+                        ),
+                        "{bytes:02x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rcpss_register_decodes_all_xmm_pairs_and_rejects_other_encodings() {
         for destination in 0..16u8 {
             for source in 0..16u8 {
@@ -27086,8 +27136,6 @@ mod tests {
             &[0xf3, 0x45, 0x0f, 0x53][..], // truncated ModR/M
             &[0xf3, 0x0f][..],
             &[0xf3][..],
-            &[0xc5, 0xf8, 0x53, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x53, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x53, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -27137,8 +27185,6 @@ mod tests {
             &[0xf0, 0x0f, 0x52, 0xc1][..],       // LOCK prefix
             &[0x0f, 0x52][..],
             &[0x40, 0x0f, 0x52][..],                   // truncated ModR/M
-            &[0xc5, 0xf8, 0x52, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x78, 0x52, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x52, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -27204,8 +27250,6 @@ mod tests {
             &[0xf0, 0x0f, 0x53, 0xc1][..],       // LOCK prefix
             &[0x0f, 0x53][..],
             &[0x40, 0x0f, 0x53][..],                   // truncated ModR/M
-            &[0xc5, 0xf8, 0x53, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x78, 0x53, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x53, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -27228,8 +27272,6 @@ mod tests {
             &[0x2e, 0x0f, 0x53, 0x00][..],
             &[0xf0, 0x0f, 0x53, 0x00][..],
             &[0x0f, 0x53][..],
-            &[0xc5, 0xf8, 0x53, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x53, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x53, 0x00][..],
         ] {
             let mut instruction = Memory::new(bytes);
@@ -27257,8 +27299,6 @@ mod tests {
             &[0x2e, 0xf3, 0x0f, 0x53, 0x00][..],
             &[0xf0, 0xf3, 0x0f, 0x53, 0x00][..],
             &[0xf3, 0x0f, 0x53][..],
-            &[0xc5, 0xf8, 0x53, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x53, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x53, 0x00][..],
         ] {
             let mut instruction = Memory::new(bytes);
@@ -27286,8 +27326,6 @@ mod tests {
             &[0x2e, 0x0f, 0x52, 0x00][..],
             &[0xf0, 0x0f, 0x52, 0x00][..],
             &[0x0f, 0x52][..],
-            &[0xc5, 0xf8, 0x52, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x52, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x52, 0x00][..],
         ] {
             let mut instruction = Memory::new(bytes);

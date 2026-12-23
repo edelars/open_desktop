@@ -30,13 +30,13 @@
 - **Статус и следующий шаг.** Открыта задача получения Multi-Core host profiles, подтверждённого guest-дефекта нет. Повторить полный section-window запуск с теми же входами, дать длительной Single-Core секции пройти исторический интервал и собрать три выбранных Multi-Core samples; сохранить внешний wall-clock limit как отдельное ограничение. Не считать тишину COM1 или неизменность диска доказательством зависания без guest counters или snapshot. Если потребуется прервать до естественного завершения, сначала обеспечить поддержанный graceful stop, который сохраняет runner report и per-vCPU stop snapshot.
 
 <a id="issue-896"></a>
-### ISSUE-896 — Открыта: семь legacy RCP/RSQRT тестов отвергают поддержанные VEX-формы
+### ISSUE-896 — Исправлены устаревшие ожидания VEX в семи тестах RCP/RSQRT
 
 - **Дата и компонент.** 2026-12-21, тесты декодера в `crates/od-isa/src/long_decode.rs`.
 - **Наблюдение.** Полный `cargo test --offline -p od-isa --lib` завершается семью падениями: `rcpps_memory_rax_accepts_only_exact_legacy_0f5300`, `rcpps_register_decodes_all_xmm_pairs_and_rejects_other_encodings`, `rcpss_memory_rax_accepts_only_exact_legacy_f30f5300`, `rcpss_register_decodes_all_xmm_pairs_and_rejects_other_encodings`, `rsqrtps_memory_rax_accepts_only_exact_legacy_0f5200`, `rsqrtps_register_decodes_all_xmm_pairs_and_rejects_other_encodings` и `rsqrtss_register_decodes_all_xmm_pairs_and_rejects_other_encodings`. В каждом падает старое ожидание ошибки на VEX bytes `c5 f8 52/53 ...`; текущий VEX decoder принимает соответствующие packed/scalar RCP/RSQRT формы.
 - **Подтверждение базового состояния.** Изолированный `git archive HEAD` в `/private/tmp/open-desktop-head-895` без незакоммиченного diff воспроизводит те же семь имен и те же VEX fixtures: 2841 passed, 7 failed, 1 ignored. Текущее рабочее дерево даёт 2843 passed, 7 failed, 1 ignored, то есть два новых теста этого slice проходят. VEX C4/C5 dispatch происходит до изменённого primary MOV prefix path; связь падений с ISSUE-895 не обнаружена.
-- **Следующий шаг.** Сверить эти семь legacy-only negative fixture arrays с принятой VEX RCP/RSQRT поддержкой и заменить только устаревшие ожидания отрицательных форм, сохранив проверки действительно неверных prefix/shape encodings. До отдельного исправления считать полный `od-isa --lib` красным на чистом HEAD.
-- **Статус.** Открыта; подтверждена на committed HEAD и в текущем дереве.
+- **Исправление 2026-12-23.** Из семи списков ошибочных кодировок удалены 14 вхождений корректных C4/C5. Тест `vex_rcp_and_rsqrt_decode_separately_from_legacy_forms` проверяет точную операцию `VexFpMisc`, длину, форму и источник для регистра и `[rax]`. Сохранены проверки неверных legacy-префиксов, обрезанных инструкций и EVEX. Неверные pp и зарезервированное поле vvvv в packed-форме проверяются отдельно. Изменены только тесты. [Контракт и проверка A7.2b](plans/TURBO_AVX.md#rcp-rsqrt-decoder-tests).
+- **Статус.** Решена. `CARGO_PROFILE_TEST_DEBUG=0 cargo test --offline --locked -p od-isa --lib` после исправления дал 2 851 успешный тест, 0 падений, 1 пропущенный.
 
 <a id="issue-895"></a>
 ### ISSUE-895 — Решена: повторные `66` перед FS `MOV r64,m64` останавливали Geekbench

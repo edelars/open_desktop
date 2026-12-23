@@ -1159,3 +1159,15 @@ equality with Intel's approximation table. Source: Intel SDM rev. 090 Vol. 2B
 `VRCPPS`, `RCPSS`, `RSQRTPS`, and `RSQRTSS` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
+
+<a id="rcp-rsqrt-decoder-tests"></a>
+#### RCP and RSQRT decoder tests
+
+On 2026-12-23, [ISSUE-896](../KNOWN_ISSUES.md#issue-896) corrected
+seven legacy test cases that rejected valid C4 and C5 byte sequences.
+The new `vex_rcp_and_rsqrt_decode_separately_from_legacy_forms` test
+checks 16 valid VEX.128 encodings across both opcodes, packed and scalar
+shapes, two prefix lengths and register or `[rax]` sources. It also checks
+12 invalid C5 encodings for bad pp and reserved packed vvvv. The full
+`od-isa --lib` run passed 2,851 tests with one ignored. Decoder and
+execution code are unchanged by this test fix.
