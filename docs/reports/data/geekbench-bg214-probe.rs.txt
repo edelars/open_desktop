@@ -1,0 +1,182 @@
+// BG214. Append to turbo/tests.rs at 69dd99e after applying the diagnostic patch.
+#[test]
+#[ignore]
+fn bg214_store_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG214_MODE").unwrap();
+    let arm = std::env::var("BG214_ARM").unwrap();
+    let tag = arm.as_bytes()[0];
+    assert!(b"APISLT".contains(&tag));
+    super::jit::BG214.store(tag, std::sync::atomic::Ordering::Relaxed);
+    let execution = crate::ExecutionMode::Parallel;
+    let order = super::MemoryOrder::Tso;
+    let stop = AtomicU8::new(0);
+    let phase = std::env::var("BG214_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(phase < 8);
+    let mut cases = vec![];
+    let high_only = match mode.as_str() {
+        "odd" => Some(("odd", 8u8, 1u64, 0u32, 128u64)),
+        "other" => Some(("other", 8, 0, 37, 512)),
+        "pair" => None,
+        "sweep" | "half" => None,
+        _ => unreachable!(),
+    };
+    if let Some(case) = high_only {
+        cases.push(case);
+    } else if mode == "pair" {
+        cases.extend([("odd", 8, 1, 0, 128), ("other", 8, 0, 37, 512)]);
+    } else {
+        for (form, width, bias, value) in [
+            ("one", 8, 0, 0),
+            ("odd", 8, 1, 0),
+            ("other", 8, 0, 37),
+            ("mis", 8, 1, 37),
+            ("word", 2, 0, 0),
+            ("wordmis", 2, 1, 0),
+            ("dword", 4, 0, 0),
+            ("dwmis", 4, 1, 0),
+            ("reg", 8, 0, 0),
+            ("regmis", 8, 1, 0),
+        ] {
+            if mode == "half" && width != 2 {
+                continue;
+            }
+            for n in [16, 128, 512, 1024] {
+                cases.push((form, width, bias, value, n));
+            }
+        }
+    }
+    if phase >= 4 {
+        cases.reverse();
+    }
+    for (form, width, bias, value, n) in cases {
+        let reg = form.starts_with("reg");
+
+        for high in [false, true] {
+            if !high && !matches!(mode.as_str(), "sweep" | "half") {
+                continue;
+            }
+            let base = CODE + if high { HIGH } else { 0 };
+            let count = if matches!(mode.as_str(), "odd" | "other" | "pair") {
+                4
+            } else {
+                1
+            };
+            for step in 0..count {
+                let offset = ((phase + step) % count) * 16;
+                let stride = 32;
+                let make = || {
+                    let mut m = Machine::new(0xb196);
+                    for i in 0..n {
+                        let pc = CODE + i * stride;
+                        let target = CODE + ((i + 1) % n) * stride;
+                        let mut a = Asm::new(pc);
+                        a.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+                        if reg {
+                            a.raw(&[0x48, 0x89, 0x07]); // mov [rdi],rax
+                        } else {
+                            let bytes = value.to_le_bytes();
+                            a.op(
+                                &[],
+                                width,
+                                &[0xc7],
+                                0,
+                                Rm::M(RDI, 0),
+                                &bytes[..usize::from(width.min(4))],
+                            );
+                        }
+                        a.raw(&[0xa8, 1]); // test al,1
+                        a.raw(&[0x0f, 0x85]); // jnz target
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        a.raw(&[0xe9]); // jmp target
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        assert!(a.pc() <= pc + stride);
+                        m.code(pc, &a.bytes);
+                    }
+                    m.state.rip = base;
+                    m.state.gpr[RDI as usize] = DATA + bias;
+                    m.state.gpr[RAX as usize] = 0;
+                    put(&m.bus, DATA, &[0xff; 24]);
+                    m
+                };
+                let budget = 9 * n / 2;
+                let mut r = make();
+                let expected = run_reference(&mut r, budget);
+                assert_eq!(
+                    (r.state.rip, expected.instructions_executed),
+                    (base, budget)
+                );
+                let mut m = make();
+                m.bus.set_execution_mode(execution);
+                let initial = m.state.clone();
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                assert_eq!(e.arena.used, e.stubs_end);
+                e.arena.used += offset;
+                let start_mod = (e.arena.base + e.arena.used) % 64;
+                let start_used = e.arena.used;
+                let stop = Some(&stop);
+                let start = Instant::now();
+                let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                let cold_ns = start.elapsed().as_nanos();
+                assert_eq!(difference(&r, &m, &view(&expected), &view(&cold)), None);
+                let first = e.stats;
+                let bytes = e.arena.used;
+                assert_eq!(first.general_steps, 0);
+                assert_eq!(first.compiled_blocks, n * 3 / 2);
+                assert!(bytes > start_used);
+                assert!(
+                    e.blocks
+                        .iter()
+                        .any(|(key, info)| key.0 == base && info.code == e.arena.base + start_used)
+                );
+                let check = |m: &Machine, counter: u64| {
+                    let mut wanted = [0xff; 24];
+                    let slot = if reg { counter } else { u64::from(value) };
+                    let i = bias as usize;
+                    wanted[i..i + width as usize]
+                        .copy_from_slice(&slot.to_le_bytes()[..width as usize]);
+                    for (j, chunk) in wanted.chunks_exact(8).enumerate() {
+                        assert_eq!(
+                            get_qword(&m.bus, DATA + 8 * j as u64),
+                            u64::from_le_bytes(chunk.try_into().unwrap())
+                        );
+                    }
+                };
+                check(&m, n);
+                put(&m.bus, DATA, &[0xff; 24]);
+                let repeat = if count > 1 { 64 } else { 16 };
+                let laps = 16384 / n;
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                for _ in 0..repeat {
+                    m.state = initial.clone();
+                    let report = run_turbo_with_stop(&mut m, e, laps * budget, stop);
+                    assert_eq!(report.instructions_executed, laps * budget);
+                    assert_eq!(m.state.rip, base);
+                    assert_eq!(m.state.gpr[RAX as usize], n * laps);
+                }
+                let warm_ns = start.elapsed().as_nanos();
+                let w = e.stats;
+                assert_eq!(
+                    (w.compiled_blocks, w.general_steps, e.arena.used),
+                    (0, 0, bytes)
+                );
+                assert_eq!(w.retired, repeat * laps * budget);
+                assert_eq!((w.helper_writes, w.lookups, w.singles), (0, 0, 0));
+                check(&m, n * laps);
+                let bytes = bytes - offset;
+                println!(
+                    "RING arm={arm} phase={phase} mode={mode} high={high} form={form} n={n} offset={offset} start_mod={start_mod} repeat={repeat} laps={laps} budget={budget} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes} blocks={} warm_lookups={} warm_singles={}",
+                    first.compiled_blocks, w.lookups, w.singles
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -17,6 +17,9 @@
+ use od_isa::sse2_int::Sse2IntKind;
+ use od_isa::state::{OperandSize, RegisterView, X87State};
+ use od_jit::arm64::a64::{self, Asm, Cond, LSL, Label, XZR};
++
++// BG214. Temporary selector in this test build only.
++pub(super) static BG214: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(b'A');
+
+ pub(crate) enum Compiled {
+     /// Code address, instruction count and contiguous guest byte length of the emitted prefix.
+@@ -7361,21 +7364,55 @@
+                 return;
+             }
+
+-            self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++            let variant = BG214.load(std::sync::atomic::Ordering::Relaxed);
+             if size == 1 {
++                self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+                 self.emit_tso_aligned_store(size, value);
+                 return;
+             }
+-            let unaligned = self.asm.label();
++            if variant != b'L' {
++                self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++            }
++            let alt = self.asm.label();
+             let done = self.asm.label();
+-            self.asm
+-                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+-            self.asm.cbnz_to(true, 15, unaligned);
+-            self.emit_tso_aligned_store(size, value);
+-            self.asm.b_to(done);
+-            self.asm.bind(unaligned);
+-            self.asm.emit(0xD503_3ABF); // DMB ISHST
+-            self.asm.emit(a64::str_reg(size, value, ADDR, 14));
++            if variant == b'T' && size == 2 {
++                self.asm.tbnz_to(13, 0, alt);
++            } else {
++                self.asm.emit(
++                    a64::and_imm(
++                        true,
++                        15,
++                        if variant == b'L' { ADDR } else { 13 },
++                        u64::from(size - 1),
++                    )
++                    .unwrap(),
++                );
++                if variant == b'I' {
++                    self.asm.cbz_to(true, 15, alt);
++                } else {
++                    self.asm.cbnz_to(true, 15, alt);
++                }
++            }
++            if variant == b'I' {
++                self.asm.emit(0xD503_3ABF);
++                self.asm.emit(a64::str_reg(size, value, ADDR, 14));
++                self.asm.b_to(done);
++                self.asm.bind(alt);
++                self.emit_tso_aligned_store(size, value);
++            } else {
++                if variant == b'L' {
++                    self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++                }
++                self.emit_tso_aligned_store(size, value);
++                self.asm.b_to(done);
++                self.asm.bind(alt);
++                self.asm.emit(0xD503_3ABF);
++                if variant == b'S' {
++                    self.asm.emit(a64::str_imm(size, value, 13, 0));
++                } else {
++                    self.asm.emit(a64::str_reg(size, value, ADDR, 14));
++                }
++            }
+             self.asm.bind(done);
+         }
+     }
+@@ -16965,6 +17002,7 @@
+         // STLR, the unaligned STR and the miss stub all read XZR as zero.
+         // Keep the shorter byte and Relaxed templates at their existing spacing (BG213).
+         let src = if value == 0
++            && BG214.load(std::sync::atomic::Ordering::Relaxed) != b'P'
+             && mem.size != OperandSize::Byte
+             && self.memory_order == super::MemoryOrder::Tso
+             && !cfg!(feature = "turbo-weak-order")

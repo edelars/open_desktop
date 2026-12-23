@@ -1,0 +1,76 @@
+"""BG214. Run control.py from the workspace root as a regular user with nice -5."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+COUNTS = dict(odd=4, other=4, pair=8, sweep=80, half=16)
+MODES = dict(o="odd", c="other", p="pair", s="sweep", h="half")
+
+
+def rows(text):
+    for line in text.splitlines():
+        if "RING arm=" in line:
+            yield {k: int(v) if v.isdigit() else v
+                   for k, v in re.findall(r"(\w+)=(\w+)", line.split("RING ")[1])}
+
+
+def validate(samples, mode, arm, phase):
+    assert len(samples) == COUNTS[mode]
+    assert len({(r["form"], r["high"], r["n"], r["offset"]) for r in samples}) == len(samples)
+    for j, r in enumerate(samples):
+        assert (r["arm"], r["mode"], r["phase"]) == (arm, mode, phase)
+        assert r["warm_lookups"] == r["warm_singles"] == 0
+        assert r["budget"] == 9 * r["n"] // 2 and r["blocks"] == 3 * r["n"] // 2
+        assert r["laps"] * r["n"] == 16384
+        assert r["start_mod"] in (0, 16, 32, 48)
+        if mode in ("odd", "other", "pair"):
+            assert r["high"] == "true" and r["repeat"] == 64
+            assert r["offset"] == 16 * ((phase + j) % 4)
+            form = ("odd", "other")[(j // 4) ^ (phase // 4)] if mode == "pair" else mode
+            assert (r["form"], r["n"]) == (form, 128 if form == "odd" else 512)
+        else:
+            assert r["repeat"] == 16 and r["offset"] == 0
+            assert samples[0]["form"] == (("word", "wordmis") if mode == "half"
+                                          else ("one", "regmis"))[phase // 4]
+
+
+def run(group):
+    mode = MODES[group[0]]
+    candidate = group[1]
+    assert candidate in "PISLT" and group[2] in "123"
+    order = {"1": "ABBABAABBAABABBA", "2": "BAABABBAABBABAAB",
+             "3": "ABBABAABBAABABBABAABABBAABBABAAB"}[group[2]].replace("B", candidate)
+    binary = LAB / "test-probe"
+    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    for i, arm in enumerate(order):
+        phase = (i // 2) % 8
+        env = dict(os.environ, BG214_MODE=mode, BG214_ARM=arm, BG214_PHASE=str(phase))
+        stem = LAB / f"{group}-{i}{arm}"
+        args = [binary, "--ignored", "--nocapture", "--test-threads=1", "--exact",
+                "turbo::tests::bg214_store_ring"]
+        with stem.with_suffix(".log").open("xb") as f:
+            proc = subprocess.Popen(args, env=env, stdout=f, stderr=subprocess.STDOUT)
+            info = [int(x) for x in subprocess.check_output(
+                ["ps", "-p", str(proc.pid), "-o", "pid=,uid=,nice="]).split()]
+            assert info == [proc.pid, os.getuid(), -5], info
+            code = proc.wait()
+        output = stem.with_suffix(".log").read_text()
+        assert code == 0 and "test result: ok. 1 passed;" in output, output[-900:]
+        samples = list(rows(output))
+        validate(samples, mode, arm, phase)
+        stem.with_suffix(".json").write_text(json.dumps(dict(
+            pid_uid_nice=info, sha256=sha, samples=samples)) + "\n")
+    with (LAB / "orders.txt").open("a") as file:
+        file.write(group + " " + order + "\n")
+    print(group, mode, order, flush=True)
+
+
+if __name__ == "__main__":
+    assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS, 0) == -5
+    for arg in sys.argv[1:]:
+        run(arg)
