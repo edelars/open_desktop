@@ -2027,6 +2027,88 @@ fn tso_inc_dec_memory_matches_general_and_preserves_dirty_xmm() {
 }
 
 #[test]
+fn tso_immediate_zero_stores_match_cold_and_warm_at_mixed_widths() {
+    let base = DATA + 0x100;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, base);
+    asm.op(&[], 8, &[0x39], RAX, Rm::R(RAX), &[]); // cmp rax,rax
+    let mut expected = [0xa5; 56];
+    for (offset, size, value) in [
+        // A narrow, multi-byte zero must exercise the cold helper before the byte store.
+        (8usize, 4u8, 0i32),
+        (0, 1, 0),
+        (1, 1, 0x7f),
+        (2, 2, 0),
+        (5, 2, 0x1234),
+        (13, 4, 0x1234_5678),
+        (24, 8, 0),
+        (33, 8, -37),
+        (43, 8, 0),
+    ] {
+        let opcode = if size == 1 { 0xc6 } else { 0xc7 };
+        let imm = value.to_le_bytes();
+        asm.op(
+            &[],
+            size,
+            &[opcode],
+            0,
+            Rm::M(RDI, offset as i32),
+            &imm[..usize::from(size.min(4))],
+        );
+        let len = usize::from(size);
+        expected[offset..offset + len].copy_from_slice(&i64::from(value).to_le_bytes()[..len]);
+    }
+    asm.op(&[], 1, &[0x0f, 0x94], 0, Rm::R(R8), &[]); // SETZ must still see the CMP.
+    asm.hlt();
+    let mut reference = Machine::new(0xb213);
+    let mut turbo = Machine::new(0xb213);
+    for m in [&mut reference, &mut turbo] {
+        m.code(CODE, &asm.bytes);
+        m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    }
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    let e = engine.get();
+    for warm in [false, true] {
+        for m in [&mut reference, &mut turbo] {
+            put(&m.bus, base, &[0xa5; 56]);
+            m.state.rip = CODE;
+            m.state.gpr[R8 as usize] = 0;
+            m.state.activity = Some(CpuActivity::Running);
+        }
+        e.stats = super::TurboStats::default();
+        let left = run_reference(&mut reference, 32);
+        let right = run_turbo(&mut turbo, e, 32);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        assert_eq!(right.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert_eq!(turbo.state.gpr[R8 as usize] & 0xff, 1);
+        let mut actual = [0; 56];
+        turbo
+            .bus
+            .physical_memory()
+            .load_bytes(at(base), &mut actual)
+            .unwrap();
+        assert_eq!(actual, expected);
+        if warm {
+            assert_eq!(
+                (
+                    e.stats.compiled_blocks,
+                    e.stats.tlb_fills,
+                    e.stats.helper_writes
+                ),
+                (0, 0, 0)
+            );
+        } else {
+            assert!(e.stats.compiled_blocks > 0 && e.stats.helper_writes > 0);
+        }
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+    }
+}
+
+#[test]
 fn tso_stores_rejoin_before_flag_consumers_and_stack_operations() {
     let mut asm = Asm::new(CODE);
     asm.mov_imm(RSI, DATA + 0x40);

@@ -1,0 +1,44 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -16960,6 +16960,19 @@
+         self.asm.bind(done);
+     }
+
++    fn mov_store_imm(&mut self, mem: &MemoryOperand, value: u64) {
++        let value = value & mem.size.mask();
++        // Both the hit and the miss stub read an ordinary register operand.
++        let src = if value == 0 {
++            XZR
++        } else {
++            self.mov_imm(T0, value);
++            T0
++        };
++        self.segmented_address(mem, mem.segment);
++        self.store_mem_with(size_bytes(mem.size), src, &[], true);
++    }
++
+     fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
+         match insn.operation {
+             Operation::Mov { dst, src } => {
+@@ -16999,9 +17012,7 @@
+                         self.store_mem_with(size_bytes(mem.size), value, &[], true);
+                     }
+                     (Operand::Memory(mem), Operand::Immediate(value)) => {
+-                        self.mov_imm(T0, value & mem.size.mask());
+-                        self.segmented_address(&mem, mem.segment);
+-                        self.store_mem_with(size_bytes(mem.size), T0, &[], true);
++                        self.mov_store_imm(&mem, value);
+                     }
+                     _ => return false,
+                 }
+@@ -17017,9 +17028,7 @@
+                         }
+                     },
+                     Operand::Memory(mem) => {
+-                        self.mov_imm(T0, value & mem.size.mask());
+-                        self.segmented_address(&mem, mem.segment);
+-                        self.store_mem_with(size_bytes(mem.size), T0, &[], true);
++                        self.mov_store_imm(&mem, value);
+                     }
+                     Operand::Immediate(_) => return false,
+                 }

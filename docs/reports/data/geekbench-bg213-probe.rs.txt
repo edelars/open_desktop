@@ -1,0 +1,167 @@
+// BG213. Append to turbo/tests.rs at 9eccfec for both builds.
+#[test]
+#[ignore]
+fn bg213_store_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG213_MODE").unwrap();
+    let (execution, order, with_stop) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "null" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Tso,
+            false,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let stop = AtomicU8::new(0);
+    let phase = std::env::var("BG213_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(phase < 4);
+    for high in [false, true] {
+        if high && !with_stop {
+            continue;
+        }
+        let base = CODE + if high { HIGH } else { 0 };
+        for (form, width, bias, values) in [
+            ("byte", 1u8, 0u64, &[0u32][..]),
+            ("word", 2, 0, &[0]),
+            ("dword", 4, 0, &[0]),
+            ("one", 8, 0, &[0]),
+            ("odd", 8, 1, &[0]),
+            ("two", 8, 0, &[0, 0]),
+            ("mixed", 8, 0, &[37, 0]),
+            ("other", 8, 0, &[37]),
+        ] {
+            for n in [16u64, 128, 512, 1024] {
+                let count = if with_stop && !high && n == 1024 {
+                    4
+                } else {
+                    1
+                };
+                for step in 0..count {
+                    let offset = ((phase + step) % count) * 16;
+                    let stride = 32;
+                    let make = || {
+                        let mut m = Machine::new(0xb196);
+                        for i in 0..n {
+                            let pc = CODE + i * stride;
+                            let target = CODE + ((i + 1) % n) * stride;
+                            let mut a = Asm::new(pc);
+                            a.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+                            for (j, &value) in values.iter().enumerate() {
+                                let bytes = value.to_le_bytes();
+                                a.op(
+                                    &[],
+                                    width,
+                                    &[if width == 1 { 0xc6 } else { 0xc7 }],
+                                    0,
+                                    Rm::M(RDI, 8 * j as i32),
+                                    &bytes[..usize::from(width.min(4))],
+                                );
+                            }
+                            a.raw(&[0xa8, 1]); // test al,1
+                            a.raw(&[0x0f, 0x85]); // jnz target
+                            let rel = target as i64 - (a.pc() + 4) as i64;
+                            a.raw(&(rel as i32).to_le_bytes());
+                            a.raw(&[0xe9]); // jmp target
+                            let rel = target as i64 - (a.pc() + 4) as i64;
+                            a.raw(&(rel as i32).to_le_bytes());
+                            assert!(a.pc() <= pc + stride);
+                            m.code(pc, &a.bytes);
+                        }
+                        m.state.rip = base;
+                        m.state.gpr[RDI as usize] = DATA + bias;
+                        m.state.gpr[RAX as usize] = 0;
+                        put(&m.bus, DATA, &[0xff; 24]);
+                        m
+                    };
+                    let budget = (7 + 2 * values.len() as u64) * n / 2;
+                    let mut r = make();
+                    let expected = run_reference(&mut r, budget);
+                    assert_eq!(
+                        (r.state.rip, expected.instructions_executed),
+                        (base, budget)
+                    );
+                    let mut m = make();
+                    m.bus.set_execution_mode(execution);
+                    let initial = m.state.clone();
+                    let mut engine = Engine::fresh(&m, order);
+                    let e = engine.get();
+                    assert_eq!(e.arena.used, e.stubs_end);
+                    e.arena.used += offset;
+                    let start_mod = (e.arena.base + e.arena.used) % 64;
+                    let start_used = e.arena.used;
+                    let stop = with_stop.then_some(&stop);
+                    let start = Instant::now();
+                    let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                    let cold_ns = start.elapsed().as_nanos();
+                    assert_eq!(difference(&r, &m, &view(&expected), &view(&cold)), None);
+                    let first = e.stats;
+                    let bytes = e.arena.used;
+                    assert_eq!(first.general_steps, 0);
+                    assert_eq!(first.compiled_blocks, n * 3 / 2);
+                    assert!(bytes > start_used);
+                    assert!(
+                        e.blocks
+                            .iter()
+                            .any(|(key, info)| key.0 == base
+                                && info.code == e.arena.base + start_used)
+                    );
+                    let mut expected_bytes = [0xff; 24];
+                    for (j, &value) in values.iter().enumerate() {
+                        let i = bias as usize + 8 * j;
+                        expected_bytes[i..i + width as usize]
+                            .copy_from_slice(&u64::from(value).to_le_bytes()[..width as usize]);
+                    }
+                    let check = |m: &Machine| {
+                        for (i, chunk) in expected_bytes.chunks_exact(8).enumerate() {
+                            assert_eq!(
+                                get_qword(&m.bus, DATA + 8 * i as u64),
+                                u64::from_le_bytes(chunk.try_into().unwrap())
+                            );
+                        }
+                    };
+                    check(&m);
+                    put(&m.bus, DATA, &[0xff; 24]);
+                    let repeat = 16;
+                    let laps = 16384 / n;
+                    e.stats = super::TurboStats::default();
+                    let start = Instant::now();
+                    for _ in 0..repeat {
+                        m.state = initial.clone();
+                        let report = run_turbo_with_stop(&mut m, e, laps * budget, stop);
+                        assert_eq!(report.instructions_executed, laps * budget);
+                        assert_eq!(m.state.rip, base);
+                        assert_eq!(m.state.gpr[RAX as usize], n * laps);
+                    }
+                    let warm_ns = start.elapsed().as_nanos();
+                    let w = e.stats;
+                    assert_eq!(
+                        (w.compiled_blocks, w.general_steps, e.arena.used),
+                        (0, 0, bytes)
+                    );
+                    assert_eq!(w.retired, repeat * laps * budget);
+                    assert_eq!((w.helper_writes, w.lookups, w.singles), (0, 0, 0));
+                    check(&m);
+                    let bytes = bytes - offset;
+                    println!(
+                        "RING mode={mode} high={high} form={form} n={n} offset={offset} start_mod={start_mod} repeat={repeat} laps={laps} budget={budget} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes} blocks={} warm_lookups={} warm_singles={}",
+                        first.compiled_blocks, w.lookups, w.singles
+                    );
+                }
+            }
+        }
+    }
+}

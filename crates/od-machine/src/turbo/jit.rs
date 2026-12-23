@@ -16960,6 +16960,24 @@ impl<'e> Ctx<'e> {
         self.asm.bind(done);
     }
 
+    fn mov_store_imm(&mut self, mem: &MemoryOperand, value: u64) {
+        let value = value & mem.size.mask();
+        // STLR, the unaligned STR and the miss stub all read XZR as zero.
+        // Keep the shorter byte and Relaxed templates at their existing spacing (BG213).
+        let src = if value == 0
+            && mem.size != OperandSize::Byte
+            && self.memory_order == super::MemoryOrder::Tso
+            && !cfg!(feature = "turbo-weak-order")
+        {
+            XZR
+        } else {
+            self.mov_imm(T0, value);
+            T0
+        };
+        self.segmented_address(mem, mem.segment);
+        self.store_mem_with(size_bytes(mem.size), src, &[], true);
+    }
+
     fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
         match insn.operation {
             Operation::Mov { dst, src } => {
@@ -16999,9 +17017,7 @@ impl<'e> Ctx<'e> {
                         self.store_mem_with(size_bytes(mem.size), value, &[], true);
                     }
                     (Operand::Memory(mem), Operand::Immediate(value)) => {
-                        self.mov_imm(T0, value & mem.size.mask());
-                        self.segmented_address(&mem, mem.segment);
-                        self.store_mem_with(size_bytes(mem.size), T0, &[], true);
+                        self.mov_store_imm(&mem, value);
                     }
                     _ => return false,
                 }
@@ -17017,9 +17033,7 @@ impl<'e> Ctx<'e> {
                         }
                     },
                     Operand::Memory(mem) => {
-                        self.mov_imm(T0, value & mem.size.mask());
-                        self.segmented_address(&mem, mem.segment);
-                        self.store_mem_with(size_bytes(mem.size), T0, &[], true);
+                        self.mov_store_imm(&mem, value);
                     }
                     Operand::Immediate(_) => return false,
                 }

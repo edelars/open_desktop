@@ -1,0 +1,69 @@
+"""BG213. Run from the workspace root under nice -5."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+ENV = dict(os.environ, OD_HDR_SCALAR_MODE="dual", OD_HDR_EXPECT_NATIVE="1",
+           OD_FPSR_MICRO_ITERS="100000", OD_CVTSI_MICRO_ITERS="100000")
+tests = {
+    "parallel": ["bg213_store_ring"],
+    "null": ["bg213_store_ring"],
+    "relaxed": ["bg213_store_ring"],
+    "controls": ["legacy_sse_background_row_microbench","legacy_sse_background_row_subnormal_microbench",
+                 "vex256_background_26_instruction_microbench","cvtsi_lerp_normal_microbench",
+                 "cvtsi_lerp_fallback_range_microbench","hdr_scalar_daz_ftz_microbench",
+                 "object_remover_sse_fpsr_microbench"],
+}
+
+def launch(binary, names, dest):
+    args = [binary, "--ignored", "--nocapture", "--test-threads=1", "--exact"]
+    with dest.open("xb") as f:
+        proc = subprocess.Popen(args + ["turbo::tests::" + n for n in names], stdout=f,
+                                stderr=subprocess.STDOUT, env=ENV)
+        info = [int(v) for v in subprocess.check_output(
+            ["ps", "-p", str(proc.pid), "-o", "pid=,uid=,nice="]).split()]
+        assert info == [proc.pid,os.getuid(),-5], info
+        code = proc.wait()
+    data = dest.read_text()
+    if code or f"test result: ok. {len(names)} passed;" not in data:
+        raise ValueError(data[-1600:])
+    return info, data
+
+def rows(output):
+    name = ""
+    for raw in output.splitlines():
+        if raw.startswith("test turbo::tests::"):
+            name, _, raw = raw[19:].partition(" ... ")
+        if not ("cold_ns=" in raw or raw.startswith(("SIZE ", "ARENA "))):
+            continue
+        vals = {k: int(v) if v.isdigit() else v for k,v in re.findall(r"(\w+)=([\w.]+)",raw)}
+        yield dict(test=name, **vals)
+
+if __name__ == "__main__":
+    scenario, order, prefix = sys.argv[1:]
+    ENV["BG213_MODE"] = scenario
+    assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS,0) == -5
+    assert set(order) <= set("ABCD") and order
+    digests = {}
+    for arm in set(order):
+        digests[arm] = hashlib.sha256((LAB/f"test-{arm}").read_bytes()).hexdigest()
+    for i, arm in enumerate(order):
+        base = LAB / f"{prefix}-{i}{arm}"
+        phase = i // 2 % 4
+        ENV["BG213_PHASE"] = str(phase)
+        meta, raw = launch(LAB / f"test-{arm}",tests[scenario],base.with_suffix(".log"))
+        samples = list(rows(raw))
+        assert len(samples) == (7 if scenario == "controls" else 88 if scenario == "parallel" else 32), samples[:2]
+        if scenario != "controls":
+            if scenario == "parallel":
+                offsets = [row["offset"] for row in samples if row["high"] == "false" and row["n"] == 1024]
+                assert offsets == [16*((phase+j)%4) for j in range(4)] * 8
+            samples.sort(key=lambda row: (row["high"],row["form"],row["n"],row["offset"]))
+        base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,phase=phase,sha256=digests[arm],
+            pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+        print(base.name, len(samples), meta, flush=True)

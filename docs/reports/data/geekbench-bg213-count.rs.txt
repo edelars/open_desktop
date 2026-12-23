@@ -1,0 +1,113 @@
+// Count scalar memory MOV sites in the local x86-64 ELF .text, without executing guest code.
+use od_isa::long_decode::{self, AddressBase, MemorySegment, Operand, Operation};
+use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
+use od_isa::state::OperandSize;
+struct Text<'a>(&'a [u8]);
+impl GuestMemory for Text<'_> {
+    fn fetch(&mut self, offset: u64, _: AccessContext) -> Result<u8, MemoryError> {
+        self.0
+            .get(offset as usize)
+            .copied()
+            .ok_or_else(|| MemoryError::Backend("end of text".into()))
+    }
+    fn read(&mut self, _: u64, _: AccessContext, _: &mut [u8]) -> Result<(), MemoryError> {
+        unreachable!()
+    }
+    fn write(&mut self, _: u64, _: AccessContext, _: &[u8]) -> Result<(), MemoryError> {
+        unreachable!()
+    }
+    fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+        unreachable!()
+    }
+}
+fn main() {
+    let data = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
+    assert_eq!(&data[..6], b"\x7fELF\x02\x01");
+    let word = |i: usize| u16::from_le_bytes(data[i..i + 2].try_into().unwrap()) as usize;
+    let dword = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+    let qword = |i: usize| u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) as usize;
+    assert_eq!(word(18), 62);
+    let section = |n: usize| qword(40) + n * word(58);
+    let strings = qword(section(word(62)) + 24);
+    let text = (0..word(60))
+        .map(section)
+        .find(|i| data[strings + dword(*i)..].starts_with(b".text\0"))
+        .unwrap();
+    let base = qword(text + 16) as u64;
+    let mut m = Text(&data[qword(text + 24)..][..qword(text + 32)]);
+    let mut offset = 0u64;
+    let mut decoded = 0;
+    let mut errors = 0;
+    // Direction, byte width, dynamic/RIP-relative/absolute, naturally aligned if known.
+    let mut count = [[[[0usize; 2]; 3]; 4]; 2];
+    let mut immediate = [[0usize; 2]; 4];
+    while offset < m.0.len() as u64 {
+        let Ok(i) = long_decode::decode(&mut m, offset, AccessContext::default()) else {
+            errors += 1;
+            offset += 1;
+            continue;
+        };
+        assert!(i.length > 0);
+        offset += u64::from(i.length);
+        decoded += 1;
+        let (store, mem) = match i.operation {
+            Operation::Mov {
+                dst: Operand::Register(_),
+                src: Operand::Memory(mem),
+            } => (0, mem),
+            Operation::Mov {
+                dst: Operand::Memory(mem),
+                src: Operand::Register(_) | Operand::Immediate(_),
+            }
+            | Operation::MovImmediate {
+                dst: Operand::Memory(mem),
+                ..
+            } => (1, mem),
+            _ => continue,
+        };
+        let width = match mem.size {
+            OperandSize::Byte => 0,
+            OperandSize::Word => 1,
+            OperandSize::Dword => 2,
+            OperandSize::Qword => 3,
+        };
+        if let Operation::Mov {
+            src: Operand::Immediate(x),
+            ..
+        }
+        | Operation::MovImmediate { value: x, .. } = i.operation
+        {
+            immediate[width][usize::from(x & mem.size.mask() == 0)] += 1;
+        }
+        let (kind, pc) = match (mem.index, mem.segment, mem.base) {
+            (
+                None,
+                MemorySegment::Flat | MemorySegment::Data | MemorySegment::Stack,
+                AddressBase::NextRip,
+            ) => (1, base + offset),
+            (
+                None,
+                MemorySegment::Flat | MemorySegment::Data | MemorySegment::Stack,
+                AddressBase::None,
+            ) => (2, 0),
+            _ => (0, 0),
+        };
+        let aligned =
+            kind != 0 && pc.wrapping_add_signed(mem.displacement) & ((1 << width) - 1) == 0;
+        count[store][width][kind][aligned as usize] += 1;
+    }
+    println!(
+        "base={base:#x} bytes={} decoded={decoded} skipped_bytes={errors}",
+        m.0.len()
+    );
+    println!("store_bytes nonzero_immediate zero_immediate");
+    for (i, [n, z]) in immediate.into_iter().enumerate() {
+        println!("{} {n} {z}", 1 << i);
+    }
+    println!("direction bytes dynamic rip_odd rip_aligned abs_odd abs_aligned");
+    for (name, counts) in ["load", "store"].into_iter().zip(count) {
+        for (i, [[d, _], [o, a], [p, b]]) in counts.into_iter().enumerate() {
+            println!("{name} {} {d} {o} {a} {p} {b}", 1 << i);
+        }
+    }
+}
