@@ -1,0 +1,42 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7125,13 +7125,21 @@
+     }
+
+     fn tlb_check_regs(&mut self, size: u32, write: bool, slow: Label, addend: u32, tag: u32) {
+         let asm = &mut self.asm;
+-        if size > 1 {
++        // The first byte selects the entry. Compare its tag to the page of
++        // the last byte so a crossing still goes through the slow path.
++        let last = if size > 1 {
+             asm.emit(a64::add_imm(true, 13, ADDR, size - 1, false));
+-            asm.emit(a64::lsr_imm(true, 13, 13, 12));
++            13
+         } else {
+-            asm.emit(a64::lsr_imm(true, 13, ADDR, 12));
++            ADDR
++        };
++        // Folding the page shift into EOR helps 16-byte moves, but slows
++        // down several integer loops on M3. Keep their independent shift.
++        let fold_shift = size == 16;
++        if !fold_shift {
++            asm.emit(a64::lsr_imm(true, 13, last, 12));
+         }
+         asm.emit(a64::ubfx(true, addend, ADDR, 12, TLB_BITS));
+         asm.emit(a64::add_reg(
+             true,
+@@ -7141,9 +7149,13 @@
+             LSL,
+             5,
+         ));
+         asm.emit(a64::ldp(tag, addend, addend, 0));
+-        asm.emit(a64::eor_reg(true, tag, tag, 13));
++        asm.emit(if fold_shift {
++            a64::eor_reg_shift(true, tag, tag, last, a64::LSR, 12)
++        } else {
++            a64::eor_reg(true, tag, tag, 13)
++        });
+         asm.cbnz_to(true, tag, slow);
+     }
+
+     /// Load `size` bytes at ADDR into `dst` (zero-extended). `save`: temps live across the access.

@@ -1,0 +1,63 @@
+--- a/control.py
++++ b/control.py
+@@ -1,4 +1,4 @@
+-"""BG187. Run from the workspace root under nice -5."""
++"""BG188. Run from the workspace root under nice -5."""
+ import hashlib
+ import json
+ import os
+@@ -12,7 +12,7 @@
+            OD_FPSR_MICRO_ITERS="100000", OD_CVTSI_MICRO_ITERS="100000")
+ tests = {
+     "mov": ["bg186_movups"],
+-    "pressure": ["bg187_pressure"], "size": ["bg187_size"],
++    "size": ["bg187_size"],
+     "stream": ["bg187_streams"],
+     "controls": ["legacy_sse_background_row_microbench","legacy_sse_background_row_subnormal_microbench",
+                  "vex256_background_26_instruction_microbench","cvtsi_lerp_normal_microbench",
+@@ -55,7 +55,7 @@
+         base = LAB / f"{prefix}-{i}{arm}"
+         meta, raw = launch(LAB / f"test-{arm}",tests[scenario],base.with_suffix(".log"))
+         samples = list(rows(raw))
+-        assert len(samples) == {"pressure":5,"mov":16, "size":432, "stream":12,
++        assert len(samples) == {"mov":16, "size":432, "stream":12,
+                                 "controls":7}[scenario], samples[:2]
+         base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,sha256=digests[arm],
+             pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+--- a/short/control.py
++++ b/short/control.py
+@@ -1,4 +1,4 @@
+-"""BG185. Run from the workspace root under nice -5."""
++"""BG188. Run from the workspace root under nice -5."""
+ import hashlib
+ import json
+ import os
+@@ -56,7 +56,7 @@
+         base = LAB / f"{prefix}-{i}{arm}"
+         meta, raw = launch(LAB / f"test-{arm}",tests[scenario],base.with_suffix(".log"))
+         samples = list(rows(raw))
+-        assert len(samples) == {"size":140, "cycles":56, "arena":14, "split":6,
++        assert len(samples) == {"size":180, "cycles":72, "arena":18, "split":6,
+                                 "controls":7}[scenario], samples[:2]
+         base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,sha256=digests[arm],
+             pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+--- a/short/probe.rs
++++ b/short/probe.rs
+@@ -5,6 +5,8 @@
+         let disp = if split { 0 } else { ((i % 16) * 8) as u8 };
+         let pair = if split { 0 } else { ((i / 2 % 16) * 8) as u8 };
+         let op = match form {
++            "byte" => [0x0f, 0xb6, 0x43, disp], // movzx eax, byte [rbx+d]
++            "put8" => [0x44, 0x88, 0x47, disp], // mov [rdi+d],r8b
+             "load" => [0x48, 0x8b, 0x43, disp],  // mov rax,[rbx+d]
+             "store" => [0x4c, 0x89, 0x47, disp], // mov [rdi+d],r8
+             "copy" if i % 2 == 0 => [0x4c, 0x8b, 0x43, pair],
+@@ -44,7 +46,7 @@
+     m
+ }
+
+-const BG185_FORMS: [&str; 7] = ["load", "store", "copy", "add", "rmw", "mix", "reg"];
++const BG185_FORMS: [&str; 9] = ["byte", "put8", "load", "store", "copy", "add", "rmw", "mix", "reg"];
+
+ #[test]
+ #[ignore]

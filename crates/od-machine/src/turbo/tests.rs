@@ -1265,6 +1265,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // BG187 moves the first site's operation into each common body,
     // shares the high RIP bits and packs the XMM index with the operation.
     // The locked and branch signatures stay unchanged.
+    // BG188 folds the last-byte page shift into the TLB tag comparison
+    // for MOVDQU and CMPXCHG16B. Scalar and branch words are unchanged.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1288,8 +1290,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (212, 0x4bad_8d16_8657_9cea),
-            (204, 0x728d_d954_818d_1b75),
+            (208, 0x8872_be6c_04b4_0594),
+            (204, 0x2f5e_3752_0601_e98e),
         ),
         (
             "locked",
@@ -1301,8 +1303,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (244, 0x15ab_5c2e_a45c_34d2),
-            (236, 0xe7a5_f6a7_d025_8df1),
+            (244, 0xb678_4793_82f5_9483),
+            (236, 0x6573_4d2d_6911_dcfa),
         ),
         (
             "branch",
@@ -28189,6 +28191,53 @@ fn packed_fp_ldmxcsr_ftz_breaks_admission_before_memory_operation() {
         );
         assert_eq!(engine.get().stats.general_steps, 1);
         assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x8000, 0);
+    }
+}
+
+/// At a high DATA alias, touch the last 16 bytes of a page, then start one byte later so the
+/// second access crosses into a noncontiguous mapping. Both load and store directions are checked.
+#[test]
+fn high_movups_page_end_then_one_byte_crossing_matches_general_step() {
+    let data = HIGH + DATA;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, data + 0x2ff0);
+    asm.enc(&[], false, false, &[0x0F, 0x10], 0, Rm::M(RDI, 0), &[]);
+    asm.enc(&[], false, false, &[0x0F, 0x11], 1, Rm::M(RDI, 0), &[]);
+    asm.mov_imm(RDI, data + 0x2ff1);
+    asm.enc(&[], false, false, &[0x0F, 0x10], 2, Rm::M(RDI, 0), &[]);
+    asm.enc(&[], false, false, &[0x0F, 0x11], 3, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let second_pte = PT_A + ((DATA + 0x3000) >> 12) * 8;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        put_qword(&m.bus, second_pte, (ALT + 0x1000) | P | RW);
+        m.sse(0xb188);
+        m.fp_sse_declared = true;
+        m.fp.as_mut().unwrap().sse.xmm[1] = [0x33; 16];
+        m.fp.as_mut().unwrap().sse.xmm[3] = [0x44; 16];
+        put(&m.bus, DATA + 0x2ff0, &[0x11; 16]);
+        put(&m.bus, ALT + 0x1000, &[0x22; 16]);
+    };
+    let (relaxed, tso) = Case::new("high MOVUPS page end and split", 0xb188, &prepare)
+        .program(&program)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!(out.stats.sse_cross_page_accesses, 2);
+        assert_eq!(out.stats.helper_reads, 1);
+        assert_eq!(out.stats.helper_writes, 1);
+        let sse = &out.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(sse.xmm[0], [0x11; 16]);
+        assert_eq!(&sse.xmm[2][..15], &[0x33; 15]);
+        assert_eq!(sse.xmm[2][15], 0x22);
+        assert_eq!(
+            get_qword(&out.turbo.bus, DATA + 0x2ff0),
+            0x4444_4444_4444_4433
+        );
+        assert_eq!(get_qword(&out.turbo.bus, ALT + 0x1000) & 0xff, 0x44);
     }
 }
 
