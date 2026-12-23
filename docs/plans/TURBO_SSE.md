@@ -66,6 +66,14 @@ Equal Any проверяет наличие элемента в действит
 флаги в кадре #PF и отсутствие дополнительного разбиения длинного блока
 в обеих моделях памяти.
 
+В [BG229](../reports/GEEKBENCH_BACKGROUND_BG229_2026-12-23.md)
+PSADBW в legacy, VEX.128 и VEX.256 и MPSADBW в legacy используют
+регистры XMM текущего блока. Из большего байта вычитается меньший,
+суммы соседних пар расширяются до 16 бит. PSADBW продолжает расширение
+до двух 64-битных сумм, MPSADBW собирает восемь четырёхбайтовых окон
+и возвращает восемь 16-битных сумм. Для операнда MPSADBW в памяти
+выбранные четыре байта по-прежнему читаются одной загрузкой.
+
 ## Решения
 
 1. **XMM остаётся memory-backed в S1.** Постоянный регистровый файл XMM (v0–v15 на блок,
@@ -249,13 +257,13 @@ Equal Any проверяет наличие элемента в действит
   Гомленные формы: FP-семейство целиком (FpArith/FpCmp/FpCvt/FpComi/FpRound/FpDot,
   плечей GP-конверсий и аппроксимаций), Vector/Logic/Paddd/Paddq/Punpck*/Pshufd/Half/
   ToGpr/LoadPart/StorePart/LowMove/Copy/FromInteger/Pinsrw/MoveMask/ShuffleWords/
-  ExtractLane/Pshufb/Pack. In-place FP-формы делают снимок home в v7
+  ExtractLane/Pshufb/Pack, с BG229 также PSADBW и MPSADBW. In-place FP-формы делают снимок home в v7
   (`fp_preserve_home`) для bail-транспорта восстановления значения до инструкции
   (восстановление из массива теряло незафлашенный результат предыдущего участка —
   поймано направленным кейсом MOVAPS+ROUNDSS; тот же класс бага — сравнение
   результата ROUND с источником при dst==src, исправлено scratch-результатом).
   Не-гомленные формы (Move128, Ptest, Pmuldq, Widen, Blend*, Insertps, Phminposuw,
-  Mpsadbw, S4/S5-скаляры, MMX) остаются memory-backed: перед ними файл сбрасывается.
+  оставшиеся S4/S5-скаляры, MMX) остаются memory-backed: перед ними файл сбрасывается.
 - Дифференциально: полный `turbo::` 372 passed / 6 ignored (все семейства, CPL0 Relaxed
   и TSO, CPL3, random sequences — резидентность пересекает границы инструкций и выходов,
   поэтому именно sequences закрывают взаимодействие сбросов). Golden-слова

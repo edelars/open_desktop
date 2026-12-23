@@ -8796,13 +8796,13 @@ fn pcmp_flags_feed_setcc_and_survive_a_later_fault() {
 
 #[test]
 fn pcmp_long_block_keeps_comparison_flags() {
-    // MOVUPS miss stubs follow the budget exit but precede the PCMP
-    // refusal exit. Only the latter lies beyond TBNZ range in this row.
+    // DPPS and MOVUPS miss stubs follow the budget exit but precede the
+    // PCMP refusal exit. Only the latter lies beyond TBNZ range here.
     let mut code = vec![0x66, 0x0f, 0x3a, 0x63, 0xca, 0x08]; // pcmpistri xmm1,xmm2
-    for _ in 0..31 {
-        code.extend_from_slice(&[0x66, 0x0f, 0x3a, 0x42, 0xc3, 0x00]); // mpsadbw xmm0,xmm3
+    for _ in 0..48 {
+        code.extend_from_slice(&[0x66, 0x0f, 0x3a, 0x40, 0x03, 0x11]); // dpps xmm0,[rbx],0x11
     }
-    for _ in 0..32 {
+    for _ in 0..15 {
         code.extend_from_slice(&[0x0f, 0x10, 0x03]); // movups xmm0,[rbx]
     }
     code.push(0xf4);
@@ -8811,11 +8811,12 @@ fn pcmp_long_block_keeps_comparison_flags() {
         m.sse(228);
         m.fp_sse_declared = true;
         m.state.gpr[Register::Rbx as usize] = DATA_PTR;
-        put(&m.bus, DATA_PTR, &[0x5a; 16]);
+        put(&m.bus, DATA_PTR, &1.0f32.to_le_bytes().repeat(4));
         let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.xmm[0] = [0x41; 16];
+        sse.mxcsr = 0x1f80;
         sse.xmm[1] = [0x41; 16];
         sse.xmm[2] = [0x41; 16];
-        sse.xmm[3] = [0x37; 16];
     };
     let (relaxed, tso) = Case::new("PCMP long block", 228, &prepare)
         .program(&code)
@@ -19143,6 +19144,90 @@ fn ptest_high_quadword_zf_matches_the_general_step() {
     lane(high, low);
     // Intersecting only in the low quadword: ZF = 0, CF = 1.
     lane(low, low);
+}
+
+#[test]
+fn psadbw_unsigned_sums_and_upper_halves() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x66, 0x0f, 0xf6, 0xc1]); // psadbw xmm0,xmm1
+    asm.enc_vex(&[0x66], false, 0xf6, 2, 2, Rm::M(RBX, 0), &[]);
+    asm.enc_vex(&[0x66], true, 0xf6, 3, 4, Rm::R(3), &[]);
+    asm.enc_vex(&[0x66], true, 0xf6, 5, 4, Rm::M(RBX, 0), &[]);
+    let code = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(229);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+        m.state.gpr[RBX as usize] = DATA_PTR;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        let mut rhs = [0xff; 16];
+        rhs[8..].fill(0x80);
+        sse.xmm[0] = [0; 16];
+        sse.xmm[1] = rhs;
+        sse.xmm[2] = [0; 16];
+        sse.xmm[3] = rhs;
+        sse.xmm[4] = [0; 16];
+        sse.ymm_hi[0] = [0xa5; 16];
+        sse.ymm_hi[2] = [0xa5; 16];
+        sse.ymm_hi[3] = [0x7f; 16];
+        sse.ymm_hi[4] = [0x80; 16];
+        put(&m.bus, DATA_PTR, &rhs);
+        put(&m.bus, DATA_PTR + 16, &[0x7f; 16]);
+    };
+    let (relaxed, tso) = Case::new("PSADBW unsigned sums", 229, &prepare)
+        .program(&code)
+        .budget(4)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [relaxed, tso] {
+        assert_eq!(out.stats.retired, 4);
+        let sse = &out.turbo.fp.as_ref().unwrap().sse;
+        for r in [0, 2, 3, 5] {
+            assert_eq!(&sse.xmm[r][..8], &2040u64.to_le_bytes());
+            assert_eq!(&sse.xmm[r][8..], &1024u64.to_le_bytes());
+        }
+        assert_eq!(sse.ymm_hi[0], [0xa5; 16]);
+        assert_eq!(sse.ymm_hi[2], [0; 16]);
+        for r in [3, 5] {
+            assert_eq!(sse.ymm_hi[r].as_slice(), 8u64.to_le_bytes().repeat(2));
+        }
+    }
+}
+
+#[test]
+fn mpsadbw_all_windows_with_dirty_destination() {
+    for rm in [0xc0, 0xc1, 0x03] {
+        // xmm0 (alias), xmm1, [rbx]
+        for imm in 0xf8..=0xff {
+            let code = [
+                0x66, 0x0f, 0x6f, 0xc2, // movdqa xmm0,xmm2
+                0x66, 0x0f, 0x3a, 0x42, rm, imm,
+            ];
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(229);
+                m.fp_sse_declared = true;
+                m.state.gpr[RBX as usize] = DATA_PTR;
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                sse.xmm[1] = std::array::from_fn(|i| (i * 17) as u8);
+                sse.xmm[2] = [
+                    0, 255, 1, 254, 4, 8, 16, 32, 64, 127, 128, 129, 0, 255, 0, 0,
+                ];
+                put(&m.bus, DATA_PTR, &sse.xmm[1]);
+            };
+            let (relaxed, tso) = Case::new("MPSADBW windows", 229, &prepare)
+                .program(&code)
+                .budget(2)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [relaxed, tso] {
+                assert_eq!(out.stats.retired, 2, "rm={rm:#x} imm={imm:#x}");
+            }
+        }
+    }
 }
 
 /// TURBO_SSE S4: the SSE2 integer remainder (PMULHW/HUW, PMADDWD, PMULUDQ, PSADBW, the
