@@ -1,0 +1,528 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1443,17 +1443,12 @@ enum SseForm {
+         src: Sse3Source,
+         control: u8,
+         vex_bits: Option<u32>,
+     },
+-    /// S7-32 J1a: one quadword of XMM `src` (the high one with `src_high`) into one quadword of
++    /// S7-32 J1a: one quadword of XMM `src` into the opposite half of
+     /// XMM `dst`, the other quadword kept: MOVLHPS (SDM Vol. 2B "MOVLHPS": DEST[127:64] :=
+     /// SRC[63:0]) and MOVHLPS ("MOVHLPS": DEST[63:0] := SRC[127:64]).
+-    Half {
+-        dst: u8,
+-        dst_high: bool,
+-        src: u8,
+-        src_high: bool,
+-    },
++    Half { dst: u8, dst_high: bool, src: u8 },
+     /// S7-32 J1a: MOVD r32, xmm and MOVQ r64, xmm (SDM Vol. 2B "MOVD/MOVQ"): the low dword
+     /// (zero-extended to 64 bits: a 32-bit destination) or quadword of XMM `src`.
+     ToGpr { src: u8, dst: Register, dword: bool },
+     /// S7-32 J1a: a load of `bytes` (4 or 8) at `mem` into the low dword/quadword (the high
+@@ -4338,15 +4333,13 @@ fn sse2_int_form(
+         (Sse2IntKind::Movlhps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
+             dst: xmm,
+             dst_high: true,
+             src,
+-            src_high: false,
+         }),
+         (Sse2IntKind::Movhlps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
+             dst: xmm,
+             dst_high: false,
+             src,
+-            src_high: true,
+         }),
+         (Sse2IntKind::MovlLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, false, false),
+         (Sse2IntKind::MovhLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, true, false),
+         (Sse2IntKind::MovqLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, false, true),
+@@ -5242,8 +5235,17 @@ enum LoadPreserve {
+     /// Also keep x14/x15 and w0 live. The raw scalar operand returns in T1.
+     ScalarFpChain,
+ }
+
++#[derive(Clone, Copy)]
++enum StoreMode {
++    Plain,
++    /// The store completes the instruction and may go to a device.
++    AllowMmio,
++    /// A scalar XMM store can leave a bounded set of homes live on a hit.
++    PreserveXmm,
++}
++
+ struct SlowStub {
+     entry: Label,
+     resume: Label,
+     exit: Label,
+@@ -6546,19 +6548,10 @@ impl<'e> Ctx<'e> {
+         save: &'static [u32],
+         mmio: Option<MmioRest>,
+         preserve: LoadPreserve,
+     ) {
+-        // A hit cannot clobber the homes. On a miss, the stub flushes
+-        // dirty homes and reloads all valid homes, even on the fault exit.
+-        let (home_valid, home_dirty) = match preserve {
+-            LoadPreserve::XmmHomes | LoadPreserve::ScalarFpChain => {
+-                (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+-            }
+-            LoadPreserve::None => {
+-                self.xmm_flush_invalidate();
+-                (0, 0)
+-            }
+-        };
++        let (home_valid, home_dirty) =
++            self.xmm_access_masks(!matches!(preserve, LoadPreserve::None));
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         // Only scalar SSE loads have x10/x11 free instead of x14/x15.
+         let (addend, tag, fp_on_miss) = if matches!(preserve, LoadPreserve::ScalarFpChain) {
+@@ -6590,16 +6583,16 @@ impl<'e> Ctx<'e> {
+     }
+
+     /// Store the low `size` bytes of `value` at ADDR.
+     fn store_mem(&mut self, size: u32, value: u32, save: &'static [u32]) {
+-        self.store_mem_with(size, value, save, false);
++        self.store_mem_with(size, value, save, StoreMode::Plain);
+     }
+
+-    /// [`Self::store_mem`]; with `mmio` the store is the last effect of the instruction and may
+-    /// go to a device.
+-    fn store_mem_with(&mut self, size: u32, value: u32, save: &'static [u32], mmio: bool) {
+-        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
+-        self.xmm_flush_invalidate();
++    fn store_mem_with(&mut self, size: u32, value: u32, save: &'static [u32], mode: StoreMode) {
++        let mmio = matches!(mode, StoreMode::AllowMmio);
++        let (home_valid, home_dirty) = self.xmm_access_masks(
++            matches!(mode, StoreMode::PreserveXmm) && self.can_preserve_xmm_homes(),
++        );
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         self.tlb_check(size, true, slow);
+         self.store_mem_hit(size, value);
+@@ -6617,10 +6610,10 @@ impl<'e> Ctx<'e> {
+             dst: None,
+             save,
+             rip: self.rip,
+             mmio: tail,
+-            home_valid: 0,
+-            home_dirty: 0,
++            home_valid,
++            home_dirty,
+         });
+     }
+
+     /// Emit the TLB-hit load. The RCpc load requires a single base register, so TSO materializes
+@@ -8143,14 +8136,9 @@ impl<'e> Ctx<'e> {
+         preserve: bool,
+         previous: Option<PackedFpNext>,
+         cross128: Option<Cross128>,
+     ) {
+-        let (home_valid, home_dirty) = if preserve {
+-            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+-        } else {
+-            self.xmm_flush_invalidate();
+-            (0, 0)
+-        };
++        let (home_valid, home_dirty) = self.xmm_access_masks(preserve);
+         let restart = self.asm.label();
+         let slow = self.asm.label();
+         self.asm.bind(restart);
+         let (addend, tag) = if previous.is_some() {
+@@ -8222,17 +8210,29 @@ impl<'e> Ctx<'e> {
+             self.asm.emit(a64::stp(lo, hi, 16, at(xmm)));
+         }
+     }
+
++    // A TLB hit leaves homes intact. When preserving them, let the
++    // miss stub flush dirty homes and reload all valid ones before it
++    // checks the result, including on the fault path.
++    fn xmm_access_masks(&mut self, preserve: bool) -> (u16, u16) {
++        if preserve {
++            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
++        } else {
++            self.xmm_flush_invalidate();
++            (0, 0)
++        }
++    }
++
+     // A miss must see the old destination and all other dirty homes.
+     // Each live home adds a reload on a miss and each dirty one adds
+     // two stores (miss and exit). Bound this cost for wide sequences.
+-    fn can_preserve_load_homes(&self) -> bool {
++    fn can_preserve_xmm_homes(&self) -> bool {
+         xmm_home_mask(&self.home_valid).count_ones() <= 3
+     }
+
+     fn host128_load_preserving_homes(&mut self) {
+-        self.host128_access(false, self.can_preserve_load_homes(), None, None);
++        self.host128_access(false, self.can_preserve_xmm_homes(), None, None);
+     }
+
+     /// Both halves use one translation after the alignment or crossing check.
+     fn move256(&mut self, store: bool, xmm: u8) {
+@@ -8480,8 +8480,67 @@ impl<'e> Ctx<'e> {
+         asm.mov_imm64(T0, indices);
+         asm.emit(a64::fmov_d_x(2, T0));
+     }
+
++    // Keep the high bit to make TBL zero the lane. Bits between it and
++    // the index (three bits for MMX, four for XMM) are ignored by PSHUFB.
++    fn shuffle_bytes(asm: &mut Asm, table: u32, indices: u32, mask: u32) {
++        asm.emit(a64::movi16b(2, 0x80 | mask));
++        asm.emit(a64::vand(2, indices, 2));
++        asm.emit(a64::tbl16b(table, table, 2));
++    }
++
++    fn store_xmm_lane(
++        &mut self,
++        xmm: u8,
++        bytes: u32,
++        lane: u32,
++        mem: &MemoryOperand,
++        mode: StoreMode,
++    ) {
++        self.xmm_extract(T0, xmm, bytes, lane, false);
++        self.address(mem, false);
++        self.store_mem_with(bytes, T0, &[], mode);
++    }
++
++    // Extract a zero-extended element without forcing an XMM load.
++    fn xmm_extract(&mut self, rd: u32, xmm: u8, bytes: u32, lane: u32, to_gpr: bool) {
++        let offset = lane * bytes;
++        if !self.home_valid[usize::from(xmm)] {
++            // The preceding GPR extraction from this same nonresident XMM
++            // also read the array, and neither the load nor a GPR spill
++            // changes x16. Only chain GPR extractions: a store can call
++            // out, and even its VEX gate can overwrite x16 before the load.
++            if !to_gpr
++                || !matches!(
++                    self.insns[..self.k].last().and_then(|(_, _, plan)| plan.sse),
++                    Some(SseForm::ExtractLane { src, dst: ExtractDest::Gpr(_), .. }) if src == xmm
++                )
++            {
++                self.xmm_reload();
++            }
++            self.asm
++                .emit(a64::ldr_imm(bytes, rd, 16, 16 * u32::from(xmm) + offset));
++            return;
++        }
++        let home = Self::xmm_home(xmm);
++        let asm = &mut self.asm;
++        if bytes == 4 {
++            if lane != 0 {
++                asm.emit(a64::dup_s(2, home, lane));
++            }
++            asm.emit(a64::fmov_w_s(rd, if lane == 0 { home } else { 2 }));
++        } else {
++            if offset >= 8 {
++                asm.emit(a64::dup_d(2, home, 1));
++            }
++            asm.emit(a64::fmov_x_d(rd, if offset < 8 { home } else { 2 }));
++            if bytes < 8 {
++                asm.emit(a64::ubfx(true, rd, rd, (offset % 8) * 8, bytes * 8));
++            }
++        }
++    }
++
+     fn shuffle_words(asm: &mut Asm, dst: u32, src: u32, high: bool) {
+         asm.emit(a64::tbl16b(3, src, 2));
+         if high {
+             asm.emit(a64::vec3(a64::VecOp::Zip1, 3, dst, src, 3));
+@@ -8754,8 +8813,14 @@ impl<'e> Ctx<'e> {
+                 | SseForm::VexVector { .. }
+                 | SseForm::VexPack { .. }
+                 | SseForm::Pack { .. }
+                 | SseForm::Pinsrw { .. }
++                | SseForm::ExtractLane { .. }
++                | SseForm::Pshufb { .. }
++                | SseForm::Half { .. }
++                | SseForm::LowMove { .. }
++                | SseForm::StorePart { .. }
++                | SseForm::LoadPart { .. }
+                 | SseForm::VexZeroUpper { .. }
+                 | SseForm::VexMoveScalar { .. }
+                 | SseForm::VexMoveReg { .. }
+                 | SseForm::VexFromGpr { .. }
+@@ -9128,9 +9193,9 @@ impl<'e> Ctx<'e> {
+                 self.vex_gate();
+                 // A wide load with too many live homes will flush them at
+                 // translation anyway. Do it before the alignment or crossing
+                 // check so its exit need not emit a second copy of the spill.
+-                if bits == 256 && !store && !self.can_preserve_load_homes() {
++                if bits == 256 && !store && !self.can_preserve_xmm_homes() {
+                     self.xmm_flush_invalidate();
+                 }
+                 self.address(&mem, false);
+                 if aligned && bits == 256 {
+@@ -9288,24 +9353,11 @@ impl<'e> Ctx<'e> {
+                 }
+             }
+             SseForm::VexStorePart { xmm, mem, bytes } => {
+                 self.vex_gate();
+-                // A store invalidates the homes. If the source isn't resident,
+-                // read just the low element from the canonical XMM array.
+-                if self.home_valid[usize::from(xmm)] {
+-                    let home = Self::xmm_home(xmm);
+-                    self.asm.emit(if bytes == 4 {
+-                        a64::fmov_w_s(T0, home)
+-                    } else {
+-                        a64::fmov_x_d(T0, home)
+-                    });
+-                } else {
+-                    self.xmm_reload();
+-                    self.asm
+-                        .emit(a64::ldr_imm(bytes, T0, 16, 16 * u32::from(xmm)));
+-                }
+-                self.address(&mem, false);
+-                self.store_mem(bytes, T0, &[]);
++                // Keep the plain spill before a VEX store. Deferring it to
++                // the next scalar load slows alternating stores and loads.
++                self.store_xmm_lane(xmm, bytes, 0, &mem, StoreMode::Plain);
+             }
+             SseForm::VexMovqReg { dst, src } => {
+                 self.vex_gate();
+                 self.xmm_ensure(src);
+@@ -9423,29 +9475,18 @@ impl<'e> Ctx<'e> {
+                 } else if vex_bits.is_some() {
+                     self.vex_zero_upper(dst);
+                 }
+             }
+-            SseForm::Half {
+-                dst,
+-                dst_high,
+-                src,
+-                src_high,
+-            } => {
++            SseForm::Half { dst, dst_high, src } => {
+                 self.xmm_ensure(src);
+                 self.xmm_ensure(dst);
+-                let asm = &mut self.asm;
+-                if src_high {
+-                    asm.emit(a64::dup_d(2, Self::xmm_home(src), 1));
+-                    asm.emit(a64::fmov_x_d(T0, 2));
+-                } else {
+-                    asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                }
+-                asm.emit(a64::fmov_d_x(2, T0));
+-                if dst_high {
+-                    asm.emit(a64::ins_d(Self::xmm_home(dst), 2, 1));
++                let d = Self::xmm_home(dst);
++                let s = Self::xmm_home(src);
++                self.asm.emit(if dst_high {
++                    a64::vec3(a64::VecOp::Zip1, 3, d, d, s)
+                 } else {
+-                    asm.emit(a64::ins_d0(Self::xmm_home(dst), 2));
+-                }
++                    a64::vec3(a64::VecOp::Zip2, 3, d, s, d)
++                });
+                 self.xmm_mark_dirty(dst);
+             }
+             SseForm::ToGpr { src, dst, dword } | SseForm::VexToGpr { src, dst, dword } => {
+                 if matches!(form, SseForm::VexToGpr { .. }) {
+@@ -9471,9 +9512,13 @@ impl<'e> Ctx<'e> {
+                 zero_rest,
+             } => {
+                 debug_assert!(if zero_rest { !high } else { bytes == 8 });
+                 self.address(&mem, false);
+-                self.load_mem(bytes, T0, &[]);
++                if self.can_preserve_xmm_homes() {
++                    self.load_mem_preserving(bytes, T0, &[], None, LoadPreserve::XmmHomes);
++                } else {
++                    self.load_mem(bytes, T0, &[]);
++                }
+                 let home = Self::xmm_home(xmm);
+                 if zero_rest {
+                     // x9 holds the value zero-extended (a 4-byte load included): the low quadword
+                     // of the register, the high one cleared (FMOV D clears it).
+@@ -9495,47 +9540,35 @@ impl<'e> Ctx<'e> {
+                 mem,
+                 bytes,
+                 high,
+             } => {
+-                // The value first (the store's helper call clobbers the homes; T0 is
+-                // passed to it on a miss), then the address and the store.
+-                self.xmm_ensure(xmm);
+-                let home = Self::xmm_home(xmm);
+-                if high {
+-                    self.asm.emit(a64::dup_d(2, home, 1));
+-                    self.asm.emit(a64::fmov_x_d(T0, 2));
+-                } else if bytes == 4 {
+-                    self.asm.emit(a64::fmov_w_s(T0, home));
+-                } else {
+-                    self.asm.emit(a64::fmov_x_d(T0, home));
+-                }
+-                self.address(&mem, false);
+-                self.store_mem(bytes, T0, &[]);
++                self.store_xmm_lane(xmm, bytes, u32::from(high), &mem, StoreMode::PreserveXmm);
+             }
+             SseForm::LowMove {
+                 dst,
+                 src,
+                 bytes,
+                 zero_rest,
+             } => {
+-                self.xmm_ensure(src);
+-                self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                let dreg = Self::xmm_home(dst);
+-                if zero_rest {
+-                    debug_assert_eq!(bytes, 8);
+-                    self.asm.emit(a64::fmov_d_x(dreg, T0));
+-                } else {
+-                    self.xmm_ensure(dst);
+-                    let asm = &mut self.asm;
+-                    if bytes == 8 {
+-                        asm.emit(a64::fmov_d_x(2, T0));
+-                        asm.emit(a64::ins_d0(dreg, 2));
++                // A MOVQ self-copy still clears the upper half. MOVSS/SD
++                // preserve it and leave the entire register intact on alias.
++                if zero_rest || dst != src {
++                    self.xmm_ensure(src);
++                    let d = Self::xmm_home(dst);
++                    let s = Self::xmm_home(src);
++                    if zero_rest {
++                        debug_assert_eq!(bytes, 8);
++                        self.asm.emit(a64::dup_d(d, s, 0));
+                     } else {
+-                        asm.emit(a64::fmov_s_w(2, T0));
+-                        asm.emit(a64::ins_s0(dreg, 2));
++                        self.xmm_ensure(dst);
++                        self.asm.emit(if bytes == 8 {
++                            a64::ins_d0(d, s)
++                        } else {
++                            a64::ins_s0(d, s)
++                        });
+                     }
++                    self.xmm_mark_dirty(dst);
+                 }
+-                self.xmm_mark_dirty(dst);
+             }
+             SseForm::ShiftImm {
+                 kind:
+                     XmmShift::Arith {
+@@ -9699,64 +9732,25 @@ impl<'e> Ctx<'e> {
+                 lane,
+                 src,
+                 dst,
+             } => {
+-                // The lane out of the home, zero-extended into T0 (a 32-bit destination's
+-                // upper bits clear): through v2 for the high quadword.
+-                self.xmm_ensure(src);
+-                let home = Self::xmm_home(src);
+-                let byte_off = bytes * u32::from(lane);
+-                let asm = &mut self.asm;
+-                if byte_off >= 8 {
+-                    asm.emit(a64::dup_d(2, home, 1));
+-                } else {
+-                    asm.emit(a64::vorr(2, home, home));
+-                }
+-                asm.emit(a64::fmov_x_d(T0, 2));
+-                if byte_off % 8 != 0 {
+-                    asm.emit(a64::lsr_imm(true, T0, T0, (byte_off % 8) * 8));
+-                }
+-                if bytes < 8 {
+-                    asm.emit(a64::ubfx(true, T0, T0, 0, bytes * 8));
+-                }
++                let lane = u32::from(lane);
+                 match dst {
+-                    ExtractDest::Gpr(reg) => self.store_gpr64(T0, reg),
++                    ExtractDest::Gpr(reg) => {
++                        let rd = pin(reg).unwrap_or(T0);
++                        self.xmm_extract(rd, src, bytes, lane, true);
++                        if rd == T0 {
++                            self.store_gpr64(T0, reg);
++                        }
++                    }
+                     ExtractDest::Mem(mem) => {
+-                        self.address(&mem, false);
+-                        self.store_mem(bytes, T0, &[]);
++                        self.store_xmm_lane(src, bytes, lane, &mem, StoreMode::PreserveXmm);
+                     }
+                 }
+             }
+             SseForm::Pshufb { dst, src } => {
+-                // TURBO_SSE S3: the table is the destination home, the index source its
+-                // home (v1 for a memory operand), v2 the transformed index:
+-                // `(src & 0x0F) | ((src >> 7) << 4)` per byte, so a set high bit makes
+-                // the index 16..31 and TBL yields zero, exactly PSHUFB's rule (indices
+-                // 16..127 wrap by & 0x0F instead of zeroing, which TBL alone would not do).
+-                let dreg = Self::xmm_home(dst);
+-                let sreg = match src {
+-                    Sse3Source::Register(src) => {
+-                        self.xmm_ensure(src);
+-                        Self::xmm_home(src)
+-                    }
+-                    Sse3Source::Memory(mem) => {
+-                        self.m128_source(&mem);
+-                        self.asm.emit(a64::ldr_q(1, 13, 0));
+-                        if self.memory_order == super::MemoryOrder::Tso {
+-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+-                        }
+-                        1
+-                    }
+-                };
+-                self.xmm_ensure(dst);
+-                let asm = &mut self.asm;
+-                asm.emit(a64::movi0f16b(4));
+-                asm.emit(a64::vand(2, sreg, 4));
+-                asm.emit(a64::ushr16b(3, sreg, 7));
+-                asm.emit(a64::shl16b(3, 3, 4));
+-                asm.emit(a64::vorr(2, 2, 3));
+-                asm.emit(a64::vorr(3, dreg, dreg));
+-                asm.emit(a64::tbl16b(dreg, 3, 2));
++                let ((table, indices), _) = self.vex_bin_lanes(128, dst, src, true);
++                Self::shuffle_bytes(&mut self.asm, table, indices, 0x0f);
+                 self.xmm_mark_dirty(dst);
+             }
+             SseForm::Pinsrw {
+                 dst,
+@@ -9766,9 +9760,9 @@ impl<'e> Ctx<'e> {
+             } => {
+                 // Finish the potentially faulting read before modifying the home.
+                 let value = match src {
+                     Operand::Register(view) => self.low_in(view, T0),
+-                    Operand::Memory(mem) if self.can_preserve_load_homes() => {
++                    Operand::Memory(mem) if self.can_preserve_xmm_homes() => {
+                         self.segmented_address(&mem, mem.segment);
+                         self.load_mem_preserving(bytes, T0, &[], None, LoadPreserve::XmmHomes);
+                         T0
+                     }
+@@ -10685,16 +10679,9 @@ impl<'e> Ctx<'e> {
+                 // The 128-bit TBL sequence on the zero-extended operands: the low eight
+                 // lanes are exactly the 64-bit shuffle (upper lanes never reach the result).
+                 asm.emit(a64::fmov_d_x(0, 14));
+                 asm.emit(a64::fmov_d_x(1, 15));
+-                // The MMX shuffle indexes three bits (the 64-bit table), not four.
+-                asm.emit(a64::movi07_16b(4));
+-                asm.emit(a64::vand(2, 1, 4));
+-                asm.emit(a64::ushr16b(3, 1, 7));
+-                asm.emit(a64::shl16b(3, 3, 4));
+-                asm.emit(a64::vorr(2, 2, 3));
+-                asm.emit(a64::vorr(3, 0, 0));
+-                asm.emit(a64::tbl16b(0, 3, 2));
++                Self::shuffle_bytes(asm, 0, 1, 0x07);
+                 asm.emit(a64::fmov_x_d(T0, 0));
+             }
+             K::Palignr => {
+                 let shift = u32::from(immediate);
+@@ -15957,9 +15944,9 @@ impl<'e> Ctx<'e> {
+             self.mov_imm(T0, value);
+             T0
+         };
+         self.segmented_address(mem, mem.segment);
+-        self.store_mem_with(size_bytes(mem.size), src, &[], true);
++        self.store_mem_with(size_bytes(mem.size), src, &[], StoreMode::AllowMmio);
+     }
+
+     fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
+         match insn.operation {
+@@ -15996,9 +15983,9 @@ impl<'e> Ctx<'e> {
+                     }
+                     (Operand::Memory(mem), Operand::Register(s)) => {
+                         let value = self.low_in(s, T0);
+                         self.segmented_address(&mem, mem.segment);
+-                        self.store_mem_with(size_bytes(mem.size), value, &[], true);
++                        self.store_mem_with(size_bytes(mem.size), value, &[], StoreMode::AllowMmio);
+                     }
+                     (Operand::Memory(mem), Operand::Immediate(value)) => {
+                         self.mov_store_imm(&mem, value);
+                     }

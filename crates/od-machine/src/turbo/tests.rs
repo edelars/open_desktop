@@ -13308,29 +13308,41 @@ fn packed_narrow_rechecks_vex_gate_before_memory_on_cached_entry() {
 }
 
 #[test]
-fn pinsr_memory_preserves_dirty_homes_on_hit_miss_and_fault() {
-    for (bytes, opcode) in [
-        (1, &[0x0f, 0x3a, 0x20][..]),
-        (2, &[0x0f, 0xc4][..]),
-        (4, &[0x0f, 0x3a, 0x22][..]),
-        (8, &[0x0f, 0x3a, 0x22][..]),
+fn sse_scalar_memory_preserves_dirty_homes_on_hit_miss_and_fault() {
+    // Each opcode ends before the ModRM selecting xmm0 and [rbx] or [rcx].
+    for (bytes, opcode, store, immediate) in [
+        (1, &[0x66, 0x0f, 0x3a, 0x20][..], false, true), // pinsrb
+        (2, &[0x66, 0x0f, 0xc4], false, true),           // pinsrw
+        (4, &[0x66, 0x0f, 0x3a, 0x22], false, true),     // pinsrd
+        (8, &[0x66, 0x48, 0x0f, 0x3a, 0x22], false, true), // pinsrq
+        (4, &[0xf3, 0x0f, 0x10], false, false),          // movss
+        (8, &[0xf2, 0x0f, 0x10], false, false),          // movsd
+        (8, &[0x0f, 0x12], false, false),                // movlps
+        (8, &[0x0f, 0x16], false, false),                // movhps
+        (4, &[0xf3, 0x0f, 0x11], true, false),           // movss
+        (8, &[0x0f, 0x17], true, false),                 // movhps
+        (8, &[0xc5, 0xfb, 0x11], true, false),           // vmovsd
+        (1, &[0x66, 0x0f, 0x3a, 0x14], true, true),      // pextrb
+        (2, &[0x66, 0x0f, 0x3a, 0x15], true, true),      // pextrw
+        (4, &[0x66, 0x0f, 0x3a, 0x17], true, true),      // extractps
+        (8, &[0x66, 0x48, 0x0f, 0x3a, 0x16], true, true), // pextrq
     ] {
         for src in [6, 1] {
-            // three or four live homes
+            // Three or four live homes, including dirty xmm5 and xmm0.
             let mut asm = Asm::new(CODE);
             asm.raw(&[0x66, 0x0f, 0xef, 0xee]); // pxor xmm5,xmm6
             asm.raw(&[0x66, 0x0f, 0xef, 0xc0 | src]); // pxor xmm0,src
-            asm.enc(
-                &[0x66],
-                bytes == 8,
-                false,
-                opcode,
-                0,
-                Rm::M(RBX, 0),
-                &[0xff],
-            );
+            asm.raw(opcode);
+            asm.raw(&[0x03]); // [rbx]
+            if immediate {
+                asm.raw(&[0xff]);
+            }
             let second = asm.pc();
-            asm.enc(&[0x66], bytes == 8, false, opcode, 0, Rm::M(RCX, 0), &[0]);
+            asm.raw(opcode);
+            asm.raw(&[0x01]); // [rcx]
+            if immediate {
+                asm.raw(&[0]);
+            }
             asm.raw(&[0x66, 0x0f, 0xef, 0xe8, 0xf4]); // pxor xmm5,xmm0; hlt
             for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
                 for fault in [false, true] {
@@ -13341,6 +13353,7 @@ fn pinsr_memory_preserves_dirty_homes_on_hit_miss_and_fault() {
                         m.sse(29);
                         m.idt();
                         m.fp_sse_declared = true;
+                        m.state.xcr0 = Some(7);
                         m.state.rflags |= 1 | (1 << 6);
                         m.state.gpr[RBX as usize] = DATA_END - bytes;
                         m.state.gpr[RCX as usize] = DATA_END - bytes + u64::from(fault);
@@ -13354,17 +13367,22 @@ fn pinsr_memory_preserves_dirty_homes_on_hit_miss_and_fault() {
                     assert_eq!(
                         difference(&reference, &turbo, &view(&left), &view(&right)),
                         None,
-                        "{order:?} bytes={bytes} src={src} fault={fault}"
+                        "{order:?} opcode={opcode:x?} bytes={bytes} src={src} fault={fault}"
                     );
                     if fault {
                         assert_eq!(engine.get().stats.retired, 3);
                         assert_eq!(right.delivered_page_faults, 1);
                         assert_eq!(turbo.state.cr2, Some(DATA_END));
                         let rsp = turbo.state.gpr[Register::Rsp as usize];
+                        assert_eq!(get_qword(&turbo.bus, rsp), if store { 2 } else { 0 });
                         assert_eq!(get_qword(&turbo.bus, rsp + 8), second);
                     } else {
                         assert_eq!(engine.get().stats.retired, 5);
-                        assert_eq!(engine.get().stats.helper_reads, 1);
+                        let stats = engine.get().stats;
+                        assert_eq!(
+                            (stats.helper_reads, stats.helper_writes),
+                            if store { (0, 1) } else { (1, 0) }
+                        );
                     }
                 }
             }
@@ -13545,6 +13563,12 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xf9], 0x67, DATA, 1),
             ([0xc5, 0xf9], 0x67, UNMAPPED, 6),
             ([0xc5, 0xf9], 0x67, UNMAPPED, 1),
+            // PSHUFB needs the old destination even on a cold fill.
+            ([0x66, 0x0f], 0x38, DATA, 6),
+            ([0x66, 0x0f], 0x38, DATA, 1),
+            ([0x66, 0x0f], 0x38, DATA + 1, 6),
+            ([0x66, 0x0f], 0x38, UNMAPPED, 6),
+            ([0x66, 0x0f], 0x38, UNMAPPED, 1),
             // VPADDD with the destination as its first source.
             ([0xc5, 0xfd], 0xfe, DATA, 6),
             ([0xc5, 0xfd], 0xfe, DATA, 1),
@@ -13558,7 +13582,7 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0x66, 0x0f], 0xf5, DATA, 1),
             ([0x66, 0x0f], 0xf5, UNMAPPED, 6),
         ] {
-            let code = [
+            let mut code = vec![
                 0x66,
                 0x0f,
                 0xef,
@@ -13570,13 +13594,15 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                 prefix[0],
                 prefix[1],
                 opcode,
-                0x03, // memory source [rbx]
-                0x66,
-                0x0f,
-                0xef,
-                0xe8, // pxor xmm5,xmm0
-                0xf4,
             ];
+            if opcode == 0x38 {
+                code.push(0x00); // PSHUFB in the 0F 38 map
+            }
+            code.extend([
+                0x03, // memory source [rbx]
+                0x66, 0x0f, 0xef, 0xe8, // pxor xmm5,xmm0
+                0xf4,
+            ]);
             let prepare = |m: &mut Machine| {
                 m.code(CODE, &code);
                 m.sse(29);
@@ -13621,7 +13647,10 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                             .windows(2)
                             .any(|w| w == [a64::ldr_imm(8, 13, 13, 0), 0xD503_39BF]);
                         assert_eq!(fenced, order == super::MemoryOrder::Tso);
-                    } else if matches!(opcode, 0x14 | 0x15 | 0x63 | 0x67 | 0xe5 | 0xf5 | 0xfe) {
+                    } else if matches!(
+                        opcode,
+                        0x14 | 0x15 | 0x38 | 0x63 | 0x67 | 0xe5 | 0xf5 | 0xfe
+                    ) {
                         let wide = prefix == [0xc5, 0xfd];
                         for (reg, offset) in [(1, 0), (6, 16)] {
                             let load = a64::ldr_q(reg, 13, offset);
@@ -19370,6 +19399,188 @@ fn sse_pshufb_matches_the_general_step() {
         0x1f80,
         true,
     );
+}
+
+#[test]
+fn sse_and_mmx_pshufb_cover_every_control_byte() {
+    // Use the same sixteen indices for one XMM and two MMX shuffles.
+    let code = [
+        0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0,xmm1
+        0x0f, 0x6f, 0x03, // movq mm0,[rbx]
+        0x0f, 0x6f, 0xc8, // movq mm1,mm0
+        0x0f, 0x38, 0x00, 0x43, 16, // pshufb mm0,[rbx+16]
+        0x0f, 0x38, 0x00, 0x4b, 24, // pshufb mm1,[rbx+24]
+        0x0f, 0x77, // emms
+    ];
+    let table: [u8; 16] = std::array::from_fn(|i| 0x40 + i as u8);
+    for base in (0..=240).step_by(16) {
+        let indices: [u8; 16] = std::array::from_fn(|i| base + i as u8);
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(240);
+            m.state.gpr[RBX as usize] = DATA;
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.xmm[0] = table;
+            sse.xmm[1] = indices;
+            put(&m.bus, DATA, &table);
+            put(&m.bus, DATA + 16, &indices);
+        };
+        let (relaxed, tso) = Case::new("PSHUFB indices", 240, &prepare)
+            .program(&code)
+            .budget(6)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!((out.stats.retired, out.stats.general_steps), (6, 0));
+            let fp = out.turbo.fp.as_ref().unwrap();
+            for (i, index) in indices.into_iter().enumerate() {
+                let byte = |mask: u8| {
+                    if index < 128 {
+                        table[usize::from(index & mask)]
+                    } else {
+                        0
+                    }
+                };
+                assert_eq!(fp.sse.xmm[0][i], byte(15));
+                assert_eq!(fp.x87.registers[i / 8][i % 8], byte(7));
+            }
+        }
+    }
+}
+
+#[test]
+fn sse_scalar_self_moves_and_half_copies_preserve_unselected_bits() {
+    let code = [
+        0x66, 0x0f, 0xef, 0xc1, // pxor xmm0,xmm1
+        0xf3, 0x0f, 0x10, 0xc0, // movss xmm0,xmm0
+        0xf2, 0x0f, 0x10, 0xc0, // movsd xmm0,xmm0
+        0xf3, 0x0f, 0x10, 0xd0, // movss xmm2,xmm0
+        0xf2, 0x0f, 0x10, 0xd8, // movsd xmm3,xmm0
+        0x0f, 0x16, 0xd2, // movlhps xmm2,xmm2
+        0x0f, 0x12, 0xe4, // movhlps xmm4,xmm4
+        0xf3, 0x0f, 0x7e, 0xc0, // movq xmm0,xmm0
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(240);
+        m.fp.as_mut().unwrap().sse.ymm_hi.fill([0x7b; 16]);
+    };
+    let (relaxed, tso) = Case::new("legacy XMM copies", 240, &prepare)
+        .program(&code)
+        .budget(8)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [relaxed, tso] {
+        assert_eq!((out.stats.retired, out.stats.general_steps), (8, 0));
+        let sse = &out.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(sse.xmm[0][8..], [0; 8]);
+        assert_eq!(sse.ymm_hi, [[0x7b; 16]; 16]);
+    }
+}
+
+/// Extract lanes from an untouched XMM home and from one changed in the block;
+/// exercise pinned and state-resident GPR destinations with nonzero old upper bits.
+#[test]
+fn sse_extract_lanes_cover_source_homes_and_gpr_widths() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x66, 0x0f, 0xef, 0xc1]); // pxor xmm0,xmm1
+    for (src, dst, op, lane, wide) in [
+        (8, RAX, 0x14, 15, false), // pextrb eax,xmm8,15
+        (8, 12, 0x15, 7, false),   // pextrw r12d,xmm8,7
+        (0, RCX, 0x16, 2, false),  // pextrd ecx,xmm0,2
+        (0, 13, 0x16, 1, true),    // pextrq r13,xmm0,1
+        (0, RDX, 0x17, 3, false),  // extractps edx,xmm0,3
+        (0, 14, 0x14, 11, false),  // pextrb r14d,xmm0,11
+    ] {
+        asm.enc(
+            &[0x66],
+            wide,
+            false,
+            &[0x0f, 0x3a, op],
+            src,
+            Rm::R(dst),
+            &[lane],
+        );
+    }
+    asm.enc(&[0x66], false, false, &[0x0f, 0xc5], 8, Rm::R(0), &[6]); // legacy pextrw r8d,xmm0,6
+    // A first VEX gate overwrites x16 between two accesses to xmm8.
+    // The cold store also clobbers scratch registers before the last read.
+    asm.raw(&[0x66, 0x45, 0x0f, 0x3a, 0x14, 0xc7, 2]); // pextrb r15d,xmm8,2
+    asm.raw(&[0xc5, 0x7b, 0x11, 0x03]); // vmovsd [rbx],xmm8
+    asm.raw(&[0x66, 0x45, 0x0f, 0x3a, 0x16, 0xc1, 3]); // pextrd r9d,xmm8,3
+    let code = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x240);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+        m.state.gpr[RBX as usize] = DATA;
+        for r in [RAX, RCX, RDX, 8, 9, 12, 13, 14, 15] {
+            m.state.gpr[r as usize] = u64::MAX;
+        }
+        let s = &mut m.fp.as_mut().unwrap().sse;
+        s.xmm[8] = core::array::from_fn(|i| 0x10 + i as u8);
+        s.xmm[0] = core::array::from_fn(|i| 0x20 + i as u8);
+        s.xmm[1] = [1; 16];
+    };
+    let (relaxed, tso) = Case::new("SSE lane extraction", 0x240, &prepare)
+        .program(&code)
+        .budget(11)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 11, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+        assert_eq!(out.state.gpr[RAX as usize], 0x1f);
+        assert_eq!(out.state.gpr[12], 0x1f1e);
+        assert_eq!(out.state.gpr[RCX as usize], 0x2a2b_2829);
+        assert_eq!(out.state.gpr[13], 0x2e2f_2c2d_2a2b_2829);
+        assert_eq!(out.state.gpr[RDX as usize], 0x2e2f_2c2d);
+        assert_eq!(out.state.gpr[8], 0x2c2d);
+        assert_eq!(out.state.gpr[14], 0x2a);
+        assert_eq!(out.state.gpr[15], 0x12);
+        assert_eq!(out.stats.helper_writes, 1);
+        assert_eq!(get_qword(&out.turbo.bus, DATA), 0x1716_1514_1312_1110);
+        assert_eq!(out.state.gpr[9], 0x1f1e_1d1c);
+    }
+}
+
+/// A qword PEXTR store crossing the final mapped data byte faults atomically.
+#[test]
+fn sse_extract_qword_store_faults_at_data_end_without_partial_write() {
+    let code = [
+        0x66, 0x0f, 0xef, 0xc1, // pxor xmm0,xmm1
+        0x66, 0x48, 0x0f, 0x3a, 0x16, 0x03, 1, // pextrq [rbx],xmm0,1
+        0xf4,
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x241);
+        m.idt();
+        m.state.gpr[RBX as usize] = DATA_END - 4;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.xmm[0] = [0x5a; 16];
+        sse.xmm[1] = [0x0f; 16];
+        put_qword(&m.bus, DATA_END - 8, 0x8877_6655_4433_2211);
+    };
+    let (relaxed, tso) = Case::new("PEXTRQ store at DATA_END", 0x241, &prepare)
+        .program(&code)
+        .budget(100)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 1);
+        assert_eq!(delivered_page_fault(out), (2, CODE + 4, Some(DATA_END)));
+        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], [0x55; 16]);
+        assert_eq!(
+            get_qword(&out.turbo.bus, DATA_END - 8),
+            0x8877_6655_4433_2211
+        );
+    }
 }
 
 /// TURBO_SSE S3 (review P1): a homed SSE instruction dirties a home, then a locked RMW to

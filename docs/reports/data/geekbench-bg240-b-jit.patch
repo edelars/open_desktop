@@ -1,0 +1,275 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8480,8 +8480,44 @@ impl<'e> Ctx<'e> {
+         asm.mov_imm64(T0, indices);
+         asm.emit(a64::fmov_d_x(2, T0));
+     }
+
++    // Keep the high bit to make TBL zero the lane. Bits between it and
++    // the index (three bits for MMX, four for XMM) are ignored by PSHUFB.
++    fn shuffle_bytes(asm: &mut Asm, table: u32, indices: u32, mask: u32) {
++        asm.emit(a64::movi16b(2, 0x80 | mask));
++        asm.emit(a64::vand(2, indices, 2));
++        asm.emit(a64::tbl16b(table, table, 2));
++    }
++
++    // An absent home is clean. Read only the selected element from the
++    // context in that case, including on a store that invalidates the homes.
++    fn xmm_extract(&mut self, rd: u32, xmm: u8, bytes: u32, lane: u32) {
++        let offset = lane * bytes;
++        if !self.home_valid[usize::from(xmm)] {
++            self.xmm_reload();
++            self.asm
++                .emit(a64::ldr_imm(bytes, rd, 16, 16 * u32::from(xmm) + offset));
++            return;
++        }
++        let home = Self::xmm_home(xmm);
++        let asm = &mut self.asm;
++        if bytes == 4 {
++            if lane != 0 {
++                asm.emit(a64::dup_s(2, home, lane));
++            }
++            asm.emit(a64::fmov_w_s(rd, if lane == 0 { home } else { 2 }));
++        } else {
++            if offset >= 8 {
++                asm.emit(a64::dup_d(2, home, 1));
++            }
++            asm.emit(a64::fmov_x_d(rd, if offset < 8 { home } else { 2 }));
++            if bytes < 8 {
++                asm.emit(a64::ubfx(true, rd, rd, (offset % 8) * 8, bytes * 8));
++            }
++        }
++    }
++
+     fn shuffle_words(asm: &mut Asm, dst: u32, src: u32, high: bool) {
+         asm.emit(a64::tbl16b(3, src, 2));
+         if high {
+             asm.emit(a64::vec3(a64::VecOp::Zip1, 3, dst, src, 3));
+@@ -8754,8 +8790,14 @@ impl<'e> Ctx<'e> {
+                 | SseForm::VexVector { .. }
+                 | SseForm::VexPack { .. }
+                 | SseForm::Pack { .. }
+                 | SseForm::Pinsrw { .. }
++                | SseForm::ExtractLane { .. }
++                | SseForm::Pshufb { .. }
++                | SseForm::Half { .. }
++                | SseForm::LowMove { .. }
++                | SseForm::StorePart { .. }
++                | SseForm::LoadPart { .. }
+                 | SseForm::VexZeroUpper { .. }
+                 | SseForm::VexMoveScalar { .. }
+                 | SseForm::VexMoveReg { .. }
+                 | SseForm::VexFromGpr { .. }
+@@ -9288,22 +9330,9 @@ impl<'e> Ctx<'e> {
+                 }
+             }
+             SseForm::VexStorePart { xmm, mem, bytes } => {
+                 self.vex_gate();
+-                // A store invalidates the homes. If the source isn't resident,
+-                // read just the low element from the canonical XMM array.
+-                if self.home_valid[usize::from(xmm)] {
+-                    let home = Self::xmm_home(xmm);
+-                    self.asm.emit(if bytes == 4 {
+-                        a64::fmov_w_s(T0, home)
+-                    } else {
+-                        a64::fmov_x_d(T0, home)
+-                    });
+-                } else {
+-                    self.xmm_reload();
+-                    self.asm
+-                        .emit(a64::ldr_imm(bytes, T0, 16, 16 * u32::from(xmm)));
+-                }
++                self.xmm_extract(T0, xmm, bytes, 0);
+                 self.address(&mem, false);
+                 self.store_mem(bytes, T0, &[]);
+             }
+             SseForm::VexMovqReg { dst, src } => {
+@@ -9431,21 +9460,17 @@ impl<'e> Ctx<'e> {
+                 src_high,
+             } => {
+                 self.xmm_ensure(src);
+                 self.xmm_ensure(dst);
+-                let asm = &mut self.asm;
+-                if src_high {
+-                    asm.emit(a64::dup_d(2, Self::xmm_home(src), 1));
+-                    asm.emit(a64::fmov_x_d(T0, 2));
+-                } else {
+-                    asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                }
+-                asm.emit(a64::fmov_d_x(2, T0));
+-                if dst_high {
+-                    asm.emit(a64::ins_d(Self::xmm_home(dst), 2, 1));
++                let d = Self::xmm_home(dst);
++                let s = Self::xmm_home(src);
++                let source = if src_high {
++                    self.asm.emit(a64::dup_d(2, s, 1));
++                    2
+                 } else {
+-                    asm.emit(a64::ins_d0(Self::xmm_home(dst), 2));
+-                }
++                    s
++                };
++                self.asm.emit(a64::ins_d(d, source, u32::from(dst_high)));
+                 self.xmm_mark_dirty(dst);
+             }
+             SseForm::ToGpr { src, dst, dword } | SseForm::VexToGpr { src, dst, dword } => {
+                 if matches!(form, SseForm::VexToGpr { .. }) {
+@@ -9495,20 +9520,9 @@ impl<'e> Ctx<'e> {
+                 mem,
+                 bytes,
+                 high,
+             } => {
+-                // The value first (the store's helper call clobbers the homes; T0 is
+-                // passed to it on a miss), then the address and the store.
+-                self.xmm_ensure(xmm);
+-                let home = Self::xmm_home(xmm);
+-                if high {
+-                    self.asm.emit(a64::dup_d(2, home, 1));
+-                    self.asm.emit(a64::fmov_x_d(T0, 2));
+-                } else if bytes == 4 {
+-                    self.asm.emit(a64::fmov_w_s(T0, home));
+-                } else {
+-                    self.asm.emit(a64::fmov_x_d(T0, home));
+-                }
++                self.xmm_extract(T0, xmm, bytes, u32::from(high));
+                 self.address(&mem, false);
+                 self.store_mem(bytes, T0, &[]);
+             }
+             SseForm::LowMove {
+@@ -9516,26 +9530,27 @@ impl<'e> Ctx<'e> {
+                 src,
+                 bytes,
+                 zero_rest,
+             } => {
+-                self.xmm_ensure(src);
+-                self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                let dreg = Self::xmm_home(dst);
+-                if zero_rest {
+-                    debug_assert_eq!(bytes, 8);
+-                    self.asm.emit(a64::fmov_d_x(dreg, T0));
+-                } else {
+-                    self.xmm_ensure(dst);
+-                    let asm = &mut self.asm;
+-                    if bytes == 8 {
+-                        asm.emit(a64::fmov_d_x(2, T0));
+-                        asm.emit(a64::ins_d0(dreg, 2));
++                // A MOVQ self-copy still clears the upper half. MOVSS/SD
++                // preserve it and leave the entire register intact on alias.
++                if zero_rest || dst != src {
++                    self.xmm_ensure(src);
++                    let d = Self::xmm_home(dst);
++                    let s = Self::xmm_home(src);
++                    if zero_rest {
++                        debug_assert_eq!(bytes, 8);
++                        self.asm.emit(a64::dup_d(d, s, 0));
+                     } else {
+-                        asm.emit(a64::fmov_s_w(2, T0));
+-                        asm.emit(a64::ins_s0(dreg, 2));
++                        self.xmm_ensure(dst);
++                        self.asm.emit(if bytes == 8 {
++                            a64::ins_d0(d, s)
++                        } else {
++                            a64::ins_s0(d, s)
++                        });
+                     }
++                    self.xmm_mark_dirty(dst);
+                 }
+-                self.xmm_mark_dirty(dst);
+             }
+             SseForm::ShiftImm {
+                 kind:
+                     XmmShift::Arith {
+@@ -9699,64 +9714,27 @@ impl<'e> Ctx<'e> {
+                 lane,
+                 src,
+                 dst,
+             } => {
+-                // The lane out of the home, zero-extended into T0 (a 32-bit destination's
+-                // upper bits clear): through v2 for the high quadword.
+-                self.xmm_ensure(src);
+-                let home = Self::xmm_home(src);
+-                let byte_off = bytes * u32::from(lane);
+-                let asm = &mut self.asm;
+-                if byte_off >= 8 {
+-                    asm.emit(a64::dup_d(2, home, 1));
+-                } else {
+-                    asm.emit(a64::vorr(2, home, home));
+-                }
+-                asm.emit(a64::fmov_x_d(T0, 2));
+-                if byte_off % 8 != 0 {
+-                    asm.emit(a64::lsr_imm(true, T0, T0, (byte_off % 8) * 8));
+-                }
+-                if bytes < 8 {
+-                    asm.emit(a64::ubfx(true, T0, T0, 0, bytes * 8));
+-                }
++                let lane = u32::from(lane);
+                 match dst {
+-                    ExtractDest::Gpr(reg) => self.store_gpr64(T0, reg),
++                    ExtractDest::Gpr(reg) => {
++                        let rd = pin(reg).unwrap_or(T0);
++                        self.xmm_extract(rd, src, bytes, lane);
++                        if rd == T0 {
++                            self.store_gpr64(T0, reg);
++                        }
++                    }
+                     ExtractDest::Mem(mem) => {
++                        self.xmm_extract(T0, src, bytes, lane);
+                         self.address(&mem, false);
+                         self.store_mem(bytes, T0, &[]);
+                     }
+                 }
+             }
+             SseForm::Pshufb { dst, src } => {
+-                // TURBO_SSE S3: the table is the destination home, the index source its
+-                // home (v1 for a memory operand), v2 the transformed index:
+-                // `(src & 0x0F) | ((src >> 7) << 4)` per byte, so a set high bit makes
+-                // the index 16..31 and TBL yields zero, exactly PSHUFB's rule (indices
+-                // 16..127 wrap by & 0x0F instead of zeroing, which TBL alone would not do).
+-                let dreg = Self::xmm_home(dst);
+-                let sreg = match src {
+-                    Sse3Source::Register(src) => {
+-                        self.xmm_ensure(src);
+-                        Self::xmm_home(src)
+-                    }
+-                    Sse3Source::Memory(mem) => {
+-                        self.m128_source(&mem);
+-                        self.asm.emit(a64::ldr_q(1, 13, 0));
+-                        if self.memory_order == super::MemoryOrder::Tso {
+-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+-                        }
+-                        1
+-                    }
+-                };
+-                self.xmm_ensure(dst);
+-                let asm = &mut self.asm;
+-                asm.emit(a64::movi0f16b(4));
+-                asm.emit(a64::vand(2, sreg, 4));
+-                asm.emit(a64::ushr16b(3, sreg, 7));
+-                asm.emit(a64::shl16b(3, 3, 4));
+-                asm.emit(a64::vorr(2, 2, 3));
+-                asm.emit(a64::vorr(3, dreg, dreg));
+-                asm.emit(a64::tbl16b(dreg, 3, 2));
++                let ((table, indices), _) = self.vex_bin_lanes(128, dst, src, true);
++                Self::shuffle_bytes(&mut self.asm, table, indices, 0x0f);
+                 self.xmm_mark_dirty(dst);
+             }
+             SseForm::Pinsrw {
+                 dst,
+@@ -10685,16 +10663,9 @@ impl<'e> Ctx<'e> {
+                 // The 128-bit TBL sequence on the zero-extended operands: the low eight
+                 // lanes are exactly the 64-bit shuffle (upper lanes never reach the result).
+                 asm.emit(a64::fmov_d_x(0, 14));
+                 asm.emit(a64::fmov_d_x(1, 15));
+-                // The MMX shuffle indexes three bits (the 64-bit table), not four.
+-                asm.emit(a64::movi07_16b(4));
+-                asm.emit(a64::vand(2, 1, 4));
+-                asm.emit(a64::ushr16b(3, 1, 7));
+-                asm.emit(a64::shl16b(3, 3, 4));
+-                asm.emit(a64::vorr(2, 2, 3));
+-                asm.emit(a64::vorr(3, 0, 0));
+-                asm.emit(a64::tbl16b(0, 3, 2));
++                Self::shuffle_bytes(asm, 0, 1, 0x07);
+                 asm.emit(a64::fmov_x_d(T0, 0));
+             }
+             K::Palignr => {
+                 let shift = u32::from(immediate);
