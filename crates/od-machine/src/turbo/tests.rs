@@ -22259,8 +22259,8 @@ fn m1c_interleaved_warm_rep_walk_microbench() {
 /// another page) drops the translations through that leaf, the blocks of both code pages among
 /// them, without a flush of everything. The first call watches the new table frames
 /// (`wtlb_flushes_tables`: walks through table frames not watched before) and the two code pages
-/// (`wtlb_flushes_code`). The literals are the counts of this program (each of them checked by
-/// hand against the code paths).
+/// without a global write-TLB flush. Only the new code frames lose write translations.
+/// `wtlb_flushes_code` counts full flushes, such as those required by a peer revocation.
 #[test]
 fn diagnostic_counters_count_their_events() {
     let mut asm = Asm::new(CODE);
@@ -22317,7 +22317,7 @@ fn diagnostic_counters_count_their_events() {
     // wtlb_flushes_code, flushes_overflow, code_drops, code_drops_nospace.
     assert_eq!(
         counters(&one.stats),
-        [0, 0, 0, 0, 1, 2, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0],
         "{:?}",
         one.stats
     );
@@ -22329,7 +22329,7 @@ fn diagnostic_counters_count_their_events() {
     assert_eq!(upper.report.exit, "Run(Halted)");
     assert_eq!(
         counters(&upper.stats),
-        [1, 1, 0, 3, 2, 2, 0, 0, 0],
+        [1, 1, 0, 3, 2, 0, 0, 0, 0],
         "{:?}",
         upper.stats
     );
@@ -22345,7 +22345,7 @@ fn diagnostic_counters_count_their_events() {
     assert_eq!(unused.report.exit, "Run(Halted)");
     assert_eq!(
         counters(&unused.stats),
-        [0, 0, 0, 0, 1, 2, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0],
         "{:?}",
         unused.stats
     );
@@ -22357,10 +22357,40 @@ fn diagnostic_counters_count_their_events() {
     assert_eq!(leaf.report.exit, "Run(Halted)");
     assert_eq!(
         counters(&leaf.stats),
-        [0, 0, 1, 3, 2, 2, 0, 0, 0],
+        [0, 0, 1, 3, 2, 0, 0, 0, 0],
         "{:?}",
         leaf.stats
     );
+}
+
+/// The crossing block registers two code pages. Neither is the data page
+/// already cached by the first store.
+#[test]
+fn crossing_code_keeps_an_unrelated_write_translation() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0xc5, 0xfc, 0x29, 0x07]); // vmovaps [rdi],ymm0
+    let target = CODE + 0xffe;
+    let disp = (target - (asm.pc() + 5)) as i32;
+    asm.raw(&[0xe9]);
+    asm.raw(&disp.to_le_bytes());
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &asm.bytes);
+        m.code(target, &[0xc5, 0xfc, 0x29, 0x0f, 0xf4]); // vmovaps [rdi],ymm1; hlt
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        m.sse(29);
+        m.state.xcr0 = Some(7);
+        m.fp_sse_declared = true;
+        m.state.gpr[RDI as usize] = DATA;
+    };
+    let (relaxed, tso) = Case::new("crossing code and a warm write TLB", 0xb190, &prepare)
+        .program(&asm.bytes)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!((out.stats.retired, out.stats.general_steps), (3, 1));
+        assert_eq!(out.stats.helper_writes, 1);
+    }
 }
 
 /// S7-32 J1-0 (review R12): the slow-exit profile counts the RDTSC instructions of generated code by

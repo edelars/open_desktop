@@ -1730,7 +1730,7 @@ pub(crate) struct TurboEngine {
     upper_shadow: HashMap<u64, Box<[u64; 512]>>,
     /// Per guest physical frame: the linear pages of the write TLB fills since the write TLBs of
     /// every context were last emptied. A superset of what they hold (entries are also dropped
-    /// one by one); `watch_tables` drops through it the write translations of a new table frame.
+    /// one by one). Table and code watches use it to revoke all local aliases of a frame.
     wtlb_pages: HashMap<u64, WritePages>,
     /// The link sites of the last translation (`jit::compile_limited`): (address of the first
     /// word of the lookup path of a direct jump inside the linear page of the block, target RIP).
@@ -1842,8 +1842,8 @@ pub struct TurboStats {
     /// does): walks that went through a table frame the engine did not watch yet (`watch_tables`:
     /// the write translations of the frame are dropped in every context).
     pub wtlb_flushes_tables: u64,
-    /// S7-32 J1-0: the write TLBs of every context emptied because a page became a page with
-    /// translated code (no write entry may point at one).
+    /// Full write-TLB flushes before acknowledging code-watch revocations.
+    /// Evicting a single frame during local registration does not count.
     pub wtlb_flushes_code: u64,
     /// S7-32 J1-0: the flushes of every translation (`flushes`) caused by a write to a table frame
     /// of an upper level (or the leaf frame of the second page of a crossing block).
@@ -1940,11 +1940,10 @@ impl TurboStats {
 }
 
 /// S7-32 J1-0: why the write TLBs of every context are emptied (the counters of [`TurboStats`]).
-/// A table frame not watched before does not empty them: `watch_tables` drops the write
-/// translations of that frame alone.
+/// Registering a local table or code watch only evicts the affected frame.
 #[derive(Clone, Copy)]
 enum WtlbFlush {
-    /// A page became a page with translated code.
+    /// A peer's code-watch revocation requires a full flush before acknowledgement.
     Code,
 }
 
@@ -2860,15 +2859,21 @@ impl TurboEngine {
                 if frame == u64::MAX {
                     continue;
                 }
-                if let Some(pages) = self.wtlb_pages.remove(&frame) {
-                    evict_write_frame(&mut self.wtlb, frame, &pages);
-                    for slot in &mut self.slots {
-                        evict_write_frame(&mut slot.wtlb, frame, &pages);
-                    }
-                }
+                self.evict_write_translations(frame);
             }
         }
         (new, leaf, sequence)
+    }
+
+    /// Revoke every local write alias of a newly watched physical frame,
+    /// including entries kept in inactive address spaces.
+    fn evict_write_translations(&mut self, frame: u64) {
+        if let Some(pages) = self.wtlb_pages.remove(&frame) {
+            evict_write_frame(&mut self.wtlb, frame, &pages);
+            for slot in &mut self.slots {
+                evict_write_frame(&mut slot.wtlb, frame, &pages);
+            }
+        }
     }
 
     fn kick_pending_peers(&self, ram: &PhysicalMemory, kick_peer: Option<&(dyn Fn(usize) + Sync)>) {
@@ -2981,9 +2986,9 @@ impl TurboEngine {
             let sequence = env
                 .ram
                 .set_code_watch_for(self.engine_index, physical, true);
-            // No write entry may point at a page with translated code. This also covers `prev !=
-            // 0`: the returned snapshot may include another registration still awaiting peers.
-            self.flush_write_tlb(WtlbFlush::Code);
+            // Only this frame became watched locally. Peers still perform a
+            // full flush before acknowledging a revocation snapshot.
+            self.evict_write_translations(physical.get() >> 12);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return false;
@@ -3785,7 +3790,8 @@ impl TurboEngine {
             }
             let _ = (p, phys);
         }
-        self.flush_write_tlb(WtlbFlush::Code);
+        // Both physical pages were registered and rechecked before compilation.
+        // Their watches already exclude write translations in every context.
         self.crossings.insert(key, (next_page, code));
         self.stats.compiled_blocks += 1;
         Some(code)

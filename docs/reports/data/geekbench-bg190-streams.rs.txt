@@ -1,0 +1,56 @@
+#[test]
+#[ignore]
+fn bg190_streams() {
+    use std::time::Instant;
+    for (mode, pad) in [("lo", 0), ("off", 4)] {
+        for form in ["copy256", "load256", "copy", "reg"] {
+            let n = 4096;
+            let mut r = bg189_machine(form, n, false, pad);
+            let left = run_reference(&mut r, 5000);
+            assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            let mut m = bg189_machine(form, n, false, pad);
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            let mut cold = 0;
+            let mut warm = 0;
+            let mut first = None;
+            for pass in 0..=64 {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, 5000);
+                let elapsed = start.elapsed().as_nanos();
+                if pass == 0 {
+                    cold = elapsed;
+                    first = Some(e.stats.clone());
+                } else {
+                    warm += elapsed;
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+                assert_eq!(e.stats.retired + e.stats.general_steps, 4097);
+                if pass <= 1 || pass == 64 {
+                    assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                }
+            }
+            let c = first.unwrap();
+            let w = &e.stats;
+            println!(
+                "STREAM form={form} mode={mode} cold_ns={cold} warm_ns={warm} bytes={} blocks={} steps={} warm_steps={} writes={} warm_writes={} fills={} fallbacks={} flushes={} revoked={}",
+                e.arena.used,
+                c.compiled_blocks,
+                c.general_steps,
+                w.general_steps,
+                c.helper_writes,
+                w.helper_writes,
+                c.tlb_fills,
+                c.tlb_fallbacks,
+                c.wtlb_flushes_code,
+                c.revocations_drained
+            );
+        }
+    }
+}

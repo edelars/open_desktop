@@ -167,6 +167,56 @@ fn fast_fill_marks_both_bitmaps_and_flushes_the_entries() {
 }
 
 #[test]
+fn local_code_watch_evicts_write_aliases_in_active_and_saved_contexts() {
+    for aliases in [2, WritePages::INLINE + 1] {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let (memory, paging) = mapped_memory();
+        // Two contexts share page tables. Linear pages 5.. map frame 8,
+        // the next page maps an unrelated writable frame.
+        let other = 5 + aliases;
+        for page in 5..=other {
+            let pte = GuestPhysicalAddress::new(0x4000 + page as u64 * 8);
+            let value = if page == other { 0x9067 } else { 0x8067 };
+            memory.store_u64(pte, value, |_| {}).unwrap();
+        }
+        let mut env = run_env(&memory, paging);
+        let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+        let mut state = LongModeState::default();
+        for ac in [0, 1 << 18] {
+            state.rflags = ac;
+            engine.check_paging(&state, &paging, CodeMode::Supervisor);
+            for page in 5..=other {
+                let address = (page as u64) << 12;
+                let walk = engine
+                    .stabilize_walk(&mut env, address, WalkKind::Write)
+                    .unwrap();
+                assert!(apply_ad(&walk, true));
+                engine.fill_fast(&mut env, address, &walk, false);
+                engine.fill_fast(&mut env, address, &walk, true);
+                assert_eq!(engine.wtlb[page].tag, page as u64);
+            }
+        }
+        assert!(engine.register_code_page(&mut env, GuestPhysicalAddress::new(0x8010)));
+        for ac in [1 << 18, 0] {
+            state.rflags = ac;
+            engine.check_paging(&state, &paging, CodeMode::Supervisor);
+            for page in 5..other {
+                assert_eq!(engine.wtlb[page].tag, u64::MAX);
+                assert_eq!(engine.rtlb[page].tag, page as u64);
+            }
+            assert_eq!(engine.wtlb[other].tag, other as u64);
+            let walk = engine
+                .stabilize_walk(&mut env, 0x5000, WalkKind::Write)
+                .unwrap();
+            engine.fill_fast(&mut env, 0x5000, &walk, true);
+            assert_eq!(engine.wtlb[5].tag, u64::MAX, "watched frame refilled");
+        }
+    }
+}
+
+#[test]
 fn budget_one_translation_accepts_a_nonzero_physical_page_offset() {
     let Some(arena) = test_arena() else {
         return;
