@@ -1,0 +1,200 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -230,23 +230,28 @@
+         self.words[word] & mask != 0
+     }
+
+-    fn clear(&mut self, entries: &mut [TlbEntry]) {
+-        for (word_index, word) in self.words.iter_mut().enumerate() {
+-            let mut bits = *word;
+-            if bits == u64::MAX {
++    /// Visit the ranges that may still hold translations. Point evictions leave bits
++    /// set because the rest of the same block can still be live.
++    fn for_each_range(&self, mut visit: impl FnMut(std::ops::Range<usize>)) {
++        for (word_index, &word) in self.words.iter().enumerate() {
++            if word == u64::MAX {
+                 let start = word_index * BITMAP_WORD_ENTRIES;
+-                entries[start..start + BITMAP_WORD_ENTRIES].fill(EMPTY_TLB);
+-                *word = 0;
++                visit(start..start + BITMAP_WORD_ENTRIES);
+                 continue;
+             }
++            let mut bits = word;
+             while bits != 0 {
+                 let bit = bits.trailing_zeros() as usize;
+                 let start = (word_index * BITMAP_WORD_BITS + bit) * BLOCK_ENTRIES;
+-                entries[start..start + BLOCK_ENTRIES].fill(EMPTY_TLB);
++                visit(start..start + BLOCK_ENTRIES);
+                 bits &= bits - 1;
+             }
+-            *word = 0;
+-        }
++        }
++    }
++
++    fn clear(&mut self, entries: &mut [TlbEntry]) {
++        self.for_each_range(|range| entries[range].fill(EMPTY_TLB));
++        *self = Self::EMPTY;
+     }
+ }
+
+@@ -306,50 +311,56 @@
+     }
+ }
+
+-/// The linear pages through which the write TLBs may hold guest physical frame `frame`
+-/// ([`TurboEngine::wtlb_pages`]).
+-#[derive(Clone, Copy)]
++/// Possible write-TLB indices for one guest physical frame across all contexts.
++/// Different linear pages with the same index need only one lookup per context.
++#[derive(Clone, Copy, Default)]
+ struct WritePages {
+-    pages: [u64; WritePages::INLINE],
+-    /// The pages in `pages`; `WritePages::MANY` when there were more (every entry is checked).
++    indices: [u16; WritePages::INLINE],
++    /// Number of indices, or MANY when a scan is required.
+     count: u8,
+ }
+
++const _: () = assert!(TLB_SIZE <= 1 << 16);
++
+ impl WritePages {
+-    const INLINE: usize = 3;
++    // Seven indices and the count fit in 16 bytes.
++    const INLINE: usize = 7;
+     const MANY: u8 = u8::MAX;
+
+     fn note(&mut self, linear_page: u64) {
+         if self.count == Self::MANY {
+             return;
+         }
++        let index = ((linear_page as usize) & (TLB_SIZE - 1)) as u16;
+         let count = usize::from(self.count);
+-        if self.pages[..count].contains(&linear_page) {
++        if self.indices[..count].contains(&index) {
+             return;
+         }
+         if count == Self::INLINE {
+             self.count = Self::MANY;
+         } else {
+-            self.pages[count] = linear_page;
++            self.indices[count] = index;
+             self.count += 1;
+         }
+     }
+ }
+
+-/// Empty the entries of write TLB `wtlb` that hold guest physical frame `frame` through one of
+-/// `pages`.
+-fn evict_write_frame(wtlb: &mut [TlbEntry], frame: u64, pages: &WritePages) {
++/// A slot can have been replaced since it was recorded. Revoke any alias of the
++/// watched frame at this index, preserving mappings of other physical frames.
++fn evict_write_frame(wtlb: &mut [TlbEntry], bitmap: &TlbBitmap, frame: u64, pages: &WritePages) {
+     if pages.count == WritePages::MANY {
+-        for entry in wtlb {
+-            if entry.frame == frame {
+-                *entry = EMPTY_TLB;
+-            }
+-        }
++        bitmap.for_each_range(|range| {
++            for entry in &mut wtlb[range] {
++                if entry.frame == frame {
++                    *entry = EMPTY_TLB;
++                }
++            }
++        });
+         return;
+     }
+-    for &linear_page in &pages.pages[..usize::from(pages.count)] {
+-        let entry = &mut wtlb[(linear_page as usize) & (TLB_SIZE - 1)];
+-        if entry.tag == linear_page && entry.frame == frame {
++    for &index in &pages.indices[..usize::from(pages.count)] {
++        let entry = &mut wtlb[usize::from(index)];
++        if entry.frame == frame {
+             *entry = EMPTY_TLB;
+         }
+     }
+@@ -411,6 +422,9 @@
+
+ /// Cached translation contexts besides the active one.
+ const SLOTS: usize = 3;
++/// At most one live frame per entry across the active and saved contexts.
++/// Leave one more TLB of headroom so a full set cannot rebuild on every miss.
++const WRITE_INDEX_LIMIT: usize = (SLOTS + 2) * TLB_SIZE;
+
+ /// The RIP of an empty lookup entry: non-canonical, so no guest RIP ever matches it (generated
+ /// code checks every RIP it takes from guest data for canonicity, and the general step never
+@@ -1731,7 +1745,7 @@
+     /// engine last saw them (`watch_tables`, `table_written`). A write that changes only bits no
+     /// walker reads keeps the translations through the frame.
+     upper_shadow: HashMap<u64, Box<[u64; 512]>>,
+-    /// Per guest physical frame: the linear pages of the write TLB fills since the write TLBs of
++    /// Per guest physical frame: the indices of the write TLB fills since the write TLBs of
+     /// every context were last emptied. A superset of what they hold (entries are also dropped
+     /// one by one). Table and code watches use it to revoke all local aliases of a frame.
+     wtlb_pages: HashMap<u64, WritePages>,
+@@ -2761,17 +2775,8 @@
+
+     /// A write TLB entry of `linear_page` for guest physical frame `frame` was filled.
+     fn note_write_page(&mut self, frame: u64, linear_page: u64) {
+-        /// Past this many frames the index is rebuilt from what the write TLBs hold.
+-        const LIMIT: usize = 1 << 16;
+-        const NONE: WritePages = WritePages {
+-            pages: [0; WritePages::INLINE],
+-            count: 0,
+-        };
+-        self.wtlb_pages
+-            .entry(frame)
+-            .or_insert(NONE)
+-            .note(linear_page);
+-        if self.wtlb_pages.len() > LIMIT {
++        self.wtlb_pages.entry(frame).or_default().note(linear_page);
++        if self.wtlb_pages.len() > WRITE_INDEX_LIMIT {
+             let mut pages = std::mem::take(&mut self.wtlb_pages);
+             pages.clear();
+             let slots = self.slots.iter().map(|slot| &slot.wtlb[..]);
+@@ -2780,7 +2785,7 @@
+                     if entry.tag != u64::MAX {
+                         pages
+                             .entry(entry.frame & !SEEN)
+-                            .or_insert(NONE)
++                            .or_default()
+                             .note(entry.tag);
+                     }
+                 }
+@@ -2932,9 +2937,9 @@
+     /// including entries kept in inactive address spaces.
+     fn evict_write_translations(&mut self, frame: u64) {
+         if let Some(pages) = self.wtlb_pages.remove(&frame) {
+-            evict_write_frame(&mut self.wtlb, frame, &pages);
++            evict_write_frame(&mut self.wtlb, &self.wtlb_bitmap, frame, &pages);
+             for slot in &mut self.slots {
+-                evict_write_frame(&mut slot.wtlb, frame, &pages);
++                evict_write_frame(&mut slot.wtlb, &slot.wtlb_bitmap, frame, &pages);
+             }
+         }
+     }
+@@ -10820,10 +10825,7 @@
+             frame: 11,
+             ..EMPTY_TLB
+         };
+-        let mut pages = WritePages {
+-            pages: [0; WritePages::INLINE],
+-            count: 0,
+-        };
++        let mut pages = WritePages::default();
+         pages.note(page);
+         pages.note(old_collision);
+         // A colliding page replaces the first mapping before frame 11 is invalidated.
+@@ -10832,7 +10834,10 @@
+             frame: 12,
+             ..EMPTY_TLB
+         };
+-        evict_write_frame(&mut entries, 11, &pages);
++        let mut bitmap = TlbBitmap::EMPTY;
++        bitmap.include(index(page));
++        bitmap.include(index(old_collision));
++        evict_write_frame(&mut entries, &bitmap, 11, &pages);
+         assert_eq!(entries[index(new_collision)].tag, new_collision);
+         assert_eq!(entries[index(old_collision)].tag, u64::MAX);
+     }

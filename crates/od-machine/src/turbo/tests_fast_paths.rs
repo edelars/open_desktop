@@ -554,53 +554,52 @@ fn a_frame_that_becomes_a_table_loses_its_write_entries_in_every_context() {
     assert_no_write_entry_on_a_table(engine.get());
 }
 
-/// `WritePages` keeps three linear pages and then only that there were more; the eviction of a
-/// frame empties its entries under the noted pages, or every entry of the frame after more.
+/// The compact list deduplicates indices. When it overflows, scan for every alias.
 #[test]
 fn write_pages_evict_the_noted_pages_or_every_entry_of_the_frame() {
+    use super::super::{EMPTY_TLB, TLB_SIZE, TlbBitmap, TlbEntry, WritePages, evict_write_frame};
     let frame = 0x77;
     let other = 0x78;
-    let entry = |tag: u64, frame: u64| super::super::TlbEntry {
-        tag,
-        addend: 0,
-        leaf: 0,
-        frame,
-    };
-    let fill = || {
-        let mut wtlb = vec![super::super::EMPTY_TLB; super::super::TLB_SIZE];
-        for page in 1..=5u64 {
-            wtlb[page as usize] = entry(page, frame);
+    let extra = WritePages::INLINE + 1;
+    let mut wtlb = vec![EMPTY_TLB; TLB_SIZE];
+    let mut bitmap = TlbBitmap::EMPTY;
+    bitmap.include(0);
+    let mut pages = WritePages::default();
+    for index in 1..=extra {
+        bitmap.include(index);
+        wtlb[index] = TlbEntry {
+            tag: index as u64,
+            frame,
+            ..EMPTY_TLB
+        };
+        if index < extra {
+            pages.note(index as u64);
+            pages.note((TLB_SIZE + index) as u64);
         }
-        wtlb[6] = entry(6, other);
-        wtlb
-    };
-    let mut pages = super::super::WritePages {
-        pages: [0; super::super::WritePages::INLINE],
-        count: 0,
-    };
-    for page in [1u64, 2, 2, 3] {
-        pages.note(page);
     }
-    assert_eq!(pages.count, 3);
-    let mut wtlb = fill();
-    super::super::evict_write_frame(&mut wtlb, frame, &pages);
-    let held = |wtlb: &[super::super::TlbEntry]| {
-        (1..=6usize)
-            .filter(|&index| wtlb[index].tag != u64::MAX)
-            .collect::<Vec<_>>()
+    wtlb[0] = TlbEntry {
+        tag: 0,
+        frame: other,
+        ..EMPTY_TLB
     };
-    assert_eq!(held(&wtlb), [4, 5, 6]);
-    pages.note(4);
-    assert_eq!(pages.count, super::super::WritePages::MANY);
-    let mut wtlb = fill();
-    super::super::evict_write_frame(&mut wtlb, frame, &pages);
-    assert_eq!(held(&wtlb), [6]);
+    assert_eq!(usize::from(pages.count), WritePages::INLINE);
+    let mut partial = wtlb.clone();
+    evict_write_frame(&mut partial, &bitmap, frame, &pages);
+    assert!(partial[1..extra].iter().all(|entry| entry.tag == u64::MAX));
+    assert_eq!(partial[extra].tag, extra as u64);
+    assert_eq!(partial[0].frame, other);
+    pages.note(extra as u64);
+    assert_eq!(pages.count, WritePages::MANY);
+    evict_write_frame(&mut wtlb, &bitmap, frame, &pages);
+    assert!(wtlb.iter().all(|entry| entry.frame != frame));
+    assert_eq!(wtlb[0].frame, other);
 }
 
-/// Past `LIMIT` frames the reverse index is rebuilt from what the write TLBs of every context
-/// hold: afterwards it names exactly their frames, each with its linear page.
+/// Past `WRITE_INDEX_LIMIT` frames the reverse index is rebuilt from what the write TLBs of every context
+/// hold. Colliding aliases of a frame share one index across contexts.
 #[test]
 fn the_write_page_index_is_rebuilt_from_the_write_tlbs_past_its_limit() {
+    use super::super::{TLB_SIZE, WRITE_INDEX_LIMIT};
     let machine = Machine::new(1);
     let mut engine = Engine::take(&machine);
     let engine = engine.get();
@@ -611,36 +610,147 @@ fn the_write_page_index_is_rebuilt_from_the_write_tlbs_past_its_limit() {
         frame,
     };
     engine.wtlb[3] = entry(3, 0x1003);
-    engine.wtlb[9] = entry(0x400 + 9, 0x1009);
-    engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
+    engine.wtlb[9] = entry(TLB_SIZE as u64 + 9, 0x1009);
+    engine.slots[0].wtlb[3] = entry(2 * TLB_SIZE as u64 + 3, 0x1003);
     engine.slots[2].wtlb[5] = entry(5, 0x2005);
     engine.wtlb_bitmap.include(3);
     engine.wtlb_bitmap.include(9);
     engine.slots[0].wtlb_bitmap.include(3);
     engine.slots[2].wtlb_bitmap.include(5);
-    for frame in 0..(1u64 << 16) {
+    for frame in 0..WRITE_INDEX_LIMIT as u64 {
         engine.note_write_page(0x10_0000 + frame, frame);
     }
     assert_eq!(
         engine.wtlb_pages.len(),
-        1 << 16,
-        "below the limit nothing is rebuilt"
+        WRITE_INDEX_LIMIT,
+        "at the limit nothing is rebuilt"
     );
     engine.note_write_page(0x20_0000, 1);
-    let mut rebuilt: Vec<(u64, Vec<u64>)> = engine
+    let mut rebuilt: Vec<(u64, Vec<u16>)> = engine
         .wtlb_pages
         .iter()
-        .map(|(&frame, pages)| (frame, pages.pages[..usize::from(pages.count)].to_vec()))
+        .map(|(&frame, pages)| (frame, pages.indices[..usize::from(pages.count)].to_vec()))
         .collect();
     rebuilt.sort();
     assert_eq!(
         rebuilt,
-        [
-            (0x1003, vec![3, 0x803]),
-            (0x1009, vec![0x409]),
-            (0x2005, vec![5]),
-        ]
+        [(0x1003, vec![3]), (0x1009, vec![9]), (0x2005, vec![5]),]
     );
+}
+
+/// Model a completed WTLB fill in the active context (zero) or a saved one.
+fn cache_write(e: &mut TurboEngine, context: usize, tag: u64, frame: u64) {
+    use super::super::{EMPTY_TLB, TLB_SIZE, TlbEntry};
+    let index = tag as usize & (TLB_SIZE - 1);
+    let (tlb, bitmap) = if context == 0 {
+        (&mut e.wtlb, &mut e.wtlb_bitmap)
+    } else {
+        let slot = &mut e.slots[context - 1];
+        (&mut slot.wtlb, &mut slot.wtlb_bitmap)
+    };
+    tlb[index] = TlbEntry {
+        tag,
+        frame,
+        ..EMPTY_TLB
+    };
+    bitmap.include(index);
+    e.note_write_page(frame, tag);
+}
+
+#[test]
+fn write_alias_eviction_preserves_replacements_across_contexts() {
+    use super::super::{SLOTS, TLB_SIZE, WritePages};
+    let m = Machine::new(0xb199);
+    let mut engine = Engine::take(&m);
+    let e = engine.get();
+    for distinct in [1, WritePages::INLINE, WritePages::INLINE + 1] {
+        let frame = 11;
+        let other = 12;
+        for i in 0..distinct {
+            let index = i * (TLB_SIZE - 1) / distinct + 1;
+            for context in 0..=SLOTS {
+                cache_write(e, context, (context * TLB_SIZE + index) as u64, frame);
+            }
+        }
+        let expected = if distinct > WritePages::INLINE {
+            WritePages::MANY
+        } else {
+            distinct as u8
+        };
+        assert_eq!(e.wtlb_pages[&frame].count, expected);
+        let replacement = (TLB_SIZE * (SLOTS + 2) + 1) as u64;
+        cache_write(e, 1, replacement, other);
+        e.evict_write_translations(frame);
+        assert!(!e.wtlb_pages.contains_key(&frame));
+        assert!(
+            std::iter::once(&e.wtlb[..])
+                .chain(e.slots.iter().map(|s| &s.wtlb[..]))
+                .flatten()
+                .all(|entry| entry.frame != frame)
+        );
+        assert_eq!(e.slots[0].wtlb[1].tag, replacement);
+        e.evict_write_translations(other);
+        assert_eq!(e.slots[0].wtlb[1].tag, u64::MAX);
+    }
+}
+
+#[test]
+fn write_index_rebuild_keeps_full_contexts_and_has_room_for_replacements() {
+    use super::super::{SLOTS, TLB_SIZE};
+    let m = Machine::new(0xb199);
+    let mut engine = Engine::take(&m);
+    let e = engine.get();
+    let live = (SLOTS + 1) * TLB_SIZE;
+    for pos in 0..live {
+        cache_write(e, pos / TLB_SIZE, pos as u64, pos as u64);
+    }
+    assert_eq!(e.wtlb_pages.len(), live);
+    // Replacing a whole active TLB should not rebuild once per new frame.
+    for index in 0..TLB_SIZE {
+        cache_write(e, 0, index as u64, (live + index) as u64);
+        assert_eq!(e.wtlb_pages.len(), live + index + 1);
+    }
+    let latest = (live + TLB_SIZE) as u64;
+    cache_write(e, 0, 0, latest);
+    assert_eq!(e.wtlb_pages.len(), live);
+    assert!(!e.wtlb_pages.contains_key(&(live as u64)));
+    for entry in std::iter::once(&e.wtlb[..])
+        .chain(e.slots.iter().map(|s| &s.wtlb[..]))
+        .flatten()
+    {
+        assert!(e.wtlb_pages.contains_key(&entry.frame));
+    }
+    e.evict_write_translations(latest);
+    assert_eq!(e.wtlb[0].tag, u64::MAX);
+    let saved_frame = (live - 1) as u64;
+    e.evict_write_translations(saved_frame);
+    assert_eq!(e.slots[SLOTS - 1].wtlb[TLB_SIZE - 1].tag, u64::MAX);
+}
+
+#[test]
+fn consecutive_write_alias_scans_keep_shared_bitmap_blocks_live() {
+    use super::super::{BITMAP_WORD_BITS, BLOCK_ENTRIES, WritePages};
+    let m = Machine::new(0xb199);
+    let mut engine = Engine::take(&m);
+    let e = engine.get();
+    // Fill one bitmap word and one block of the next word with two distinct frames.
+    for block in 0..=BITMAP_WORD_BITS {
+        let index = (block * BLOCK_ENTRIES) as u64;
+        cache_write(e, 0, index, 11);
+        cache_write(e, 0, index + 1, 12);
+    }
+    assert_eq!(e.wtlb_pages[&11].count, WritePages::MANY);
+    assert_eq!(e.wtlb_pages[&12].count, WritePages::MANY);
+    let before = e.wtlb_bitmap;
+    e.evict_write_translations(11);
+    assert_eq!(e.wtlb_bitmap, before);
+    for block in 0..=BITMAP_WORD_BITS {
+        let index = block * BLOCK_ENTRIES;
+        assert_eq!(e.wtlb[index].tag, u64::MAX);
+        assert_eq!(e.wtlb[index + 1].frame, 12);
+    }
+    e.evict_write_translations(12);
+    assert!(e.wtlb.iter().all(|entry| entry.tag == u64::MAX));
 }
 
 // ---- 4. the shadows of upper table frames ----------------------------------------------------

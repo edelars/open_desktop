@@ -1,0 +1,141 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -305,40 +305,44 @@
+         }
+     }
+ }
+
+-/// The linear pages through which the write TLBs may hold guest physical frame `frame`
+-/// ([`TurboEngine::wtlb_pages`]).
+-#[derive(Clone, Copy)]
++/// Possible write-TLB indices for one guest physical frame across all contexts.
++/// Different linear pages with the same index need only one lookup per context.
++#[derive(Clone, Copy, Default)]
+ struct WritePages {
+-    pages: [u64; WritePages::INLINE],
+-    /// The pages in `pages`; `WritePages::MANY` when there were more (every entry is checked).
++    indices: [u16; WritePages::INLINE],
++    /// Number of indices, or MANY when a scan is required.
+     count: u8,
+ }
+
++const _: () = assert!(TLB_SIZE <= 1 << 16);
++
+ impl WritePages {
+-    const INLINE: usize = 3;
++    // Seven indices and the count fit in 16 bytes.
++    const INLINE: usize = 7;
+     const MANY: u8 = u8::MAX;
+
+     fn note(&mut self, linear_page: u64) {
+         if self.count == Self::MANY {
+             return;
+         }
++        let index = ((linear_page as usize) & (TLB_SIZE - 1)) as u16;
+         let count = usize::from(self.count);
+-        if self.pages[..count].contains(&linear_page) {
++        if self.indices[..count].contains(&index) {
+             return;
+         }
+         if count == Self::INLINE {
+             self.count = Self::MANY;
+         } else {
+-            self.pages[count] = linear_page;
++            self.indices[count] = index;
+             self.count += 1;
+         }
+     }
+ }
+
+-/// Empty the entries of write TLB `wtlb` that hold guest physical frame `frame` through one of
+-/// `pages`.
++/// A slot can have been replaced since it was recorded. Revoke any alias of the
++/// watched frame at this index, preserving mappings of other physical frames.
+ fn evict_write_frame(wtlb: &mut [TlbEntry], frame: u64, pages: &WritePages) {
+     if pages.count == WritePages::MANY {
+         for entry in wtlb {
+             if entry.frame == frame {
+@@ -346,11 +350,11 @@
+             }
+         }
+         return;
+     }
+-    for &linear_page in &pages.pages[..usize::from(pages.count)] {
+-        let entry = &mut wtlb[(linear_page as usize) & (TLB_SIZE - 1)];
+-        if entry.tag == linear_page && entry.frame == frame {
++    for &index in &pages.indices[..usize::from(pages.count)] {
++        let entry = &mut wtlb[usize::from(index)];
++        if entry.frame == frame {
+             *entry = EMPTY_TLB;
+         }
+     }
+ }
+@@ -410,8 +414,11 @@
+ }
+
+ /// Cached translation contexts besides the active one.
+ const SLOTS: usize = 3;
++/// At most one live frame per entry across the active and saved contexts.
++/// Leave one more TLB of headroom so a full set cannot rebuild on every miss.
++const WRITE_INDEX_LIMIT: usize = (SLOTS + 2) * TLB_SIZE;
+
+ /// The RIP of an empty lookup entry: non-canonical, so no guest RIP ever matches it (generated
+ /// code checks every RIP it takes from guest data for canonicity, and the general step never
+ /// leaves a non-canonical RIP).
+@@ -1730,9 +1737,9 @@
+     /// Interleaved execution: the entries of the watched table frames of an upper level as the
+     /// engine last saw them (`watch_tables`, `table_written`). A write that changes only bits no
+     /// walker reads keeps the translations through the frame.
+     upper_shadow: HashMap<u64, Box<[u64; 512]>>,
+-    /// Per guest physical frame: the linear pages of the write TLB fills since the write TLBs of
++    /// Per guest physical frame: the indices of the write TLB fills since the write TLBs of
+     /// every context were last emptied. A superset of what they hold (entries are also dropped
+     /// one by one). Table and code watches use it to revoke all local aliases of a frame.
+     wtlb_pages: HashMap<u64, WritePages>,
+     /// The link sites of the last translation (`jit::compile_limited`): (address of the first
+@@ -2760,28 +2767,19 @@
+     }
+
+     /// A write TLB entry of `linear_page` for guest physical frame `frame` was filled.
+     fn note_write_page(&mut self, frame: u64, linear_page: u64) {
+-        /// Past this many frames the index is rebuilt from what the write TLBs hold.
+-        const LIMIT: usize = 1 << 16;
+-        const NONE: WritePages = WritePages {
+-            pages: [0; WritePages::INLINE],
+-            count: 0,
+-        };
+-        self.wtlb_pages
+-            .entry(frame)
+-            .or_insert(NONE)
+-            .note(linear_page);
+-        if self.wtlb_pages.len() > LIMIT {
++        self.wtlb_pages.entry(frame).or_default().note(linear_page);
++        if self.wtlb_pages.len() > WRITE_INDEX_LIMIT {
+             let mut pages = std::mem::take(&mut self.wtlb_pages);
+             pages.clear();
+             let slots = self.slots.iter().map(|slot| &slot.wtlb[..]);
+             for wtlb in std::iter::once(&self.wtlb[..]).chain(slots) {
+                 for entry in wtlb {
+                     if entry.tag != u64::MAX {
+                         pages
+                             .entry(entry.frame & !SEEN)
+-                            .or_insert(NONE)
++                            .or_default()
+                             .note(entry.tag);
+                     }
+                 }
+             }
+@@ -10819,12 +10817,9 @@
+             tag: old_collision,
+             frame: 11,
+             ..EMPTY_TLB
+         };
+-        let mut pages = WritePages {
+-            pages: [0; WritePages::INLINE],
+-            count: 0,
+-        };
++        let mut pages = WritePages::default();
+         pages.note(page);
+         pages.note(old_collision);
+         // A colliding page replaces the first mapping before frame 11 is invalidated.
+         entries[index(new_collision)] = TlbEntry {

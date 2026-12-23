@@ -1,0 +1,59 @@
+"""Extract the actual index and bitmap methods into two small host-only benchmark programs."""
+from pathlib import Path
+import subprocess
+d=Path(__file__).resolve().parent
+test=r'''
+use std::hint::black_box;
+use std::time::Instant;
+fn main(){
+    for action in ["evict", "clear"] {
+        for blocks in [1usize, 8, 64, 256, 504, 512] {
+            let mut tlb=vec![EMPTY_TLB;TLB_SIZE];
+            let mut initial=TlbBitmap::EMPTY;
+            let mut pages=WritePages::default();
+            for i in 0..blocks {
+                let index=(i*73%512)*BLOCK_ENTRIES;
+                initial.include(index);
+                tlb[index+8]=TlbEntry {tag:(index+8) as u64,frame:5,..EMPTY_TLB};
+            }
+            for i in 0..8 {
+                pages.note(i);
+            }
+            assert_eq!(pages.count, WritePages::MANY);
+            let repeat=1024;
+            let start=Instant::now();
+            for _ in 0..repeat {
+                let mut bitmap=black_box(initial);
+                for i in 0..8 {
+                    tlb[i]=TlbEntry {tag:i as u64, frame:7, ..EMPTY_TLB};
+                }
+                let entries=black_box(&mut tlb[..]);
+                if action=="evict" {
+                    REVOKE
+                } else {
+                    bitmap.clear(entries);
+                }
+                black_box(&tlb);
+                black_box(&bitmap);
+            }
+            let warm_ns=start.elapsed().as_nanos();
+            assert!(tlb[..8].iter().all(|e| e.frame==u64::MAX));
+            assert_eq!(tlb.iter().filter(|e| e.frame==5).count(),if action=="clear"{0}else{blocks});
+            println!("BITMAP action={action} blocks={blocks} repeat={repeat} warm_ns={warm_ns}");
+        }
+    }
+}
+'''
+for arm in 'BC':
+    s=(d/f'mod-{arm}.rs').read_text()
+    def take(left,right):
+        start=s.index(left)
+        return s[start:s.index(right,start)]
+    code=take('pub(crate) const TLB_BITS:', 'pub(crate) const LOOKUP_BITS:')
+    code+=take('#[repr(C)]\n#[derive(Clone, Copy)]\npub(crate) struct TlbEntry','/// Entries of the device translation')
+    code+=take('/// One bitmap bit conservatively','/// One cached translation context')
+    code+=take('/// Possible write-TLB indices','/// An entry filled through a leaf table frame')
+    call='evict_write_frame(entries, '+('&bitmap, ' if arm=='C' else '')+'7, black_box(&pages));'
+    path=d/f'bitmap-{arm}.rs'
+    path.write_text(code+test.replace('REVOKE',call))
+    subprocess.run(['rustc','--edition=2024','-O','-C','codegen-units=1',str(path),'-o',str(d/f'bitmap-{arm}')],check=True)

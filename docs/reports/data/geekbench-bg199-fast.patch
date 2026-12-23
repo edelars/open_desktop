@@ -1,0 +1,143 @@
+--- a/crates/od-machine/src/turbo/tests_fast_paths.rs
++++ b/crates/od-machine/src/turbo/tests_fast_paths.rs
+@@ -553,55 +553,54 @@
+     assert!(engine.get().pt_frames.contains_key(&(frame >> 12)));
+     assert_no_write_entry_on_a_table(engine.get());
+ }
+
+-/// `WritePages` keeps three linear pages and then only that there were more; the eviction of a
+-/// frame empties its entries under the noted pages, or every entry of the frame after more.
++/// The compact list deduplicates indices. When it overflows, scan for every alias.
+ #[test]
+ fn write_pages_evict_the_noted_pages_or_every_entry_of_the_frame() {
++    use super::super::{EMPTY_TLB, TLB_SIZE, TlbBitmap, TlbEntry, WritePages, evict_write_frame};
+     let frame = 0x77;
+     let other = 0x78;
+-    let entry = |tag: u64, frame: u64| super::super::TlbEntry {
+-        tag,
+-        addend: 0,
+-        leaf: 0,
+-        frame,
++    let extra = WritePages::INLINE + 1;
++    let mut wtlb = vec![EMPTY_TLB; TLB_SIZE];
++    let mut bitmap = TlbBitmap::EMPTY;
++    bitmap.include(0);
++    let mut pages = WritePages::default();
++    for index in 1..=extra {
++        bitmap.include(index);
++        wtlb[index] = TlbEntry {
++            tag: index as u64,
++            frame,
++            ..EMPTY_TLB
++        };
++        if index < extra {
++            pages.note(index as u64);
++            pages.note((TLB_SIZE + index) as u64);
++        }
++    }
++    wtlb[0] = TlbEntry {
++        tag: 0,
++        frame: other,
++        ..EMPTY_TLB
+     };
+-    let fill = || {
+-        let mut wtlb = vec![super::super::EMPTY_TLB; super::super::TLB_SIZE];
+-        for page in 1..=5u64 {
+-            wtlb[page as usize] = entry(page, frame);
+-        }
+-        wtlb[6] = entry(6, other);
+-        wtlb
+-    };
+-    let mut pages = super::super::WritePages {
+-        pages: [0; super::super::WritePages::INLINE],
+-        count: 0,
+-    };
+-    for page in [1u64, 2, 2, 3] {
+-        pages.note(page);
+-    }
+-    assert_eq!(pages.count, 3);
+-    let mut wtlb = fill();
+-    super::super::evict_write_frame(&mut wtlb, frame, &pages);
+-    let held = |wtlb: &[super::super::TlbEntry]| {
+-        (1..=6usize)
+-            .filter(|&index| wtlb[index].tag != u64::MAX)
+-            .collect::<Vec<_>>()
+-    };
+-    assert_eq!(held(&wtlb), [4, 5, 6]);
+-    pages.note(4);
+-    assert_eq!(pages.count, super::super::WritePages::MANY);
+-    let mut wtlb = fill();
+-    super::super::evict_write_frame(&mut wtlb, frame, &pages);
+-    assert_eq!(held(&wtlb), [6]);
+-}
+-
+-/// Past `LIMIT` frames the reverse index is rebuilt from what the write TLBs of every context
+-/// hold: afterwards it names exactly their frames, each with its linear page.
++    assert_eq!(usize::from(pages.count), WritePages::INLINE);
++    let mut partial = wtlb.clone();
++    evict_write_frame(&mut partial, &bitmap, frame, &pages);
++    assert!(partial[1..extra].iter().all(|entry| entry.tag == u64::MAX));
++    assert_eq!(partial[extra].tag, extra as u64);
++    assert_eq!(partial[0].frame, other);
++    pages.note(extra as u64);
++    assert_eq!(pages.count, WritePages::MANY);
++    evict_write_frame(&mut wtlb, &bitmap, frame, &pages);
++    assert!(wtlb.iter().all(|entry| entry.frame != frame));
++    assert_eq!(wtlb[0].frame, other);
++}
++
++/// Past `WRITE_INDEX_LIMIT` frames the reverse index is rebuilt from what the write TLBs of every context
++/// hold. Colliding aliases of a frame share one index across contexts.
+ #[test]
+ fn the_write_page_index_is_rebuilt_from_the_write_tlbs_past_its_limit() {
++    use super::super::{TLB_SIZE, WRITE_INDEX_LIMIT};
+     let machine = Machine::new(1);
+     let mut engine = Engine::take(&machine);
+     let engine = engine.get();
+     let entry = |tag: u64, frame: u64| super::super::TlbEntry {
+@@ -610,37 +609,33 @@
+         leaf: 0,
+         frame,
+     };
+     engine.wtlb[3] = entry(3, 0x1003);
+-    engine.wtlb[9] = entry(0x400 + 9, 0x1009);
+-    engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
++    engine.wtlb[9] = entry(TLB_SIZE as u64 + 9, 0x1009);
++    engine.slots[0].wtlb[3] = entry(2 * TLB_SIZE as u64 + 3, 0x1003);
+     engine.slots[2].wtlb[5] = entry(5, 0x2005);
+     engine.wtlb_bitmap.include(3);
+     engine.wtlb_bitmap.include(9);
+     engine.slots[0].wtlb_bitmap.include(3);
+     engine.slots[2].wtlb_bitmap.include(5);
+-    for frame in 0..(1u64 << 16) {
++    for frame in 0..WRITE_INDEX_LIMIT as u64 {
+         engine.note_write_page(0x10_0000 + frame, frame);
+     }
+     assert_eq!(
+         engine.wtlb_pages.len(),
+-        1 << 16,
+-        "below the limit nothing is rebuilt"
++        WRITE_INDEX_LIMIT,
++        "at the limit nothing is rebuilt"
+     );
+     engine.note_write_page(0x20_0000, 1);
+-    let mut rebuilt: Vec<(u64, Vec<u64>)> = engine
++    let mut rebuilt: Vec<(u64, Vec<u16>)> = engine
+         .wtlb_pages
+         .iter()
+-        .map(|(&frame, pages)| (frame, pages.pages[..usize::from(pages.count)].to_vec()))
++        .map(|(&frame, pages)| (frame, pages.indices[..usize::from(pages.count)].to_vec()))
+         .collect();
+     rebuilt.sort();
+     assert_eq!(
+         rebuilt,
+-        [
+-            (0x1003, vec![3, 0x803]),
+-            (0x1009, vec![0x409]),
+-            (0x2005, vec![5]),
+-        ]
++        [(0x1003, vec![3]), (0x1009, vec![9]), (0x2005, vec![5]),]
+     );
+ }
+
+ // ---- 4. the shadows of upper table frames ----------------------------------------------------
