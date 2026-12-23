@@ -25435,6 +25435,59 @@ fn oversized_compile_limit_stops_at_last_slot_and_preserves_flags() {
 }
 
 #[test]
+fn compile_limited_reuses_decodes_without_leaking_a_previous_prefix_or_tail() {
+    use super::CodeMode::{Compatibility32, Supervisor};
+    use super::jit::{Compiled, compile_limited};
+
+    let mut page = [0x90; 4096];
+    page[32] = 0xf4; // HLT is decoded but left to the general step.
+    page[0x100..0x105].copy_from_slice(&[0x83, 0xe8, 1, 0xeb, 0xfe]); // sub eax,1; jmp $
+    page[4095] = 0x48; // REX prefix needs the next page.
+    let m = Machine::new(0xb204);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let compile = |e: &mut TurboEngine, offset: u64, mode| {
+        compile_limited(
+            e,
+            CODE + offset,
+            CODE >> 12,
+            page.as_ptr(),
+            context(),
+            mode,
+            super::MAX_BLOCK,
+            None,
+        )
+    };
+
+    // No caller cleanup between translations. Only the current decode is visible.
+    assert!(matches!(
+        compile(e, 0, Supervisor),
+        Compiled::Block(_, 32, 32)
+    ));
+    assert_eq!(e.pending_decodes.len(), 33);
+    assert_eq!(e.pending_decodes[32].0, CODE + 32);
+    let buffer = e.pending_decodes.as_ptr();
+
+    assert!(matches!(compile(e, 32, Supervisor), Compiled::Slow));
+    assert_eq!(e.pending_decodes.len(), 1);
+    assert_eq!(e.pending_decodes[0].0, CODE + 32);
+    assert!(matches!(
+        compile(e, 0x100, Compatibility32),
+        Compiled::Block(_, 2, 5)
+    ));
+    assert!(e.pending_decodes.is_empty());
+
+    assert!(matches!(
+        compile(e, 31, Supervisor),
+        Compiled::Block(_, 1, 1)
+    ));
+    assert_eq!(e.pending_decodes.len(), 2);
+    assert!(matches!(compile(e, 4095, Supervisor), Compiled::Crossing));
+    assert!(e.pending_decodes.is_empty());
+    assert_eq!(e.pending_decodes.as_ptr(), buffer);
+}
+
+#[test]
 fn compatibility_mode_translates_only_the_register_forms() {
     let compat = AccessContext {
         mode: InstructionMode::Compatibility32,

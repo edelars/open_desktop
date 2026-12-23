@@ -1767,7 +1767,7 @@ pub(crate) struct TurboEngine {
     /// the code mode: the decoder does not depend on the CPL.
     slow_insns: HashMap<(u64, u64), od_isa::long_decode::Instruction>,
     /// Decodes made by the last translation (filled by `jit::compile_limited`).
-    pub(crate) pending_decodes: Vec<(u64, od_isa::long_decode::Instruction)>,
+    pending_decodes: Vec<(u64, od_isa::long_decode::Instruction, jit::Plan)>,
     /// The decode of the instruction at which the last run stopped.
     slow_decode: Option<(u64, od_isa::long_decode::Instruction)>,
     /// The physical page of the code the last run was in when it stopped.
@@ -2015,7 +2015,7 @@ impl TurboEngine {
     ) -> Option<Box<[BlockRipCandidate]>> {
         let runtime = self.rip_hits.as_mut()?;
         let mut matches = Vec::new();
-        for (instruction_index, (rip, instruction)) in
+        for (instruction_index, (rip, instruction, _)) in
             self.pending_decodes.iter().take(block_len).enumerate()
         {
             let Some(candidate_index) = runtime.spec.candidates.iter().position(|candidate| {
@@ -3103,7 +3103,7 @@ impl TurboEngine {
             jit::Compiled::Block(_, _, len) => start + len,
             _ => start,
         };
-        for &(rip, instruction) in &self.pending_decodes {
+        for &(rip, instruction, _) in &self.pending_decodes {
             let next = (rip & 0xfff) + u64::from(instruction.length);
             if next <= 0x1000 {
                 if self.slow_insns.insert((rip, page), instruction).is_none() {
@@ -3604,7 +3604,6 @@ impl TurboEngine {
     ) -> Option<usize> {
         let page = physical.get() >> 12;
         let mode = env.mode;
-        self.pending_decodes.clear();
         let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
         let rip_candidates = match &compiled {
             jit::Compiled::Block(_, instructions, _) => {
@@ -3696,7 +3695,6 @@ impl TurboEngine {
             return Some(info.code);
         }
         let host_page = walk.host_page;
-        self.pending_decodes.clear();
         let compiled = jit::compile_limited(
             self,
             rip,
@@ -3831,7 +3829,6 @@ impl TurboEngine {
         }
         let host = env.ram.ram_page_host_ptr(physical)?;
         let next_host = env.ram.ram_page_host_ptr(next_physical)?;
-        self.pending_decodes.clear();
         let compiled = jit::compile_limited(
             self,
             rip,

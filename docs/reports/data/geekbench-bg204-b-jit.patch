@@ -1,0 +1,90 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -153,6 +153,28 @@
+     reads: u8,
+     writes: u8,
+     can_exit: bool,
++}
++
++/// The emitter reads a prefix of the planned instructions. Keep the entire
++/// decode for the general step, including a possible final instruction without a plan.
++#[derive(Default)]
++pub(super) struct PendingDecodes {
++    planned: Vec<(u64, Instruction, Plan)>,
++    rejected: Option<(u64, Instruction)>,
++}
++
++impl PendingDecodes {
++    pub(super) fn clear(&mut self) {
++        self.planned.clear();
++        self.rejected = None;
++    }
++
++    pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &Instruction)> {
++        self.planned
++            .iter()
++            .map(|(rip, insn, _)| (rip, insn))
++            .chain(self.rejected.as_ref().map(|(rip, insn)| (rip, insn)))
++    }
+ }
+
+ /// REG-PIN stage 10: the exact byte port forms the general step runs (`commit_pio_u8` and
+@@ -20265,7 +20287,8 @@
+     };
+     let _ = page;
+     engine.chain_sites.clear();
+-    let mut insns: Vec<(u64, Instruction, Plan)> = Vec::new();
++    engine.pending_decodes.clear();
++    let insns = &mut engine.pending_decodes.planned;
+     let mut at = rip;
+     while insns.len() < max && (at >> 12 == rip >> 12 || (next_host.is_some() && insns.is_empty()))
+     {
+@@ -20302,13 +20325,10 @@
+         }
+         let Some(plan) = plan_for(&insn, mode, engine.memory_order) else {
+             if mode != CodeMode::Compatibility32 {
+-                engine.pending_decodes.push((at, insn));
++                engine.pending_decodes.rejected = Some((at, insn));
+             }
+             break;
+         };
+-        if mode != CodeMode::Compatibility32 {
+-            engine.pending_decodes.push((at, insn));
+-        }
+         insns.push((at, insn, plan));
+         at = at.wrapping_add(u64::from(insn.length));
+         if plan.role == Role::Terminator {
+@@ -20320,8 +20340,10 @@
+     }
+     // Decode and plan once. A failed fixup never commits the arena or publishes a block;
+     // retry with a prefix of the same immutable decoded instructions.
++    // Lend the buffer to the emitter while it mutates the rest of the engine.
++    let mut insns = std::mem::take(insns);
+     let mut prefix_len = insns.len();
+-    loop {
++    let compiled = loop {
+         match emit_decoded_prefix(
+             engine,
+             rip,
+@@ -20332,11 +20354,17 @@
+             fetch.detail_fetches.as_deref(),
+             next_host.is_none() && !engine.guest_rip_hit_diagnostic_enabled(),
+         ) {
+-            Ok(result) => return result,
++            Ok(result) => break result,
+             Err(()) if prefix_len > 1 => prefix_len /= 2,
+-            Err(()) => return Compiled::Slow,
+-        }
+-    }
++            Err(()) => break Compiled::Slow,
++        }
++    };
++    if mode == CodeMode::Compatibility32 {
++        // The mode-independent slow cache accepts only long-mode decodes.
++        insns.clear();
++    }
++    engine.pending_decodes.planned = insns;
++    compiled
+ }
+
+ /// XMM homes may survive a self-loop only when every template keeps them resident.
