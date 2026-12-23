@@ -22367,57 +22367,66 @@ fn diagnostic_counters_count_their_events() {
 /// the unrelated DATA write translation installed by the first store.
 #[test]
 fn crossing_code_keeps_an_unrelated_write_translation() {
-    let prepare = |m: &mut Machine| {
-        let mut start = CODE;
-        for page in 0..=3 {
-            let mut asm = Asm::new(start);
-            asm.raw(&[0xc5, 0xfc, 0x29, if page == 0 { 0x07 } else { 0x0f }]); // vmovaps [rdi],ymm0/1
-            let target = CODE + (page + 1) * 0x1000 - 2;
-            if page == 3 {
-                asm.hlt();
-            } else {
-                let disp = (target - (asm.pc() + 5)) as i32;
-                asm.raw(&[0xe9]);
-                asm.raw(&disp.to_le_bytes());
+    for execution in [
+        crate::ExecutionMode::Interleaved,
+        crate::ExecutionMode::Parallel,
+    ] {
+        let prepare = |m: &mut Machine| {
+            let mut start = CODE;
+            for page in 0..=3 {
+                let mut asm = Asm::new(start);
+                asm.raw(&[0xc5, 0xfc, 0x29, if page == 0 { 0x07 } else { 0x0f }]); // vmovaps [rdi],ymm0/1
+                let target = CODE + (page + 1) * 0x1000 - 2;
+                if page == 3 {
+                    asm.hlt();
+                } else {
+                    let disp = (target - (asm.pc() + 5)) as i32;
+                    asm.raw(&[0xe9]);
+                    asm.raw(&disp.to_le_bytes());
+                }
+                m.code(start, &asm.bytes);
+                start = target;
             }
-            m.code(start, &asm.bytes);
-            start = target;
-        }
-        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
-        m.sse(29);
-        m.state.xcr0 = Some(7);
-        m.fp_sse_declared = true;
-        m.state.gpr[RDI as usize] = DATA;
-    };
-    let (relaxed, tso) = Case::new("crossing code and a warm write TLB", 0xb190, &prepare)
-        .fresh()
-        .check_both_orders();
-    for out in [&relaxed, &tso] {
-        assert_eq!(out.report.exit, "Run(Halted)");
-        assert_eq!((out.stats.retired, out.stats.general_steps), (7, 1));
-        assert_eq!((out.stats.helper_writes, out.stats.tlb_fills), (1, 1));
-        assert_eq!((out.stats.flushes_upper, out.stats.tlb_fallbacks), (0, 0));
-        for page in 0..=3 {
-            let pte = get_qword(&out.turbo.bus, PT_A + ((CODE >> 12) + page) * 8);
-            assert_ne!(pte & super::PTE_ACCESSED, 0, "code page {page}");
+            m.bus.set_execution_mode(execution);
+            m.sse(29);
+            m.state.xcr0 = Some(7);
+            m.fp_sse_declared = true;
+            m.state.gpr[RDI as usize] = DATA;
+        };
+        let (relaxed, tso) = Case::new("crossing code and a warm write TLB", 0xb190, &prepare)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.report.exit, "Run(Halted)");
+            assert_eq!((out.stats.retired, out.stats.general_steps), (7, 1));
+            assert_eq!((out.stats.helper_writes, out.stats.tlb_fills), (1, 1));
+            assert_eq!((out.stats.flushes_upper, out.stats.tlb_fallbacks), (0, 0));
+            for page in 0..=3 {
+                let pte = get_qword(&out.turbo.bus, PT_A + ((CODE >> 12) + page) * 8);
+                assert_ne!(pte & super::PTE_ACCESSED, 0, "code page {page}");
+            }
         }
     }
 }
 
 #[test]
-fn crossing_fetch_publishes_the_accessed_write_and_respects_peer_code() {
+fn crossing_fetch_notifies_code_but_not_table_for_accessed_write() {
     let start = CODE + 0xffe;
     let second_pte = PT_A + ((CODE >> 12) + 1) * 8;
-    for peer_code in [false, true] {
+    for execution in [
+        crate::ExecutionMode::Interleaved,
+        crate::ExecutionMode::Parallel,
+    ] {
         let mut m = Machine::new(0xb191);
-        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        m.bus.set_execution_mode(execution);
         m.code(start, &[0x48, 0x83, 0xc0, 1, 0xf4]); // add rax,1; hlt
         m.state.rip = start;
         let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
         let ram = m.bus.physical_memory();
-        if peer_code {
-            ram.set_code_watch_for(1, at(PT_A), true);
-        }
+        ram.set_code_watch_for(1, at(PT_A), true);
+        ram.set_table_watch_for(2, at(PT_A), true);
+        ram.set_code_watch_for(3, at(PT_A), true);
+        ram.set_table_watch_for(3, at(PT_A), true);
         let generation = ram.code_page_generation(at(PT_A)).unwrap();
         let old = get_qword(&m.bus, second_pte);
         assert_eq!(old & super::PTE_ACCESSED, 0);
@@ -22426,10 +22435,22 @@ fn crossing_fetch_publishes_the_accessed_write_and_respects_peer_code() {
         let ram = m.bus.physical_memory();
         assert_eq!(get_qword(&m.bus, second_pte), old | super::PTE_ACCESSED);
         assert_eq!(ram.code_page_generation(at(PT_A)).unwrap(), generation + 1);
-        assert_eq!(
-            ram.take_code_watch_hits_for(1),
-            peer_code.then(|| (vec![(second_pte, 8)], false))
-        );
+        for peer in [1, 3] {
+            assert_eq!(
+                ram.take_code_watch_hits_for(peer),
+                Some((vec![(second_pte, 8)], false)),
+                "execution {execution:?}, code peer {peer}"
+            );
+        }
+        assert_eq!(ram.take_code_watch_hits_for(2), None);
+        // An ordinary write to that same PTE must still reach both table watchers.
+        ram.store_u64(at(second_pte), old, |_| {}).unwrap();
+        for peer in [2, 3] {
+            assert_eq!(
+                ram.take_code_watch_hits_for(peer),
+                Some((vec![(second_pte, 8)], false))
+            );
+        }
     }
 }
 

@@ -3677,44 +3677,6 @@ impl TurboEngine {
         }
     }
 
-    /// The second leaf is watched as an upper table. Journaling our own Accessed
-    /// update there would discard all translations even though no mapping changed.
-    /// Only bypass the journal for a single 4 KiB leaf with no code aliases and
-    /// no concurrent writers. Faults and other updates use the tracked walker.
-    fn crossing_fetch(
-        env: &RunEnv<'_>,
-        first: GuestPhysicalAddress,
-        next_linear: u64,
-    ) -> Option<FastWalk> {
-        let ram = env.ram;
-        if ram.execution_mode() != crate::ExecutionMode::Interleaved {
-            return None;
-        }
-        let walk = fast_translate(ram, &env.paging, next_linear, WalkKind::Fetch, env.user())?;
-        if !walk.needs_ad(false) {
-            return Some(walk);
-        }
-        let table = walk.tables[3]?;
-        if walk.values[..3].iter().any(|v| v & PTE_ACCESSED == 0)
-            || table.get() >> 12 == first.get() >> 12
-            || table.get() >> 12 == walk.physical >> 12
-            || (0..crate::physical_memory::WATCH_ENGINE_COUNT)
-                .any(|engine| ram.code_watch_for(engine, table))
-        {
-            return None;
-        }
-        // Keep the tracked writer's overflow check and generation publication.
-        // The single writer guarantees exactly one change on a successful apply.
-        let entry = GuestPhysicalAddress::new(table.get() + ((next_linear >> 12) & 0x1ff) * 8);
-        let window = ram.atomic_operand_window(entry, 8).ok()?;
-        debug_assert_eq!(window.host_ptr(), walk.entries[3].cast());
-        if !apply_ad(&walk, false) {
-            return None;
-        }
-        window.generation().fetch_add(1, Ordering::Release);
-        Some(walk)
-    }
-
     /// A block of the one instruction at `rip` whose bytes continue on the next page.
     fn crossing_block(
         &mut self,
@@ -3726,24 +3688,18 @@ impl TurboEngine {
         // inside the address space; refusing leaves the fetch to the
         // general step instead of walking linear page 0.
         let next_linear = (rip | 0xfff).checked_add(1)?;
-        let (next_physical, tables) =
-            if let Some(walk) = Self::crossing_fetch(env, physical, next_linear) {
-                (GuestPhysicalAddress::new(walk.physical), walk.tables)
-            } else {
-                let request = TrackedAccessRequest {
-                    instruction_rip: rip,
-                    address: GuestLinearAddress::new(next_linear),
-                    context: env.context,
-                    operation: RamAccessOperation::Fetch,
-                };
-                let report =
-                    crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
-                report.outcome.ok()?;
-                crate::page_walk::data_translation_of_walk_trace(
-                    &report.trace,
-                    GuestLinearAddress::new(next_linear),
-                )?
-            };
+        let report = crate::page_walk::fetch_crossing_long64_2m_ram(
+            env.ram,
+            &env.paging,
+            rip,
+            GuestLinearAddress::new(next_linear),
+            env.context,
+        );
+        report.outcome.ok()?;
+        let (next_physical, tables) = crate::page_walk::data_translation_of_walk_trace(
+            &report.trace,
+            GuestLinearAddress::new(next_linear),
+        )?;
         let (_, _, sequence) = self.watch_tables(env.ram, &tables);
         if sequence != 0 {
             self.kick_pending_peers(env.ram, env.kick_peer);

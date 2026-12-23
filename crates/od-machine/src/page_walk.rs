@@ -934,10 +934,17 @@ type TrackedTableWriter<'a> = dyn FnMut(
     ) -> Result<TableReplace, MemoryAccessError>
     + 'a;
 
-/// The single place that writes a page-table entry during a walk or a dirty update (S6-25):
-/// every accessed and dirty bit goes through it, as one compare-and-replace of the 8-byte entry
-/// ([`PhysicalMemory::compare_replace_u64`]), which since S6-31 is one host compare-exchange on
-/// the cell; no caller changed.
+impl From<Result<(), u64>> for TableReplace {
+    fn from(result: Result<(), u64>) -> Self {
+        match result {
+            Ok(()) => Self::Replaced,
+            Err(observed) => Self::Changed(observed),
+        }
+    }
+}
+
+/// Default writer for tracked page-table updates. A crossing Turbo fetch
+/// uses the same atomic operation with a narrower watch notification.
 fn compare_replace_table_entry(
     memory: &PhysicalMemory,
     address: GuestPhysicalAddress,
@@ -947,10 +954,7 @@ fn compare_replace_table_entry(
 ) -> Result<TableReplace, MemoryAccessError> {
     memory
         .compare_replace_u64(address, expected, replacement, committed_write)
-        .map(|outcome| match outcome {
-            Ok(()) => TableReplace::Replaced,
-            Err(observed) => TableReplace::Changed(observed),
-        })
+        .map(TableReplace::from)
 }
 
 /// The single place that commits the D (dirty) bit of a leaf entry (S4-09e). Both the tracked
@@ -1383,6 +1387,38 @@ pub fn access_long64_2m_ram(
         None,
         true,
         None,
+    )
+}
+
+/// A crossing Turbo block treats its second leaf table as an upper table.
+/// Logging our own Accessed update as a mapping change would flush all
+/// translations. Keep the tracked walk (including CAS retries, generations
+/// and fault ordering) and still publish the write to every code watcher.
+pub(crate) fn fetch_crossing_long64_2m_ram(
+    memory: &PhysicalMemory,
+    paging: &Long64ProbeConfig,
+    instruction_rip: u64,
+    address: GuestLinearAddress,
+    context: AccessContext,
+) -> TrackedAccessReport {
+    let request = TrackedAccessRequest {
+        instruction_rip,
+        address,
+        context,
+        operation: RamAccessOperation::Fetch,
+    };
+    access_long64_4k_internal_with_writer(
+        memory,
+        paging,
+        request,
+        &mut |_| {},
+        false,
+        None,
+        &mut |ram, address, expected, replacement, committed| {
+            ram.compare_replace_fetch_entry(address, expected, replacement, committed)
+                .map(TableReplace::from)
+        },
+        true,
     )
 }
 
@@ -4268,6 +4304,65 @@ mod tracked_access_tests {
     }
 
     #[test]
+    fn crossing_fetch_matches_tracked_updates_and_keeps_prior_table_writes() {
+        for mode in [
+            crate::ExecutionMode::Interleaved,
+            crate::ExecutionMode::Parallel,
+        ] {
+            for (pd, pt) in [
+                (0x4007, 0x5007),             // 4 KiB
+                (0x0087, 0),                  // 2 MiB, physical offset 0x4abc
+                (0x4007, 0),                  // non-present leaf
+                (0x4007, 0x5007 | (1 << 63)), // NX
+            ] {
+                let setup_walk = || {
+                    let (mut memory, paging) = setup_entries([0x2007, 0x3007, pd, pt], 0x6000);
+                    memory.set_execution_mode(mode);
+                    (memory, paging)
+                };
+                let (reference, paging) = setup_walk();
+                let (memory, _) = setup_walk();
+                let tables = [0x1008, 0x2010, 0x3018, 0x4020].map(GuestPhysicalAddress::new);
+                for table in tables {
+                    memory.set_table_watch_for(0, table, true);
+                    memory.set_code_watch_for(1, table, true);
+                    memory.set_table_watch_for(1, table, true);
+                }
+                // An earlier ordinary write must remain pending across the fetch.
+                let old = GuestPhysicalAddress::new(0x1050);
+                for ram in [&reference, &memory] {
+                    ram.store_u64(old, 7, |_| {}).unwrap();
+                }
+                let req = request(RamAccessOperation::Fetch);
+                let mut writes = vec![(old.get(), 8)];
+                let expected = access_long64_2m_ram(&reference, &paging, req, |range| {
+                    writes.push((range.start().get(), range.len()));
+                });
+                let actual = fetch_crossing_long64_2m_ram(
+                    &memory,
+                    &paging,
+                    req.instruction_rip,
+                    req.address,
+                    req.context,
+                );
+                assert_eq!(actual, expected);
+                assert_eq!(entries(&memory), entries(&reference));
+                for table in tables {
+                    assert_eq!(
+                        memory.code_page_generation(table),
+                        reference.code_page_generation(table)
+                    );
+                }
+                assert_eq!(
+                    memory.take_code_watch_hits_for(0),
+                    Some((vec![(old.get(), 8)], false))
+                );
+                assert_eq!(memory.take_code_watch_hits_for(1), Some((writes, false)));
+            }
+        }
+    }
+
+    #[test]
     fn successful_read_and_fetch_commit_only_accessed_bits() {
         for operation in [
             RamAccessOperation::Read {
@@ -5082,8 +5177,7 @@ mod tracked_access_tests {
 
     /// S4-09e: the production part of this file commits D in exactly one place. Outside
     /// `commit_leaf_dirty` there is no D-bit mask and no `AdBit::Dirty`, and there is no direct
-    /// table-entry `store_u64`: the default writer `compare_replace_table_entry` is the one
-    /// compare-and-replace (S6-25).
+    /// table-entry `store_u64`: both notification policies use compare-and-replace (S6-25).
     #[test]
     fn leaf_dirty_is_committed_only_by_the_helper() {
         let source = include_str!("page_walk.rs");
@@ -5104,9 +5198,13 @@ mod tracked_access_tests {
         assert!(!outside.contains("AdBit::Dirty"));
         assert!(!outside.contains("| (1 << 6)"));
         // S6-25: no ordinary table-entry write is left; the only memory operation on an entry
-        // is the one compare-and-replace of `compare_replace_table_entry`.
+        // is a compare-and-replace, with a code-only notification for a crossing fetch.
         assert_eq!(outside.matches(".store_u64(").count(), 0);
         assert_eq!(production.matches(".compare_replace_u64(").count(), 1);
+        assert_eq!(
+            production.matches(".compare_replace_fetch_entry(").count(),
+            1
+        );
         assert!(production[helper_start..helper_end].contains("table_writer("));
     }
 

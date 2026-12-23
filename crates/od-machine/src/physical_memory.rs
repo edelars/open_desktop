@@ -109,6 +109,7 @@ impl GuestPhysicalRange {
 pub(crate) const WATCH_CODE: u8 = 1;
 /// Watch bit of a page-table frame the turbo engine translated through.
 pub(crate) const WATCH_TABLE: u8 = 2;
+const WATCH_ALL: u8 = WATCH_CODE | WATCH_TABLE;
 /// The most writes to watched pages logged between two takes; beyond it only an overflow flag
 /// is kept.
 const WATCH_LOG_LIMIT: usize = 1 << 16;
@@ -777,6 +778,7 @@ impl PhysicalMemory {
         self.commit_write_with(
             address,
             len,
+            WATCH_ALL,
             |storage, offset| {
                 write(storage, offset);
                 ((), true)
@@ -794,6 +796,7 @@ impl PhysicalMemory {
         &self,
         address: GuestPhysicalAddress,
         len: u64,
+        watch_kinds: u8,
         op: impl FnOnce(&RamStorage, usize) -> (R, bool),
         mut committed_write: impl FnMut(GuestPhysicalRange),
     ) -> Result<R, MemoryAccessError> {
@@ -860,7 +863,7 @@ impl PhysicalMemory {
                 .iter()
                 .fold(0u8, |mask, flag| mask | flag.load(Ordering::Relaxed));
             for engine in 0..WATCH_ENGINE_COUNT {
-                let engine_mask = 0b11u8 << (engine * 2);
+                let engine_mask = watch_bit(engine, watch_kinds);
                 if watched & engine_mask != 0 {
                     self.log_code_watch_hit(engine, address.get(), len);
                 }
@@ -964,9 +967,40 @@ impl PhysicalMemory {
         replacement: u64,
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> Result<Result<(), u64>, MemoryAccessError> {
+        self.compare_replace_u64_watched(address, expected, replacement, WATCH_ALL, committed_write)
+    }
+
+    /// A Long64 fetch can set bit 5 (Accessed) without changing the mapping.
+    /// The source of the update matters: even a guest CAS setting exactly this
+    /// bit must still use the ordinary notification path.
+    pub(crate) fn compare_replace_fetch_entry(
+        &self,
+        address: GuestPhysicalAddress,
+        expected: u64,
+        replacement: u64,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> Result<Result<(), u64>, MemoryAccessError> {
+        const ACCESSED: u64 = 1 << 5;
+        let watches = if expected & ACCESSED == 0 && replacement == (expected | ACCESSED) {
+            WATCH_CODE
+        } else {
+            WATCH_ALL
+        };
+        self.compare_replace_u64_watched(address, expected, replacement, watches, committed_write)
+    }
+
+    fn compare_replace_u64_watched(
+        &self,
+        address: GuestPhysicalAddress,
+        expected: u64,
+        replacement: u64,
+        watch_kinds: u8,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> Result<Result<(), u64>, MemoryAccessError> {
         self.locked_operation(
             address,
             AccessWidth::Qword,
+            watch_kinds,
             |storage, offset| match storage.atomic_compare_exchange(
                 offset,
                 8,
@@ -1087,6 +1121,7 @@ impl PhysicalMemory {
         &self,
         address: GuestPhysicalAddress,
         width: AccessWidth,
+        watch_kinds: u8,
         op: impl FnOnce(&RamStorage, usize) -> (R, bool),
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> Result<R, MemoryAccessError> {
@@ -1094,7 +1129,7 @@ impl PhysicalMemory {
         if address.get() % bytes != 0 {
             return Err(self.refuse_misaligned_lock(address, width));
         }
-        self.commit_write_with(address, bytes, op, committed_write)
+        self.commit_write_with(address, bytes, watch_kinds, op, committed_write)
     }
 
     /// S6-31: atomic compare-exchange of `width` bytes at a naturally aligned `address`: one host
@@ -1116,6 +1151,7 @@ impl PhysicalMemory {
         self.locked_operation(
             address,
             width,
+            WATCH_ALL,
             |storage, offset| {
                 #[cfg(feature = "nonatomic-lock-test")]
                 {
@@ -1159,6 +1195,7 @@ impl PhysicalMemory {
         self.commit_write_with(
             address,
             16,
+            WATCH_ALL,
             |storage, offset| {
                 (
                     storage.compare_exchange_u128(offset, expected, replacement),
@@ -1186,6 +1223,7 @@ impl PhysicalMemory {
         self.commit_write_with(
             address,
             16,
+            WATCH_ALL,
             |storage, offset| (storage.atomic_rmw_u128(offset, update), true),
             committed_write,
         )
@@ -1204,6 +1242,7 @@ impl PhysicalMemory {
         self.locked_operation(
             address,
             width,
+            WATCH_ALL,
             |storage, offset| {
                 #[cfg(feature = "nonatomic-lock-test")]
                 {
@@ -1232,6 +1271,7 @@ impl PhysicalMemory {
         self.locked_operation(
             address,
             width,
+            WATCH_ALL,
             |storage, offset| {
                 #[cfg(feature = "nonatomic-lock-test")]
                 {
@@ -1271,6 +1311,7 @@ impl PhysicalMemory {
         self.locked_operation(
             address,
             width,
+            WATCH_ALL,
             |storage, offset| {
                 // `nonatomic-lock-test` (S6-36, tests and measurements only): the locked
                 // read-modify-write is a plain load, the update, and a plain store.
@@ -2520,6 +2561,96 @@ mod tests {
 
     /// S6-25: compare-and-replace writes (and notifies, and bumps the generation) only when the
     /// 8 bytes equal `expected`; otherwise it returns the observed value and changes nothing.
+    #[test]
+    fn only_the_fetch_writers_accessed_set_skips_table_notifications() {
+        let ram = memory(&[(0, 0x1000, MemoryRegionKind::Ram)]);
+        let at = GuestPhysicalAddress::new(0x100);
+        ram.store_u64(at, 7, |_| {}).unwrap();
+        ram.set_table_watch_for(0, at, true);
+        ram.set_code_watch_for(1, at, true);
+        let generation = ram.code_page_generation(at).unwrap();
+        let mut log = Vec::new();
+        assert_eq!(
+            ram.compare_replace_fetch_entry(at, 3, 0x23, |range| log.push(range)),
+            Ok(Err(7))
+        );
+        assert!(log.is_empty());
+        assert_eq!(ram.code_page_generation(at), Ok(generation));
+        assert_eq!(ram.take_code_watch_hits_for(0), None);
+        assert_eq!(ram.take_code_watch_hits_for(1), None);
+        let hit = || Some((vec![(at.get(), 8)], false));
+        for (old, new, table) in [
+            (7, 0x27, false), // set A
+            (0x27, 7, true),  // clear A
+            (7, 0x47, true),  // set D
+            (0x47, 7, true),
+            (7, 0x67, true), // set A and D
+            (0x67, 7, true),
+            (7, 0x1027, true), // remap and set A
+        ] {
+            assert_eq!(
+                ram.compare_replace_fetch_entry(at, old, new, |r| log.push(r)),
+                Ok(Ok(()))
+            );
+            assert_eq!(
+                ram.take_code_watch_hits_for(0),
+                if table { hit() } else { None }
+            );
+            assert_eq!(ram.take_code_watch_hits_for(1), hit());
+        }
+        assert_eq!(log, [range(0x100, 8); 7]);
+        assert_eq!(ram.code_page_generation(at), Ok(generation + 7));
+        ram.store_u64(at, 7, |_| {}).unwrap();
+        ram.take_code_watch_hits_for(0);
+        assert_eq!(ram.compare_replace_u64(at, 7, 0x27, |_| {}), Ok(Ok(())));
+        assert_eq!(ram.take_code_watch_hits_for(0), hit());
+    }
+
+    #[test]
+    fn parallel_accessed_sets_never_hide_a_competing_remap() {
+        let mut ram = memory(&[(0, 0x1000, MemoryRegionKind::Ram)]);
+        ram.set_execution_mode(ExecutionMode::Parallel);
+        let entries = (0..128)
+            .map(|i| GuestPhysicalAddress::new(i * 8))
+            .collect::<Vec<_>>();
+        for &entry in &entries {
+            ram.store_u64(entry, 0x1007, |_| {}).unwrap();
+        }
+        let page = entries[0];
+        let generation = ram.code_page_generation(page).unwrap();
+        ram.set_table_watch_for(0, page, true);
+        ram.set_code_watch_for(1, page, true);
+        let accessed = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for &entry in &entries {
+                    ram.store_u64(entry, 0x2007, |_| {}).unwrap();
+                }
+            });
+            let mut accessed = 0;
+            for &entry in entries.iter().rev() {
+                match ram.compare_replace_fetch_entry(entry, 0x1007, 0x1027, |_| {}) {
+                    Ok(Ok(())) => accessed += 1,
+                    Ok(Err(0x2007)) => {}
+                    other => panic!("unexpected Accessed update: {other:?}"),
+                }
+            }
+            writer.join().unwrap();
+            accessed
+        });
+        let remaps: Vec<_> = entries.iter().map(|entry| (entry.get(), 8)).collect();
+        assert_eq!(ram.take_code_watch_hits_for(0), Some((remaps, false)));
+        let (hits, overflow) = ram.take_code_watch_hits_for(1).unwrap();
+        assert!(!overflow);
+        assert_eq!(hits.len(), entries.len() + accessed);
+        assert_eq!(
+            ram.code_page_generation(page),
+            Ok(generation + hits.len() as u64)
+        );
+        for entry in entries {
+            assert_eq!(ram.load_u64(entry), Ok(0x2007));
+        }
+    }
+
     #[test]
     fn compare_replace_u64_replaces_only_a_matching_value() {
         let ram = memory(&[

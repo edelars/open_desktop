@@ -1,0 +1,171 @@
+--- a/crates/od-machine/src/page_walk.rs
++++ b/crates/od-machine/src/page_walk.rs
+@@ -4300,67 +4300,8 @@
+                 source: MemoryAccessError::UnreadableRegion(MemoryRegionKind::Framebuffer),
+                 ..
+             }))
+         ));
+-    }
+-
+-    #[test]
+-    fn crossing_fetch_matches_tracked_updates_and_keeps_prior_table_writes() {
+-        for mode in [
+-            crate::ExecutionMode::Interleaved,
+-            crate::ExecutionMode::Parallel,
+-        ] {
+-            for (pd, pt) in [
+-                (0x4007, 0x5007),             // 4 KiB
+-                (0x0087, 0),                  // 2 MiB, physical offset 0x4abc
+-                (0x4007, 0),                  // non-present leaf
+-                (0x4007, 0x5007 | (1 << 63)), // NX
+-            ] {
+-                let setup_walk = || {
+-                    let (mut memory, paging) = setup_entries([0x2007, 0x3007, pd, pt], 0x6000);
+-                    memory.set_execution_mode(mode);
+-                    (memory, paging)
+-                };
+-                let (reference, paging) = setup_walk();
+-                let (memory, _) = setup_walk();
+-                let tables = [0x1008, 0x2010, 0x3018, 0x4020].map(GuestPhysicalAddress::new);
+-                for table in tables {
+-                    memory.set_table_watch_for(0, table, true);
+-                    memory.set_code_watch_for(1, table, true);
+-                    memory.set_table_watch_for(1, table, true);
+-                }
+-                // An earlier ordinary write must remain pending across the fetch.
+-                let old = GuestPhysicalAddress::new(0x1050);
+-                for ram in [&reference, &memory] {
+-                    ram.store_u64(old, 7, |_| {}).unwrap();
+-                }
+-                let req = request(RamAccessOperation::Fetch);
+-                let mut writes = vec![(old.get(), 8)];
+-                let expected = access_long64_2m_ram(&reference, &paging, req, |range| {
+-                    writes.push((range.start().get(), range.len()));
+-                });
+-                let actual = fetch_crossing_long64_2m_ram(
+-                    &memory,
+-                    &paging,
+-                    req.instruction_rip,
+-                    req.address,
+-                    req.context,
+-                );
+-                assert_eq!(actual, expected);
+-                assert_eq!(entries(&memory), entries(&reference));
+-                for table in tables {
+-                    assert_eq!(
+-                        memory.code_page_generation(table),
+-                        reference.code_page_generation(table)
+-                    );
+-                }
+-                assert_eq!(
+-                    memory.take_code_watch_hits_for(0),
+-                    Some((vec![(old.get(), 8)], false))
+-                );
+-                assert_eq!(memory.take_code_watch_hits_for(1), Some((writes, false)));
+-            }
+-        }
+     }
+
+     #[test]
+     fn successful_read_and_fetch_commit_only_accessed_bits() {
+--- a/crates/od-machine/src/physical_memory.rs
++++ b/crates/od-machine/src/physical_memory.rs
+@@ -2560,98 +2560,8 @@
+     }
+
+     /// S6-25: compare-and-replace writes (and notifies, and bumps the generation) only when the
+     /// 8 bytes equal `expected`; otherwise it returns the observed value and changes nothing.
+-    #[test]
+-    fn only_the_fetch_writers_accessed_set_skips_table_notifications() {
+-        let ram = memory(&[(0, 0x1000, MemoryRegionKind::Ram)]);
+-        let at = GuestPhysicalAddress::new(0x100);
+-        ram.store_u64(at, 7, |_| {}).unwrap();
+-        ram.set_table_watch_for(0, at, true);
+-        ram.set_code_watch_for(1, at, true);
+-        let generation = ram.code_page_generation(at).unwrap();
+-        let mut log = Vec::new();
+-        assert_eq!(
+-            ram.compare_replace_fetch_entry(at, 3, 0x23, |range| log.push(range)),
+-            Ok(Err(7))
+-        );
+-        assert!(log.is_empty());
+-        assert_eq!(ram.code_page_generation(at), Ok(generation));
+-        assert_eq!(ram.take_code_watch_hits_for(0), None);
+-        assert_eq!(ram.take_code_watch_hits_for(1), None);
+-        let hit = || Some((vec![(at.get(), 8)], false));
+-        for (old, new, table) in [
+-            (7, 0x27, false), // set A
+-            (0x27, 7, true),  // clear A
+-            (7, 0x47, true),  // set D
+-            (0x47, 7, true),
+-            (7, 0x67, true), // set A and D
+-            (0x67, 7, true),
+-            (7, 0x1027, true), // remap and set A
+-        ] {
+-            assert_eq!(
+-                ram.compare_replace_fetch_entry(at, old, new, |r| log.push(r)),
+-                Ok(Ok(()))
+-            );
+-            assert_eq!(
+-                ram.take_code_watch_hits_for(0),
+-                if table { hit() } else { None }
+-            );
+-            assert_eq!(ram.take_code_watch_hits_for(1), hit());
+-        }
+-        assert_eq!(log, [range(0x100, 8); 7]);
+-        assert_eq!(ram.code_page_generation(at), Ok(generation + 7));
+-        ram.store_u64(at, 7, |_| {}).unwrap();
+-        ram.take_code_watch_hits_for(0);
+-        assert_eq!(ram.compare_replace_u64(at, 7, 0x27, |_| {}), Ok(Ok(())));
+-        assert_eq!(ram.take_code_watch_hits_for(0), hit());
+-    }
+-
+-    #[test]
+-    fn parallel_accessed_sets_never_hide_a_competing_remap() {
+-        let mut ram = memory(&[(0, 0x1000, MemoryRegionKind::Ram)]);
+-        ram.set_execution_mode(ExecutionMode::Parallel);
+-        let entries = (0..128)
+-            .map(|i| GuestPhysicalAddress::new(i * 8))
+-            .collect::<Vec<_>>();
+-        for &entry in &entries {
+-            ram.store_u64(entry, 0x1007, |_| {}).unwrap();
+-        }
+-        let page = entries[0];
+-        let generation = ram.code_page_generation(page).unwrap();
+-        ram.set_table_watch_for(0, page, true);
+-        ram.set_code_watch_for(1, page, true);
+-        let accessed = std::thread::scope(|scope| {
+-            let writer = scope.spawn(|| {
+-                for &entry in &entries {
+-                    ram.store_u64(entry, 0x2007, |_| {}).unwrap();
+-                }
+-            });
+-            let mut accessed = 0;
+-            for &entry in entries.iter().rev() {
+-                match ram.compare_replace_fetch_entry(entry, 0x1007, 0x1027, |_| {}) {
+-                    Ok(Ok(())) => accessed += 1,
+-                    Ok(Err(0x2007)) => {}
+-                    other => panic!("unexpected Accessed update: {other:?}"),
+-                }
+-            }
+-            writer.join().unwrap();
+-            accessed
+-        });
+-        let remaps: Vec<_> = entries.iter().map(|entry| (entry.get(), 8)).collect();
+-        assert_eq!(ram.take_code_watch_hits_for(0), Some((remaps, false)));
+-        let (hits, overflow) = ram.take_code_watch_hits_for(1).unwrap();
+-        assert!(!overflow);
+-        assert_eq!(hits.len(), entries.len() + accessed);
+-        assert_eq!(
+-            ram.code_page_generation(page),
+-            Ok(generation + hits.len() as u64)
+-        );
+-        for entry in entries {
+-            assert_eq!(ram.load_u64(entry), Ok(0x2007));
+-        }
+-    }
+-
+     #[test]
+     fn compare_replace_u64_replaces_only_a_matching_value() {
+         let ram = memory(&[
+             (0, 0x2000, MemoryRegionKind::Ram),

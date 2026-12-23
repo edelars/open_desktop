@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG191 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG192 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG191. Ускорение существующих операций Turbo JIT
+## BG160–BG192. Ускорение существующих операций Turbo JIT
 
 К 23 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5358,13 +5358,20 @@ attributed by this sample path. Implementation checks do not launch a VM.
 записи его физических страниц во всех контекстах.
 В BG191 при выборке команды на двух страницах в Interleaved
 установка одного бита Accessed в PTE без кода не сбрасывает переводы.
-Эффект BG172–BG191 измерен на хосте.
+В BG192 оба режима используют общий обход для второй страницы.
+При установке Accessed он оповещает наблюдателей кода и сохраняет
+переводы данных.
+Эффект BG172–BG192 измерен на хосте.
 
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии дерева BG191 начните с итоговых
+конкретного опыта. В отдельной копии дерева BG192 начните с итоговых
 `crates/od-machine/src/turbo/jit.rs` и `crates/od-machine/src/turbo/mod.rs`.
+Для возврата к BG191 E отмените три патча BG192 для
+[Turbo](../reports/data/geekbench-bg192-mod.patch),
+[физической памяти](../reports/data/geekbench-bg192-ram.patch)
+и [обхода таблиц](../reports/data/geekbench-bg192-walk.patch).
 Для возврата к BG190 C отмените [патч BG191](../reports/data/geekbench-bg191-mod.patch)
 в `mod.rs`. Для возврата к BG189 D отмените [патч BG190](../reports/data/geekbench-bg190-mod.patch)
 в `mod.rs`. В таблице строки идут в порядке обратного применения
@@ -5408,9 +5415,12 @@ attributed by this sample path. Implementation checks do not launch a VM.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG191 выполните следующие команды.
+копии BG192 выполните следующие команды.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg192-mod.patch
+git apply -R docs/reports/data/geekbench-bg192-ram.patch
+git apply -R docs/reports/data/geekbench-bg192-walk.patch
 git apply -R docs/reports/data/geekbench-bg191-mod.patch
 git apply -R docs/reports/data/geekbench-bg190-mod.patch
 git apply -R docs/reports/data/geekbench-bg189-jit.patch
@@ -6073,3 +6083,22 @@ PTE страницы 4 КиБ без кода сохраняет перевод�
 ([ISSUE-877](../KNOWN_ISSUES.md#issue-877)). В обеих конфигурациях прошли
 по 629 тестов Turbo, по 17 пропущено. Независимое ревью кода и тестов
 не выявило дефектов. Debian не запускался.
+
+### BG192. Уведомления при выборке второй страницы в Parallel
+
+[Отчёт и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG192_2026-12-23.md).
+При выборке второй страницы команды оба режима исполнения используют
+один отслеживаемый обход. Изменение только Accessed с нуля на единицу
+сохраняет переводы и по-прежнему уведомляет все движки, наблюдающие
+за кодом. Обычные записи и отзывы у других vCPU не изменены.
+
+В изолированной пробе с семью переходами через границы страниц
+в Parallel устранены семь сбросов переводов. В release без LTO
+первый проход сократился со 102,22 до 29,50 мкс, время 64 повторов
+с 35,85 до 30,43 мкс. В Interleaved изменение медиан составило
+−0,11% и −0,27%. Объём JIT-кода остался равен 3792 байтам.
+Проверка выполнялась с одним движком. Реальный Geekbench не запускался.
+Ограничения приведены в [ISSUE-877](../KNOWN_ISSUES.md#issue-877).
+В каждой конфигурации прошли 804 теста Turbo, памяти и обхода таблиц,
+18 пропущены. По замечанию ревью ограничен доступ к маске уведомлений.
+Повторное ревью дефектов не выявило.

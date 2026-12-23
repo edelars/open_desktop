@@ -1,0 +1,239 @@
+// BG189. Append after a newline to the tests from 722d941.
+const BG189_FORMS: [&str; 8] = [
+    "load",
+    "copy",
+    "packed",
+    "load256",
+    "copy256",
+    "unaligned256",
+    "movups",
+    "reg",
+];
+
+fn bg189_machine(form: &str, n: usize, high: bool, pad: u64) -> Machine {
+    bg189_loop_machine(form, n, high, pad, 1)
+}
+
+fn bg189_loop_machine(form: &str, n: usize, high: bool, pad: u64, iters: u64) -> Machine {
+    let mut asm = Asm::new(CODE + pad);
+    for i in 0..n {
+        let xmm = ((i % 4) as u8) << 3;
+        let addr = ((i % 8) * 16) as u8;
+        let pair = ((i / 2 % 8) * 16) as u8;
+        let dst = ((i / 2 % 4) as u8) << 3;
+        match form {
+            "load" => asm.raw(&[0x0f, 0x28, 0x43 | xmm, addr]),
+            "copy" if i % 2 == 0 => asm.raw(&[0x0f, 0x28, 0x43 | dst, pair]),
+            "copy" => asm.raw(&[0x0f, 0x29, 0x47 | dst, pair]),
+            "packed" => asm.raw(&[0x0f, 0x58, 0x43 | xmm, addr]),
+            "load256" => asm.raw(&[0xc5, 0xfc, 0x28, 0x43 | xmm, addr & !31]),
+            "copy256" if i % 2 == 0 => asm.raw(&[0xc5, 0xfc, 0x28, 0x43 | dst, pair & !31]),
+            "copy256" => asm.raw(&[0xc5, 0xfc, 0x29, 0x47 | dst, pair & !31]),
+            "unaligned256" => asm.raw(&[0xc5, 0xfc, 0x10, 0x43 | xmm, (addr & !31) + 3]),
+            "movups" => asm.raw(&[0x0f, 0x10, 0x43 | xmm, addr]),
+            "reg" => asm.raw(&[0x48, 0x83, 0xc0, 0x01]),
+            _ => unreachable!(),
+        }
+    }
+    if iters > 1 {
+        asm.raw(&[0x48, 0xff, 0xc9]);
+        let disp = -(asm.bytes.len() as i32 + 6);
+        asm.raw(&[0x0f, 0x85]);
+        asm.raw(&disp.to_le_bytes());
+    }
+    asm.hlt();
+    let mut m = Machine::new(0xb187);
+    m.code(CODE + pad, &asm.bytes);
+    m.state.rip = CODE + pad + if high { HIGH } else { 0 };
+    m.sse(29);
+    m.state.gpr[RCX as usize] = iters;
+    m.state.xcr0 = Some(7);
+    m.fp_sse_declared = true;
+    let sse = &mut m.fp.as_mut().unwrap().sse;
+    sse.mxcsr = 0x1fa0;
+    for x in &mut sse.xmm[..4] {
+        *x = [0; 16];
+    }
+    m.state.gpr[RBX as usize] = DATA;
+    m.state.gpr[RDI as usize] = DATA + 0x2000;
+    for i in 0..8 {
+        let v = i + 1;
+        let bytes = if form == "sd" {
+            (v as f64).to_le_bytes().repeat(2)
+        } else {
+            (v as f32).to_le_bytes().repeat(4)
+        };
+        put(&m.bus, DATA + 16 * i, &bytes);
+    }
+    put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+    m
+}
+
+#[test]
+#[ignore]
+fn bg190_streams() {
+    use std::time::Instant;
+    for (mode, pad) in [("lo", 0), ("off", 4)] {
+        for form in ["copy256", "load256", "copy", "reg"] {
+            let n = 4096;
+            let mut r = bg189_machine(form, n, false, pad);
+            let left = run_reference(&mut r, 5000);
+            assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            let mut m = bg189_machine(form, n, false, pad);
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            let mut cold = 0;
+            let mut warm = 0;
+            let mut first = None;
+            for pass in 0..=64 {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, 5000);
+                let elapsed = start.elapsed().as_nanos();
+                if pass == 0 {
+                    cold = elapsed;
+                    first = Some(e.stats.clone());
+                } else {
+                    warm += elapsed;
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+                assert_eq!(e.stats.retired + e.stats.general_steps, 4097);
+                if pass <= 1 || pass == 64 {
+                    assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                }
+            }
+            let c = first.unwrap();
+            let w = &e.stats;
+            println!(
+                "STREAM form={form} mode={mode} cold_ns={cold} warm_ns={warm} bytes={} blocks={} steps={} warm_steps={} writes={} warm_writes={} fills={} fallbacks={} flushes={} revoked={}",
+                e.arena.used,
+                c.compiled_blocks,
+                c.general_steps,
+                w.general_steps,
+                c.helper_writes,
+                w.helper_writes,
+                c.tlb_fills,
+                c.tlb_fallbacks,
+                c.wtlb_flushes_code,
+                c.revocations_drained
+            );
+        }
+    }
+}
+// BG190. Append to the tests from c055242 after a newline.
+fn bg190_machine(form: &str, execution: crate::ExecutionMode) -> Machine {
+    let mut m = Machine::new(0xb190);
+    if form == "touched" {
+        for i in 1..CODE_PAGES {
+            let at = PT_A + ((CODE >> 12) + i) * 8;
+            put_qword(&m.bus, at, get_qword(&m.bus, at) | (1 << 5));
+        }
+    }
+    let form = if form == "touched" { "cross" } else { form };
+    m.bus.set_execution_mode(execution);
+    m.sse(29);
+    m.state.xcr0 = Some(7);
+    m.fp_sse_declared = true;
+    m.state.gpr[RDI as usize] = DATA;
+    m.state.gpr[RAX as usize] = 0x5544_3322_1100_eedd;
+    let target = |i| CODE + 0x1000 * i - if i != 0 && form == "cross" { 2 } else { 0 };
+    for i in 0..CODE_PAGES {
+        let mut a = Asm::new(target(i));
+        match form {
+            "cross" | "ymm" => a.raw(&[0xc5, 0xfc, 0x29, 0x07]),
+            "reg" => a.raw(&[0x48, 0x83, 0xc0, 1]),
+            "store" | "eight" | "load" => {
+                let op = if form == "load" { 0x8b } else { 0x89 };
+                let count = if form == "store" { 1 } else { 8 };
+                for j in 0..count {
+                    a.raw(&[0x48, op, 0x87]);
+                    a.raw(&(0x1000_i32 * j).to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+        if i + 1 < CODE_PAGES {
+            let disp = target(i + 1) - (a.pc() + 5);
+            a.raw(&[0xe9]);
+            a.raw(&(disp as u32).to_le_bytes());
+        } else {
+            a.hlt();
+        }
+        m.code(target(i), &a.bytes);
+    }
+    m
+}
+#[test]
+#[ignore]
+fn bg190_pages() {
+    use std::time::Instant;
+    let mode = std::env::var("BG192_MODE").unwrap();
+    let form = std::env::var("BG192_FORM").unwrap();
+    let execution = match mode.as_str() {
+        "serial" => crate::ExecutionMode::Interleaved,
+        "parallel" => crate::ExecutionMode::Parallel,
+        _ => unreachable!(),
+    };
+    let form = form.as_str();
+    for sample in 0..9 {
+        let mut r = bg190_machine(form, execution);
+        let left = run_reference(&mut r, 1000);
+        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        let mut m = bg190_machine(form, execution);
+        let initial = (m.state.clone(), m.fp.clone(), m.defined);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let e = engine.get();
+        let mut cold = 0;
+        let mut warm = 0;
+        let mut first = None;
+        for pass in 0..=64 {
+            m.state = initial.0.clone();
+            m.fp = initial.1.clone();
+            m.defined = initial.2;
+            e.stats = super::TurboStats::default();
+            let start = Instant::now();
+            let right = run_turbo(&mut m, e, 1000);
+            let elapsed = start.elapsed().as_nanos();
+            if pass == 0 {
+                cold = elapsed;
+                first = Some(e.stats.clone());
+            } else {
+                warm += elapsed;
+                assert_eq!(e.stats.compiled_blocks, 0);
+            }
+            assert_eq!(
+                e.stats.retired + e.stats.general_steps,
+                if matches!(form, "eight" | "load") {
+                    72
+                } else {
+                    16
+                }
+            );
+            if pass <= 1 || pass == 64 {
+                assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+            }
+        }
+        let c = first.unwrap();
+        let w = &e.stats;
+        println!(
+            "PAGES form={form} mode={mode} sample={sample} cold_ns={cold} warm_ns={warm} bytes={} blocks={} steps={} warm_steps={} writes={} warm_writes={} fills={} fallbacks={} flushes={} revoked={} upper={} leaf={}",
+            e.arena.used,
+            c.compiled_blocks,
+            c.general_steps,
+            w.general_steps,
+            c.helper_writes,
+            w.helper_writes,
+            c.tlb_fills,
+            c.tlb_fallbacks,
+            c.wtlb_flushes_code,
+            c.revocations_drained,
+            c.flushes_upper,
+            c.leaf_drops
+        );
+    }
+}
