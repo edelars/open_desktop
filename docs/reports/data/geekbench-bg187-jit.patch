@@ -1,0 +1,195 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5971,6 +5971,15 @@
+     Commit,
+ }
+
++/// The first site's operation is the default. Other sites can set x11
++/// themselves and call immediately past the default argument load.
++#[derive(Clone, Copy, Default)]
++struct MemoryCall {
++    entry: Option<usize>,
++    args: u32,
++    explicit_entry: usize,
++}
++
+ impl SlowStub {
+     /// Save the block-local link and ADDR across a nested host call.
+     /// x16 carries guest R8 on both sides of block_call.
+@@ -6012,24 +6021,61 @@
+         }
+     }
+
++    /// Share the operation/RIP calling convention for integer, scalar FP and 128-bit
++    /// misses. The instruction starts in a block share a page, so the caller need
++    /// only supply the low halfword of RIP. Complete x17 once in the common body.
++    fn memory_block_call(
++        &self,
++        asm: &mut Asm,
++        page: u64,
++        slot: &mut MemoryCall,
++        body: impl FnOnce(&mut Asm),
++    ) {
++        debug_assert_eq!(self.rip >> 12, page);
++        // A split-capable site packs the XMM index above the operation byte.
++        // Both helper ABIs unpack their own argument in place of a register move.
++        debug_assert!(self.op <= 0xff);
++        let mut args = self.op as u32;
++        if let Some(cross) = self.cross128 {
++            debug_assert!(cross.xmm < 16);
++            debug_assert_eq!(self.home_valid | self.home_dirty, 0);
++            args |= u32::from(cross.xmm) << 8;
++        }
++        let low = self.rip as u32 & 0xffff;
++        // Starting with ones avoids patching the sign extension of a kernel RIP.
++        let fill = if self.rip >> 48 == 0xffff {
++            asm.emit(a64::movn(true, 17, !low & 0xffff, 0));
++            0xffff
++        } else {
++            asm.emit(a64::movz(true, 17, low, 0));
++            0
++        };
++        if slot.entry.is_some() && args != slot.args {
++            asm.emit(a64::movz(true, T2, args, 0));
++            call_block_entry(asm, 16, slot.explicit_entry);
++            return;
++        }
++        block_call(asm, 16, &mut slot.entry, |asm| {
++            slot.args = args;
++            asm.emit(a64::movz(true, T2, args, 0));
++            slot.explicit_entry = asm.pos();
++            for lane in 1..4 {
++                let part = (self.rip >> (16 * lane)) as u32 & 0xffff;
++                if part != fill {
++                    asm.emit(a64::movk(true, 17, part, lane));
++                }
++            }
++            body(asm);
++        });
++    }
++
+     /// The caller saves its own live temporaries. Capture the store
+     /// value before x11/x17 are reused and BL overwrites guest R8 (x30).
+-    fn plain_memory_call(&self, ctx: &mut Ctx<'_>, slot: &mut Option<usize>) {
++    fn plain_memory_call(&self, ctx: &mut Ctx<'_>, slot: &mut MemoryCall) {
+         debug_assert!(self.plain_memory());
+         let asm = &mut ctx.asm;
+         self.memory_value(asm, T1);
+-        asm.mov_imm64(T2, self.op);
+-        // All instruction starts in a block belong to the same guest
+-        // page. Only the low halfword of RIP varies between callers.
+-        debug_assert_eq!(self.rip >> 12, ctx.block_page);
+-        asm.emit(a64::movz(true, 17, self.rip as u32 & 0xffff, 0));
+-        block_call(asm, 16, slot, |asm| {
+-            for lane in 1..4 {
+-                let part = (self.rip >> (16 * lane)) as u32 & 0xffff;
+-                if part != 0 {
+-                    asm.emit(a64::movk(true, 17, part, lane));
+-                }
+-            }
++        self.memory_block_call(asm, ctx.block_page, slot, |asm| {
+             Self::begin_shared_helper(asm, ctx.gpr);
+             asm.emit(a64::mov_reg(true, 3, T1));
+             self.call_helper(asm, ctx.engine, true);
+@@ -6040,23 +6086,17 @@
+         });
+     }
+
+-    /// Each site supplies the operation (x11), RIP (x17) and, for
+-    /// MOVUPS, the XMM index (x10). A split transfer retires in Rust.
++    /// Each site supplies the operation and optional XMM index (x11)
++    /// and RIP (x17). A split transfer retires in Rust.
+     /// An ordinary fill returns to the TLB check with ADDR intact.
+-    fn miss128(&self, ctx: &mut Ctx<'_>, slot: &mut Option<usize>) {
++    fn miss128(&self, ctx: &mut Ctx<'_>, slot: &mut MemoryCall) {
+         debug_assert!(self.value.is_none() && self.mmio.is_none() && self.dst.is_none());
+         debug_assert!(self.save.is_empty());
+         ctx.xmm_flush_mask(self.home_dirty);
+         let asm = &mut ctx.asm;
+         // Aligned and split-capable sites use separate slots.
+         let split_capable = self.cross128.is_some();
+-        if let Some(cross) = self.cross128 {
+-            debug_assert_eq!(self.home_valid | self.home_dirty, 0);
+-            asm.mov_imm64(T1, u64::from(cross.xmm));
+-        }
+-        asm.mov_imm64(T2, self.op);
+-        asm.mov_imm64(17, self.rip);
+-        block_call(asm, 16, slot, |asm| {
++        self.memory_block_call(asm, ctx.block_page, slot, |asm| {
+             Self::begin_shared_helper(asm, ctx.gpr);
+             // T2 returns status. For MOVUPS, w10 also distinguishes a
+             // completed split transfer from a fill that needs a retry.
+@@ -6068,7 +6108,7 @@
+                 asm.emit(a64::add_imm(true, 13, 13, 15, false));
+                 asm.tbz_to(13, 12, fill);
+                 asm.emit(a64::mov_reg(true, 0, 21));
+-                asm.emit(a64::mov_reg(true, 1, T1));
++                asm.emit(a64::ubfx(true, 1, T2, 8, 4));
+                 asm.emit(a64::ubfx(true, 2, T2, OP_WRITE.trailing_zeros(), 1));
+                 asm.emit(a64::mov_reg(true, 3, ADDR));
+                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
+@@ -6111,7 +6151,7 @@
+     /// Share the scalar read ABI across the block. The size (x11) and
+     /// guest RIP (x17) are dynamic. The home masks and continuations
+     /// belong to the individual instruction, outside the shared body.
+-    fn scalar_load_miss(&self, ctx: &mut Ctx<'_>, slot: &mut Option<usize>) {
++    fn scalar_load_miss(&self, ctx: &mut Ctx<'_>, slot: &mut MemoryCall) {
+         // The helper may fault or leave the block. Publish the earlier
+         // results before the call, keeping the guest address in x12.
+         debug_assert!(self.value.is_none() && self.mmio.is_none() && self.cross128.is_none());
+@@ -6119,9 +6159,7 @@
+         debug_assert!(matches!(self.op, 4 | 8));
+         ctx.xmm_flush_mask(self.home_dirty);
+         let asm = &mut ctx.asm;
+-        asm.mov_imm64(T2, self.op);
+-        asm.mov_imm64(17, self.rip);
+-        block_call(asm, 16, slot, |asm| {
++        self.memory_block_call(asm, ctx.block_page, slot, |asm| {
+             let clean = asm.label();
+             asm.tbz_to(0, 31, clean);
+             asm.tbnz_to(0, 5, clean);
+@@ -6157,7 +6195,11 @@
+         asm.emit(a64::mov_reg(true, 0, 21));
+         asm.emit(a64::mov_reg(true, 1, ADDR));
+         if shared {
+-            asm.emit(a64::mov_reg(true, 2, T2));
++            if self.cross128.is_some() {
++                asm.emit(a64::ubfx(true, 2, T2, 0, 8));
++            } else {
++                asm.emit(a64::mov_reg(true, 2, T2));
++            }
+             asm.emit(a64::mov_reg(true, 4, 17));
+         } else {
+             asm.mov_imm64(2, self.op);
+@@ -6398,6 +6440,10 @@
+         asm.bind(skip);
+         entry
+     });
++    call_block_entry(asm, scratch, entry);
++}
++
++fn call_block_entry(asm: &mut Asm, scratch: u32, entry: usize) {
+     asm.emit(a64::mov_reg(true, scratch, 30));
+     let distance = asm.pos() - entry;
+     debug_assert!(distance < (1 << 25));
+@@ -20528,7 +20574,7 @@
+     ctx.asm.b_abs(exit_common);
+     // Slow stubs.
+     let slow = std::mem::take(&mut ctx.slow);
+-    let mut scalar_miss = None;
++    let mut scalar_miss = MemoryCall::default();
+     // MOVUPS shares the prologue even for one site (fill or split).
+     // A single aligned fill needs no local call at all.
+     let share_aligned = slow.len() > 1
+@@ -20537,9 +20583,9 @@
+             .filter(|s| s.op & OP_FILL128 != 0 && s.cross128.is_none())
+             .nth(1)
+             .is_some();
+-    let mut miss128 = [None; 2];
++    let mut miss128 = [MemoryCall::default(); 2];
+     let share_plain = slow.len() > 1 && slow.iter().filter(|s| s.plain_memory()).nth(1).is_some();
+-    let mut plain_miss = None;
++    let mut plain_miss = MemoryCall::default();
+     for mut stub in slow {
+         ctx.asm.bind(stub.entry);
+         if stub.fp_on_miss == FpOnMiss::ScalarChain {

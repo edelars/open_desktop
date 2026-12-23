@@ -1,0 +1,140 @@
+// BG187. Append after a newline to the tests from 722d941.
+const BG187_FORMS: [&str; 6] = ["load", "copy", "packed", "ss", "sd", "reg"];
+
+fn bg187_machine(form: &str, n: usize, high: bool, pad: u64) -> Machine {
+    let mut asm = Asm::new(CODE + pad);
+    for i in 0..n {
+        let xmm = ((i % 4) as u8) << 3;
+        let addr = ((i % 8) * 16) as u8;
+        let pair = ((i / 2 % 8) * 16) as u8;
+        let dst = ((i / 2 % 4) as u8) << 3;
+        match form {
+            "load" => asm.raw(&[0x0f, 0x10, 0x43 | xmm, addr]),
+            "copy" if i % 2 == 0 => asm.raw(&[0x0f, 0x10, 0x43 | dst, pair]),
+            "copy" => asm.raw(&[0x0f, 0x11, 0x47 | dst, pair]),
+            "packed" => asm.raw(&[0x0f, 0x58, 0x43 | xmm, addr]),
+            "ss" => asm.raw(&[0xf3, 0x0f, 0x58, 0x43 | xmm, addr]),
+            "sd" => asm.raw(&[0xf2, 0x0f, 0x58, 0x43 | xmm, addr]),
+            "reg" => asm.raw(&[0x48, 0x83, 0xc0, 0x01]),
+            _ => unreachable!(),
+        }
+    }
+    asm.hlt();
+    let mut m = Machine::new(0xb187);
+    m.code(CODE + pad, &asm.bytes);
+    m.state.rip = CODE + pad + if high { HIGH } else { 0 };
+    m.sse(29);
+    m.fp_sse_declared = true;
+    let sse = &mut m.fp.as_mut().unwrap().sse;
+    sse.mxcsr = 0x1fa0;
+    for x in &mut sse.xmm[..4] {
+        *x = [0; 16];
+    }
+    m.state.gpr[RBX as usize] = DATA;
+    m.state.gpr[RDI as usize] = DATA + 0x2000;
+    for i in 0..8 {
+        let v = i + 1;
+        let bytes = if form == "sd" {
+            (v as f64).to_le_bytes().repeat(2)
+        } else {
+            (v as f32).to_le_bytes().repeat(4)
+        };
+        put(&m.bus, DATA + 16 * i, &bytes);
+    }
+    put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+    m
+}
+
+#[test]
+#[ignore]
+fn bg187_size() {
+    for form in BG187_FORMS {
+        for (mode, high, pad) in [
+            ("lo", false, 0),
+            ("off", false, 0x528),
+            ("hi", true, 0),
+            ("high", true, 0x528),
+        ] {
+            for n in [1, 2, 3, 4, 8, 16, 32, 60, 64] {
+                let mut r = bg187_machine(form, n, high, pad);
+                let left = run_reference(&mut r, 256);
+                assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
+                    let mut m = bg187_machine(form, n, high, pad);
+                    let mut engine = Engine::fresh(&m, order);
+                    let e = engine.get();
+                    let right = run_turbo(&mut m, e, 256);
+                    assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                    assert_eq!((e.stats.retired, e.stats.general_steps), (n as u64, 1));
+                    let code = e.generated_words_for_test();
+                    let helpers = code
+                        .iter()
+                        .filter(|&&w| {
+                            w == od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER)
+                        })
+                        .count();
+                    println!(
+                        "SIZE form={form} mode={mode} order={order:?} n={n} words={} helpers={helpers} blocks={}",
+                        code.len(),
+                        e.stats.compiled_blocks
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg187_streams() {
+    use std::time::Instant;
+    for (mode, high) in [("lo", false), ("high", true)] {
+        for form in BG187_FORMS {
+            let n = 4096;
+            let mut r = bg187_machine(form, n, high, 0);
+            let left = run_reference(&mut r, 5000);
+            assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            let mut m = bg187_machine(form, n, high, 0);
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            assert!(e.arena.size >= 16 << 20);
+            e.arena.size = 16 << 20;
+            let mut cold = 0;
+            let mut warm = 0;
+            let mut blocks = 0;
+            for pass in 0..=128 {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, 5000);
+                let elapsed = start.elapsed().as_nanos();
+                if pass == 0 {
+                    cold = elapsed;
+                    blocks = e.stats.compiled_blocks;
+                } else {
+                    warm += elapsed;
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+                assert_eq!(
+                    (
+                        e.stats.retired,
+                        e.stats.general_steps,
+                        e.stats.code_drops_nospace
+                    ),
+                    (n as u64, 1, 0)
+                );
+                if pass <= 1 || pass == 128 {
+                    assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                }
+            }
+            println!(
+                "STREAM form={form} mode={mode} blocks={blocks} bytes={} cold_ns={cold} warm_ns={warm}",
+                e.arena.used
+            );
+        }
+    }
+}

@@ -1,0 +1,47 @@
+#[test]
+#[ignore]
+fn bg187_pressure() {
+    use std::time::Instant;
+    for (form, n) in [
+        ("load", 8064),
+        ("copy", 8064),
+        ("packed", 2752),
+        ("ss", 3408),
+        ("sd", 3408),
+    ] {
+        let mut reference = bg187_machine(form, n, true, 0);
+        let left = run_reference(&mut reference, 10000);
+        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        let mut m = bg187_machine(form, n, true, 0);
+        let initial = (m.state.clone(), m.fp.clone(), m.defined);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let e = engine.get();
+        assert!(e.arena.size >= 1 << 20);
+        e.arena.size = 1 << 20;
+        let mut times = [0; 2];
+        let mut compiled = [0; 2];
+        let mut drops = [0; 2];
+        for (pass, time) in times.iter_mut().enumerate() {
+            m.state = initial.0.clone();
+            m.fp = initial.1.clone();
+            m.defined = initial.2;
+            put(&m.bus, DATA + 0x2000, &[0xaf; 128]);
+            e.stats = super::TurboStats::default();
+            let start = Instant::now();
+            let right = run_turbo(&mut m, e, 10000);
+            *time = start.elapsed().as_nanos();
+            assert_eq!(
+                difference(&reference, &m, &view(&left), &view(&right)),
+                None
+            );
+            assert_eq!(e.stats.retired + e.stats.general_steps, n as u64 + 1);
+            assert!(e.stats.general_steps <= 1 + e.stats.code_drops_nospace);
+            compiled[pass] = e.stats.compiled_blocks;
+            drops[pass] = e.stats.code_drops_nospace;
+        }
+        println!(
+            "PRESSURE form={form} n={n} mode=high cold_blocks={} warm_blocks={} cold_drops={} warm_drops={} cold_ns={} warm_ns={}",
+            compiled[0], compiled[1], drops[0], drops[1], times[0], times[1]
+        );
+    }
+}

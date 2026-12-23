@@ -1262,6 +1262,9 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // Only the SSE signature changes, including the local call and return.
     // BG185 shares the scalar load and store miss handler. The locked,
     // SSE and direct branch signatures stay unchanged.
+    // BG187 moves the first site's operation into each common body,
+    // shares the high RIP bits and packs the XMM index with the operation.
+    // The locked and branch signatures stay unchanged.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1273,8 +1276,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (216, 0xda77_8545_9fef_cb6f),
-            (208, 0x57d3_e7cb_a151_2761),
+            (216, 0x8e95_7f6d_67d0_b499),
+            (208, 0xaf80_0945_7a79_2cd7),
         ),
         (
             "sse",
@@ -1285,8 +1288,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (212, 0x2885_7eb8_cd16_83bf),
-            (208, 0x08a1_bfc3_b74d_2736),
+            (212, 0x4bad_8d16_8657_9cea),
+            (204, 0x728d_d954_818d_1b75),
         ),
         (
             "locked",
@@ -19839,7 +19842,7 @@ fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
         // SAFETY: the wrapper forwards the original generated-code ABI unchanged.
         unsafe { super::mem_helper(ctx, address, op, value, rip) }
     }
-    // Distinct pages force all eight calls, including stores from R8 (x30).
+    // Distinct pages force the scalar stores/loads and shared SSE/FP miss calls.
     let start = HIGH + CODE + 0x520;
     let mut asm = Asm::new(start);
     let value = 0x8877_6655_4433_2211;
@@ -19862,14 +19865,80 @@ fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
             &[],
         );
     }
+    asm.mov_imm(RDI, BIG_PTR + 0x1000);
+    expected.push((BIG_PTR + 0x1000, super::OP_FILL128, 0, asm.pc()));
+    asm.enc(&[], false, false, &[0x0F, 0x10], 15, Rm::M(RDI, 0), &[]);
+    // Exercise all four packed XMM bits on the split path, in both directions.
+    asm.enc(
+        &[],
+        false,
+        false,
+        &[0x0F, 0x11],
+        15,
+        Rm::M(RDI, 0x3ff8),
+        &[],
+    );
+    asm.enc(
+        &[],
+        false,
+        false,
+        &[0x0F, 0x10],
+        14,
+        Rm::M(RDI, 0x3ff8),
+        &[],
+    );
+    expected.push((BIG_PTR + 0x2000, 4, 0, asm.pc()));
+    asm.enc(
+        &[0xF3],
+        false,
+        false,
+        &[0x0F, 0x58],
+        0,
+        Rm::M(RDI, 0x1000),
+        &[],
+    );
+    expected.push((BIG_PTR + 0x3000, 8, 0, asm.pc()));
+    asm.enc(
+        &[0xF2],
+        false,
+        false,
+        &[0x0F, 0x58],
+        1,
+        Rm::M(RDI, 0x2000),
+        &[],
+    );
+    // Vary the width within the same FP chain, then return to its first width.
+    for (prefix, reg, size, offset) in [(0xF3, 0, 4, 0x5000), (0xF2, 1, 8, 0x6000)] {
+        expected.push((BIG_PTR + 0x1000 + offset, size, 0, asm.pc()));
+        asm.enc(
+            &[prefix],
+            false,
+            false,
+            &[0x0F, 0x58],
+            reg,
+            Rm::M(RDI, offset as i32),
+            &[],
+        );
+    }
     asm.hlt();
     let prepare = |m: &mut Machine| {
         m.code(CODE + 0x520, &asm.bytes);
         m.state.rip = start;
         m.state.rflags |= CF | ZF;
+        m.sse(0xb187);
+        m.fp_sse_declared = true;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.mxcsr = 0x1f80;
+        sse.xmm[0][..4].copy_from_slice(&1f32.to_le_bytes());
+        sse.xmm[1][..8].copy_from_slice(&2f64.to_le_bytes());
         for i in 4..8 {
             put_qword(&m.bus, DATA + i * 0x1000 + 8, value + i);
         }
+        put(&m.bus, BIG_DATA + 0x1000, &[0x33; 16]);
+        put(&m.bus, BIG_DATA + 0x2000, &2f32.to_le_bytes());
+        put(&m.bus, BIG_DATA + 0x3000, &3f64.to_le_bytes());
+        put(&m.bus, BIG_DATA + 0x6000, &4f32.to_le_bytes());
+        put(&m.bus, BIG_DATA + 0x7000, &5f64.to_le_bytes());
     };
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         let mut reference = Machine::new(0xb185);
@@ -19890,6 +19959,14 @@ fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
         );
         assert_eq!(turbo.state.gpr[R8 as usize], value);
         assert_eq!(turbo.state.rflags & (CF | ZF), CF | ZF);
+        let sse = &turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(e.stats.sse_cross_page_accesses, 2);
+        assert_eq!(sse.xmm[15], [0x33; 16]);
+        assert_eq!(sse.xmm[14], sse.xmm[15]);
+        assert_eq!(&sse.xmm[0][..4], &7f32.to_le_bytes());
+        assert_eq!(&sse.xmm[1][..8], &10f64.to_le_bytes());
+        assert_eq!(right.instructions_executed, 19);
+        assert_eq!(e.stats.retired, 18);
         assert_eq!((e.stats.compiled_blocks, e.stats.general_steps), (1, 1));
         let load = a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER);
         assert_eq!(
@@ -19897,7 +19974,8 @@ fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
                 .iter()
                 .filter(|&&word| word == load)
                 .count(),
-            1
+            3,
+            "shared plain-scalar, scalar-FP, and 128-bit calls"
         );
     }
 }
