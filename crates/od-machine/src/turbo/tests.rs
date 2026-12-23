@@ -10324,6 +10324,44 @@ fn sse_fp_arithmetic_keeps_unsupported_forms_out_of_the_emitter() {
     }
 }
 
+#[test]
+fn sse_plans_keep_flag_dependencies_in_mixed_blocks() {
+    let code = [
+        0x48, 0x31, 0xc9, // xor rcx,rcx
+        0x0f, 0x28, 0xc2, // movaps xmm0,xmm2
+        0x0f, 0x94, 0xc1, // setz cl
+        0x0f, 0x59, 0xc1, // mulps xmm0,xmm1
+        0x0f, 0x2e, 0xc8, // ucomiss xmm1,xmm0
+        0x48, 0x89, 0xca, // mov rdx,rcx
+        0x0f, 0x92, 0xc2, // setb dl
+        0xf4, // hlt ends the block outside the seven-instruction budget
+    ];
+    for factor in [0.5f32, 1.0, 2.0] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.state.rflags &= !((1 << 6) | 1);
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.mxcsr = 0x1f80;
+            sse.xmm[1] = 4.0f32.to_le_bytes().repeat(4).try_into().unwrap();
+            sse.xmm[2] = factor.to_le_bytes().repeat(4).try_into().unwrap();
+        };
+        let (relaxed, tso) = Case::new("mixed SSE flags", 226, &prepare)
+            .program(&code)
+            .budget(7)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!((out.stats.retired, out.stats.general_steps), (7, 0));
+            assert_eq!(out.stats.compiled_blocks, 1);
+            assert_eq!(out.turbo.state.gpr[RCX as usize], 1);
+            assert_eq!(out.turbo.state.gpr[RDX as usize], u64::from(factor > 1.0));
+        }
+    }
+}
+
 /// Exercise the dedicated `xmm0,[rax]` decoder variants with distinct lanes.
 /// The same operands take the general step when FTZ alone is set.
 #[test]

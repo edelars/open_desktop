@@ -1,0 +1,183 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -149,8 +149,10 @@ enum Role {
+
+ /// What the translator does with one instruction.
+ #[derive(Clone, Copy)]
+ pub(super) struct Plan {
++    /// Only a successful SSE admission needs a second template lookup.
++    sse: bool,
+     role: Role,
+     reads: u8,
+     writes: u8,
+     can_exit: bool,
+@@ -159,8 +161,9 @@ pub(super) struct Plan {
+ impl Plan {
+     /// A decoded instruction left to the general step. Keep its bytes for
+     /// invalidation but never include it in the prefix passed to the emitter.
+     const FALLBACK: Self = Self {
++        sse: false,
+         role: Role::Fallback,
+         reads: F_ALL,
+         writes: 0,
+         can_exit: true,
+@@ -275,8 +278,9 @@ pub(super) fn plan_of(insn: &Instruction) -> bool {
+
+ fn plan(insn: &Instruction) -> Option<Plan> {
+     let p = |role, reads, writes, can_exit| {
+         Some(Plan {
++            sse: false,
+             role,
+             reads,
+             writes,
+             can_exit,
+@@ -362,9 +366,15 @@ fn plan(insn: &Instruction) -> Option<Plan> {
+             | SseForm::FpComi { .. }
+             | SseForm::Ptest { .. } => F_ALL,
+             _ => 0,
+         };
+-        return p(Role::Straight, 0, writes, true);
++        return Some(Plan {
++            role: Role::Straight,
++            reads: 0,
++            writes,
++            can_exit: true,
++            sse: true,
++        });
+     }
+     // The former fast-path class, extended to the generic segmented GP families: an FS/GS
+     // prefix refuses the class in `fast_handler`, but their templates add the stamped base,
+     // so the same no-group1 condition admits them here.
+@@ -502,8 +512,9 @@ fn plan(insn: &Instruction) -> Option<Plan> {
+                 if let Operand::Register(view) = count {
+                     return (by_cl(view)
+                         && matches!(kind, ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar))
+                     .then_some(Plan {
++                        sse: false,
+                         role: Role::Straight,
+                         reads: F_ALL,
+                         writes: 0,
+                         can_exit: true,
+@@ -4487,8 +4498,9 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+         CodeMode::Compatibility32 => match insn.operation {
+             // Far CALL/RET/IRETD (T10): through `privileged_helper` like the privileged
+             // family (the template ends the block at its boundary either way).
+             Operation::Compat32(op) if compat_far_form(&op) => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: 0,
+                 writes: 0,
+                 can_exit: true,
+@@ -4506,8 +4518,9 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+                     } => F_ZF,
+                     _ => 0,
+                 };
+                 Some(Plan {
++                    sse: false,
+                     role: Role::Terminator,
+                     reads,
+                     writes: 0,
+                     can_exit: true,
+@@ -4528,24 +4541,27 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+                 } else {
+                     0
+                 };
+                 Some(Plan {
++                    sse: false,
+                     role: Role::Straight,
+                     reads: 0,
+                     writes,
+                     can_exit: true,
+                 })
+             }
+             // PUSH/POP m32 (T10): the operand segment gate is the template's.
+             Operation::Compat32(op) if compat_memory_stack_form(&op) => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: 0,
+                 writes: 0,
+                 can_exit: true,
+             }),
+             // Repeated port I/O (T10 follow-up): only the ECX = 0 advance retires in the
+             // template; a nonzero count leaves before the instruction.
+             Operation::Compat32(op) if compat_portio_form(insn, &op) => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: 0,
+                 writes: 0,
+                 can_exit: true,
+@@ -4559,8 +4575,9 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+                 } else {
+                     0
+                 };
+                 Some(Plan {
++                    sse: false,
+                     role: Role::Straight,
+                     reads: 0,
+                     writes,
+                     can_exit: true,
+@@ -4572,8 +4589,9 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+             Operation::Arithmetic {
+                 kind: ArithmeticKind::Inc | ArithmeticKind::Dec,
+                 ..
+             } => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: F_CF,
+                 writes: F_ALL & !F_CF,
+                 can_exit: false,
+@@ -4585,14 +4603,16 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
+             | Operation::Logic {
+                 kind: LogicKind::Xor,
+                 ..
+             } => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: 0,
+                 writes: F_ALL,
+                 can_exit: false,
+             }),
+             Operation::Mov { .. } | Operation::MovImmediate { .. } | Operation::Nop => Some(Plan {
++                sse: false,
+                 role: Role::Straight,
+                 reads: 0,
+                 writes: 0,
+                 can_exit: false,
+@@ -15444,11 +15464,8 @@ impl<'e> Ctx<'e> {
+     fn emit_insn(&mut self, insn: &Instruction, live_after: u8) -> bool {
+         if let Some((load, mem)) = mxcsr_form(insn) {
+             return self.emit_mxcsr(load, mem);
+         }
+-        if let Some(form) = sse_form(insn) {
+-            return self.emit_sse(form);
+-        }
+         // TURBO_SSE S3: these forms call a Rust helper (the port, divide, REP and system
+         // helpers), which clobbers the XMM homes: flush and invalidate first.
+         if matches!(
+             insn.operation,
+@@ -19778,9 +19795,9 @@ fn resident_xmm_loop(
+             != rip
+         || insns.iter().any(|(at, insn, _)| {
+             *at >> 12 != rip >> 12 || at.wrapping_add(u64::from(insn.length) - 1) >> 12 != rip >> 12
+         })
+-        || sse_form(&insns[0].1).is_none()
++        || !insns[0].2.sse
+     {
+         return None;
+     }
+     let (mut valid, mut dirty) = (0u16, 0u16);
+@@ -20000,9 +20017,13 @@ fn emit_decoded_prefix(
+             ctx.defined = ctx.defined.then(effects_of(insn));
+             ctx.emit_terminator(insn)
+         } else {
+             ctx.defined_dead = defined_dead_after[index];
+-            let ok = ctx.emit_insn(insn, live_after[index]);
++            let ok = if plan.sse {
++                sse_form(insn).is_some_and(|form| ctx.emit_sse(form))
++            } else {
++                ctx.emit_insn(insn, live_after[index])
++            };
+             ctx.defined = ctx.defined.then(effects_of(insn));
+             ok
+         };
+         if capture_detail {

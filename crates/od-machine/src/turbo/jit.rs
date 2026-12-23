@@ -150,6 +150,9 @@ enum Role {
 /// What the translator does with one instruction.
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
+    /// Keep the admitted template with the decoded instruction for lookahead
+    /// and emission, including retries of a shorter prefix.
+    sse: Option<SseForm>,
     role: Role,
     reads: u8,
     writes: u8,
@@ -160,6 +163,7 @@ impl Plan {
     /// A decoded instruction left to the general step. Keep its bytes for
     /// invalidation but never include it in the prefix passed to the emitter.
     const FALLBACK: Self = Self {
+        sse: None,
         role: Role::Fallback,
         reads: F_ALL,
         writes: 0,
@@ -276,6 +280,7 @@ pub(super) fn plan_of(insn: &Instruction) -> bool {
 fn plan(insn: &Instruction) -> Option<Plan> {
     let p = |role, reads, writes, can_exit| {
         Some(Plan {
+            sse: None,
             role,
             reads,
             writes,
@@ -363,7 +368,13 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             | SseForm::Ptest { .. } => F_ALL,
             _ => 0,
         };
-        return p(Role::Straight, 0, writes, true);
+        return Some(Plan {
+            role: Role::Straight,
+            reads: 0,
+            writes,
+            can_exit: true,
+            sse: Some(form),
+        });
     }
     // The former fast-path class, extended to the generic segmented GP families: an FS/GS
     // prefix refuses the class in `fast_handler`, but their templates add the stamped base,
@@ -503,6 +514,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                     return (by_cl(view)
                         && matches!(kind, ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar))
                     .then_some(Plan {
+                        sse: None,
                         role: Role::Straight,
                         reads: F_ALL,
                         writes: 0,
@@ -4488,6 +4500,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
             // Far CALL/RET/IRETD (T10): through `privileged_helper` like the privileged
             // family (the template ends the block at its boundary either way).
             Operation::Compat32(op) if compat_far_form(&op) => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: 0,
                 writes: 0,
@@ -4507,6 +4520,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                     _ => 0,
                 };
                 Some(Plan {
+                    sse: None,
                     role: Role::Terminator,
                     reads,
                     writes: 0,
@@ -4529,6 +4543,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                     0
                 };
                 Some(Plan {
+                    sse: None,
                     role: Role::Straight,
                     reads: 0,
                     writes,
@@ -4537,6 +4552,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
             }
             // PUSH/POP m32 (T10): the operand segment gate is the template's.
             Operation::Compat32(op) if compat_memory_stack_form(&op) => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: 0,
                 writes: 0,
@@ -4545,6 +4561,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
             // Repeated port I/O (T10 follow-up): only the ECX = 0 advance retires in the
             // template; a nonzero count leaves before the instruction.
             Operation::Compat32(op) if compat_portio_form(insn, &op) => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: 0,
                 writes: 0,
@@ -4560,6 +4577,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                     0
                 };
                 Some(Plan {
+                    sse: None,
                     role: Role::Straight,
                     reads: 0,
                     writes,
@@ -4573,6 +4591,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 kind: ArithmeticKind::Inc | ArithmeticKind::Dec,
                 ..
             } => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: F_CF,
                 writes: F_ALL & !F_CF,
@@ -4586,12 +4605,14 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 kind: LogicKind::Xor,
                 ..
             } => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: 0,
                 writes: F_ALL,
                 can_exit: false,
             }),
             Operation::Mov { .. } | Operation::MovImmediate { .. } | Operation::Nop => Some(Plan {
+                sse: None,
                 role: Role::Straight,
                 reads: 0,
                 writes: 0,
@@ -8348,9 +8369,9 @@ impl<'e> Ctx<'e> {
         // immediate restore: a live IXC can force the following ADD onto its full path.
         let defer_approx = matches!(form, SseForm::FpApprox { .. })
             && (self.approx_next == Some((self.k, self.rip))
-                || self.insns.get(self.k + 1).is_none_or(|(_, insn, plan)| {
+                || self.insns.get(self.k + 1).is_none_or(|(_, _, plan)| {
                     plan.role == Role::Terminator
-                        || matches!(sse_form(insn), Some(SseForm::FpApprox { .. }))
+                        || matches!(plan.sse, Some(SseForm::FpApprox { .. }))
                 }));
         if bounded_packed || defer_approx {
             // Both templates can leave host IXC set and the original FPSR in the slot.
@@ -12016,14 +12037,14 @@ impl<'e> Ctx<'e> {
     // The first MOVUPS in a chain can also bypass the XMM array if the
     // next register operation will use the loaded value immediately.
     fn packed_fp_reads_next(&self, xmm: u8) -> bool {
-        let Some((ip, insn, plan)) = self.insns.get(self.k + 1) else {
+        let Some((ip, _, plan)) = self.insns.get(self.k + 1) else {
             return false;
         };
         if *ip != self.next_rip || plan.role != Role::Straight {
             return false;
         }
         matches!(
-            sse_form(insn),
+            plan.sse,
             Some(form @ SseForm::FpArith {dst, src: Sse3Source::Register(src), ..})
                 if (dst == xmm || src == xmm) && Self::bounded_sse(form)
         )
@@ -12043,7 +12064,7 @@ impl<'e> Ctx<'e> {
             if *ip != rip || plan.role != Role::Straight {
                 break;
             }
-            let Some(form) = sse_form(insn) else {
+            let Some(form) = plan.sse else {
                 break;
             };
             match form {
@@ -12594,13 +12615,13 @@ impl<'e> Ctx<'e> {
     // inherit FPCR/FPSR. It also inherits a resident home proving XMM
     // access, so the only call before arithmetic can be a load miss.
     fn scalar_fp_successor(&self) -> bool {
-        let Some((ip, insn, plan)) = self.insns.get(self.k + 1) else {
+        let Some((ip, _, plan)) = self.insns.get(self.k + 1) else {
             return false;
         };
         *ip == self.next_rip
             && plan.role == Role::Straight
             && matches!(
-                sse_form(insn),
+                plan.sse,
                 Some(SseForm::FpArith { kind, shape, .. }) if Self::scalar_add_mul_sub(kind, shape)
             )
     }
@@ -15444,9 +15465,6 @@ impl<'e> Ctx<'e> {
     fn emit_insn(&mut self, insn: &Instruction, live_after: u8) -> bool {
         if let Some((load, mem)) = mxcsr_form(insn) {
             return self.emit_mxcsr(load, mem);
-        }
-        if let Some(form) = sse_form(insn) {
-            return self.emit_sse(form);
         }
         // TURBO_SSE S3: these forms call a Rust helper (the port, divide, REP and system
         // helpers), which clobbers the XMM homes: flush and invalidate first.
@@ -19779,7 +19797,7 @@ fn resident_xmm_loop(
         || insns.iter().any(|(at, insn, _)| {
             *at >> 12 != rip >> 12 || at.wrapping_add(u64::from(insn.length) - 1) >> 12 != rip >> 12
         })
-        || sse_form(&insns[0].1).is_none()
+        || insns[0].2.sse.is_none()
     {
         return None;
     }
@@ -19788,7 +19806,7 @@ fn resident_xmm_loop(
         if plan.role != Role::Straight || insn.vex.is_some() {
             return None;
         }
-        match sse_form(insn) {
+        match plan.sse {
             Some(SseForm::FromInteger {
                 dst,
                 src: Operand::Memory(mem),
@@ -20001,7 +20019,11 @@ fn emit_decoded_prefix(
             ctx.emit_terminator(insn)
         } else {
             ctx.defined_dead = defined_dead_after[index];
-            let ok = ctx.emit_insn(insn, live_after[index]);
+            let ok = if let Some(form) = plan.sse {
+                ctx.emit_sse(form)
+            } else {
+                ctx.emit_insn(insn, live_after[index])
+            };
             ctx.defined = ctx.defined.then(effects_of(insn));
             ok
         };

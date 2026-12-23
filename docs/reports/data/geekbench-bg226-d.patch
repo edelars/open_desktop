@@ -1,0 +1,26 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2508,12 +2508,23 @@ fn sse_form_homed(form: &SseForm) -> bool {
+ pub(super) fn sse_form_of(insn: &Instruction) -> bool {
+     sse_form(insn).is_some()
+ }
+
++#[inline]
+ fn sse_form(insn: &Instruction) -> Option<SseForm> {
+     if insn.prefixes.segment.is_some() {
+         return None;
+     }
++    // MMX and legacy SSE start with 0F. The decoder also maps VEX and
++    // EVEX templates to the corresponding escape maps.
++    if insn.opcode.map == OpcodeMap::Primary {
++        debug_assert!(sse_template(insn).is_none());
++        return None;
++    }
++    sse_template(insn)
++}
++
++fn sse_template(insn: &Instruction) -> Option<SseForm> {
+     let mem128 = |store: bool, aligned: bool, xmm: u8, mem: MemoryOperand| {
+         mem_ok(&mem).then_some(SseForm::Move128 {
+             store,
+             aligned,
