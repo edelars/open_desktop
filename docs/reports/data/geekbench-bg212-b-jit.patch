@@ -1,0 +1,210 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5952,13 +5952,26 @@
+     ScalarFpChain,
+ }
+
++/// Scalar operand and optional out-of-line hit path. Fills and locked retries
++/// pass no scalar value to the memory helper.
++#[derive(Clone, Copy)]
++enum ScalarTransfer {
++    None,
++    Load(u32),
++    Store(u32),
++    #[cfg(not(feature = "turbo-weak-order"))]
++    TsoStore {
++        value: u32,
++        unaligned: Label,
++    },
++}
++
+ struct SlowStub {
+     entry: Label,
+     resume: Label,
+     exit: Label,
+     op: u64,
+-    value: Option<u32>,
+-    dst: Option<u32>,
++    scalar: ScalarTransfer,
+     /// Fixed by the instruction template. ADDR and padding depend on the final call site.
+     save: &'static [u32],
+     rip: u64,
+@@ -6045,16 +6058,20 @@
+
+     /// Truncate before the call, including for a source in the pinned file.
+     fn memory_value(&self, asm: &mut Asm, target: u32) {
+-        match self.value {
+-            Some(value) => {
+-                let bits = (self.op & 0xf) as u32 * 8;
+-                if bits == 8 || bits == 16 || bits == 32 {
+-                    asm.emit(a64::ubfx(true, target, value, 0, bits));
+-                } else {
+-                    asm.emit(a64::mov_reg(true, target, value));
+-                }
+-            }
+-            None => asm.emit(a64::movz(true, target, 0, 0)),
++        let value = match self.scalar {
++            ScalarTransfer::Store(value) => value,
++            #[cfg(not(feature = "turbo-weak-order"))]
++            ScalarTransfer::TsoStore { value, .. } => value,
++            ScalarTransfer::None | ScalarTransfer::Load(_) => {
++                asm.emit(a64::movz(true, target, 0, 0));
++                return;
++            }
++        };
++        let bits = (self.op & 0xf) as u32 * 8;
++        if bits == 8 || bits == 16 || bits == 32 {
++            asm.emit(a64::ubfx(true, target, value, 0, bits));
++        } else {
++            asm.emit(a64::mov_reg(true, target, value));
+         }
+     }
+
+@@ -6127,7 +6144,7 @@
+     /// and RIP (x17). A split transfer retires in Rust.
+     /// An ordinary fill returns to the TLB check with ADDR intact.
+     fn miss128(&self, ctx: &mut Ctx<'_>, slot: &mut MemoryCall) {
+-        debug_assert!(self.value.is_none() && self.mmio.is_none() && self.dst.is_none());
++        debug_assert!(matches!(self.scalar, ScalarTransfer::None) && self.mmio.is_none());
+         debug_assert!(self.save.is_empty());
+         ctx.xmm_flush_mask(self.home_dirty);
+         let asm = &mut ctx.asm;
+@@ -6191,8 +6208,8 @@
+     fn scalar_load_miss(&self, ctx: &mut Ctx<'_>, slot: &mut MemoryCall) {
+         // The helper may fault or leave the block. Publish the earlier
+         // results before the call, keeping the guest address in x12.
+-        debug_assert!(self.value.is_none() && self.mmio.is_none() && self.cross128.is_none());
+-        debug_assert!(self.save.is_empty() && self.dst == Some(T1));
++        debug_assert!(self.mmio.is_none() && self.cross128.is_none());
++        debug_assert!(self.save.is_empty() && matches!(self.scalar, ScalarTransfer::Load(T1)));
+         debug_assert!(matches!(self.op, 4 | 8));
+         ctx.xmm_flush_mask(self.home_dirty);
+         let asm = &mut ctx.asm;
+@@ -7248,8 +7265,7 @@
+             resume,
+             exit,
+             op: u64::from(size) | if tail.is_some() { OP_MMIO } else { 0 },
+-            value: None,
+-            dst: Some(dst),
++            scalar: ScalarTransfer::Load(dst),
+             save,
+             rip: self.rip,
+             mmio: tail,
+@@ -7271,7 +7287,7 @@
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         self.tlb_check(size, true, slow);
+-        self.store_mem_hit(size, value);
++        let scalar = self.store_mem_hit(size, value);
+         self.asm.bind(resume);
+         let exit = self.exit_before();
+         let tail = mmio.then(|| self.mmio_tail(MmioRest::Store));
+@@ -7282,8 +7298,7 @@
+             resume,
+             exit,
+             op: u64::from(size) | OP_WRITE | if tail.is_some() { OP_MMIO } else { 0 },
+-            value: Some(value),
+-            dst: None,
++            scalar,
+             save,
+             rip: self.rip,
+             mmio: tail,
+@@ -7345,38 +7360,33 @@
+     }
+
+     /// Emit the TLB-hit store. Aligned stores use STLR; unaligned stores use ISHST then the
+-    /// ordinary register-offset STR. Byte accesses cannot cross a 16-byte boundary.
+-    fn store_mem_hit(&mut self, size: u32, value: u32) {
++    /// ordinary STR in the stub area, returning to the same continuation as a miss.
++    fn store_mem_hit(&mut self, size: u32, value: u32) -> ScalarTransfer {
+         #[cfg(feature = "turbo-weak-order")]
+         {
+             // Sensitivity profile only: make ordinary TSO stores Relaxed on the host. Explicit
+             // guest fence instructions are emitted by their own instruction handlers.
+             self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+-            return;
++            return ScalarTransfer::Store(value);
+         }
+         #[cfg(not(feature = "turbo-weak-order"))]
+         {
+             if self.memory_order == super::MemoryOrder::Relaxed {
+                 self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+-                return;
++                return ScalarTransfer::Store(value);
+             }
+
+             self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+             if size == 1 {
+                 self.emit_tso_aligned_store(size, value);
+-                return;
++                return ScalarTransfer::Store(value);
+             }
+             let unaligned = self.asm.label();
+-            let done = self.asm.label();
+             self.asm
+                 .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+             self.asm.cbnz_to(true, 15, unaligned);
+             self.emit_tso_aligned_store(size, value);
+-            self.asm.b_to(done);
+-            self.asm.bind(unaligned);
+-            self.asm.emit(0xD503_3ABF); // DMB ISHST
+-            self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+-            self.asm.bind(done);
++            ScalarTransfer::TsoStore { value, unaligned }
+         }
+     }
+
+@@ -8080,8 +8090,7 @@
+             resume: restart,
+             exit,
+             op: u64::from(bytes) | OP_WRITE | super::OP_ATOMIC,
+-            value: None,
+-            dst: None,
++            scalar: ScalarTransfer::None,
+             save: &[],
+             rip: self.rip,
+             mmio: None,
+@@ -8833,8 +8842,7 @@
+             resume: restart,
+             exit,
+             op: OP_FILL128 | if write { OP_WRITE } else { 0 },
+-            value: None,
+-            dst: None,
++            scalar: ScalarTransfer::None,
+             save: &[],
+             rip: self.rip,
+             mmio: None,
+@@ -20664,6 +20672,15 @@
+     let share_plain = slow.len() > 1 && slow.iter().filter(|s| s.plain_memory()).nth(1).is_some();
+     let mut plain_miss = MemoryCall::default();
+     for stub in slow {
++        #[cfg(not(feature = "turbo-weak-order"))]
++        if let ScalarTransfer::TsoStore { value, unaligned } = stub.scalar {
++            // A TLB hit still has the guest address and write addend in x12/x14.
++            let size = (stub.op & 0xf) as u32;
++            ctx.asm.bind(unaligned);
++            ctx.asm.emit(0xD503_3ABF); // DMB ISHST
++            ctx.asm.emit(a64::str_reg(size, value, ADDR, 14));
++            ctx.asm.b_to(stub.resume);
++        }
+         ctx.asm.bind(stub.entry);
+         if stub.fp_on_miss == FpOnMiss::ScalarChain {
+             stub.scalar_load_miss(&mut ctx, &mut scalar_miss);
+@@ -20726,7 +20743,7 @@
+             (label, tail)
+         });
+         asm.cbnz_to(true, status, stub.exit);
+-        if let Some(dst) = stub.dst {
++        if let ScalarTransfer::Load(dst) = stub.scalar {
+             if dst != 0 {
+                 asm.emit(a64::mov_reg(true, dst, 0));
+             }
+@@ -20735,7 +20752,7 @@
+         asm.b_to(stub.resume);
+         if let Some((label, tail)) = via_device {
+             asm.bind(label);
+-            if let Some(dst) = stub.dst {
++            if let ScalarTransfer::Load(dst) = stub.scalar {
+                 if dst != 0 {
+                     asm.emit(a64::mov_reg(true, dst, 0));
+                 }

@@ -1,0 +1,14 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7368,8 +7368,10 @@
+             }
+             let unaligned = self.asm.label();
+             let done = self.asm.label();
++            // RamStorage preserves the low four address bits on WTLB hits.
++            // Test the guest address independently of the loaded addend.
+             self.asm
+-                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
++                .emit(a64::and_imm(true, 15, ADDR, u64::from(size - 1)).unwrap());
+             self.asm.cbnz_to(true, 15, unaligned);
+             self.emit_tso_aligned_store(size, value);
+             self.asm.b_to(done);

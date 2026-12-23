@@ -1,0 +1,15 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7166,6 +7166,12 @@
+         // A separate page shift is faster in several integer loops on M3.
+         // Vector accesses can fold it into EOR and often skip the ADD too.
+         let (size, fold_shift) = match span {
++            #[cfg(not(feature = "turbo-weak-order"))]
++            TlbSpan::Scalar(size)
++                if write && size > 1 && self.memory_order == super::MemoryOrder::Tso =>
++            {
++                (size, true)
++            }
+             TlbSpan::Scalar(size) => (size, false),
+             TlbSpan::SinglePage => (1, true),
+             TlbSpan::MaySplit128 => (16, true),

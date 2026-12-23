@@ -2027,6 +2027,74 @@ fn tso_inc_dec_memory_matches_general_and_preserves_dirty_xmm() {
 }
 
 #[test]
+fn tso_stores_rejoin_before_flag_consumers_and_stack_operations() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, DATA + 0x40);
+    asm.mov_imm(RSP, DATA + 0x80);
+    let cmp_rax = |asm: &mut Asm| asm.op(&[], 8, &[0x39], RAX, Rm::R(RAX), &[]);
+    let setz = |dst: u8, asm: &mut Asm| asm.op(&[], 1, &[0x0f, 0x94], 0, Rm::R(dst), &[]);
+    cmp_rax(&mut asm);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RSI, 0), &[]); // aligned scalar store
+    setz(R8, &mut asm);
+    cmp_rax(&mut asm);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RSI, 9), &[]); // unaligned scalar store, same WTLB page
+    setz(R9, &mut asm);
+    cmp_rax(&mut asm);
+    asm.raw(&[0x50]); // push rax: aligned stack store on the already hot WTLB page
+    setz(R10, &mut asm);
+    asm.raw(&[0x59]); // pop rcx
+    asm.op(&[], 8, &[0x8b], RDX, Rm::M(RSI, 0), &[]);
+    asm.op(&[], 8, &[0x8b], R11, Rm::M(RSI, 9), &[]);
+    asm.hlt();
+    let mut reference = Machine::new(0xb212);
+    let mut turbo = Machine::new(0xb212);
+    for m in [&mut reference, &mut turbo] {
+        m.code(CODE, &asm.bytes);
+        m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    }
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    let e = engine.get();
+    for (warm, value) in [
+        (false, 0x8877_6655_4433_2211),
+        (true, 0x0123_4567_89ab_cdef),
+    ] {
+        for m in [&mut reference, &mut turbo] {
+            m.state.rip = CODE;
+            m.state.activity = Some(CpuActivity::Running);
+            m.state.gpr[RAX as usize] = value;
+            for reg in [R8, R9, R10] {
+                m.state.gpr[reg as usize] = 0;
+            }
+        }
+        e.stats = super::TurboStats::default();
+        let left = run_reference(&mut reference, 64);
+        let right = run_turbo(&mut turbo, e, 64);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        assert_eq!(right.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        for reg in [R8, R9, R10] {
+            assert_eq!(turbo.state.gpr[reg as usize] & 0xff, 1);
+        }
+        for reg in [RCX, RDX, R11] {
+            assert_eq!(turbo.state.gpr[reg as usize], value);
+        }
+        for offset in [0x40, 0x49, 0x78] {
+            assert_eq!(get_qword(&turbo.bus, DATA + offset), value);
+        }
+        if !warm {
+            assert!(e.stats.compiled_blocks > 0 && e.stats.helper_writes > 0);
+        } else {
+            assert_eq!((e.stats.compiled_blocks, e.stats.tlb_fills), (0, 0));
+            assert_eq!((e.stats.helper_reads, e.stats.helper_writes), (0, 0));
+        }
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+    }
+}
+
+#[test]
 fn warmed_tso_unaligned_scalar_accesses_preserve_flags_and_match_general_step() {
     let mut asm = Asm::new(CODE);
     asm.mov_imm(RSI, DATA + 15); // 16-byte boundary; every 2/4/8-byte access is unaligned.
