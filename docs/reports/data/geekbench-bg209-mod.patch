@@ -1,0 +1,75 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1214,6 +1214,32 @@
+     pub gs_base: u32,
+ }
+
++/// Direct-branch patch sites waiting for the same target within one page.
++enum PendingLinks {
++    One(usize),
++    Many(Vec<usize>),
++}
++
++impl PendingLinks {
++    fn push(&mut self, site: usize) {
++        match self {
++            Self::One(first) => {
++                let mut sites = Vec::new();
++                sites.extend([*first, site]);
++                *self = Self::Many(sites);
++            }
++            Self::Many(sites) => sites.push(site),
++        }
++    }
++
++    fn as_slice(&self) -> &[usize] {
++        match self {
++            Self::One(site) => std::slice::from_ref(site),
++            Self::Many(sites) => sites,
++        }
++    }
++}
++
+ struct BlockInfo {
+     code: usize,
+     page: u64,
+@@ -1754,7 +1780,7 @@
+     pub(crate) chain_sites: Vec<(usize, u64)>,
+     /// Per physical page: the link sites of its blocks and singles whose target block on the
+     /// same page is not translated yet, by (target RIP, code mode).
+-    chain_pending: HashMap<u64, HashMap<(u64, CodeMode), Vec<usize>>>,
++    chain_pending: HashMap<u64, HashMap<(u64, CodeMode), PendingLinks>>,
+     /// Per leaf table frame: the index of the list of TLB and lookup entries filled through it.
+     leaf_refs: HashMap<u64, u32>,
+     ref_lists: Vec<Vec<LeafRef>>,
+@@ -3420,13 +3446,14 @@
+                     self.patch_link(site, code);
+                 }
+                 Some(_) => {}
+-                None => self
+-                    .chain_pending
+-                    .entry(page)
+-                    .or_default()
+-                    .entry((target, mode))
+-                    .or_default()
+-                    .push(site),
++                None => {
++                    self.chain_pending
++                        .entry(page)
++                        .or_default()
++                        .entry((target, mode))
++                        .and_modify(|sites| sites.push(site))
++                        .or_insert(PendingLinks::One(site));
++                }
+             }
+         }
+         self.chain_sites = sites;
+@@ -3439,7 +3466,7 @@
+             return;
+         };
+         if let Some(sites) = pending.remove(&(rip, mode)) {
+-            for site in sites {
++            for &site in sites.as_slice() {
+                 self.patch_link(site, code);
+             }
+         }

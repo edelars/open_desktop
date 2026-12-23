@@ -1,0 +1,22 @@
+from pathlib import Path
+from statistics import median
+import subprocess, os, json, hashlib
+lab=Path(__file__).resolve().parent
+assert os.getuid()==os.geteuid()!=0 and os.getpriority(os.PRIO_PROCESS,0)==-5
+proc=subprocess.Popen([lab/'fan'],stdout=subprocess.PIPE,text=True)
+info=list(map(int,subprocess.check_output(["ps","-p",str(proc.pid),"-o","pid=,uid=,nice="]).split()))
+assert info==[proc.pid,os.getuid(),-5]
+text=proc.communicate()[0]
+assert proc.returncode==0
+lines=text.splitlines()
+layout={arm:list(map(int,row.split()[1:])) for arm,row in zip("ABC",lines[:3])}
+print(info,layout)
+samples={}
+for line in lines[3:]:
+    n,order,*vals=line.split()
+    samples.setdefault(n,[]).append([order]+list(map(int,vals)))
+for n,rows in samples.items():
+    assert len(rows)==12
+    cols=[[r[i] for r in rows] for i in (1,2,3)]
+    print(n, ' '.join(f'{median(c)/100000:.2f} ns [{min(c)/100000:.2f}..{max(c)/100000:.2f}]' for c in cols), 'wins vs A:',*[sum(x>y for x,y in zip(cols[0],c)) for c in cols[1:]])
+(lab/'fan.json').write_text(json.dumps(dict(pid_uid_nice=info,rustc=subprocess.check_output(['rustc','--version'],text=True).strip(),sha256={f:hashlib.sha256((lab/f).read_bytes()).hexdigest() for f in ['fan.rs','fan','mod-B.rs','mod-C.rs']},layout=layout,iterations=100000,elapsed_ns=samples))+'\n')

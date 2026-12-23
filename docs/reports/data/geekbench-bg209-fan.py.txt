@@ -1,0 +1,79 @@
+"""From workspace root: python3 fan.py "$lab". Needs mod-B.rs and mod-C.rs in lab."""
+from pathlib import Path
+import subprocess, sys
+lab=Path(sys.argv[1])
+parts=[]
+for arm in "BC":
+    source=(lab/f"mod-{arm}.rs").read_text()
+    a=source.index("enum PendingLinks {")
+    b=source.index("struct BlockInfo {",a)
+    parts.append("mod "+arm.lower()+" {\n"+source[a:b]+'''
+    #[inline(never)]
+    pub fn exercise(count: usize) {
+        let mut sites = PendingLinks::One(0);
+        for site in 1..count {
+            sites.push(site);
+        }
+        std::hint::black_box(sites.as_slice());
+    }
+
+    pub fn layout() {
+        let mut sites = PendingLinks::One(0);
+        print!("{} {} ", module_path!(), std::mem::size_of::<PendingLinks>());
+        for i in 1..=16 {
+            if i > 1 { sites.push(i-1); }
+            assert!(sites.as_slice().iter().copied().eq(0..i));
+            let cap = match &sites {
+                PendingLinks::One(_) => 0,
+                PendingLinks::Many(v) => v.capacity(),
+            };
+            print!("{cap} ");
+        }
+        println!();
+    }
+}
+''')
+parts.append('''
+#[inline(never)]
+fn original(count: usize) {
+    let mut sites = Vec::new();
+    sites.push(0usize);
+    for site in 1..count { sites.push(site); }
+    std::hint::black_box(sites.as_slice());
+}
+
+#[inline(never)]
+fn measure(work: fn(usize), count: usize) -> u128 {
+    let start = std::time::Instant::now();
+    for _ in 0..100_000 { work(std::hint::black_box(count)); }
+    start.elapsed().as_nanos()
+}
+
+fn main() {
+    let mut sites = Vec::new();
+    print!("A {} ", std::mem::size_of::<Vec<usize>>());
+    for i in 0..16usize {
+        sites.push(i);
+        print!("{} ", sites.capacity());
+    }
+    println!();
+    b::layout();
+    c::layout();
+    let cases: [fn(usize);3] = [original, b::exercise, c::exercise];
+    for count in [1,2,3,4,8,16] {
+        for work in cases { measure(work, count); }
+        for _ in 0..2 {
+            for order in ["ABC", "BCA", "CAB", "CBA", "ACB", "BAC"] {
+                let mut results = [0u128;3];
+                for letter in order.bytes() {
+                    let i = usize::from(letter-b'A');
+                    results[i] = measure(cases[i], count);
+                }
+                println!("{count} {order} {} {} {}",results[0], results[1], results[2]);
+            }
+        }
+    }
+}
+''')
+(lab/'fan.rs').write_text(''.join(parts))
+subprocess.run(['rustc','--edition=2024','-O',str(lab/'fan.rs'),'-o',str(lab/'fan')],check=True)

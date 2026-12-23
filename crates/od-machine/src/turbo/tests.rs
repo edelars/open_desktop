@@ -11179,6 +11179,67 @@ fn narrow_mulsd_memory_faults_match_general_step() {
 }
 
 #[test]
+fn three_unresolved_edges_are_all_patched_when_the_target_is_published() {
+    use od_jit::arm64::a64;
+
+    for (execution, order) in [
+        (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+        ),
+        (crate::ExecutionMode::Parallel, super::MemoryOrder::Tso),
+    ] {
+        let mut m = Machine::new(0xb209);
+        let mut code = [0x90; 0x85];
+        let rip = HIGH + CODE;
+        let target = rip + 0x80;
+        let page = CODE >> 12;
+        let sources = [rip, rip + 0x10, rip + 0x20];
+        for source in sources {
+            let offset = (source - rip) as usize;
+            code[offset] = 0xeb;
+            code[offset + 1] = (target - source - 2) as u8;
+        }
+        code[0x80..0x85].copy_from_slice(&[0x48, 0x83, 0xc0, 1, 0xf4]); // add rax,1; hlt
+        m.code(CODE, &code);
+        m.bus.set_execution_mode(execution);
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let (mut quantum, mut budget) = (0, 8);
+        let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+        let key = (target, env.mode);
+
+        let mut sites = Vec::new();
+        for source in sources {
+            let start = e.arena.base + e.arena.used;
+            e.code_for(&mut env, source).unwrap();
+            let pending = e.chain_pending[&page][&key].as_slice();
+            assert_eq!(pending.len(), sites.len() + 1);
+            assert_eq!(&pending[..sites.len()], sites.as_slice());
+            let site = pending[sites.len()];
+            assert!((start..e.arena.base + e.arena.used).contains(&site));
+            sites.push(site);
+        }
+
+        let mut expected = e.generated_words_for_test();
+        e.code_for(&mut env, target).unwrap();
+        let dest = e.lookup[e.lookup_index(target).unwrap()].code as usize;
+        assert!(
+            e.chain_pending
+                .get(&page)
+                .is_none_or(|links| !links.contains_key(&key))
+        );
+        for site in sites {
+            let index = (site - e.arena.base - e.stubs_end) / 4;
+            let branch = a64::b(((dest as i64 - site as i64) / 4) as i32);
+            assert_ne!(expected[index], branch);
+            expected[index] = branch;
+        }
+        assert_eq!(&e.generated_words_for_test()[..expected.len()], &expected);
+    }
+}
+
+#[test]
 fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
     use od_jit::arm64::a64;
     let mut m = Machine::new(0xb198);
@@ -11192,7 +11253,7 @@ fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
     let (mut quantum, mut budget) = (0, 4);
     let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
     e.code_for(&mut env, rip).unwrap();
-    let site = e.chain_pending[&(CODE >> 12)][&(target, env.mode)][0];
+    let site = e.chain_pending[&(CODE >> 12)][&(target, env.mode)].as_slice()[0];
     let i = (site - e.arena.base - e.stubs_end) / 4;
     let before = e.generated_words_for_test();
     assert_eq!(before[i - 3], a64::cbz(true, 10, 3)); // no stop pointer -> site
