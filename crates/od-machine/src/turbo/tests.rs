@@ -11256,7 +11256,8 @@ fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
     let site = e.chain_pending[&(CODE >> 12)][&(target, env.mode)].as_slice()[0];
     let i = (site - e.arena.base - e.stubs_end) / 4;
     let before = e.generated_words_for_test();
-    assert_eq!(before[i - 3], a64::cbz(true, 10, 3)); // no stop pointer -> site
+    assert_eq!(before[i - 3], a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+    assert_eq!(before[i - 2], 0x3940_014b); // LDRB W11, [X10]
     assert_eq!(before[i - 1], a64::cbnz(false, 11, 2)); // kick -> site + 1
     assert_eq!(before[i], a64::nop());
     let mut load = a64::Asm::new();
@@ -11275,10 +11276,14 @@ fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
     assert_eq!(&before[..i], &after[..i]);
     assert_eq!(&before[i + 1..], &after[i + 1..before.len()]);
 
-    // A null stop pointer now takes the patched path.
+    // A later run without a scheduler must ignore the previous run's stop byte.
+    stop.store(1, std::sync::atomic::Ordering::SeqCst);
+    e.stats = super::TurboStats::default();
     let report = run_turbo(&mut m, e, 4);
     assert_eq!(report.instructions_executed, 4);
     assert_eq!((m.state.rip, m.state.gpr[RAX as usize]), (rip, 6));
+    assert_eq!((e.stats.compiled_blocks, e.stats.general_steps), (0, 0));
+    assert_eq!(stop.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -27978,18 +27983,18 @@ fn resident_loop_codegen_has_backedge_and_tso_stop_check() {
             let stop = (entry..sub)
                 .rfind(|&i| words[i] == a64::ldr_imm(8, 10, 21, super::CTX_STOP))
                 .expect("TSO taken path checks stop");
-            assert_eq!(words[stop + 2], 0x3940_014b, "load stop byte");
+            assert_eq!(words[stop + 1], 0x3940_014b, "load stop byte");
             assert_eq!(
-                words[stop + 3] & 0xff00_001f,
+                words[stop + 2] & 0xff00_001f,
                 0x3500_000b,
                 "CBNZ W11, kicked"
             );
             assert_eq!(
-                stop + 4,
+                stop + 3,
                 sub,
                 "stop check immediately precedes budget subtraction"
             );
-            let kicked = branch_target(stop + 3, 19, 5);
+            let kicked = branch_target(stop + 2, 19, 5);
             assert!(kicked > retry && kicked + flush.len() <= words.len());
             assert_eq!(
                 &words[kicked..kicked + flush.len()],

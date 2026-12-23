@@ -1,0 +1,55 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -502,7 +502,7 @@
+     pub cr8_helper: usize, // 208
+     /// The current engine's journal bit, checked after INVLPG retires.
+     pub watch_pending: usize, // 216
+-    /// The owning vCPU's scheduler stop byte, checked at generated lookup boundaries.
++    /// Non-null during generated execution. Points to the scheduler byte or to NO_STOP.
+     pub stop: usize, // 224
+     /// Live MXCSR pointer, gated by the FP member and SSE control registers.
+     pub mxcsr: usize, // 232
+@@ -630,6 +630,8 @@
+ pub(crate) const CTX_CR8_HELPER: u32 = 208;
+ pub(crate) const CTX_WATCH_PENDING: u32 = 216;
+ pub(crate) const CTX_STOP: u32 = 224;
++/// A run without a scheduler still provides a readable byte at every TSO boundary.
++static NO_STOP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+ pub(crate) const CTX_MXCSR: u32 = 232;
+ pub(crate) const CTX_MXCSR_SSE: u32 = 240;
+ pub(crate) const CTX_CONTROL_READS: u32 = 264;
+@@ -2245,7 +2247,7 @@
+             cr8: 0,
+             cr8_helper: cr8_helper as *const () as usize,
+             watch_pending: 0,
+-            stop: 0,
++            stop: &NO_STOP as *const _ as usize,
+             mxcsr: 0,
+             mxcsr_sse: 0,
+             sti_pending: 0,
+@@ -2438,14 +2440,11 @@
+         // lookup (x0 rip)
+         let lookup_at = asm.words.len();
+         if self.memory_order == MemoryOrder::Tso {
+-            let no_stop = asm.label();
+             let stop = asm.label();
+             asm.emit(ldr_imm(8, 10, 21, CTX_STOP));
+-            asm.cbz_to(true, 10, no_stop);
+             // LDRB W11, [X10]: the scheduler publishes the atomic byte with a SeqCst store.
+             asm.emit(0x3940_0000 | (10 << 5) | 11);
+             asm.cbnz_to(false, 11, stop);
+-            asm.bind(no_stop);
+             let miss = asm.label();
+             asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
+             asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
+@@ -4216,9 +4215,7 @@
+         self.ctx.budget = budget.min(i64::MAX as u64) as i64;
+         self.ctx.env = (env as *mut RunEnv<'_>).cast();
+         self.ctx.watch_pending = env.ram.watch_pending_cell(self.engine_index) as usize;
+-        self.ctx.stop = env.native_stop.map_or(0, |stop| {
+-            stop as *const std::sync::atomic::AtomicU8 as usize
+-        });
++        self.ctx.stop = env.native_stop.unwrap_or(&NO_STOP) as *const _ as usize;
+         let known = |selector: Option<u16>| selector.map_or(0, |value| u32::from(value) | 1 << 16);
+         self.ctx.selectors = [
+             known(Some(state.es_selector)),

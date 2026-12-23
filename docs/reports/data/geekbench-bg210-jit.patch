@@ -1,0 +1,38 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7465,12 +7465,9 @@
+
+     /// Branch to `kicked` when the TSO scheduler's stop byte is set.
+     fn tso_stop_check(&mut self, kicked: Label) {
+-        let go = self.asm.label();
+         self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+-        self.asm.cbz_to(true, 10, go);
+         self.asm.emit(0x3940_0000 | (10 << 5) | 11); // LDRB W11, [X10]
+         self.asm.cbnz_to(false, 11, kicked);
+-        self.asm.bind(go);
+     }
+
+     /// Jump to the code of guest `target`. A target on the linear page of the block is a link
+@@ -7507,6 +7504,10 @@
+         if self.chain && target >> 12 == self.block_page {
+             // A link site: patched into a direct branch once the target is translated.
+             self.asm.b_abs(self.engine.lookup_stub);
++            if self.memory_order == super::MemoryOrder::Tso {
++                // Keep TSO block spacing on M3. This word is after an unconditional branch.
++                self.asm.emit(a64::nop());
++            }
+         } else {
+             let index = (target ^ (target >> 12)) & (super::LOOKUP_SIZE as u64 - 1);
+             self.lookup_jump(Some(index));
+@@ -20593,7 +20594,10 @@
+                 if ctx.engine.test_force_resident_loop_kick {
+                     let no_stop = ctx.asm.label();
+                     ctx.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+-                    ctx.asm.cbz_to(true, 10, no_stop);
++                    // Inject a kick only into a real scheduler byte.
++                    ctx.asm.mov_imm64(11, &super::NO_STOP as *const _ as u64);
++                    ctx.asm.emit(a64::eor_reg(true, 11, 10, 11));
++                    ctx.asm.cbz_to(true, 11, no_stop);
+                     ctx.asm.emit(a64::movz(false, 11, 1, 0));
+                     ctx.asm.emit(0x3900_014b); // STRB W11, [X10]
+                     ctx.asm.bind(no_stop);
