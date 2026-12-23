@@ -25393,6 +25393,46 @@ fn code_watch_includes_long_saved_tail_after_prefix_retry() {
 }
 
 #[test]
+fn oversized_compile_limit_stops_at_last_slot_and_preserves_flags() {
+    use super::{MAX_BLOCK, jit::Compiled};
+    let mut page = [0x90; 4096]; // NOPs until the last slot
+    let last = MAX_BLOCK - 1;
+    page[last..last + 8].copy_from_slice(&[
+        0x83, 0xc0, 1, // add eax,1
+        0x74, 2, // jz halt
+        0xff, 0xc3, // inc ebx
+        0xf4, // halt
+    ]);
+    let mut m = Machine::new(0xb202);
+    m.code(CODE, &page[..last + 8]);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let compiled = super::jit::compile_limited(
+        e,
+        CODE,
+        CODE >> 12,
+        page.as_ptr(),
+        context(),
+        super::CodeMode::Supervisor,
+        usize::MAX,
+        None,
+    );
+    assert!(matches!(compiled, Compiled::Block(_, MAX_BLOCK, len) if len == (last + 3) as u64));
+    assert_eq!(e.pending_decodes.len(), MAX_BLOCK);
+
+    // Execute via normal lookup. The next block must branch on the ADD in the final slot.
+    let initial = m.state.clone();
+    for (eax, expected) in [(0xffff_ffff, 0), (0, 1)] {
+        m.state = initial.clone();
+        m.state.gpr[RAX as usize] = eax;
+        m.state.gpr[RBX as usize] = 0;
+        let report = run_turbo(&mut m, e, MAX_BLOCK as u64 + 4);
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert_eq!(m.state.gpr[RBX as usize], expected);
+    }
+}
+
+#[test]
 fn compatibility_mode_translates_only_the_register_forms() {
     let compat = AccessContext {
         mode: InstructionMode::Compatibility32,

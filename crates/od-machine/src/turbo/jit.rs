@@ -20234,7 +20234,7 @@ pub(crate) fn compile(
     compile_limited(engine, rip, page, host_page, context, mode, MAX_BLOCK, None)
 }
 
-/// [`compile`] with at most `max` instructions.
+/// [`compile`] with a possibly tighter instruction limit than [`MAX_BLOCK`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_limited(
     engine: &mut TurboEngine,
@@ -20258,7 +20258,11 @@ pub(crate) fn compile_limited(
         crossed: false,
         detail_fetches: capture_detail.then(Vec::new),
     };
-    let max = if next_host.is_some() { 1 } else { max };
+    let max = if next_host.is_some() {
+        1
+    } else {
+        max.min(MAX_BLOCK)
+    };
     let _ = page;
     engine.chain_sites.clear();
     let mut insns: Vec<(u64, Instruction, Plan)> = Vec::new();
@@ -20430,8 +20434,8 @@ fn emit_decoded_prefix(
     // Flag liveness (backward): everything is live at the end and at every possible exit.
     // The same for the definedness of the flags: needed after an instruction until the static
     // effects of the instructions after it set or clear every one of them.
-    let mut live_after = vec![0u8; insns.len()];
-    let mut defined_dead_after = vec![false; insns.len()];
+    let mut live_after = [0u8; MAX_BLOCK];
+    let mut defined_dead_after = [false; MAX_BLOCK];
     let mut live = F_ALL;
     let mut defined_live = od_isa::ARITHMETIC_FLAGS;
     for (index, (_, insn, plan)) in insns.iter().enumerate().rev() {
