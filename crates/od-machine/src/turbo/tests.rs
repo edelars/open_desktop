@@ -11240,6 +11240,80 @@ fn three_unresolved_edges_are_all_patched_when_the_target_is_published() {
 }
 
 #[test]
+fn tso_parity_edges_kick_to_each_linked_successor() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let mut m = Machine::new(0xb211);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    let mut code = [0x90; 0x25];
+    code[..8].copy_from_slice(&[
+        0xc6, 0x07, 1, // mov byte [rdi],1: publish STOP before the branch
+        0x48, 0x85, 0xc0, // test rax,rax
+        0x7a, 0x18, // jp CODE+0x20
+    ]);
+    code[8..13].copy_from_slice(&[0x48, 0x83, 0xc3, 1, 0xf4]); // fallthrough: add rbx,1; hlt
+    code[0x20..0x25].copy_from_slice(&[0x48, 0x83, 0xc3, 2, 0xf4]); // taken: add rbx,2; hlt
+    m.code(CODE, &code);
+    m.state.gpr[RDI as usize] = DATA_PTR;
+    put(&m.bus, DATA_PTR, &[0]);
+    let window = m
+        .bus
+        .physical_memory()
+        .atomic_operand_window(at(DATA_PTR), 1)
+        .expect("aligned stop byte in RAM");
+    // SAFETY: guest and host writes to this RAM byte happen sequentially in this test.
+    let stop: &AtomicU8 = unsafe { &*window.host_ptr().cast::<AtomicU8>() };
+    m.state.rip = CODE;
+    let initial = m.state.clone();
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+
+    let (mut quantum, mut budget) = (0, 100);
+    let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+    e.code_for(&mut env, CODE).unwrap();
+    let page = CODE >> 12;
+    let mode = env.mode;
+    for target in [CODE + 8, CODE + 0x20] {
+        assert_eq!(e.chain_pending[&page][&(target, mode)].as_slice().len(), 1);
+    }
+
+    // Both inputs have ZF clear. Only 3 has even parity. Link each edge without a stop pointer.
+    for (rax, rbx) in [(3, 2), (1, 1)] {
+        m.state = initial.clone();
+        m.state.gpr[RAX as usize] = rax;
+        m.state.gpr[RBX as usize] = 0;
+        let report = run_turbo(&mut m, e, 100);
+        assert_eq!(report.instructions_executed, 5);
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert_eq!(m.state.gpr[RBX as usize], rbx);
+    }
+    for target in [CODE + 8, CODE + 0x20] {
+        assert!(
+            !e.chain_pending
+                .get(&page)
+                .is_some_and(|links| links.contains_key(&(target, mode)))
+        );
+    }
+
+    // The Jcc's selected direct edge sees the byte written by the guest and exits at its target.
+    for (rax, expected_rip) in [(3, CODE + 0x20), (1, CODE + 8)] {
+        stop.store(0, Ordering::SeqCst);
+        m.state = initial.clone();
+        m.state.gpr[RAX as usize] = rax;
+        m.state.gpr[RBX as usize] = 0;
+        e.stats = super::TurboStats::default();
+        let report = run_turbo_with_stop(&mut m, e, 100, Some(stop));
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
+        assert_eq!(report.instructions_executed, 3);
+        assert_eq!(m.state.rip, expected_rip);
+        assert_eq!(m.state.gpr[RBX as usize], 0);
+        assert_eq!(e.stats.retired, 3);
+        assert_eq!((e.stats.compiled_blocks, e.stats.general_steps), (0, 0));
+        assert_eq!(stop.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
 fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
     use od_jit::arm64::a64;
     let mut m = Machine::new(0xb198);

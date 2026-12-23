@@ -7470,6 +7470,17 @@ impl<'e> Ctx<'e> {
         self.asm.cbnz_to(false, 11, kicked);
     }
 
+    /// Keep the fallthrough layout and the taken entry at their original offsets.
+    /// Only the final lookup needs no space for a following direct branch.
+    fn conditional_jump(&mut self, condition: ConditionCode, next: u64, target: u64) {
+        let compact = next >> 12 == self.block_page && matches!(target >> 32, 0 | 0xffff_ffff);
+        let taken = self.asm.label();
+        self.branch_if(condition, taken);
+        self.goto(next);
+        self.asm.bind(taken);
+        self.goto_with_layout(target, compact);
+    }
+
     /// Jump to the code of guest `target`. A target on the linear page of the block is a link
     /// site: the engine overwrites the first word of its lookup path with a direct branch once
     /// the block of the target on the same physical page exists. The code of the target is then
@@ -7478,6 +7489,10 @@ impl<'e> Ctx<'e> {
     /// leaving to the loop, and the blocks of one physical page are dropped together. Any other
     /// target goes through [`Self::lookup_jump`].
     fn goto(&mut self, target: u64) {
+        self.goto_with_layout(target, false);
+    }
+
+    fn goto_with_layout(&mut self, target: u64, compact: bool) {
         if self.chain && target >> 12 == self.block_page {
             if self.memory_order == super::MemoryOrder::Tso {
                 // The scheduler's stop byte, as the lookup stub reads it: a kicked run takes the
@@ -7485,7 +7500,7 @@ impl<'e> Ctx<'e> {
                 let kicked = self.asm.label();
                 self.tso_stop_check(kicked);
                 self.links.push((self.asm.words.len(), target));
-                if matches!(target >> 32, 0 | 0xffff_ffff) {
+                if !compact && matches!(target >> 32, 0 | 0xffff_ffff) {
                     // Preserve the spacing of short jumps on M3 when MOVZ
                     // or MOVN plus at most one MOVK can form the target.
                     self.mov_imm(0, target);
@@ -7504,7 +7519,7 @@ impl<'e> Ctx<'e> {
         if self.chain && target >> 12 == self.block_page {
             // A link site: patched into a direct branch once the target is translated.
             self.asm.b_abs(self.engine.lookup_stub);
-            if self.memory_order == super::MemoryOrder::Tso {
+            if !compact && self.memory_order == super::MemoryOrder::Tso {
                 // Keep TSO block spacing on M3. This word is after an unconditional branch.
                 self.asm.emit(a64::nop());
             }
@@ -19913,24 +19928,7 @@ impl<'e> Ctx<'e> {
                         let next = self.next_rip;
                         let defined = self.defined;
                         self.emit_defined(defined);
-                        let taken = self.asm.label();
-                        match arm_cond(condition) {
-                            Some(cond) => self.asm.b_cond_to(cond, taken),
-                            None => {
-                                let asm = &mut self.asm;
-                                asm.emit(a64::eor_reg_shift(false, 13, 26, 26, a64::LSR, 4));
-                                asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 2));
-                                asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 1));
-                                if condition == ConditionCode::Parity {
-                                    asm.tbz_to(13, 0, taken);
-                                } else {
-                                    asm.tbnz_to(13, 0, taken);
-                                }
-                            }
-                        }
-                        self.goto(next);
-                        self.asm.bind(taken);
-                        self.goto(target);
+                        self.conditional_jump(condition, next, target);
                         true
                     }
                     C::Loop { kind, displacement } => {
@@ -20086,11 +20084,7 @@ impl<'e> Ctx<'e> {
                 let next = self.next_rip;
                 let defined = self.defined;
                 self.emit_defined(defined);
-                let taken = self.asm.label();
-                self.branch_if(condition, taken);
-                self.goto(next);
-                self.asm.bind(taken);
-                self.goto(target);
+                self.conditional_jump(condition, next, target);
                 true
             }
             Operation::Loop { displacement }
