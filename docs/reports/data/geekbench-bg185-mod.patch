@@ -1,0 +1,73 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -5724,14 +5724,30 @@
+     let second = (address | 0xfff).checked_add(1)?;
+     let first_len = second - address;
+     debug_assert!(first_len < size && size <= 8);
+-    let walks = [
+-        engine.stabilize_walk(env, address, kind)?,
+-        engine.stabilize_walk(env, second, kind)?,
+-    ];
+-    let parts = [
+-        (walks[0].physical, first_len),
+-        (walks[1].physical, size - first_len),
+-    ];
++    // A matching entry already has the access rights and A/D bits for this operation.
++    // Use the pair only within the current interleaved turn, with no outstanding invalidation.
++    // On a partial miss walk both pages: stabilizing one can invalidate the other entry.
++    let tlb = if write { &engine.wtlb } else { &engine.rtlb };
++    let first_page = address >> 12;
++    let second_page = second >> 12;
++    let first = &tlb[first_page as usize & (TLB_SIZE - 1)];
++    let last = &tlb[second_page as usize & (TLB_SIZE - 1)];
++    let mut walks = None;
++    let (head, tail) = if first.tag == first_page
++        && last.tag == second_page
++        && !env.ram.watch_pending_for(engine.engine_index)
++    {
++        ((first.frame << 12) | (address & 0xfff), last.frame << 12)
++    } else {
++        let pair = [
++            engine.stabilize_walk(env, address, kind)?,
++            engine.stabilize_walk(env, second, kind)?,
++        ];
++        let physical = (pair[0].physical, pair[1].physical);
++        walks = Some(pair);
++        physical
++    };
++    let parts = [(head, first_len), (tail, size - first_len)];
+     if write {
+         // Each translated leaf must be ordinary RAM, and each page generation must have room for
+         // every byte that the general step would commit there. The virtual pages can alias one
+@@ -5762,6 +5778,7 @@
+                     .code_watch_any(GuestPhysicalAddress::new(page << 12))
+                 || walks
+                     .iter()
++                    .flatten()
+                     .flat_map(|walk| walk.tables.iter().flatten())
+                     .any(|table| table.get() >> 12 == page)
+             {
+@@ -5782,7 +5799,9 @@
+             }
+         }
+     }
+-    if !walks.iter().all(|walk| apply_ad(walk, write)) {
++    if let Some(pair) = &walks
++        && (!apply_ad(&pair[0], write) || !apply_ad(&pair[1], write))
++    {
+         return None;
+     }
+     let mut bytes = value.to_le_bytes();
+@@ -5814,8 +5833,10 @@
+         }
+     }
+     engine.stats.cross_page_accesses += 1;
+-    engine.fill_fast(env, address, &walks[0], write);
+-    engine.fill_fast(env, second, &walks[1], write);
++    if let Some(pair) = &walks {
++        engine.fill_fast(env, address, &pair[0], write);
++        engine.fill_fast(env, second, &pair[1], write);
++    }
+     Some(HelperResult {
+         value: if write { 0 } else { u64::from_le_bytes(bytes) },
+         status: 0,

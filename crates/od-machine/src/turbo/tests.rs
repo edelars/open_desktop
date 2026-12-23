@@ -1260,6 +1260,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // for each MOVDQU. Block alignment rounds the two five-word savings.
     // BG184 shares the fill and split paths across both MOVDQU directions.
     // Only the SSE signature changes, including the local call and return.
+    // BG185 shares the scalar load and store miss handler. The locked,
+    // SSE and direct branch signatures stay unchanged.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1271,8 +1273,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (244, 0xfb3d_b988_9c23_1005),
-            (236, 0xb28f_89a8_1859_845c),
+            (216, 0xda77_8545_9fef_cb6f),
+            (208, 0x57d3_e7cb_a151_2761),
         ),
         (
             "sse",
@@ -19670,6 +19672,262 @@ fn accesses_to_a_non_ram_region_match_the_general_step() {
     });
     assert!(outcome.report.mmio_written || outcome.report.exit != "Run(Halted)");
     assert_generated(&outcome, "mmio");
+}
+
+/// BG185: two repeated split scalar reads and writes in Interleaved mode should fill each
+/// read/write TLB pair once, then hit both page tags on the repeated access.
+#[test]
+fn interleaved_split_scalar_reuses_both_tlb_pages() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x1fff);
+    asm.mov_imm(R8, 0x8877_6655_4433_2211);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+    asm.op(&[], 8, &[0x8B], RCX, Rm::M(RDI, 0), &[]);
+    asm.op(&[], 8, &[0x89], R8, Rm::M(RDI, 0), &[]);
+    asm.mov_imm(R8, 0x1020_3040_5060_7080);
+    asm.op(&[], 8, &[0x89], R8, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        put(
+            &m.bus,
+            DATA + 0x1fff,
+            &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
+        );
+    };
+    let (relaxed, tso) = Case::new("BG185 repeated split scalar", 0xb185, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!(out.state.gpr[RAX as usize], 0xf0de_bc9a_7856_3412);
+        assert_eq!(out.state.gpr[RCX as usize], 0xf0de_bc9a_7856_3412);
+        assert_eq!(out.stats.cross_page_accesses, 4);
+        assert_eq!(
+            out.stats.tlb_fills, 4,
+            "both pages fill once per access kind"
+        );
+        assert_eq!(
+            get_qword(&out.turbo.bus, DATA + 0x1fff),
+            0x1020_3040_5060_7080
+        );
+    }
+}
+
+/// A warmed first page must not hide a changed or refused second page. First remap the second
+/// leaf and confirm its new byte participates in the split read; then clear that PTE and confirm
+/// the same warmed first page still produces the exact page fault.
+#[test]
+fn split_scalar_rechecks_second_page_after_remap_and_refusal() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x0fff);
+    // Warm the first page even if both entries were invalidated by the PTE write.
+    asm.enc(&[], true, false, &[0x0F, 0xB6], RCX, Rm::M(RDI, 0), &[]);
+    let fault_rip = asm.pc();
+    asm.enc(&[], true, false, &[0x0F, 0xB7], RAX, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let second_pte = PT_A + ((DATA + 0x1000) >> 12) * 8;
+    let remapped_pte = (ALT + 0x1000) | P | RW;
+    let between = move |m: &mut Machine, call: usize| {
+        if call == 1 {
+            put_qword(&m.bus, second_pte, remapped_pte);
+        } else if call == 2 {
+            put_qword(&m.bus, second_pte, 0);
+        }
+        m.state.rip = CODE;
+        m.state.activity = Some(CpuActivity::Running);
+    };
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        m.idt();
+        put(&m.bus, DATA + 0x0fff, &[0x34, 0x12]);
+        put(&m.bus, ALT + 0x1000, &[0x56]);
+    };
+    let (relaxed, tso) = Case::new("BG185 split remap then second-page fault", 0xb185, &prepare)
+        .program(&program)
+        .budget(16)
+        .calls(3)
+        .between(&between)
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.state.gpr[RAX as usize], 0x5634);
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!(out.report.delivered.1, 1);
+        assert_eq!(
+            delivered_page_fault(out),
+            (0, fault_rip, Some(DATA + 0x1000))
+        );
+    }
+}
+
+#[test]
+fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
+    use od_jit::arm64::a64;
+    thread_local! {
+        static CALLS: RefCell<Vec<(u64,u64,u64,u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn observe(
+        ctx: *mut super::TurboCtx,
+        address: u64,
+        op: u64,
+        value: u64,
+        rip: u64,
+    ) -> super::HelperResult {
+        CALLS.with(|calls| calls.borrow_mut().push((address, op, value, rip)));
+        // SAFETY: the wrapper forwards the original generated-code ABI unchanged.
+        unsafe { super::mem_helper(ctx, address, op, value, rip) }
+    }
+    // Distinct pages force all eight calls, including stores from R8 (x30).
+    let start = HIGH + CODE + 0x520;
+    let mut asm = Asm::new(start);
+    let value = 0x8877_6655_4433_2211;
+    asm.mov_imm(RDI, DATA);
+    asm.mov_imm(R8, value);
+    let mut expected = Vec::new();
+    for (i, size) in [1u8, 2, 4, 8].into_iter().enumerate() {
+        let offset = i as i32 * 0x1000 + 8;
+        let op = super::OP_MMIO | u64::from(size);
+        let low = value & (u64::MAX >> (64 - 8 * size));
+        expected.push((DATA + offset as u64, op | super::OP_WRITE, low, asm.pc()));
+        asm.op(&[], size, &[wide(0x88, size)], R8, Rm::M(RDI, offset), &[]);
+        expected.push((DATA + 0x4000 + offset as u64, op, 0, asm.pc()));
+        asm.op(
+            &[],
+            size,
+            &[wide(0x8a, size)],
+            R9 + i as u8,
+            Rm::M(RDI, offset + 0x4000),
+            &[],
+        );
+    }
+    asm.hlt();
+    let prepare = |m: &mut Machine| {
+        m.code(CODE + 0x520, &asm.bytes);
+        m.state.rip = start;
+        m.state.rflags |= CF | ZF;
+        for i in 4..8 {
+            put_qword(&m.bus, DATA + i * 0x1000 + 8, value + i);
+        }
+    };
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0xb185);
+        let mut turbo = Machine::new(0xb185);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let left = run_reference(&mut reference, 32);
+        let mut engine = Engine::fresh(&turbo, order);
+        let e = engine.get();
+        let helper = e.ctx.mem_helper;
+        e.ctx.mem_helper = observe as *const () as usize;
+        let right = run_turbo(&mut turbo, e, 32);
+        e.ctx.mem_helper = helper;
+        assert_eq!(CALLS.with(|calls| calls.take()), expected);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        assert_eq!(turbo.state.gpr[R8 as usize], value);
+        assert_eq!(turbo.state.rflags & (CF | ZF), CF | ZF);
+        assert_eq!((e.stats.compiled_blocks, e.stats.general_steps), (1, 1));
+        let load = a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER);
+        assert_eq!(
+            e.generated_words_for_test()
+                .iter()
+                .filter(|&&word| word == load)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn shared_memory_call_preserves_carry_and_takes_the_correct_device_exit() {
+    for refused in [false, true] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, DATA);
+        asm.mov_imm(R8, 0x1122_3344_5566_7788);
+        // RCL qword [rdi],1. The store miss must preserve the carry in x17.
+        asm.op(&[], 8, &[0xd1], 2, Rm::M(RDI, 0), &[]);
+        asm.mov_imm(RSI, MMIO_LINEAR);
+        let offset = if refused { REFUSING.start } else { 0x40 };
+        asm.op(&[], 4, &[0x89], R8, Rm::M(RSI, offset as i32), &[]);
+        asm.op(&[], 8, &[0x89], R8, Rm::M(RDI, 0x1000), &[]);
+        asm.hlt();
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &asm.bytes);
+            m.state.rflags &= !CF;
+            put_qword(&m.bus, DATA, 0x8000_0000_0000_0001);
+            put_qword(&m.bus, DATA + 0x1000, 0);
+        };
+        let (relaxed, tso) = Case::new("shared device exit", 0xb185, &prepare)
+            .program(&asm.bytes)
+            .budget(32)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.state.rflags & CF, CF);
+            assert_eq!(get_qword(&out.turbo.bus, DATA), 2);
+            assert_eq!(out.turbo.mmio.lock().unwrap().log.len(), 1);
+            assert!(out.stats.helper_writes >= 2);
+            let last = get_qword(&out.turbo.bus, DATA + 0x1000);
+            if refused {
+                assert!(out.report.exit.contains("MemoryError"));
+                assert_eq!(last, 0);
+            } else {
+                assert_eq!(out.report.exit, "Run(Halted)");
+                assert_eq!(out.stats.mmio_accesses, 1);
+                assert_eq!(last, 0x1122_3344_5566_7788);
+            }
+        }
+    }
+}
+
+/// A split scalar store faults on the second page after prior mixed-width accesses. It must not
+/// partially commit, and the nested helper call must leave the value pinned in R8 intact.
+#[test]
+fn shared_memory_call_split_store_fault_preserves_pinned_r8_and_prior_state() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(R8, 0x8877_6655_4433_2211);
+    asm.mov_imm(RDI, DATA + 0x1000);
+    asm.op(&[], 1, &[0x88], R8, Rm::M(RDI, 0), &[]);
+    asm.op(&[], 2, &[0x89], R8, Rm::M(RDI, 0x1000), &[]);
+    asm.mov_imm(RDI, DATA + 0x7fff);
+    let fault_rip = asm.pc();
+    asm.op(&[], 2, &[0x89], R8, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let fault_address = DATA + DATA_PAGES * 0x1000;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.idt();
+        m.state.rflags |= CF | ZF;
+        put_qword(&m.bus, DATA + 0x1000, 0);
+        put_qword(&m.bus, DATA + 0x2000, 0);
+        put(&m.bus, DATA + 0x7fff, &[0x5a]);
+    };
+    let (relaxed, tso) = Case::new("BG185 split store fault", 0xb185, &prepare)
+        .program(&program)
+        .budget(32)
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!(out.report.delivered.0, 1);
+        assert_eq!(
+            delivered_page_fault(out),
+            (2, fault_rip, Some(fault_address))
+        );
+        assert_eq!(out.state.gpr[R8 as usize], 0x8877_6655_4433_2211);
+        assert_eq!(out.state.rflags & (CF | ZF), CF | ZF);
+        assert_eq!(get_qword(&out.turbo.bus, DATA + 0x1000), 0x11);
+        assert_eq!(get_qword(&out.turbo.bus, DATA + 0x2000), 0x2211);
+        assert_eq!(get_qword(&out.turbo.bus, DATA + 0x7ff8) >> 56, 0x5a);
+        assert!(out.stats.helper_writes > 0);
+    }
+    assert_eq!(relaxed.state, tso.state);
 }
 
 /// S7-32: plain loads and stores of every width to the device page (MOV r, m and m, r/imm;

@@ -1,0 +1,236 @@
+// BG185. Append to the BG184 turbo/tests.rs after a newline.
+fn bg185_machine(form: &str, n: usize, iters: u64, split: bool) -> Machine {
+    let mut a = Asm::new(CODE);
+    for i in 0..n {
+        let disp = if split { 0 } else { ((i % 16) * 8) as u8 };
+        let pair = if split { 0 } else { ((i / 2 % 16) * 8) as u8 };
+        let op = match form {
+            "load" => [0x48, 0x8b, 0x43, disp],  // mov rax,[rbx+d]
+            "store" => [0x4c, 0x89, 0x47, disp], // mov [rdi+d],r8
+            "copy" if i % 2 == 0 => [0x4c, 0x8b, 0x43, pair],
+            "copy" => [0x4c, 0x89, 0x47, pair],
+            "add" => [0x48, 0x03, 0x43, disp], // add rax,[rbx+d]
+            "rmw" => [0x48, 0x31, 0x47, disp], // xor [rdi+d],rax
+            "mix" => match i % 4 {
+                0 => [0x4c, 0x8b, 0x43, disp],
+                1 => [0x4c, 0x03, 0x43, disp],
+                2 => [0x4c, 0x89, 0x47, disp],
+                _ => [0x4c, 0x31, 0x47, disp],
+            },
+            "reg" => [0x48, 0x83, 0xc0, 0x01],
+            _ => unreachable!(),
+        };
+        a.raw(&op);
+    }
+    if iters > 1 {
+        a.raw(&[0x48, 0xff, 0xc9]); // dec rcx
+        let disp = -(a.bytes.len() as i32 + 6);
+        a.raw(&[0x0f, 0x85]);
+        a.raw(&disp.to_le_bytes());
+    }
+    a.hlt();
+    let mut m = Machine::new(0xb185);
+    m.code(CODE, &a.bytes);
+    let base = DATA + if split { 0xffc } else { 0 };
+    m.state.gpr[RCX as usize] = iters;
+    m.state.gpr[RBX as usize] = base;
+    m.state.gpr[RDI as usize] = base + 0x2000;
+    m.state.gpr[RAX as usize] = 0x1234_5678_9abc_def0;
+    m.state.gpr[R8 as usize] = 0x8765_4321_fedc_ba98;
+    for i in 0..16 {
+        put_qword(&m.bus, base + 8 * i, (i + 1) * 0x123_4567_89ab);
+    }
+    put(&m.bus, base + 0x2000, &[0x54; 128]);
+    m
+}
+
+const BG185_FORMS: [&str; 7] = ["load", "store", "copy", "add", "rmw", "mix", "reg"];
+
+#[test]
+#[ignore]
+fn bg185_size() {
+    for form in BG185_FORMS {
+        for n in [1, 2, 3, 4, 8, 16, 32, 60, 64, 128] {
+            let mut reference = bg185_machine(form, n, 1, false);
+            let left = run_reference(&mut reference, 256);
+            assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
+                let mut m = bg185_machine(form, n, 1, false);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let right = run_turbo(&mut m, e, 256);
+                assert_eq!(
+                    difference(&reference, &m, &view(&left), &view(&right)),
+                    None
+                );
+                assert_eq!((e.stats.retired, e.stats.general_steps), (n as u64, 1));
+                let calls = e
+                    .generated_words_for_test()
+                    .iter()
+                    .filter(|&&w| {
+                        w == od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER)
+                    })
+                    .count();
+                println!(
+                    "SIZE form={form} n={n} order={order:?} blocks={} words={} calls={calls}",
+                    e.stats.compiled_blocks,
+                    e.generated_words_for_test().len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg185_arena() {
+    use std::time::Instant;
+    for form in BG185_FORMS {
+        let n = 4096;
+        let mut reference = bg185_machine(form, n, 1, false);
+        let left = run_reference(&mut reference, 5000);
+        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        for mib in [1, 16] {
+            let mut m = bg185_machine(form, n, 1, false);
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            assert!(e.arena.size >= mib << 20);
+            e.arena.size = mib << 20;
+            let passes = if mib == 1 { 1 } else { 128 };
+            let mut cold = 0;
+            let mut second = 0;
+            let mut warm = 0;
+            let mut blocks = [0; 2];
+            let mut drops = [0; 2];
+            for pass in 0..=passes {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                put(&m.bus, DATA + 0x2000, &[0x54; 128]);
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, 5000);
+                let elapsed = start.elapsed().as_nanos();
+                if pass <= 1 {
+                    blocks[pass] = e.stats.compiled_blocks;
+                    drops[pass] = e.stats.code_drops_nospace;
+                    if pass == 0 {
+                        cold = elapsed;
+                    } else {
+                        second = elapsed;
+                    }
+                }
+                if pass > 0 {
+                    warm += elapsed;
+                    if mib == 16 {
+                        assert_eq!(
+                            (e.stats.compiled_blocks, e.stats.code_drops_nospace),
+                            (0, 0)
+                        );
+                    }
+                }
+                assert_eq!(e.stats.retired + e.stats.general_steps, 4097);
+                assert!(e.stats.general_steps <= 1 + e.stats.code_drops_nospace);
+                if pass <= 1 || pass == passes {
+                    assert_eq!(
+                        difference(&reference, &m, &view(&left), &view(&right)),
+                        None,
+                        "{form} {mib} {pass}"
+                    );
+                }
+            }
+            println!(
+                "ARENA form={form} mode=mib{mib} passes={passes} cold_ns={cold} second_ns={second} warm_ns={warm} cold_blocks={} warm_blocks={} cold_drops={} warm_drops={} bytes={}",
+                blocks[0], blocks[1], drops[0], drops[1], e.arena.used
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg185_cycles() {
+    use std::time::Instant;
+    for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
+        for form in BG185_FORMS {
+            for n in [2, 8, 32, 60] {
+                let iters = 600_000 / n as u64;
+                let retired = iters * (n as u64 + 2);
+                let mut m = bg185_machine(form, n, iters, false);
+                let initial = (m.state.clone(), m.fp.clone(), m.defined);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let mut time = [0; 2];
+                for (pass, t) in time.iter_mut().enumerate() {
+                    m.state = initial.0.clone();
+                    m.fp = initial.1.clone();
+                    m.defined = initial.2;
+                    put(&m.bus, DATA + 0x2000, &[0x54; 128]);
+                    e.stats = super::TurboStats::default();
+                    let start = Instant::now();
+                    let out = run_turbo(&mut m, e, retired + 1);
+                    *t = start.elapsed().as_nanos();
+                    assert_eq!(out.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                    assert_eq!((e.stats.retired, e.stats.general_steps), (retired, 1));
+                    assert_eq!(m.state.gpr[RCX as usize], 0);
+                    if pass > 0 {
+                        assert_eq!(e.stats.compiled_blocks, 0);
+                    }
+                }
+                println!(
+                    "LOOP form={form} mode=n{n} order={order:?} cold_ns={} warm_ns={} words={} rax={} r8={} dst={}",
+                    time[0],
+                    time[1],
+                    e.generated_words_for_test().len(),
+                    m.state.gpr[RAX as usize],
+                    m.state.gpr[R8 as usize],
+                    get_qword(&m.bus, DATA + 0x2000)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg185_split() {
+    use std::time::Instant;
+    for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
+        for form in ["copy", "add", "rmw"] {
+            let iters = 512;
+            let n = 8;
+            let mut m = bg185_machine(form, n, iters, true);
+            let mut reference = bg185_machine(form, n, iters, true);
+            let left = run_reference(&mut reference, 6000);
+            assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, order);
+            let e = engine.get();
+            let mut time = [0; 2];
+            for (pass, t) in time.iter_mut().enumerate() {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                put(&m.bus, DATA + 0x2ffc, &[0x54; 128]);
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let out = run_turbo(&mut m, e, 6000);
+                *t = start.elapsed().as_nanos();
+                assert_eq!(difference(&reference, &m, &view(&left), &view(&out)), None);
+                assert_eq!(e.stats.general_steps, 1, "{form} {order:?}");
+                assert_eq!(
+                    e.stats.helper_reads + e.stats.helper_writes,
+                    if form == "rmw" { 8192 } else { 4096 }
+                );
+                if pass > 0 {
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+            }
+            println!(
+                "SPLIT form={form} mode=split order={order:?} cold_ns={} warm_ns={}",
+                time[0], time[1]
+            );
+        }
+    }
+}
