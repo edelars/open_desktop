@@ -17618,6 +17618,70 @@ fn sse_approx_edges_preserve_guest_and_host_state() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_approx_does_not_set_packed_precision() {
+    let _restore = PackedHostFpRestore::capture();
+    // The first ADDPS can already have saved FPSR. A cold load may restore
+    // that save, and each subsequent approximation must still leave PE alone.
+    let code = [
+        0x0f, 0x58, 0xe5, // addps xmm4,xmm5
+        0x0f, 0x53, 0xd3, // rcpps xmm2,xmm3
+        0x0f, 0x53, 0x10, // rcpps xmm2,[rax]
+        0xf3, 0x0f, 0x52, 0xf3, // rsqrtss xmm6,xmm3
+        0x0f, 0x58, 0xc1, // addps xmm0,xmm1 (exact)
+        0x0f, 0x58, 0xc1, // addps xmm0,xmm1 (exact)
+        0xf3, 0x0f, 0x53, 0xf3, // isolated rcpss xmm6,xmm3
+        0x0f, 0x58, 0xc1, // addps xmm0,xmm1 (exact)
+        0x0f, 0x58, 0xc7, // addps xmm0,xmm7 (inexact)
+    ];
+    let splat = |bits: u32| -> [u8; 16] { bits.to_le_bytes().repeat(4).try_into().unwrap() };
+    for sticky in [false, true] {
+        let make = || {
+            let mut m = Machine::new(221);
+            m.sse(29);
+            m.code(CODE, &code);
+            m.state.gpr[RAX as usize] = DATA;
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.mxcsr = if sticky { 0x1fa0 } else { 0x1f80 };
+            sse.xmm[0] = splat(0x3f80_0000);
+            sse.xmm[1] = sse.xmm[0];
+            sse.xmm[3] = splat(0x4040_0000);
+            sse.xmm[4] = sse.xmm[0];
+            sse.xmm[7] = splat(0x3440_0000);
+            sse.xmm[5] = if sticky { sse.xmm[7] } else { sse.xmm[1] };
+            put(&m.bus, DATA, &splat(0x40e0_0000));
+            m
+        };
+        for budget in [4, 6, 8, 9] {
+            let mut reference = make();
+            let mut turbo = make();
+            let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+            let e = engine.get();
+            e.test_clobber_xmm_homes_on_mem_helper = true;
+            e.ctx.mem_helper = observe_deferred_mem_helper as *const () as usize;
+            DEFERRED_HELPER_FPSR.with(|cell| cell.set(u64::MAX));
+            let expected = run_reference(&mut reference, budget);
+            packed_pair_host_state(1 << 27, true);
+            let actual = run_turbo(&mut turbo, e, budget);
+            // The helper receives the clean snapshot and sets bit 3 on return.
+            packed_pair_host_state((1 << 27) | 8, false);
+            assert_eq!(DEFERRED_HELPER_FPSR.with(|cell| cell.get()), 1 << 27);
+            assert!(e.stats.helper_reads > 0);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&expected), &view(&actual)),
+                None
+            );
+            assert_eq!((e.stats.retired, e.stats.general_steps), (budget, 0));
+            assert_eq!(e.ctx.deferred_fpsr, 0);
+            assert_eq!(
+                turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20 != 0,
+                sticky || budget == 9
+            );
+        }
+    }
+}
+
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
 /// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
 /// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a

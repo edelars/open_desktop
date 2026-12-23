@@ -1,0 +1,60 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -9000,10 +9000,10 @@
+
+     fn emit_sse(&mut self, form: SseForm) -> bool {
+         let bounded_fma = Self::bounded_fma(form);
+         let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
+-        if bounded_packed {
+-            // The fast path may open the slot; all other paths are conservatively covered.
++        if bounded_packed || matches!(form, SseForm::FpApprox { .. }) {
++            // Both templates can leave host IXC set and the original FPSR in the slot.
+             self.deferred_fpsr_may_be_live = true;
+         } else if !matches!(form, SseForm::Copy { .. } | SseForm::Move128 { .. })
+             && self.deferred_fpsr_may_be_live
+         {
+@@ -12842,17 +12842,18 @@
+         let record = self.asm.label();
+         self.asm.tbnz_to(12, 5, record);
+         Self::commit_fp_inexact(&mut self.asm, done);
+         self.asm.bind(record);
+-        // Record the original status once; later bounded operations may retain IXC.
+-        self.asm
+-            .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+-        self.asm.cbnz_to(true, 13, done);
+-        self.asm
+-            .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
+-        self.asm
+-            .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++        Self::record_deferred_fpsr(&mut self.asm, done);
+         self.asm.b_to(done);
++    }
++
++    /// Save the original status once, even if a later snapshot sees IXC set.
++    fn record_deferred_fpsr(asm: &mut Asm, done: Label) {
++        asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++        asm.cbnz_to(true, 13, done);
++        asm.emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
++        asm.emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+     }
+
+     /// Legacy packed arithmetic uses v1 for the memory operand. A repeated
+     /// address still needs a new load and TSO barrier, even on the fast path.
+@@ -15917,9 +15918,16 @@
+             asm.emit(a64::ins_s0(dreg, result));
+         }
+         asm.emit(a64::cbz(true, 14, 2));
+         asm.emit(a64::msr_fpcr(14));
+-        asm.emit(a64::msr_fpsr(15));
++
++        // RCP has normal inputs below 2^126. RSQRT has positive normals or
++        // +Inf. Only IXC can change, and neither instruction sets guest PE.
++        // A later bounded operation with PE clear checks IXC in admit_packed.
++        let done = asm.label();
++        asm.tbnz_to(15, 4, done);
++        Self::record_deferred_fpsr(asm, done);
++        asm.bind(done);
+         self.xmm_mark_dirty(dst);
+     }
+
+     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`

@@ -1,0 +1,127 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6391,8 +6391,11 @@
+     /// The next scalar operation inherits guest rounding and cumulative
+     /// IXC. x14/x15 hold the host snapshot. w0 holds the last committed
+     /// MXCSR with bit 31 set if IXC may still need merging into PE.
+     scalar_fp_next: Option<(usize, u64)>,
++    /// A consecutive RCP/RSQRT inherits the MXCSR check. A register
++    /// operand also keeps the previous instruction's FPSR save live.
++    approx_next: Option<(usize, u64)>,
+     /// Per-block leaf routines for the full scalar path, indexed by SS/SD.
+     scalar_inputs: [Option<usize>; 2],
+     scalar_results: [Option<usize>; 2],
+     /// Shared DE classification and FP status setup for legacy packed SSE.
+@@ -9000,10 +9003,18 @@
+
+     fn emit_sse(&mut self, form: SseForm) -> bool {
+         let bounded_fma = Self::bounded_fma(form);
+         let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
+-        if bounded_packed {
+-            // The fast path may open the slot; all other paths are conservatively covered.
++        // An isolated approximation before other arithmetic is cheaper with
++        // immediate restore: a live IXC can force the following ADD onto its full path.
++        let defer_approx = matches!(form, SseForm::FpApprox { .. })
++            && (self.approx_next == Some((self.k, self.rip))
++                || self.insns.get(self.k + 1).is_none_or(|(_, insn, plan)| {
++                    plan.role == Role::Terminator
++                        || matches!(sse_form(insn), Some(SseForm::FpApprox { .. }))
++                }));
++        if bounded_packed || defer_approx {
++            // Both templates can leave host IXC set and the original FPSR in the slot.
+             self.deferred_fpsr_may_be_live = true;
+         } else if !matches!(form, SseForm::Copy { .. } | SseForm::Move128 { .. })
+             && self.deferred_fpsr_may_be_live
+         {
+@@ -9027,8 +9038,9 @@
+                 | SseForm::Punpckldq { .. }
+                 | SseForm::Punpcklqdq { .. }
+                 | SseForm::VexMove128 { bits: 256, .. }
+         ) || bounded_packed
++            || defer_approx
+             || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape))
+             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+         // Pending chains prove the run-wide XMM gate even with no resident
+@@ -10809,9 +10821,9 @@
+                 scalar,
+                 dst,
+                 src,
+             } => {
+-                self.fp_approx(rsqrt, scalar, dst, src);
++                self.fp_approx(rsqrt, scalar, dst, src, defer_approx);
+             }
+             SseForm::FpRound {
+                 shape,
+                 dst,
+@@ -15844,13 +15856,16 @@
+
+     /// RCP/RSQRT follow the binary32 reference. Lanes needing a bitwise fixup
+     /// compute on 1.0 and select the special result afterwards. Nothing here
+     /// changes NZCV or guest MXCSR.
+-    fn fp_approx(&mut self, rsqrt: bool, scalar: bool, dst: u8, src: Sse3Source) {
++    fn fp_approx(&mut self, rsqrt: bool, scalar: bool, dst: u8, src: Sse3Source, defer: bool) {
+         use a64::VecOp::Cmgt;
+
+-        let exit = self.exit_before();
+-        self.fp_mxcsr_gate(exit);
++        let adjacent = self.approx_next == Some((self.k, self.rip));
++        if !adjacent {
++            let exit = self.exit_before();
++            self.fp_mxcsr_gate(exit);
++        }
+         let sreg = self.fp_load_source(src, if scalar { 4 } else { 16 });
+         let dreg = Self::xmm_home(dst);
+         if scalar {
+             // A memory helper can invalidate the destination's upper lanes.
+@@ -15894,9 +15909,24 @@
+
+         constant(asm, 3, 1.0f32.to_bits());
+         asm.emit(a64::vorr(0, sreg, sreg));
+         asm.emit(a64::vbit16b(0, 3, 2));
+-        emit_fp_snapshot(asm);
++        if defer {
++            // RCP has normal inputs below 2^126 in magnitude. RSQRT has positive
++            // normals or +Inf. Only IXC can change, and neither instruction sets PE.
++            // Save once before the first operation, or after a possible memory helper.
++            // A later bounded operation with PE clear checks IXC in admit_packed.
++            if !adjacent || matches!(src, Sse3Source::Memory(_)) {
++                asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++                asm.emit(a64::cbnz(true, 13, 4));
++                asm.emit(a64::mrs_fpsr(13));
++                asm.emit(a64::orr_imm(true, 13, 13, 1u64 << 63).unwrap());
++                asm.emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++            }
++            asm.emit(a64::mrs_fpcr(14));
++        } else {
++            emit_fp_snapshot(asm);
++        }
+         // FPCR = 0 selects nearest rounding with traps disabled. Skip redundant writes.
+         asm.emit(a64::cbz(true, 14, 2));
+         asm.emit(a64::msr_fpcr(XZR));
+         if rsqrt {
+@@ -15917,10 +15947,13 @@
+             asm.emit(a64::ins_s0(dreg, result));
+         }
+         asm.emit(a64::cbz(true, 14, 2));
+         asm.emit(a64::msr_fpcr(14));
+-        asm.emit(a64::msr_fpsr(15));
++        if !defer {
++            asm.emit(a64::msr_fpsr(15));
++        }
+         self.xmm_mark_dirty(dst);
++        self.approx_next = defer.then_some((self.k + 1, self.next_rip));
+     }
+
+     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`
+     /// for an unaligned one and every access the memory helper does not take leave before the
+@@ -20512,8 +20545,9 @@
+         k: 0,
+         len,
+         fp_env_next: None,
+         scalar_fp_next: None,
++        approx_next: None,
+         scalar_inputs: [None; 2],
+         scalar_results: [None; 2],
+         packed_inputs: None,
+         fma_inputs: None,

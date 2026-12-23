@@ -601,7 +601,7 @@ pub(crate) struct TurboCtx {
     /// CPUID TZCNT/LZCNT feature bits for this run.
     pub count_features: u64, // 552
     pub xcr0_evex: u64, // 560
-    /// FPSR captured before a deferred packed inexact; bit 63 marks a live save.
+    /// FPSR before a deferred packed or approximate operation; bit 63 marks a live save.
     pub deferred_fpsr: u64, // 568
 }
 
