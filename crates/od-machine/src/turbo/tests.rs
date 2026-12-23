@@ -22054,6 +22054,132 @@ fn warm_lookup_budget_matches_the_native_block_prefix() {
 }
 
 #[test]
+fn scalar_write_alias_replacement_and_leaf_revocation_keep_the_current_frame() {
+    use super::MemoryOrder::{Relaxed, Tso};
+    use crate::ExecutionMode::{Interleaved, Parallel};
+    const PT_C: u64 = 0xa000;
+    const STRIDE: u64 = (super::TLB_SIZE as u64) * 0x1000;
+
+    for (execution, order) in [(Parallel, Tso), (Interleaved, Relaxed)] {
+        let mut m = Machine::new(0xb200);
+        m.bus.set_execution_mode(execution);
+        let addrs = [DATA, DATA + STRIDE, DATA + 2 * STRIDE];
+        let pte = (DATA >> 12) & 0x1ff;
+        for (address, pt, frame) in [
+            (addrs[0], PT_A, DATA),
+            (addrs[1], PT_B, DATA),
+            (addrs[2], PT_C, ALT),
+        ] {
+            put_qword(&m.bus, PD_A + ((address >> 21) & 0x1ff) * 8, pt | P | RW);
+            put_qword(&m.bus, pt + pte * 8, frame | P | RW | NX);
+        }
+        // Use a different slot to drain each pending page-table write.
+        let drain = DATA + 0x1000;
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let index = (addrs[0] >> 12) as usize & (super::TLB_SIZE - 1);
+        let current = |e: &super::TurboEngine, tag, frame| {
+            assert_eq!((e.wtlb[index].tag, e.wtlb[index].frame), (tag, frame))
+        };
+        for (address, value) in addrs[..2].iter().copied().zip([0x11, 0x22]) {
+            assert_eq!(run_scalar_mem_helper(&m, e, address, true, value).1, 0);
+        }
+        current(e, addrs[1] >> 12, DATA >> 12);
+        // The old leaf must leave B live. Revoking B itself must clear it.
+        m.bus
+            .physical_memory()
+            .store_u64(at(PT_A + pte * 8), ALT | P | RW | NX, |_| {})
+            .unwrap();
+        assert_eq!(run_scalar_mem_helper(&m, e, drain, true, 0x44).1, 0);
+        current(e, addrs[1] >> 12, DATA >> 12);
+        m.bus
+            .physical_memory()
+            .store_u64(at(PT_B + pte * 8), ALT | P | RW | NX, |_| {})
+            .unwrap();
+        assert_eq!(run_scalar_mem_helper(&m, e, drain, true, 0x45).1, 0);
+        assert_eq!(e.wtlb[index].tag, u64::MAX);
+        m.bus
+            .physical_memory()
+            .store_u64(at(PT_B + pte * 8), DATA | P | RW | NX, |_| {})
+            .unwrap();
+        assert_eq!(run_scalar_mem_helper(&m, e, drain, true, 0x46).1, 0);
+        assert_eq!(run_scalar_mem_helper(&m, e, addrs[1], true, 0x47).1, 0);
+        current(e, addrs[1] >> 12, DATA >> 12);
+
+        // The same slot now changes physical frame. A stale index must not evict C.
+        assert_eq!(run_scalar_mem_helper(&m, e, addrs[2], true, 0x55).1, 0);
+        current(e, addrs[2] >> 12, ALT >> 12);
+        e.evict_write_translations(DATA >> 12);
+        assert!(!e.wtlb_pages.contains_key(&(DATA >> 12)));
+        current(e, addrs[2] >> 12, ALT >> 12);
+        e.evict_write_translations(ALT >> 12);
+        assert_eq!(e.wtlb[index].tag, u64::MAX);
+        assert_eq!(run_scalar_mem_helper(&m, e, addrs[1], true, 0x66).1, 0);
+        current(e, addrs[1] >> 12, DATA >> 12);
+        assert!(e.wtlb_pages.contains_key(&(DATA >> 12)));
+        e.flush_translations(m.bus.physical_memory());
+        assert_eq!(e.wtlb[index].tag, u64::MAX);
+        assert_eq!(run_scalar_mem_helper(&m, e, addrs[1], true, 0x77).1, 0);
+        current(e, addrs[1] >> 12, DATA >> 12);
+        e.evict_write_translations(DATA >> 12);
+        assert_eq!(e.wtlb[index].tag, u64::MAX);
+    }
+}
+
+#[test]
+fn consecutive_alias_fills_survive_compaction_and_revoke_in_a_parked_context() {
+    use super::{CodeMode, MemoryOrder, TLB_SIZE};
+    use crate::page_walk::Long64ProbeConfig;
+
+    let mut m = Machine::new(0xb200);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    let stride = (TLB_SIZE as u64) << 12;
+    put_qword(&m.bus, PD_A + (stride >> 21) * 8, PT_A | P | RW);
+    let mut engine = Engine::fresh(&m, MemoryOrder::Tso);
+    let e = engine.get();
+    let select = |m: &mut Machine, e: &mut TurboEngine, root| {
+        m.cr3 = root;
+        m.state.cr3 = Some(root);
+        let paging = Long64ProbeConfig::new(CR0, root, CR4, m.efer).unwrap();
+        e.check_paging(&m.state, &paging, CodeMode::Supervisor);
+    };
+    select(&mut m, e, PML4_A);
+    for write in [false, true] {
+        for address in [DATA, DATA + stride] {
+            assert_eq!(run_scalar_mem_helper(&m, e, address, write, 7).1, 0);
+        }
+    }
+    let index = (DATA >> 12) as usize;
+    assert_eq!(e.rtlb[index].tag, (DATA + stride) >> 12);
+    assert_eq!(e.wtlb[index].tag, (DATA + stride) >> 12);
+    assert!(e.rtlb_bitmap.contains(index));
+    assert!(e.wtlb_bitmap.contains(index));
+    let frame = PT_A >> 12;
+    let list = e.leaf_refs[&frame] as usize;
+    select(&mut m, e, PML4_B);
+    for write in [false, true] {
+        assert_eq!(run_scalar_mem_helper(&m, e, DATA, write, 9).1, 0);
+    }
+    e.compact_refs(list, frame);
+    assert_eq!(e.ref_lists[list].len(), 2);
+    e.table_written(
+        m.bus.physical_memory(),
+        frame,
+        index as u64 * 8,
+        index as u64 * 8 + 8,
+    );
+    for slot in &e.slots {
+        assert_eq!(slot.rtlb[index].tag, u64::MAX);
+        assert_eq!(slot.wtlb[index].tag, u64::MAX);
+    }
+    assert_eq!(e.rtlb[index].frame, ALT >> 12);
+    assert_eq!(e.wtlb[index].frame, ALT >> 12);
+    e.flush_translations(m.bus.physical_memory());
+    assert_eq!(e.rtlb[index].tag, u64::MAX);
+    assert_eq!(e.wtlb[index].tag, u64::MAX);
+}
+
+#[test]
 fn parallel_immediate_fills_use_the_stabilized_leaf() {
     use super::{OP_ATOMIC, OP_FILL128, OP_WRITE, TLB_SIZE};
     for (address, leaf, levels) in [(DATA, PT_A, 4), (BIG_PTR, PD_A, 3)] {

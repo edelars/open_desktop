@@ -1,0 +1,104 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -2694,8 +2694,19 @@
+         if frame == u64::MAX {
+             return;
+         }
+         let index = if self.last_ref.0 == frame {
++            // Consecutive fills through the same leaf can replace the same
++            // slot. Keep the fresh pointer to the new entry, without growing
++            // the reverse list or pulling its next compaction forward.
++            if let LeafRef::Tlb(entry) = reference
++                && let Some(LeafRef::Tlb(last)) =
++                    self.ref_lists[self.last_ref.1 as usize].last_mut()
++                && *last == entry
++            {
++                *last = entry;
++                return;
++            }
+             self.last_ref.1
+         } else {
+             let index = match self.leaf_refs.get(&frame) {
+                 Some(&index) => index,
+@@ -4877,28 +4888,9 @@
+                 || ram.code_watch_any(GuestPhysicalAddress::new(page << 12)))
+         {
+             return false;
+         }
+-        let linear_page = address >> 12;
+-        let index = (linear_page as usize) & (TLB_SIZE - 1);
+-        let entry = TlbEntry {
+-            tag: linear_page,
+-            addend: (walk.host_page as u64).wrapping_sub(linear_page << 12),
+-            leaf,
+-            frame: page,
+-        };
+-        self.stats.tlb_fills += 1;
+-        let reference = if write {
+-            self.wtlb_bitmap.include(index);
+-            self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
+-            LeafRef::Tlb(&mut self.wtlb[index])
+-        } else {
+-            self.rtlb_bitmap.include(index);
+-            self.rtlb[index] = entry;
+-            LeafRef::Tlb(&mut self.rtlb[index])
+-        };
+-        self.note_leaf_ref(entry.leaf, reference);
++        self.publish_data_tlb(address, walk.host_page as u64, leaf, page, write);
+         false
+     }
+
+     /// Fill a TLB entry from a successful walk.
+@@ -4944,29 +4936,47 @@
+                 || self.code_bytes.contains_key(&page))
+         {
+             return false;
+         }
++        self.publish_data_tlb(address, host as u64, leaf, page, write);
++        false
++    }
++
++    #[inline]
++    fn publish_data_tlb(
++        &mut self,
++        address: u64,
++        host_page: u64,
++        leaf: u64,
++        page: u64,
++        write: bool,
++    ) {
+         let linear_page = address >> 12;
+         let index = (linear_page as usize) & (TLB_SIZE - 1);
+         let entry = TlbEntry {
+             tag: linear_page,
+-            addend: (host as u64).wrapping_sub(linear_page << 12),
++            addend: host_page.wrapping_sub(linear_page << 12),
+             leaf,
+             frame: page,
+         };
+         self.stats.tlb_fills += 1;
+         let reference = if write {
+-            self.wtlb_bitmap.include(index);
++            // The write index tracks (frame, slot), independent of the linear tag.
++            // A live slot is already in the bitmap. Invalidation resets its frame
++            // to EMPTY_TLB.frame. A new leaf still needs its own reference below.
++            let previous = self.wtlb[index].frame;
+             self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
++            if previous != page {
++                self.wtlb_bitmap.include(index);
++                self.note_write_page(page, linear_page);
++            }
+             LeafRef::Tlb(&mut self.wtlb[index])
+         } else {
+             self.rtlb_bitmap.include(index);
+             self.rtlb[index] = entry;
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+         self.note_leaf_ref(entry.leaf, reference);
+-        false
+     }
+
+     /// Fill both entries needed by the general-path atomic helper. If the writable fill discovers
+     /// new table watches, the second half must not reuse that same pre-registration trace.

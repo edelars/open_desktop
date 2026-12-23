@@ -1,0 +1,230 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -368,16 +368,17 @@
+
+ /// An entry filled through a leaf table frame (the arrays never move).
+ #[derive(Clone, Copy)]
+ enum LeafRef {
+-    Tlb(*mut TlbEntry),
+     // The array address identifies the context even after a slot swap.
+-    // It is only compared, never dereferenced. Resolve the index afresh
+-    // because the same way can be overwritten many times between scans.
++    // It is only compared, never dereferenced. Resolve each slot through
++    // the current owner after any number of overwrites or context switches.
++    Tlb(usize, u16),
+     Lookup(usize, u16),
+ }
+
+ const _: () = assert!(LOOKUP_ENTRIES <= 1 << 16);
++const _: () = assert!(MTLB_SIZE <= 1 << 16);
+
+ /// The shortest list of the leaf reverse index that is compacted.
+ const MIN_COMPACTION: usize = 256;
+
+@@ -388,15 +389,15 @@
+ impl LeafRef {
+     /// Keep only the first reference to each slot still owned by this leaf.
+     fn mark_first(self, engine: &mut TurboEngine, frame: u64) -> bool {
+         match self {
+-            // SAFETY: the engine owns these fixed TLB arrays for the life of the list.
+-            LeafRef::Tlb(entry) => unsafe {
+-                if (*entry).leaf != frame || (*entry).frame & SEEN != 0 {
++            LeafRef::Tlb(array, index) => {
++                let entry = &mut engine.tlb_array(array)[usize::from(index)];
++                if entry.leaf != frame || entry.frame & SEEN != 0 {
+                     return false;
+                 }
+-                (*entry).frame |= SEEN;
+-            },
++                entry.frame |= SEEN;
++            }
+             LeafRef::Lookup(array, index) => {
+                 let leaf = &mut engine.lookup_arrays(array).1[usize::from(index)];
+                 // A previously marked leaf no longer compares equal.
+                 if *leaf != frame {
+@@ -409,10 +410,11 @@
+     }
+
+     fn unmark(self, engine: &mut TurboEngine) {
+         match self {
+-            // SAFETY: same fixed storage as in mark_first.
+-            LeafRef::Tlb(entry) => unsafe { (*entry).frame &= !SEEN },
++            LeafRef::Tlb(array, index) => {
++                engine.tlb_array(array)[usize::from(index)].frame &= !SEEN;
++            }
+             LeafRef::Lookup(array, index) => {
+                 let leaf = &mut engine.lookup_arrays(array).1[usize::from(index)];
+                 *leaf &= !SEEN;
+             }
+@@ -2667,8 +2669,25 @@
+         shadow[first..=last].copy_from_slice(&values[first..=last]);
+         true
+     }
+
++    fn tlb_array(&mut self, array: usize) -> &mut [TlbEntry] {
++        if self.rtlb.as_ptr() as usize == array {
++            return &mut self.rtlb;
++        }
++        if self.wtlb.as_ptr() as usize == array {
++            return &mut self.wtlb;
++        }
++        if self.mtlb.as_ptr() as usize == array {
++            return &mut self.mtlb;
++        }
++        self.slots
++            .iter_mut()
++            .flat_map(|slot| [&mut slot.rtlb, &mut slot.wtlb, &mut slot.mtlb])
++            .find(|tlb| tlb.as_ptr() as usize == array)
++            .expect("TLB arrays live as long as their reverse index")
++    }
++
+     fn lookup_arrays(&mut self, array: usize) -> (&mut [LookupEntry], &mut [u64]) {
+         if self.lookup_leaf.as_ptr() as usize == array {
+             return (&mut self.lookup, &mut self.lookup_leaf);
+         }
+@@ -2735,18 +2754,22 @@
+         }
+         let mut refs = std::mem::take(&mut self.ref_lists[index as usize]);
+         let had_refs = !refs.is_empty();
+         let mut rest = refs.as_slice();
+-        while let Some((&reference, tail)) = rest.split_first() {
++        while let Some(&reference) = rest.first() {
+             match reference {
+-                LeafRef::Tlb(entry) => {
+-                    // SAFETY: the engine owns these fixed TLB arrays for the life of the list.
+-                    unsafe {
+-                        if (*entry).leaf == frame {
++                LeafRef::Tlb(array, _) => {
++                    let entries = self.tlb_array(array);
++                    while let Some((&LeafRef::Tlb(next, slot), tail)) = rest.split_first() {
++                        if next != array {
++                            break;
++                        }
++                        let entry = &mut entries[usize::from(slot)];
++                        if entry.leaf == frame {
+                             *entry = EMPTY_TLB;
+                         }
++                        rest = tail;
+                     }
+-                    rest = tail;
+                 }
+                 LeafRef::Lookup(array, _) => {
+                     let (entries, leaves) = self.lookup_arrays(array);
+                     while let Some((&LeafRef::Lookup(next, way), tail)) = rest.split_first() {
+@@ -4877,28 +4900,9 @@
+                 || ram.code_watch_any(GuestPhysicalAddress::new(page << 12)))
+         {
+             return false;
+         }
+-        let linear_page = address >> 12;
+-        let index = (linear_page as usize) & (TLB_SIZE - 1);
+-        let entry = TlbEntry {
+-            tag: linear_page,
+-            addend: (walk.host_page as u64).wrapping_sub(linear_page << 12),
+-            leaf,
+-            frame: page,
+-        };
+-        self.stats.tlb_fills += 1;
+-        let reference = if write {
+-            self.wtlb_bitmap.include(index);
+-            self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
+-            LeafRef::Tlb(&mut self.wtlb[index])
+-        } else {
+-            self.rtlb_bitmap.include(index);
+-            self.rtlb[index] = entry;
+-            LeafRef::Tlb(&mut self.rtlb[index])
+-        };
+-        self.note_leaf_ref(entry.leaf, reference);
++        self.publish_data_tlb(address, walk.host_page as u64, leaf, page, write);
+         false
+     }
+
+     /// Fill a TLB entry from a successful walk.
+@@ -4944,29 +4948,48 @@
+                 || self.code_bytes.contains_key(&page))
+         {
+             return false;
+         }
++        self.publish_data_tlb(address, host as u64, leaf, page, write);
++        false
++    }
++
++    #[inline]
++    fn publish_data_tlb(
++        &mut self,
++        address: u64,
++        host_page: u64,
++        leaf: u64,
++        page: u64,
++        write: bool,
++    ) {
+         let linear_page = address >> 12;
+         let index = (linear_page as usize) & (TLB_SIZE - 1);
+         let entry = TlbEntry {
+             tag: linear_page,
+-            addend: (host as u64).wrapping_sub(linear_page << 12),
++            addend: host_page.wrapping_sub(linear_page << 12),
+             leaf,
+             frame: page,
+         };
+         self.stats.tlb_fills += 1;
+-        let reference = if write {
+-            self.wtlb_bitmap.include(index);
+-            self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
+-            LeafRef::Tlb(&mut self.wtlb[index])
++        // A live slot is in the bitmap and indexed by its leaf and, for
++        // writes, by its physical frame. Neither index depends on the linear
++        // tag. Invalidation resets both fields to the EMPTY_TLB sentinels.
++        let (previous, array) = if write {
++            let previous = std::mem::replace(&mut self.wtlb[index], entry);
++            if previous.frame != page {
++                self.wtlb_bitmap.include(index);
++                self.note_write_page(page, linear_page);
++            }
++            (previous.leaf, self.wtlb.as_ptr())
+         } else {
+             self.rtlb_bitmap.include(index);
+-            self.rtlb[index] = entry;
+-            LeafRef::Tlb(&mut self.rtlb[index])
++            let previous = std::mem::replace(&mut self.rtlb[index], entry);
++            (previous.leaf, self.rtlb.as_ptr())
+         };
+-        self.note_leaf_ref(entry.leaf, reference);
+-        false
++        if previous != leaf {
++            self.note_leaf_ref(leaf, LeafRef::Tlb(array as usize, index as u16));
++        }
+     }
+
+     /// Fill both entries needed by the general-path atomic helper. If the writable fill discovers
+     /// new table watches, the second half must not reuse that same pre-registration trace.
+@@ -5045,10 +5068,12 @@
+                 },
+             leaf,
+             frame: page,
+         };
+-        let reference = LeafRef::Tlb(&mut self.mtlb[index]);
+-        self.note_leaf_ref(leaf, reference);
++        if previous.leaf != leaf {
++            let reference = LeafRef::Tlb(self.mtlb.as_ptr() as usize, index as u16);
++            self.note_leaf_ref(leaf, reference);
++        }
+     }
+
+     /// Fast-walk counterpart of [`Self::fill_atomic_pair`]: both entries from the caller's one
+     /// write walk, whose accessed and dirty bits the caller has set. No second walk stands in
+@@ -10664,10 +10689,10 @@
+             leaf: frame,
+             ..EMPTY_TLB
+         };
+         engine.rtlb_bitmap.include(slot);
+-        let entry = std::ptr::addr_of_mut!(engine.rtlb[slot]);
+-        engine.note_leaf_ref(frame, LeafRef::Tlb(entry));
++        let reference = LeafRef::Tlb(engine.rtlb.as_ptr() as usize, slot as u16);
++        engine.note_leaf_ref(frame, reference);
+     }
+
+     #[test]
+     fn tlb_bitmap_edges_word_boundaries_collision_and_refill() {

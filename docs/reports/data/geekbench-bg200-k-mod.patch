@@ -1,0 +1,52 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -2770,8 +2770,21 @@
+         refs.clear();
+         self.ref_lists[index as usize] = refs;
+         self.free_lists.push(index);
+         had_refs
++    }
++
++    #[inline]
++    fn publish_write_tlb(&mut self, index: usize, entry: TlbEntry) -> LeafRef {
++        self.wtlb_bitmap.include(index);
++        let previous = std::mem::replace(&mut self.wtlb[index], entry);
++        // The write index tracks (frame, slot), independent of the linear tag.
++        // Eviction clears the entire entry. The caller still registers the leaf,
++        // which can change even when both mappings use the same physical frame.
++        if previous.frame != entry.frame {
++            self.note_write_page(entry.frame, entry.tag);
++        }
++        LeafRef::Tlb(&mut self.wtlb[index])
+     }
+
+     /// A write TLB entry of `linear_page` for guest physical frame `frame` was filled.
+     fn note_write_page(&mut self, frame: u64, linear_page: u64) {
+@@ -4887,12 +4900,9 @@
+             frame: page,
+         };
+         self.stats.tlb_fills += 1;
+         let reference = if write {
+-            self.wtlb_bitmap.include(index);
+-            self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
+-            LeafRef::Tlb(&mut self.wtlb[index])
++            self.publish_write_tlb(index, entry)
+         } else {
+             self.rtlb_bitmap.include(index);
+             self.rtlb[index] = entry;
+             LeafRef::Tlb(&mut self.rtlb[index])
+@@ -4954,12 +4964,9 @@
+             frame: page,
+         };
+         self.stats.tlb_fills += 1;
+         let reference = if write {
+-            self.wtlb_bitmap.include(index);
+-            self.wtlb[index] = entry;
+-            self.note_write_page(page, linear_page);
+-            LeafRef::Tlb(&mut self.wtlb[index])
++            self.publish_write_tlb(index, entry)
+         } else {
+             self.rtlb_bitmap.include(index);
+             self.rtlb[index] = entry;
+             LeafRef::Tlb(&mut self.rtlb[index])

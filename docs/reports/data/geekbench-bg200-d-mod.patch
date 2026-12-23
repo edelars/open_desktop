@@ -1,0 +1,15 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -232,8 +232,12 @@
+
+     /// Visit the ranges that may still hold translations. Point evictions leave bits
+     /// set because the rest of the same block can still be live.
+     fn for_each_range(&self, mut visit: impl FnMut(std::ops::Range<usize>)) {
++        if self.words == [u64::MAX; BITMAP_WORDS] {
++            visit(0..TLB_SIZE);
++            return;
++        }
+         for (word_index, &word) in self.words.iter().enumerate() {
+             if word == u64::MAX {
+                 let start = word_index * BITMAP_WORD_ENTRIES;
+                 visit(start..start + BITMAP_WORD_ENTRIES);

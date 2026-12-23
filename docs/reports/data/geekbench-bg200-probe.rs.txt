@@ -1,0 +1,240 @@
+// Add this ignored probe to crates/od-machine/src/turbo/tests.rs.
+#[test]
+#[ignore]
+fn bg200_conflicts() {
+    use super::MemoryOrder::{Relaxed, Tso};
+    use crate::ExecutionMode::{Interleaved, Parallel};
+    use std::time::Instant;
+
+    const LOOPS: u64 = 64;
+    const STRIDE: u64 = (super::TLB_SIZE as u64) << 12;
+
+    for (layout, tables, frames, slots, conflict) in [
+        ("pt", [PT_A; 3], [DATA; 3], 1, true),
+        ("pd", [0; 3], [DATA; 3], 1, true),
+        ("same", [PT_A, PT_B, 0xa000], [DATA; 3], 1, true),
+        ("mixed", [PT_A, PT_B, 0xa000], [DATA, DATA, ALT], 1, true),
+        (
+            "other",
+            [PT_A, PT_B, 0xa000],
+            [DATA, ALT, BIG_DATA],
+            1,
+            true,
+        ),
+        ("wide_same", [PT_A, PT_B, 0xa000], [DATA; 3], 8, true),
+        (
+            "wide_other",
+            [PT_A, PT_B, 0xa000],
+            [DATA, ALT, BIG_DATA],
+            8,
+            true,
+        ),
+        ("hit", [PT_A; 3], [DATA, ALT, BIG_DATA], 1, false),
+    ] {
+        let repeat = if conflict { 80 } else { 512 };
+        let ops = 3 * slots;
+        let loops = LOOPS / slots;
+        let budget = (ops + 1) * loops;
+        let accesses = ops * loops * repeat;
+        let base = if layout == "pd" { BIG + DATA } else { DATA };
+        let stride = if conflict { STRIDE } else { 4096 };
+        let addresses: Vec<u64> = (0..ops)
+            .map(|i| base + (i / slots) * stride + (i % slots) * 4096)
+            .collect();
+        for write in [false, true] {
+            // Scalar MOVs and a jump to the start of the block.
+            let mut code = Vec::new();
+            for (i, address) in addresses.iter().copied().enumerate() {
+                let reg = if write { 0 } else { [0u8, 3, 2][i % 3] };
+                code.extend_from_slice(&[
+                    0x48,
+                    if write { 0x89 } else { 0x8b },
+                    (reg << 3) | 4,
+                    0x25,
+                ]);
+                code.extend_from_slice(&(address as u32).to_le_bytes());
+            }
+            code.push(0xe9);
+            code.extend_from_slice(&(-(code.len() as i32 + 4)).to_le_bytes());
+            for (execution, order, mode) in [
+                (Parallel, Tso, "parallel_tso"),
+                (Interleaved, Relaxed, "interleaved_relaxed"),
+            ] {
+                let mut reference = Machine::new(0xb198);
+                let mut m = Machine::new(0xb198);
+                for machine in [&mut reference, &mut m] {
+                    machine.bus.set_execution_mode(execution);
+                    for (i, address) in addresses.iter().copied().enumerate() {
+                        let pde = (address >> 21) & 0x1ff;
+                        let table = tables[i / slots as usize];
+                        let entry = if table == 0 {
+                            P | RW | PS
+                        } else {
+                            table | P | RW
+                        };
+                        put_qword(&machine.bus, PD_A + pde * 8, entry);
+                        if table != 0 {
+                            let pte = (address >> 12) & 0x1ff;
+                            let frame = frames[i / slots as usize] + (i as u64 % slots) * 4096;
+                            put_qword(&machine.bus, table + pte * 8, frame | P | RW | NX);
+                        }
+                    }
+                    machine.code(CODE, &code);
+                    machine.state.rip = CODE;
+                    machine.state.gpr[RAX as usize] = 0x1234_5678_9abc_def0;
+                }
+                let initial = m.state.clone();
+                let left = run_reference(&mut reference, budget);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let start = Instant::now();
+                let cold = run_turbo(&mut m, e, budget);
+                let cold_ns = start.elapsed().as_nanos();
+                assert_eq!(difference(&reference, &m, &view(&left), &view(&cold)), None);
+                assert_eq!(
+                    (cold.instructions_executed, e.stats.retired),
+                    (budget, budget)
+                );
+                assert_eq!(e.stats.general_steps, 0);
+                assert_eq!(e.stats.tlb_fills, if conflict { LOOPS * 3 } else { 3 });
+                let cold_fills = e.stats.tlb_fills;
+                let bytes = e.arena.used;
+
+                e.stats = super::TurboStats::default();
+                let mut last = cold;
+                let start = Instant::now();
+                for _ in 0..repeat {
+                    m.state = initial.clone();
+                    last = run_turbo(&mut m, e, budget);
+                    assert_eq!(last.instructions_executed, budget);
+                    assert_eq!(m.state.rip, CODE);
+                }
+                let warm_ns = start.elapsed().as_nanos();
+                assert_eq!(difference(&reference, &m, &view(&left), &view(&last)), None);
+                let warm = e.stats;
+                let refs = e.ref_lists.iter().map(Vec::len).sum::<usize>();
+                let capacity = e.ref_lists.iter().map(Vec::capacity).sum::<usize>();
+                assert_eq!(warm.general_steps, 0);
+                assert_eq!(warm.retired, budget * repeat);
+                assert_eq!(warm.tlb_fills, if conflict { accesses } else { 0 });
+                assert_eq!(e.arena.used, bytes);
+                eprintln!(
+                    "ALIAS layout={layout} slots={slots} refs={refs} capacity={capacity} access={} mode={mode} conflict={conflict} ops={ops} accesses={accesses} repeat={repeat} cold_fills={cold_fills} warm_fills={} general_steps={} retired={} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes}",
+                    if write { "write" } else { "read" },
+                    warm.tlb_fills,
+                    warm.general_steps,
+                    warm.retired,
+                );
+            }
+        }
+    }
+}
+// BG199. A guest block of MOV stores followed by JMP back to its start.
+// The host takes and drops a code watch on the written physical frame between calls.
+#[test]
+#[ignore]
+fn bg199_watch() {
+    use super::{MemoryOrder, TLB_SIZE};
+    use std::time::Instant;
+    let period = (TLB_SIZE as u64) << 12;
+    for (kind, count, unique) in [
+        ("plain", 1, 1),
+        ("plain", 2, 2),
+        ("plain", 3, 3),
+        ("plain", 4, 4),
+        ("plain", 7, 7),
+        ("plain", 8, 8),
+        ("plain", 16, 16),
+        ("same", 4, 1),
+        ("same", 8, 1),
+        ("same", 16, 1),
+        ("mixed", 8, 4),
+    ] {
+        let addresses: Vec<u64> = (0..count)
+            .map(|i| DATA + (i % unique) * 4096 + (i / unique) * period)
+            .collect();
+        let make = |execution| {
+            let mut m = Machine::new(0xb199);
+            m.bus.set_execution_mode(execution);
+            let mut code = Vec::new();
+            for &address in &addresses {
+                assert!(address < 1 << 30);
+                put_qword(&m.bus, PD_A + (address >> 21) * 8, PT_A | P | RW);
+                put_qword(
+                    &m.bus,
+                    PT_A + ((address >> 12) & 511) * 8,
+                    DATA | P | RW | NX,
+                );
+                code.extend_from_slice(&[0x48, 0x89, 0x04, 0x25]);
+                code.extend_from_slice(&(address as u32).to_le_bytes());
+            }
+            code.push(0xe9);
+            code.extend_from_slice(&(-(code.len() as i32 + 4)).to_le_bytes());
+            m.code(CODE, &code);
+            m.state.rip = CODE;
+            m.state.gpr[RAX as usize] = 0x1122334455667788;
+            m
+        };
+        let budget = count + 1;
+        let mut r = make(crate::ExecutionMode::Interleaved);
+        let expected = run_reference(&mut r, budget);
+        assert_eq!(r.state.rip, CODE);
+        for (mode, execution, order) in [
+            ("parallel", crate::ExecutionMode::Parallel, MemoryOrder::Tso),
+            (
+                "serial",
+                crate::ExecutionMode::Interleaved,
+                MemoryOrder::Relaxed,
+            ),
+        ] {
+            let mut m = make(execution);
+            let initial = m.state.clone();
+            let mut engine = Engine::fresh(&m, order);
+            let e = engine.get();
+            let t = Instant::now();
+            let first = run_turbo(&mut m, e, budget);
+            let cold_ns = t.elapsed().as_nanos();
+            assert_eq!(difference(&r, &m, &view(&expected), &view(&first)), None);
+            assert_eq!(e.stats.general_steps, 0);
+            assert_eq!(e.stats.tlb_fills, count);
+            let bytes = e.arena.used;
+            let index_width = std::mem::size_of::<super::WritePages>();
+            let recorded = e.wtlb_pages[&(DATA >> 12)].count;
+            let repeat = if count <= 3 { 512 } else { 128 };
+            let mut revoke_ns = 0;
+            let mut refill_ns = 0;
+            let mut last = first;
+            e.stats = super::TurboStats::default();
+            let start = Instant::now();
+            for _ in 0..repeat {
+                let (mut base, mut left) = (0, budget);
+                let mut env = scalar_helper_env(&m, &mut base, &mut left);
+                let t = Instant::now();
+                assert!(e.register_code_page(&mut env, at(DATA)));
+                revoke_ns += t.elapsed().as_nanos();
+                assert!(env.ram.code_watch_for(0, at(DATA)));
+                assert!(!e.wtlb_pages.contains_key(&(DATA >> 12)));
+                for &address in &addresses {
+                    assert_eq!(
+                        e.wtlb[(address as usize >> 12) & (TLB_SIZE - 1)].tag,
+                        u64::MAX
+                    );
+                }
+                e.invalidate_code_page(env.ram, DATA >> 12);
+                m.state = initial.clone();
+                let t = Instant::now();
+                last = run_turbo(&mut m, e, budget);
+                refill_ns += t.elapsed().as_nanos();
+            }
+            let warm_ns = start.elapsed().as_nanos();
+            assert_eq!(difference(&r, &m, &view(&expected), &view(&last)), None);
+            assert_eq!(e.stats.tlb_fills, count * repeat);
+            assert_eq!(e.stats.retired, budget * repeat);
+            assert_eq!(e.stats.general_steps, 0);
+            assert_eq!(e.arena.used, bytes);
+            eprintln!(
+                "WATCH kind={kind} mode={mode} count={count} unique={unique} recorded={recorded} index_width={index_width} bytes={bytes} repeat={repeat} cold_ns={cold_ns} warm_ns={warm_ns} revoke_ns={revoke_ns} refill_ns={refill_ns}"
+            );
+        }
+    }
+}

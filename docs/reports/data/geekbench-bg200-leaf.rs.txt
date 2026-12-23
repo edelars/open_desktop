@@ -1,0 +1,58 @@
+// Measure the cost of a leaf invalidation with contiguous and interleaved R/W references.
+#[test]
+#[ignore]
+fn bg200_leaf() {
+    use std::time::Instant;
+    for count in [1usize, 64, 128] {
+        for mixed in [false, true] {
+            let mut m = Machine::new(0xb200);
+            m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+            let mut ops = Vec::new();
+            for i in 0..count {
+                let addr = DATA + (i as u64) * 4096;
+                put_qword(&m.bus, PT_A + (addr >> 12) * 8, addr | P | RW | NX);
+                ops.extend([(addr, false), (addr, true)]);
+            }
+            if !mixed {
+                ops.sort_by_key(|&(_, write)| write);
+            }
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            let frame = PT_A >> 12;
+            let repeat = if count == 1 { 4096 } else { 256 };
+            let (mut cold_ns, mut warm_ns, mut compact_ns, mut clear_ns) = (0, 0, 0, 0);
+            for i in 0..=repeat {
+                let start = Instant::now();
+                for &(addr, write) in &ops {
+                    assert_eq!(run_scalar_mem_helper(&m, e, addr, write, 0x12).1, 0);
+                }
+                let list = e.leaf_refs[&frame] as usize;
+                assert_eq!(e.ref_lists[list].len(), ops.len());
+                let compact = Instant::now();
+                e.compact_refs(list, frame);
+                let mark = compact.elapsed().as_nanos();
+                assert_eq!(e.ref_lists[list].len(), ops.len());
+                let clear = Instant::now();
+                assert!(e.clear_leaf_refs(frame));
+                let drop_ns = clear.elapsed().as_nanos();
+                let total = start.elapsed().as_nanos();
+                if i == 0 {
+                    cold_ns = total;
+                } else {
+                    warm_ns += total;
+                    compact_ns += mark;
+                    clear_ns += drop_ns;
+                }
+                for &(addr, write) in &ops {
+                    let index = (addr >> 12) as usize;
+                    let entry = if write { e.wtlb[index] } else { e.rtlb[index] };
+                    assert_eq!(entry.tag, u64::MAX);
+                }
+            }
+            assert_eq!(e.stats.tlb_fills, (ops.len() * (repeat + 1)) as u64);
+            eprintln!(
+                "LEAF count={count} mixed={mixed} repeat={repeat} cold_ns={cold_ns} warm_ns={warm_ns} compact_ns={compact_ns} clear_ns={clear_ns}"
+            );
+        }
+    }
+}

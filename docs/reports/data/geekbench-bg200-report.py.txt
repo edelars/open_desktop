@@ -1,0 +1,82 @@
+"""Render BG200 Markdown tables. Pass the JSON file and optional group names."""
+import json
+from pathlib import Path
+from statistics import median
+import sys
+
+
+def fmt(value, precision=2):
+    return f"{value:.{precision}f}".replace(".", ",")
+
+
+def change(before, after):
+    delta = 100 * (median(after) / median(before) - 1)
+    if abs(delta) < 0.005:
+        return "0,00%"
+    return f"{delta:+.2f}%".replace(".", ",").replace("-", "−")
+
+
+def label(case, scenario):
+    if scenario == "guest":
+        mode = case["mode"].split("_")[0]
+        kind = "miss" if case["conflict"] == "true" else "hit"
+        return f"{case['layout']} {mode} {case['access']} {kind}"
+    if scenario == "watch":
+        return f"{case['mode']} {case['count']}/{case['unique']}"
+    if scenario == "leaf":
+        layout = "чередование" if case["mixed"] == "true" else "группы"
+        return f"{case['count']} {layout}"
+    if scenario == "bitmap":
+        return f"{case['action']} {case['blocks']}"
+    return case["test"].removesuffix("_microbench").replace("_", " ")
+
+
+def table(group):
+    order = group["order"]
+    before, after = sorted(set(order), key=lambda arm: arm not in "ACF")
+    scenario = group["scenario"]
+    cold, warm = ("мс", "мс") if scenario == "controls" else ("мкс", "нс")
+    columns = [f"Проба {before} → {after}"]
+    if scenario != "bitmap":
+        columns += [f"Первый проход, {cold}", "Δ"]
+    columns += [f"Прогретое время, {warm}", "Δ", f"Мин–макс {before}",
+                f"Мин–макс {after}", f"Победы {after}"]
+    extra = {
+        "leaf": ("Уплотнение / сброс, нс", "compact_ns", "clear_ns"),
+        "watch": ("Наблюдение / заполнение, нс", "revoke_ns", "refill_ns"),
+    }
+    if scenario in extra:
+        columns.append(extra[scenario][0])
+    yield "| " + " | ".join(columns) + " |"
+    yield "|---|" + "---:|" * (len(columns) - 1)
+    for case in group["cases"]:
+        def values(key, scale):
+            return [[v / scale for a, v in zip(order, case[key], strict=True) if a == arm]
+                    for arm in (before, after)]
+
+        def pair(x, y, precision):
+            return f"{fmt(median(x), precision)} → {fmt(median(y), precision)}"
+
+        row = [label(case, scenario)]
+        if scenario != "bitmap":
+            x, y = values("cold_ns", 1e6 if cold == "мс" else 1e3)
+            row += [pair(x, y, 3), change(x, y)]
+        scale = case["accesses"] if scenario == "guest" else 1e6 if scenario == "controls" else case["repeat"]
+        x, y = values("warm_ns", scale)
+        wins = sum(a > b for a, b in zip(x, y, strict=True))
+        p = 3 if scenario in ("guest", "controls") else 2
+        row += [pair(x, y, p), change(x, y), f"{fmt(min(x), p)}–{fmt(max(x), p)}",
+                f"{fmt(min(y), p)}–{fmt(max(y), p)}", f"{wins} из {len(x)}"]
+        if scenario in extra:
+            row.append(" / ".join(pair(*values(k, scale), 1) for k in extra[scenario][1:]))
+        assert len(row) == len(columns)
+        yield "| " + " | ".join(row) + " |"
+
+
+if __name__ == "__main__":
+    data = json.loads(Path(sys.argv[1]).read_bytes())
+    names = sys.argv[2:] or [k for k, v in data.items() if isinstance(v, dict) and "order" in v]
+    for name in names:
+        print(f"### {name}\n")
+        print(*table(data[name]), sep="\n")
+        print()
