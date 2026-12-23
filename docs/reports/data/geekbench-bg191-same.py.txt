@@ -1,0 +1,24 @@
+from pathlib import Path
+import sys
+l=Path(sys.argv[1])
+d=l/'same'
+d.mkdir(exist_ok=True)
+s=(l/'mod-E.rs').read_text()
+assert s.count('&& !self.test_force_full_revalidation;')==1
+s=s.replace('&& !self.test_force_full_revalidation;', ';')
+i=s.index('                if !self.register_code_page(env, physical)',s.index('    fn code_for('))
+s=s[:i]+'''                if self.test_force_full_revalidation {
+                    return self.code_for_physical(env, rip, physical, walk.tables, walk.host_page);
+                }
+'''+s[i:]
+s=s.replace('if let Some(walk) = Self::crossing_fetch(env, physical, next_linear) {','if !self.test_force_full_revalidation && let Some(walk) = Self::crossing_fetch(env, physical, next_linear) {')
+assert s.count('if !self.test_force_full_revalidation && let')==1
+(d/'mod-G.rs').write_text(s)
+s=(l/'probe.rs').read_text().replace('let e = engine.get();','let e = engine.get();\n            e.test_force_full_revalidation = std::env::var_os("BG191_A").is_some();')
+assert s.count('BG191_A')==2
+(d/'probe.rs').write_text(s)
+s=(l/'control.py').read_text().replace('    args = [binary,','''    ENV.pop("BG191_A",None)
+    if binary.name == "test-A":
+        ENV["BG191_A"]="1"
+    args = [binary,''')
+(d/'control.py').write_text(s)

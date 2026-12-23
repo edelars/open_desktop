@@ -1,0 +1,171 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3386,33 +3386,28 @@
+         self.stats.lookups += 1;
+         if let Some(walk) = self.stabilize_walk(env, rip, WalkKind::Fetch)
+             && apply_ad(&walk, false)
+         {
+-            // In interleaved mode one host thread owns all memory writers, so this stabilized
+-            // walk cannot race a page-table or code write before the reinstall. `stabilize_walk`
+-            // has already registered every table frame (and revoked any stale write-TLB entries).
+-            // A cached block was inserted only after registering its code page; invalidation and
+-            // cache drop remove the block before clearing that watch. Keep `last_leaf` current so
+-            // reinstall still records the lookup's page-table dependency.
++            // One host thread owns all writers in Interleaved mode. The walk already
++            // watches every table and revokes stale write aliases. Registering code
++            // cannot wait for peers or drain the journal here, so the same translation
++            // is valid on a miss too. Cached blocks retain their original code watch.
+             #[cfg(test)]
+-            let interleaved_fast_reinstall = env.ram.execution_mode()
+-                == crate::ExecutionMode::Interleaved
++            let stable_interleaved = env.ram.execution_mode() == crate::ExecutionMode::Interleaved
+                 && !self.test_force_full_revalidation;
+             #[cfg(not(test))]
+-            let interleaved_fast_reinstall =
+-                env.ram.execution_mode() == crate::ExecutionMode::Interleaved;
+-            if interleaved_fast_reinstall {
+-                #[cfg(test)]
++            let stable_interleaved = env.ram.execution_mode() == crate::ExecutionMode::Interleaved;
++            if stable_interleaved {
+                 let physical = GuestPhysicalAddress::new(walk.physical);
+                 let page = walk.physical >> 12;
+                 let key = self.code_key(rip, page, env.mode);
++                self.last_leaf = walk
++                    .tables
++                    .iter()
++                    .flatten()
++                    .last()
++                    .map_or(u64::MAX, |table| table.get() >> 12);
+                 if let Some(code) = self.blocks.get(&key).map(|info| info.code) {
+-                    self.last_leaf = walk
+-                        .tables
+-                        .iter()
+-                        .flatten()
+-                        .last()
+-                        .map_or(u64::MAX, |table| table.get() >> 12);
+                     #[cfg(test)]
+                     if self.test_force_code_watch_registration_on_cached_hit
+                         && !self.register_code_pages(env, &[physical])
+                     {
+@@ -3422,8 +3417,12 @@
+                     self.stats.block_reinstalls += 1;
+                     self.install(rip, code, page);
+                     return Some(code);
+                 }
++                if !self.register_code_page(env, physical) {
++                    return None;
++                }
++                return self.compile_for_physical(env, rip, physical, walk.host_page, key);
+             }
+             return self.code_for_physical(
+                 env,
+                 rip,
+@@ -3503,8 +3502,21 @@
+             self.stats.block_reinstalls += 1;
+             self.install(rip, code, page);
+             return Some(code);
+         }
++        self.compile_for_physical(env, rip, physical, host_page, key)
++    }
++
++    fn compile_for_physical(
++        &mut self,
++        env: &mut RunEnv<'_>,
++        rip: u64,
++        physical: GuestPhysicalAddress,
++        host_page: *mut u8,
++        key: CodeKey,
++    ) -> Option<usize> {
++        let page = physical.get() >> 12;
++        let mode = env.mode;
+         self.pending_decodes.clear();
+         let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
+         let rip_candidates = match &compiled {
+             jit::Compiled::Block(_, instructions, _) => {
+@@ -3664,8 +3676,46 @@
+             jit::Compiled::Rdtsc => Some(self.rdtsc_stub_for(rip)),
+         }
+     }
+
++    /// The second leaf is watched as an upper table. Journaling our own Accessed
++    /// update there would discard all translations even though no mapping changed.
++    /// Only bypass the journal for a single 4 KiB leaf with no code aliases and
++    /// no concurrent writers. Faults and other updates use the tracked walker.
++    fn crossing_fetch(
++        env: &RunEnv<'_>,
++        first: GuestPhysicalAddress,
++        next_linear: u64,
++    ) -> Option<FastWalk> {
++        let ram = env.ram;
++        if ram.execution_mode() != crate::ExecutionMode::Interleaved {
++            return None;
++        }
++        let walk = fast_translate(ram, &env.paging, next_linear, WalkKind::Fetch, env.user())?;
++        if !walk.needs_ad(false) {
++            return Some(walk);
++        }
++        let table = walk.tables[3]?;
++        if walk.values[..3].iter().any(|v| v & PTE_ACCESSED == 0)
++            || table.get() >> 12 == first.get() >> 12
++            || table.get() >> 12 == walk.physical >> 12
++            || (0..crate::physical_memory::WATCH_ENGINE_COUNT)
++                .any(|engine| ram.code_watch_for(engine, table))
++        {
++            return None;
++        }
++        // Keep the tracked writer's overflow check and generation publication.
++        // The single writer guarantees exactly one change on a successful apply.
++        let entry = GuestPhysicalAddress::new(table.get() + ((next_linear >> 12) & 0x1ff) * 8);
++        let window = ram.atomic_operand_window(entry, 8).ok()?;
++        debug_assert_eq!(window.host_ptr(), walk.entries[3].cast());
++        if !apply_ad(&walk, false) {
++            return None;
++        }
++        window.generation().fetch_add(1, Ordering::Release);
++        Some(walk)
++    }
++
+     /// A block of the one instruction at `rip` whose bytes continue on the next page.
+     fn crossing_block(
+         &mut self,
+         env: &mut RunEnv<'_>,
+@@ -3675,21 +3725,26 @@
+         // ISSUE-858: an instruction crossing the top page has no next page
+         // inside the address space; refusing leaves the fetch to the
+         // general step instead of walking linear page 0.
+         let next_linear = (rip | 0xfff).checked_add(1)?;
+-        // The fetch walk of the next page (its accessed bits), as the general path's fetch.
+-        let request = TrackedAccessRequest {
+-            instruction_rip: rip,
+-            address: GuestLinearAddress::new(next_linear),
+-            context: env.context,
+-            operation: RamAccessOperation::Fetch,
+-        };
+-        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
+-        report.outcome.ok()?;
+-        let (next_physical, tables) = crate::page_walk::data_translation_of_walk_trace(
+-            &report.trace,
+-            GuestLinearAddress::new(next_linear),
+-        )?;
++        let (next_physical, tables) =
++            if let Some(walk) = Self::crossing_fetch(env, physical, next_linear) {
++                (GuestPhysicalAddress::new(walk.physical), walk.tables)
++            } else {
++                let request = TrackedAccessRequest {
++                    instruction_rip: rip,
++                    address: GuestLinearAddress::new(next_linear),
++                    context: env.context,
++                    operation: RamAccessOperation::Fetch,
++                };
++                let report =
++                    crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
++                report.outcome.ok()?;
++                crate::page_walk::data_translation_of_walk_trace(
++                    &report.trace,
++                    GuestLinearAddress::new(next_linear),
++                )?
++            };
+         let (_, _, sequence) = self.watch_tables(env.ram, &tables);
+         if sequence != 0 {
+             self.kick_pending_peers(env.ram, env.kick_peer);
+             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {

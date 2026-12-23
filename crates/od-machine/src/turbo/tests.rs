@@ -22363,19 +22363,26 @@ fn diagnostic_counters_count_their_events() {
     );
 }
 
-/// The crossing block registers two code pages. Neither is the data page
-/// already cached by the first store.
+/// Each crossing fetch updates a fresh PTE. These Accessed writes must not discard
+/// the unrelated DATA write translation installed by the first store.
 #[test]
 fn crossing_code_keeps_an_unrelated_write_translation() {
-    let mut asm = Asm::new(CODE);
-    asm.raw(&[0xc5, 0xfc, 0x29, 0x07]); // vmovaps [rdi],ymm0
-    let target = CODE + 0xffe;
-    let disp = (target - (asm.pc() + 5)) as i32;
-    asm.raw(&[0xe9]);
-    asm.raw(&disp.to_le_bytes());
     let prepare = |m: &mut Machine| {
-        m.code(CODE, &asm.bytes);
-        m.code(target, &[0xc5, 0xfc, 0x29, 0x0f, 0xf4]); // vmovaps [rdi],ymm1; hlt
+        let mut start = CODE;
+        for page in 0..=3 {
+            let mut asm = Asm::new(start);
+            asm.raw(&[0xc5, 0xfc, 0x29, if page == 0 { 0x07 } else { 0x0f }]); // vmovaps [rdi],ymm0/1
+            let target = CODE + (page + 1) * 0x1000 - 2;
+            if page == 3 {
+                asm.hlt();
+            } else {
+                let disp = (target - (asm.pc() + 5)) as i32;
+                asm.raw(&[0xe9]);
+                asm.raw(&disp.to_le_bytes());
+            }
+            m.code(start, &asm.bytes);
+            start = target;
+        }
         m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
         m.sse(29);
         m.state.xcr0 = Some(7);
@@ -22383,13 +22390,46 @@ fn crossing_code_keeps_an_unrelated_write_translation() {
         m.state.gpr[RDI as usize] = DATA;
     };
     let (relaxed, tso) = Case::new("crossing code and a warm write TLB", 0xb190, &prepare)
-        .program(&asm.bytes)
         .fresh()
         .check_both_orders();
     for out in [&relaxed, &tso] {
         assert_eq!(out.report.exit, "Run(Halted)");
-        assert_eq!((out.stats.retired, out.stats.general_steps), (3, 1));
-        assert_eq!(out.stats.helper_writes, 1);
+        assert_eq!((out.stats.retired, out.stats.general_steps), (7, 1));
+        assert_eq!((out.stats.helper_writes, out.stats.tlb_fills), (1, 1));
+        assert_eq!((out.stats.flushes_upper, out.stats.tlb_fallbacks), (0, 0));
+        for page in 0..=3 {
+            let pte = get_qword(&out.turbo.bus, PT_A + ((CODE >> 12) + page) * 8);
+            assert_ne!(pte & super::PTE_ACCESSED, 0, "code page {page}");
+        }
+    }
+}
+
+#[test]
+fn crossing_fetch_publishes_the_accessed_write_and_respects_peer_code() {
+    let start = CODE + 0xffe;
+    let second_pte = PT_A + ((CODE >> 12) + 1) * 8;
+    for peer_code in [false, true] {
+        let mut m = Machine::new(0xb191);
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        m.code(start, &[0x48, 0x83, 0xc0, 1, 0xf4]); // add rax,1; hlt
+        m.state.rip = start;
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let ram = m.bus.physical_memory();
+        if peer_code {
+            ram.set_code_watch_for(1, at(PT_A), true);
+        }
+        let generation = ram.code_page_generation(at(PT_A)).unwrap();
+        let old = get_qword(&m.bus, second_pte);
+        assert_eq!(old & super::PTE_ACCESSED, 0);
+        let report = run_turbo(&mut m, engine.get(), 10);
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        let ram = m.bus.physical_memory();
+        assert_eq!(get_qword(&m.bus, second_pte), old | super::PTE_ACCESSED);
+        assert_eq!(ram.code_page_generation(at(PT_A)).unwrap(), generation + 1);
+        assert_eq!(
+            ram.take_code_watch_hits_for(1),
+            peer_code.then(|| (vec![(second_pte, 8)], false))
+        );
     }
 }
 
