@@ -20367,6 +20367,116 @@ fn sse_plan_preserves_or_replaces_flags_before_a_branch() {
     }
 }
 
+/// Write both high XMM registers before testing them. A stale array read
+/// instead of a live register would see the original, unrelated operands.
+fn ptest_after_xmm_writes(same: bool) -> Asm {
+    let mut asm = Asm::new(CODE);
+    asm.enc(&[], false, false, &[0x0f, 0x28], 14, Rm::R(0), &[]); // movaps xmm14,xmm0
+    asm.enc(&[0x66], false, false, &[0x0f, 0xef], 15, Rm::R(1), &[]); // pxor xmm15,xmm1
+    let src = if same { 14 } else { 15 };
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0f, 0x38, 0x17],
+        14,
+        Rm::R(src),
+        &[],
+    );
+    asm
+}
+
+#[test]
+fn sse_ptest_register_flags_match_general_step() {
+    let top = 1u128 << 127;
+    for (name, same, a, b, flags) in [
+        ("subset", false, top, top, 1),
+        ("disjoint", false, top, 1, 0x40),
+        ("empty", false, 0, 0, 0x41),
+        ("partial", false, top, top | 1, 0),
+        ("self zero", true, 0, 1, 0x41),
+        ("self low", true, 1, 0, 1),
+        ("self bit 63", true, 1 << 63, 0, 1),
+        ("self bit 127", true, top, 0, 1),
+    ] {
+        let mut asm = ptest_after_xmm_writes(same);
+        asm.raw(&[0xf4]);
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &asm.bytes);
+            m.sse(244);
+            m.state.rflags |= ARITHMETIC_FLAGS;
+            let s = &mut m.fp.as_mut().unwrap().sse;
+            s.xmm[0] = a.to_le_bytes();
+            s.xmm[1] = b.to_le_bytes();
+            s.xmm[14] = [0x55; 16];
+            s.xmm[15] = [0; 16];
+        };
+        let (relaxed, tso) = Case::new(format!("PTEST {name}"), 244, &prepare)
+            .program(&asm.bytes)
+            .budget(3)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(
+                (out.stats.retired, out.stats.general_steps),
+                (3, 0),
+                "{name}"
+            );
+            assert_eq!(out.turbo.state.rflags & ARITHMETIC_FLAGS, flags, "{name}");
+            let s = &out.turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(s.xmm[14], a.to_le_bytes());
+            assert_eq!(s.xmm[15], b.to_le_bytes());
+        }
+    }
+}
+
+/// The second PTEST faults before it can replace the first one's flags.
+#[test]
+fn sse_ptest_memory_fault_preserves_flags_and_dirty_homes() {
+    let mut asm = ptest_after_xmm_writes(false);
+    let fault_rip = asm.pc();
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0f, 0x38, 0x17],
+        14,
+        Rm::M(RBX, 0),
+        &[],
+    );
+    asm.raw(&[0xf4]);
+    let top = (1u128 << 127).to_le_bytes();
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &asm.bytes);
+        m.sse(244);
+        m.idt();
+        m.state.rflags |= ARITHMETIC_FLAGS;
+        m.state.gpr[RBX as usize] = UNMAPPED;
+        let s = &mut m.fp.as_mut().unwrap().sse;
+        s.xmm[0] = top;
+        s.xmm[1] = top;
+        s.xmm[15] = [0; 16];
+    };
+    let (relaxed, tso) = Case::new("PTEST memory fault", 244, &prepare)
+        .program(&asm.bytes)
+        .budget(100)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 3);
+        assert_eq!(out.stats.helper_reads, 1);
+        assert!(out.stats.general_steps <= 2); // #PF and handler HLT
+        assert_eq!(delivered_page_fault(out), (0, fault_rip, Some(UNMAPPED)));
+        let rsp = out.state.gpr[Register::Rsp as usize];
+        assert_eq!(get_qword(&out.turbo.bus, rsp + 24) & ARITHMETIC_FLAGS, 1);
+        let s = &out.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(s.xmm[14], top);
+        assert_eq!(s.xmm[15], top);
+    }
+}
+
 /// TURBO_SSE S5: PTEST with the AND intersecting only in the high quadword (ZF must be 0;
 /// the low-only computation once set it wrongly), and the disjoint case (ZF = 1, CF = 0).
 #[test]

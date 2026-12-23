@@ -2442,6 +2442,10 @@ fn sse_form_homed(form: &SseForm) -> bool {
                 ..
             }
             | SseForm::MoveMask { .. }
+            | SseForm::Ptest {
+                src: Sse3Source::Register(_),
+                ..
+            }
             | SseForm::MovmskFp { .. }
             | SseForm::Permute128 { .. }
             | SseForm::ShuffleFp { .. }
@@ -7936,6 +7940,16 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::fmov_x_d(hi, 2));
     }
 
+    /// Read both halves without evicting a dirty XMM. The caller provides
+    /// the XMM array base in x16 for a non-resident source.
+    fn xmm_read_pair(&mut self, xmm: u8, lo: u32, hi: u32) {
+        if self.home_valid[usize::from(xmm)] {
+            self.vector_pair_gpr(lo, hi, Self::xmm_home(xmm));
+        } else {
+            self.asm.emit(a64::ldp(lo, hi, 16, 16 * i32::from(xmm)));
+        }
+    }
+
     /// TURBO_SSE S3: the host register homing guest xmm `xmm` in the per-block file.
     fn xmm_home(xmm: u8) -> u32 {
         16 + u32::from(xmm)
@@ -9666,16 +9680,12 @@ impl<'e> Ctx<'e> {
                 if self.repeat_sign_mask(form, dst, src) {
                     return true;
                 }
-                if self.home_valid[usize::from(src)] {
-                    self.vector_pair_gpr(14, 15, Self::xmm_home(src));
-                } else {
-                    // The first gate already loaded x16. A later mask can
-                    // follow a helper or a resident loop's back edge.
-                    if !first_xmm {
-                        self.xmm_reload();
-                    }
-                    self.asm.emit(a64::ldp(14, 15, 16, at(src)));
+                // The first gate already loaded x16. A later mask can
+                // follow a helper or a resident loop's back edge.
+                if !first_xmm && !self.home_valid[usize::from(src)] {
+                    self.xmm_reload();
                 }
+                self.xmm_read_pair(src, 14, 15);
                 let out = pin(dst).unwrap_or(T0);
                 let asm = &mut self.asm;
                 if let SseForm::MovmskFp { double, .. } = form {
@@ -10164,41 +10174,40 @@ impl<'e> Ctx<'e> {
                 immediate,
             } => self.mpsadbw(dst, src, immediate),
             SseForm::Ptest { dst, src } => {
-                // TURBO_SSE S5: x14:x15 the source, T0:T1 the destination. ZF = (dst AND src)
-                // all zero, CF = (src AND NOT dst) all zero (SDM Vol. 2B "PTEST"); the other
-                // arithmetic flags clear. The host NZCV carries ZF in Z and CF inverted in C
-                // (the POPCNT convention).
-                match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
-                    Sse3Source::Memory(mem) => {
-                        self.m128_source(&mem);
-                        self.asm.emit(a64::ldp(14, 15, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                if matches!(src, Sse3Source::Register(r) if r == dst) {
+                    // PTEST xmm,xmm sets CF unconditionally. Fold bit 63 down
+                    // before masking it so ANDS sets Z and clears N, !CF and V.
+                    self.xmm_read_pair(dst, T0, T1);
+                    let asm = &mut self.asm;
+                    asm.emit(a64::orr_reg(true, T0, T0, T1));
+                    asm.emit(a64::orr_reg_shift(true, T0, T0, T0, a64::LSR, 1));
+                    asm.emit(a64::ands_imm(true, XZR, T0, i64::MAX as u64).unwrap());
+                } else {
+                    match src {
+                        Sse3Source::Register(src) => self.xmm_read_pair(src, 14, 15),
+                        Sse3Source::Memory(mem) => {
+                            self.m128_source(&mem);
+                            self.asm.emit(a64::ldp(14, 15, 13, 0));
+                            if self.memory_order == super::MemoryOrder::Tso {
+                                self.asm.emit(0xD503_39BF); // DMB ISHLD
+                            }
                         }
                     }
-                }
-                {
+                    self.xmm_read_pair(dst, T0, T1);
                     let asm = &mut self.asm;
-                    asm.emit(a64::ldp(T0, T1, 16, at(dst)));
-                    // x13 = (src & !dst) over both quadwords (the high half into x12: x15 must
-                    // stay the intact source for the AND below); T0 = (dst & src) over both.
+                    // ZF tests (dst & src) == 0, host C tests (src & !dst) != 0.
                     asm.emit(a64::bic_reg(true, 13, 14, T0));
                     asm.emit(a64::bic_reg(true, 12, 15, T1));
                     asm.emit(a64::orr_reg(true, 13, 13, 12));
                     asm.emit(a64::and_reg(true, T0, T0, 14));
                     asm.emit(a64::and_reg(true, T1, T1, 15));
                     asm.emit(a64::orr_reg(true, T0, T0, T1));
-                    asm.emit(a64::subs_imm(true, XZR, T0, 0, false));
-                    asm.emit(a64::cset(true, 14, Cond::Eq)); // ZF
-                    asm.emit(a64::subs_imm(true, XZR, 13, 0, false));
-                    asm.emit(a64::cset(true, 15, Cond::Eq)); // CF
-                    // NZCV = ZF<<30 | (1-CF)<<29 (N and V clear) in x13.
-                    asm.emit(a64::movz(true, 13, 0, 0));
-                    asm.emit(a64::orr_reg_shift(true, 13, 13, 14, LSL, 30));
-                    asm.emit(a64::movz(true, 14, 1, 0));
-                    asm.emit(a64::sub_reg(true, 14, 14, 15, LSL, 0));
-                    asm.emit(a64::orr_reg_shift(true, 13, 13, 14, LSL, 29));
+                    asm.emit(a64::tst_reg(true, T0, T0));
+                    asm.emit(a64::cset(false, 14, Cond::Eq));
+                    asm.emit(a64::tst_reg(true, 13, 13));
+                    asm.emit(a64::cset(false, 15, Cond::Ne));
+                    asm.emit(a64::orr_reg_shift(false, 13, 15, 14, LSL, 1));
+                    asm.emit(a64::lsl_imm(false, 13, 13, 29));
                     asm.emit(a64::msr_nzcv(13));
                 }
                 self.emit_defined(Defined {

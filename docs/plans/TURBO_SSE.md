@@ -205,6 +205,13 @@ MOVMSKPS, MOVMSKPD и PMOVMSKB из XMM используют парную заг
 проверены границы субнормальных чисел, приоритет NaN, сохранение
 флагов при ошибке страницы и независимость от FPCR и FPSR хоста.
 
+В [BG244](../reports/GEEKBENCH_BACKGROUND_BG244_2026-12-23.md)
+PTEST при одинаковых регистрах проверяет ноль через объединение
+двух половин и ANDS. При разных операндах C хоста сразу содержит
+инверсию CF. Регистровая форма читает актуальные значения XMM
+без сброса регистров хоста. Доступ к m128 сохраняет проверку
+выравнивания и выход до изменения флагов при ошибке чтения.
+
 ## Решения
 
 1. **XMM остаётся memory-backed в S1.** Постоянный регистровый файл XMM (v0–v15 на блок,
@@ -388,12 +395,13 @@ MOVMSKPS, MOVMSKPD и PMOVMSKB из XMM используют парную заг
   Гомленные формы: FP-семейство целиком (FpArith/FpCmp/FpCvt/FpComi/FpRound/FpDot,
   плечей GP-конверсий и аппроксимаций), Vector/Logic/Paddd/Paddq/Punpck*/Pshufd/Half/
   ToGpr/LoadPart/StorePart/LowMove/Copy/FromInteger/Pinsrw/MoveMask/ShuffleWords/
-  ExtractLane/Pshufb/Pack, с BG229 также PSADBW и MPSADBW. In-place FP-формы делают снимок home в v7
+  ExtractLane/Pshufb/Pack, с BG229 также PSADBW и MPSADBW, с BG244 регистровый PTEST.
+  In-place FP-формы делают снимок home в v7
   (`fp_preserve_home`) для bail-транспорта восстановления значения до инструкции
   (восстановление из массива теряло незафлашенный результат предыдущего участка —
   поймано направленным кейсом MOVAPS+ROUNDSS; тот же класс бага — сравнение
   результата ROUND с источником при dst==src, исправлено scratch-результатом).
-  Не-гомленные формы (Move128, Ptest, Pmuldq, Widen, Blend*, Insertps, Phminposuw,
+  Не-гомленные формы (Move128, Ptest с операндом m128, Pmuldq, Widen, Blend*, Insertps, Phminposuw,
   оставшиеся S4/S5-скаляры, MMX) остаются memory-backed: перед ними файл сбрасывается.
 - Дифференциально: полный `turbo::` 372 passed / 6 ignored (все семейства, CPL0 Relaxed
   и TSO, CPL3, random sequences — резидентность пересекает границы инструкций и выходов,
