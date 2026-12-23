@@ -259,7 +259,7 @@ struct Slot {
     wtlb_bitmap: TlbBitmap,
     mtlb: Box<[TlbEntry]>,
     lookup: Box<[LookupEntry]>,
-    lookup_page: Box<[u64]>,
+    lookup_page: Box<[LookupPage]>,
     lookup_leaf: Box<[u64]>,
     lookup_victim: Box<[u8]>,
     stamp: u64,
@@ -275,7 +275,7 @@ impl Slot {
             wtlb_bitmap: TlbBitmap::EMPTY,
             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
-            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_page: vec![LookupPage(0); LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
             stamp: 0,
@@ -446,6 +446,27 @@ const EMPTY_LOOKUP: LookupEntry = LookupEntry {
 pub(crate) struct LookupEntry {
     pub rip: u64,
     pub code: u64,
+}
+
+/// Host-only metadata. A physical page number has at most 52 bits, leaving
+/// room for the instruction count subtracted by the block prologue. Stubs
+/// and crossing entries use zero and always take the native path.
+#[derive(Clone, Copy)]
+struct LookupPage(u64);
+
+impl LookupPage {
+    fn new(page: u64, block_len: u8) -> Self {
+        debug_assert!(page <= u64::MAX >> 12);
+        Self((page << 8) | u64::from(block_len))
+    }
+
+    fn page(self) -> u64 {
+        self.0 >> 8
+    }
+
+    fn block_len(self) -> u8 {
+        self.0 as u8
+    }
 }
 
 /// What generated code reads and writes through x21.
@@ -1660,6 +1681,8 @@ pub(crate) struct TurboEngine {
     /// Benchmark-only switch that preserves the full cold-fetch revalidation path.
     #[cfg(test)]
     test_force_full_cold_fetch_revalidation: bool,
+    #[cfg(test)]
+    test_host_budget_refusals: u64,
     memory_order: MemoryOrder,
     arena: CodeArena,
     /// The caller takes a run that ends before its budget as the end of the quantum (the
@@ -1692,8 +1715,8 @@ pub(crate) struct TurboEngine {
     /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
     mtlb: Box<[TlbEntry]>,
     lookup: Box<[LookupEntry]>,
-    /// The physical page of each lookup entry's code.
-    lookup_page: Box<[u64]>,
+    /// The physical page and prologue budget of each lookup entry.
+    lookup_page: Box<[LookupPage]>,
     /// The leaf table frame of each lookup entry's code translation.
     lookup_leaf: Box<[u64]>,
     lookup_victim: Box<[u8]>,
@@ -2261,6 +2284,8 @@ impl TurboEngine {
             test_force_code_watch_registration_on_cached_hit: false,
             #[cfg(test)]
             test_force_full_cold_fetch_revalidation: false,
+            #[cfg(test)]
+            test_host_budget_refusals: 0,
             memory_order,
             arena,
             short_quantum: false,
@@ -2279,7 +2304,7 @@ impl TurboEngine {
             wtlb_bitmap: TlbBitmap::EMPTY,
             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup,
-            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_page: vec![LookupPage(0); LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
             slots: (0..SLOTS).map(|_| Slot::new()).collect(),
@@ -3232,7 +3257,7 @@ impl TurboEngine {
         (base..base + LOOKUP_WAYS).find(|&index| self.lookup[index].rip == rip)
     }
 
-    fn install(&mut self, rip: u64, code: usize, page: u64) {
+    fn install(&mut self, rip: u64, code: usize, page: u64, block_len: u8) {
         let set = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
         let base = set * LOOKUP_WAYS;
         let ways = &self.lookup[base..base + LOOKUP_WAYS];
@@ -3250,7 +3275,7 @@ impl TurboEngine {
             rip,
             code: code as u64,
         };
-        self.lookup_page[index] = page;
+        self.lookup_page[index] = LookupPage::new(page, block_len);
         self.lookup_leaf[index] = self.last_leaf;
         let reference = LeafRef::Lookup(&mut self.lookup[index], &mut self.lookup_leaf[index]);
         let leaf = self.last_leaf;
@@ -3369,11 +3394,11 @@ impl TurboEngine {
     fn drop_lookup_of(&mut self, rip: u64, page: u64) {
         let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
         for index in base..base + LOOKUP_WAYS {
-            if self.lookup[index].rip == rip && self.lookup_page[index] == page {
+            if self.lookup[index].rip == rip && self.lookup_page[index].page() == page {
                 self.lookup[index] = EMPTY_LOOKUP;
             }
             for slot in &mut self.slots {
-                if slot.lookup[index].rip == rip && slot.lookup_page[index] == page {
+                if slot.lookup[index].rip == rip && slot.lookup_page[index].page() == page {
                     slot.lookup[index] = EMPTY_LOOKUP;
                 }
             }
@@ -3406,7 +3431,8 @@ impl TurboEngine {
                     .flatten()
                     .last()
                     .map_or(u64::MAX, |table| table.get() >> 12);
-                if let Some(code) = self.blocks.get(&key).map(|info| info.code) {
+                if let Some(info) = self.blocks.get(&key) {
+                    let (code, block_len) = (info.code, info.block_len);
                     #[cfg(test)]
                     if self.test_force_code_watch_registration_on_cached_hit
                         && !self.register_code_pages(env, &[physical])
@@ -3415,7 +3441,7 @@ impl TurboEngine {
                     }
                     self.note_block_reinstall(rip, true);
                     self.stats.block_reinstalls += 1;
-                    self.install(rip, code, page);
+                    self.install(rip, code, page, block_len);
                     return Some(code);
                 }
                 if !self.register_code_page(env, physical) {
@@ -3497,10 +3523,10 @@ impl TurboEngine {
         let mode = env.mode;
         let key = self.code_key(rip, page, mode);
         if let Some(info) = self.blocks.get(&key) {
-            let code = info.code;
+            let (code, block_len) = (info.code, info.block_len);
             self.note_block_reinstall(rip, false);
             self.stats.block_reinstalls += 1;
-            self.install(rip, code, page);
+            self.install(rip, code, page, block_len);
             return Some(code);
         }
         self.compile_for_physical(env, rip, physical, host_page, key)
@@ -3525,8 +3551,10 @@ impl TurboEngine {
             _ => None,
         };
         self.keep_decodes(page);
+        let mut block_len = 0;
         let code = match compiled {
             jit::Compiled::Block(code, instructions, ranges) => {
+                block_len = instructions as u8;
                 self.mark_code(page, &ranges);
                 self.stats.compiled_blocks += 1;
                 self.stats.compiled_instructions += instructions as u64;
@@ -3535,7 +3563,7 @@ impl TurboEngine {
                     BlockInfo {
                         code,
                         page,
-                        block_len: instructions as u8,
+                        block_len,
                         rip_candidates,
                     },
                 );
@@ -3574,7 +3602,7 @@ impl TurboEngine {
                 return None;
             }
         };
-        self.install(rip, code, page);
+        self.install(rip, code, page, block_len);
         Some(code)
     }
 
@@ -4315,7 +4343,8 @@ impl TurboEngine {
                 }
             }
             let rip = state.rip;
-            let code = if let Some(index) = self.lookup_index(rip) {
+            let lookup = self.lookup_index(rip);
+            let code = if let Some(index) = lookup {
                 self.lookup[index].code as usize
             } else {
                 match self.code_for(env, rip) {
@@ -4345,16 +4374,31 @@ impl TurboEngine {
             // through the TLB, and returns through `exit_common`.
             let retired_before_entry =
                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
-            let reason = unsafe {
-                let f: Entry = std::mem::transmute(self.entry);
-                f(state, &mut *self.ctx, code)
+            // A refusal restores the budget and RIP without executing a guest
+            // instruction. Take the same exit here, including poll and stop checks.
+            // Only inspect metadata for repeated dispatches in the same tail.
+            let reason = if ran_single
+                && self.ctx.budget < MAX_BLOCK as i64
+                && lookup.is_some_and(|index| {
+                    i64::from(self.lookup_page[index].block_len()) > self.ctx.budget
+                }) {
+                #[cfg(test)]
+                {
+                    self.test_host_budget_refusals += 1;
+                }
+                EXIT_BUDGET
+            } else {
+                unsafe {
+                    let f: Entry = std::mem::transmute(self.entry);
+                    f(state, &mut *self.ctx, code)
+                }
             };
             let retired_after_entry =
                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
             if self.rip_hits.is_some() {
                 let entry_page = self
                     .lookup_index(rip)
-                    .map_or(rip >> 12, |index| self.lookup_page[index]);
+                    .map_or(rip >> 12, |index| self.lookup_page[index].page());
                 self.record_native_rip_hits(
                     rip,
                     entry_page,
@@ -4422,7 +4466,7 @@ impl TurboEngine {
                         if state.rip == refused_rip && !env.ram.watch_pending_for(self.engine_index)
                         {
                             self.lookup_index(refused_rip).and_then(|index| {
-                                let page = self.lookup_page[index];
+                                let page = self.lookup_page[index].page();
                                 let key = self.code_key(refused_rip, page, env.mode);
                                 self.singles
                                     .get(&key)
@@ -4464,7 +4508,9 @@ impl TurboEngine {
                             if self.rip_hits.is_some() {
                                 let entry_page = self
                                     .lookup_index(refused_rip)
-                                    .map_or(refused_rip >> 12, |index| self.lookup_page[index]);
+                                    .map_or(refused_rip >> 12, |index| {
+                                        self.lookup_page[index].page()
+                                    });
                                 self.record_native_rip_hits(
                                     refused_rip,
                                     entry_page,
@@ -4654,7 +4700,9 @@ impl TurboEngine {
         if exit == TurboExit::Slow && env.mode != CodeMode::Compatibility32 {
             self.stats.slow_exits += 1;
             let rip = state.rip;
-            let known_page = self.lookup_index(rip).map(|index| self.lookup_page[index]);
+            let known_page = self
+                .lookup_index(rip)
+                .map(|index| self.lookup_page[index].page());
             self.slow_decode = if let Some(page) = known_page {
                 self.slow_insns
                     .get(&(rip, page))

@@ -21834,6 +21834,60 @@ fn budget_singles_follow_the_live_code_page_after_writes_and_remaps() {
 }
 
 #[test]
+fn warm_lookup_budget_matches_the_native_block_prefix() {
+    use super::MemoryOrder::{Relaxed, Tso};
+    use crate::ExecutionMode::{Interleaved, Parallel};
+    let top = u64::MAX >> 12;
+    let len = super::MAX_BLOCK as u64;
+    let meta = super::LookupPage::new(top, len as u8);
+    assert_eq!((meta.page(), u64::from(meta.block_len())), (top, len));
+
+    let program = [0x48, 0x83, 0xc0, 1].repeat(super::MAX_BLOCK + 1); // add rax,1
+    for (mode, order) in [
+        (Interleaved, Relaxed),
+        (Interleaved, Tso),
+        (Parallel, Relaxed),
+        (Parallel, Tso),
+    ] {
+        let mut m = Machine::new(0xb194);
+        m.bus.set_execution_mode(mode);
+        m.code(CODE, &program);
+        let initial = m.state.clone();
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        for (budget, skipped) in [(len - 1, 0), (len - 1, len - 2), (len, 0)] {
+            let mut r = Machine::new(0xb194);
+            r.code(CODE, &program);
+            let expected = run_reference(&mut r, budget);
+            m.state = initial.clone();
+            let singles = e.stats.singles;
+            let refusals = e.test_host_budget_refusals;
+            let got = run_turbo(&mut m, e, budget);
+            assert_eq!(
+                e.test_host_budget_refusals - refusals,
+                skipped,
+                "{mode:?} {order:?}"
+            );
+            assert_eq!(difference(&r, &m, &view(&expected), &view(&got)), None);
+            assert_eq!(
+                e.stats.singles - singles,
+                if budget < len { budget } else { 0 }
+            );
+            let meta = e.lookup_page[e.lookup_index(CODE + 4).unwrap()];
+            assert_eq!(
+                (meta.page(), u64::from(meta.block_len())),
+                (CODE >> 12, len)
+            );
+        }
+        // A short replacement at the same RIP must supersede the long prefix.
+        put(&m.bus, CODE, &[0xeb, 0xfe]); // jmp short -2
+        m.state = initial;
+        assert_eq!(run_turbo(&mut m, e, 1).instructions_executed, 1);
+        assert_eq!(e.lookup_page[e.lookup_index(CODE).unwrap()].block_len(), 1);
+    }
+}
+
+#[test]
 fn interleaved_scalar_fill_drains_pending_watch_and_registers_remapped_table() {
     const NEW_PT: u64 = 0xA000;
     let mut machine = Machine::new(0x61);

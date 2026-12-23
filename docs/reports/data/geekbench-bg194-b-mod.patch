@@ -1,0 +1,268 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -258,9 +258,9 @@
+     rtlb_bitmap: TlbBitmap,
+     wtlb_bitmap: TlbBitmap,
+     mtlb: Box<[TlbEntry]>,
+     lookup: Box<[LookupEntry]>,
+-    lookup_page: Box<[u64]>,
++    lookup_page: Box<[LookupPage]>,
+     lookup_leaf: Box<[u64]>,
+     lookup_victim: Box<[u8]>,
+     stamp: u64,
+ }
+@@ -274,9 +274,9 @@
+             rtlb_bitmap: TlbBitmap::EMPTY,
+             wtlb_bitmap: TlbBitmap::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
+-            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
++            lookup_page: vec![LookupPage(0); LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
+             stamp: 0,
+         }
+@@ -445,8 +445,29 @@
+ #[derive(Clone, Copy)]
+ pub(crate) struct LookupEntry {
+     pub rip: u64,
+     pub code: u64,
++}
++
++/// Host-only metadata. A physical page number has at most 52 bits, leaving
++/// room for the instruction count subtracted by the block prologue. Stubs
++/// and crossing entries use zero and always take the native path.
++#[derive(Clone, Copy)]
++struct LookupPage(u64);
++
++impl LookupPage {
++    fn new(page: u64, block_len: u8) -> Self {
++        debug_assert!(page <= u64::MAX >> 12);
++        Self((page << 8) | u64::from(block_len))
++    }
++
++    fn page(self) -> u64 {
++        self.0 >> 8
++    }
++
++    fn block_len(self) -> u8 {
++        self.0 as u8
++    }
+ }
+
+ /// What generated code reads and writes through x21.
+ #[repr(C)]
+@@ -1691,10 +1712,10 @@
+     /// device window. `frame` is the guest physical page, `addend` the `MTLB_*` marks; entries
+     /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
+     mtlb: Box<[TlbEntry]>,
+     lookup: Box<[LookupEntry]>,
+-    /// The physical page of each lookup entry's code.
+-    lookup_page: Box<[u64]>,
++    /// The physical page and prologue budget of each lookup entry.
++    lookup_page: Box<[LookupPage]>,
+     /// The leaf table frame of each lookup entry's code translation.
+     lookup_leaf: Box<[u64]>,
+     lookup_victim: Box<[u8]>,
+     /// Inactive translation contexts.
+@@ -2278,9 +2299,9 @@
+             rtlb_bitmap: TlbBitmap::EMPTY,
+             wtlb_bitmap: TlbBitmap::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup,
+-            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
++            lookup_page: vec![LookupPage(0); LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
+             slots: (0..SLOTS).map(|_| Slot::new()).collect(),
+             view: Box::new(TlbView {
+@@ -3231,9 +3252,9 @@
+         let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
+         (base..base + LOOKUP_WAYS).find(|&index| self.lookup[index].rip == rip)
+     }
+
+-    fn install(&mut self, rip: u64, code: usize, page: u64) {
++    fn install(&mut self, rip: u64, code: usize, page: u64, block_len: u8) {
+         let set = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
+         let base = set * LOOKUP_WAYS;
+         let ways = &self.lookup[base..base + LOOKUP_WAYS];
+         let way = ways
+@@ -3249,9 +3270,9 @@
+         self.lookup[index] = LookupEntry {
+             rip,
+             code: code as u64,
+         };
+-        self.lookup_page[index] = page;
++        self.lookup_page[index] = LookupPage::new(page, block_len);
+         self.lookup_leaf[index] = self.last_leaf;
+         let reference = LeafRef::Lookup(&mut self.lookup[index], &mut self.lookup_leaf[index]);
+         let leaf = self.last_leaf;
+         self.note_leaf_ref(leaf, reference);
+@@ -3368,13 +3389,13 @@
+     /// Drop the lookup entries (of every context) of the block `(rip, page)`.
+     fn drop_lookup_of(&mut self, rip: u64, page: u64) {
+         let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
+         for index in base..base + LOOKUP_WAYS {
+-            if self.lookup[index].rip == rip && self.lookup_page[index] == page {
++            if self.lookup[index].rip == rip && self.lookup_page[index].page() == page {
+                 self.lookup[index] = EMPTY_LOOKUP;
+             }
+             for slot in &mut self.slots {
+-                if slot.lookup[index].rip == rip && slot.lookup_page[index] == page {
++                if slot.lookup[index].rip == rip && slot.lookup_page[index].page() == page {
+                     slot.lookup[index] = EMPTY_LOOKUP;
+                 }
+             }
+         }
+@@ -3405,18 +3426,19 @@
+                     .iter()
+                     .flatten()
+                     .last()
+                     .map_or(u64::MAX, |table| table.get() >> 12);
+-                if let Some(code) = self.blocks.get(&key).map(|info| info.code) {
++                if let Some(info) = self.blocks.get(&key) {
++                    let (code, block_len) = (info.code, info.block_len);
+                     #[cfg(test)]
+                     if self.test_force_code_watch_registration_on_cached_hit
+                         && !self.register_code_pages(env, &[physical])
+                     {
+                         return None;
+                     }
+                     self.note_block_reinstall(rip, true);
+                     self.stats.block_reinstalls += 1;
+-                    self.install(rip, code, page);
++                    self.install(rip, code, page, block_len);
+                     return Some(code);
+                 }
+                 if !self.register_code_page(env, physical) {
+                     return None;
+@@ -3496,12 +3518,12 @@
+         let page = physical.get() >> 12;
+         let mode = env.mode;
+         let key = self.code_key(rip, page, mode);
+         if let Some(info) = self.blocks.get(&key) {
+-            let code = info.code;
++            let (code, block_len) = (info.code, info.block_len);
+             self.note_block_reinstall(rip, false);
+             self.stats.block_reinstalls += 1;
+-            self.install(rip, code, page);
++            self.install(rip, code, page, block_len);
+             return Some(code);
+         }
+         self.compile_for_physical(env, rip, physical, host_page, key)
+     }
+@@ -3524,19 +3546,21 @@
+             }
+             _ => None,
+         };
+         self.keep_decodes(page);
++        let mut block_len = 0;
+         let code = match compiled {
+             jit::Compiled::Block(code, instructions, ranges) => {
++                block_len = instructions as u8;
+                 self.mark_code(page, &ranges);
+                 self.stats.compiled_blocks += 1;
+                 self.stats.compiled_instructions += instructions as u64;
+                 self.blocks.insert(
+                     key,
+                     BlockInfo {
+                         code,
+                         page,
+-                        block_len: instructions as u8,
++                        block_len,
+                         rip_candidates,
+                     },
+                 );
+                 self.code_pages.entry(page).or_default().push(key);
+@@ -3573,9 +3597,9 @@
+                 self.drop_code(env.ram);
+                 return None;
+             }
+         };
+-        self.install(rip, code, page);
++        self.install(rip, code, page, block_len);
+         Some(code)
+     }
+
+     /// A block of the one instruction at `rip` (for a budget smaller than the block there).
+@@ -4314,9 +4338,10 @@
+                     }
+                 }
+             }
+             let rip = state.rip;
+-            let code = if let Some(index) = self.lookup_index(rip) {
++            let lookup = self.lookup_index(rip);
++            let code = if let Some(index) = lookup {
+                 self.lookup[index].code as usize
+             } else {
+                 match self.code_for(env, rip) {
+                     Some(code) => code,
+@@ -4344,18 +4369,27 @@
+             // registers, runs generated code that touches only `state`, the context and guest RAM
+             // through the TLB, and returns through `exit_common`.
+             let retired_before_entry =
+                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+-            let reason = unsafe {
+-                let f: Entry = std::mem::transmute(self.entry);
+-                f(state, &mut *self.ctx, code)
++            // A refusal restores the budget and RIP without executing a guest
++            // instruction. Take the same exit here, including poll and stop checks.
++            let reason = if self.ctx.budget < MAX_BLOCK as i64
++                && lookup.is_some_and(|index| {
++                    i64::from(self.lookup_page[index].block_len()) > self.ctx.budget
++                }) {
++                EXIT_BUDGET
++            } else {
++                unsafe {
++                    let f: Entry = std::mem::transmute(self.entry);
++                    f(state, &mut *self.ctx, code)
++                }
+             };
+             let retired_after_entry =
+                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+             if self.rip_hits.is_some() {
+                 let entry_page = self
+                     .lookup_index(rip)
+-                    .map_or(rip >> 12, |index| self.lookup_page[index]);
++                    .map_or(rip >> 12, |index| self.lookup_page[index].page());
+                 self.record_native_rip_hits(
+                     rip,
+                     entry_page,
+                     env.mode,
+@@ -4421,9 +4455,9 @@
+                         }
+                         if state.rip == refused_rip && !env.ram.watch_pending_for(self.engine_index)
+                         {
+                             self.lookup_index(refused_rip).and_then(|index| {
+-                                let page = self.lookup_page[index];
++                                let page = self.lookup_page[index].page();
+                                 let key = self.code_key(refused_rip, page, env.mode);
+                                 self.singles
+                                     .get(&key)
+                                     .filter(|single| single.page == page)
+@@ -4463,9 +4497,11 @@
+                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                             if self.rip_hits.is_some() {
+                                 let entry_page = self
+                                     .lookup_index(refused_rip)
+-                                    .map_or(refused_rip >> 12, |index| self.lookup_page[index]);
++                                    .map_or(refused_rip >> 12, |index| {
++                                        self.lookup_page[index].page()
++                                    });
+                                 self.record_native_rip_hits(
+                                     refused_rip,
+                                     entry_page,
+                                     env.mode,
+@@ -4653,9 +4689,11 @@
+         }
+         if exit == TurboExit::Slow && env.mode != CodeMode::Compatibility32 {
+             self.stats.slow_exits += 1;
+             let rip = state.rip;
+-            let known_page = self.lookup_index(rip).map(|index| self.lookup_page[index]);
++            let known_page = self
++                .lookup_index(rip)
++                .map(|index| self.lookup_page[index].page());
+             self.slow_decode = if let Some(page) = known_page {
+                 self.slow_insns
+                     .get(&(rip, page))
+                     .copied()
