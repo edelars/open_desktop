@@ -19230,6 +19230,124 @@ fn mpsadbw_all_windows_with_dirty_destination() {
     }
 }
 
+#[test]
+fn packed_integer_products_cover_wrap_sign_and_ymm_halves() {
+    for (name, op) in [
+        ("PMADDWD", 0xf5),
+        ("PMULHW", 0xe5),
+        ("PMULHUW", 0xe4),
+        ("PMULUDQ", 0xf4),
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.raw(&[0x66, 0x0f, op, 0xc0]); // xmm0,xmm0
+        asm.enc_vex(&[0x66], false, op, 2, 2, Rm::R(1), &[]);
+        asm.enc_vex(&[0x66], true, op, 3, 4, Rm::R(3), &[]);
+        asm.enc_vex(&[0x66], true, op, 5, 4, Rm::M(RBX, 0), &[]);
+        let code = asm.bytes;
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(230);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            m.state.gpr[RBX as usize] = DATA_PTR;
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.xmm[0] = std::array::from_fn(|i| [0, 0x80][i % 2]);
+            sse.xmm[1] = [0xff; 16];
+            sse.xmm[2] = sse.xmm[0];
+            let words = [0x8000u16, 0xffff, 0x7fff, 0, 1, 0xfffe, 0x8000, 0xff];
+            sse.xmm[3] = std::array::from_fn(|i| words[i / 2].to_le_bytes()[i % 2]);
+            sse.ymm_hi[0] = [0xa5; 16];
+            sse.ymm_hi[2] = [0xa5; 16];
+            sse.ymm_hi[3] = [0x80; 16];
+            sse.ymm_hi[4] = [0xff; 16];
+            put(&m.bus, DATA_PTR, &sse.xmm[3]);
+            put(&m.bus, DATA_PTR + 16, &sse.ymm_hi[3]);
+        };
+        let (relaxed, tso) = Case::new(name, 230, &prepare)
+            .program(&code)
+            .budget(4)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 4, "{name}");
+            assert_eq!(out.stats.general_steps, 0, "{name}");
+            let sse = &out.turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(sse.ymm_hi[0], [0xa5; 16]);
+            assert_eq!(sse.ymm_hi[2], [0; 16]);
+            assert_eq!(sse.xmm[3], sse.xmm[5]);
+            assert_eq!(sse.ymm_hi[3], sse.ymm_hi[5]);
+            // Two signed 0x8000 * 0x8000 products wrap to INT_MIN.
+            let (r, expected) = match op {
+                0xf5 => (0, i32::MIN.to_le_bytes().repeat(4)),
+                0xe5 => (2, vec![0; 16]),
+                0xe4 => (2, 0x7fffu16.to_le_bytes().repeat(8)),
+                _ => (2, (0x8000_8000u64 * 0xffff_ffff).to_le_bytes().repeat(2)),
+            };
+            assert_eq!(sse.xmm[r].as_slice(), expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn mmx_products_cover_signed_extremes() {
+    for (name, op) in [("MMX PMADDWD", 0xf5), ("MMX PMULHW", 0xe5)] {
+        let code = [
+            0x0f, 0x6f, 0x03, // movq mm0,[rbx]
+            0x0f, 0x6f, 0x0b, // movq mm1,[rbx]
+            0x0f, op, 0xc0, // product mm0,mm0
+            0x0f, op, 0x0b, // product mm1,[rbx]
+            0x0f, 0x77, // emms
+        ];
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(230);
+            m.state.gpr[RBX as usize] = DATA_PTR;
+            put_qword(&m.bus, DATA_PTR, 0x8000_8000_8000_8000);
+        };
+        let (relaxed, tso) = Case::new(name, 230, &prepare)
+            .program(&code)
+            .budget(5)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 5, "{name}");
+            assert_eq!(out.stats.general_steps, 0, "{name}");
+        }
+    }
+}
+
+#[test]
+fn packed_integer_products_preserve_dirty_home_on_fault() {
+    for op in [0xf5, 0xf4] {
+        let code = [
+            0x0f, 0x28, 0xc1, // movaps xmm0,xmm1
+            0x66, 0x0f, op, 0x07, // product xmm0,[rdi]
+            0xf4,
+        ];
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(230);
+            m.fp_sse_declared = true;
+            m.idt();
+            m.state.gpr[Register::Rdi as usize] = UNMAPPED;
+            m.fp.as_mut().unwrap().sse.xmm[1] = [0x80; 16];
+        };
+        let (relaxed, tso) = Case::new("packed product fault", 230, &prepare)
+            .program(&code)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.report.delivered.1, 1);
+            assert_eq!(delivered_page_fault(&out), (0, CODE + 3, Some(UNMAPPED)));
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], [0x80; 16]);
+        }
+    }
+}
+
 /// TURBO_SSE S4: the SSE2 integer remainder (PMULHW/HUW, PMADDWD, PMULUDQ, PSADBW, the
 /// shifts by an XMM count), MASKMOVDQU and the MMX forms (binary, shifts, shuffles, SSSE3,
 /// moves, MOVDQ2Q/MOVQ2DQ, EMMS), register and memory, in both memory orders. The MMX

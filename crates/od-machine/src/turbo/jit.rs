@@ -1831,15 +1831,6 @@ enum SseForm {
         high: bool,
         bits: u32,
     },
-    /// TURBO_AVX (SSE2-int): the scalar-lane multiplies/sums (PMULHW/HUW, PMADDWD,
-    /// PMULUDQ): array-based like the legacy form (not homed).
-    VexSse2Scalar {
-        kind: Sse2ScalarKind,
-        bits: u32,
-        dst: u8,
-        src1: u8,
-        src: Sse3Source,
-    },
     /// CMPPS/CMPPD/CMPSS/CMPSD: XMM `dst` := the all-ones/zero mask of `predicate` (imm8 bits
     /// 2:0) on XMM `dst` and the source, under the same MXCSR admission as [`Self::FpArith`].
     FpCmp {
@@ -1959,9 +1950,16 @@ enum SseForm {
         src: Sse3Source,
         immediate: u8,
     },
-    /// PSADBW sums each group of eight byte distances into a quadword.
+    /// Lane-local integer operations that need several host instructions.
     /// VEX supplies a separate first operand and a vector width in bits.
-    Psadbw {
+    PackedInt {
+        kind: PackedInt,
+        dst: u8,
+        src: Sse3Source,
+        vex: Option<(u8, u32)>,
+    },
+    /// PMULUDQ uses the even dwords directly from the register arrays.
+    Pmuludq {
         dst: u8,
         src: Sse3Source,
         vex: Option<(u8, u32)>,
@@ -1983,15 +1981,6 @@ enum SseForm {
         src: Sse3Source,
         immediate: u8,
         rex_w: bool,
-    },
-    /// TURBO_SSE S4: the SSE2 integer forms without a one-instruction NEON form (PMULHW,
-    /// PMULHUW, PMADDWD, PMULUDQ), computed lane by lane in general registers from
-    /// the two loaded quadword pairs (the destination lanes are read before being
-    /// overwritten, lane by lane).
-    Sse2Scalar {
-        kind: Sse2ScalarKind,
-        dst: u8,
-        src: Sse3Source,
     },
     /// TURBO_SSE S4: the SSE2 shifts by an XMM count (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D): the
     /// count is the low quadword of the source, clamped per element in generated code.
@@ -2082,13 +2071,25 @@ enum SseForm {
     Emms,
 }
 
-/// TURBO_SSE S4: the SSE2 integer forms of [`SseForm::Sse2Scalar`].
+/// The integer operations of [`SseForm::PackedInt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sse2ScalarKind {
+enum PackedInt {
     MulHw,
     MulHuw,
-    Maddwd,
-    MulUdq,
+    MaddWd,
+    SadBw,
+}
+
+impl PackedInt {
+    fn from_sse2(kind: Sse2IntKind) -> Option<Self> {
+        Some(match kind {
+            Sse2IntKind::Pmulhw => Self::MulHw,
+            Sse2IntKind::Pmulhuw => Self::MulHuw,
+            Sse2IntKind::Pmaddwd => Self::MaddWd,
+            Sse2IntKind::Psadbw => Self::SadBw,
+            _ => return None,
+        })
+    }
 }
 
 /// TURBO_SSE S4: the direction of the by-count and immediate shifts.
@@ -2473,7 +2474,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::ShuffleWords { .. }
             | SseForm::ExtractLane { .. }
             | SseForm::Pshufb { .. }
-            | SseForm::Psadbw { .. }
+            | SseForm::PackedInt { .. }
             | SseForm::Mpsadbw { .. }
             | SseForm::Pack { .. }
             | SseForm::FpArith { .. }
@@ -2759,39 +2760,41 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             dst: destination,
             src: Sse3Source::Register(source),
         }),
-        // TURBO_SSE S4: the narrow register forms of the scalar SSE2 forms (the fallback
-        // Sse2Int forms are classified in `sse2_int_form`).
+        // Narrow register forms of the packed SSE2 operations.
         Operation::PmulhuwRegister {
             destination,
             source,
-        } => Some(SseForm::Sse2Scalar {
-            kind: Sse2ScalarKind::MulHuw,
+        } => Some(SseForm::PackedInt {
+            kind: PackedInt::MulHuw,
             dst: destination,
             src: Sse3Source::Register(source),
+            vex: None,
         }),
         Operation::PsadbwRegister {
             destination,
             source,
-        } => Some(SseForm::Psadbw {
-            vex: None,
+        } => Some(SseForm::PackedInt {
+            kind: PackedInt::SadBw,
             dst: destination,
             src: Sse3Source::Register(source),
+            vex: None,
         }),
         Operation::PmuludqRegister {
             destination,
             source,
-        } => Some(SseForm::Sse2Scalar {
-            kind: Sse2ScalarKind::MulUdq,
+        } => Some(SseForm::Pmuludq {
             dst: destination,
             src: Sse3Source::Register(source),
+            vex: None,
         }),
         Operation::PmaddwdRegister {
             destination,
             source,
-        } => Some(SseForm::Sse2Scalar {
-            kind: Sse2ScalarKind::Maddwd,
+        } => Some(SseForm::PackedInt {
+            kind: PackedInt::MaddWd,
             dst: destination,
             src: Sse3Source::Register(source),
+            vex: None,
         }),
         // REG-PIN stage 4: the register forms of the integer operations the CPL0 set runs through
         // `sse_cpl0_register_form` (`sse_cpl0_gate`) or `step_xmm_handler_form` (the same gate),
@@ -3424,7 +3427,20 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                     src: source,
                 });
             }
+            if let Some(kind) = PackedInt::from_sse2(kind) {
+                return Some(SseForm::PackedInt {
+                    kind,
+                    dst: destination,
+                    src: source,
+                    vex: Some((src1, bits)),
+                });
+            }
             match kind {
+                Sse2IntKind::Pmuludq => Some(SseForm::Pmuludq {
+                    dst: destination,
+                    src: source,
+                    vex: Some((src1, bits)),
+                }),
                 // VMOVD/VMOVQ transfers (128-bit only, decoder-enforced): the
                 // ModRM.reg field (`destination`) is the XMM side, the r/m operand
                 // (`source`) is the general-register or memory side.
@@ -3510,29 +3526,6 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                     high: kind == Sse2IntKind::Pshufhw,
                     bits,
                 }),
-                Sse2IntKind::Psadbw => Some(SseForm::Psadbw {
-                    dst: destination,
-                    src: source,
-                    vex: Some((src1, bits)),
-                }),
-                Sse2IntKind::Pmulhw
-                | Sse2IntKind::Pmulhuw
-                | Sse2IntKind::Pmaddwd
-                | Sse2IntKind::Pmuludq => {
-                    let kind = match kind {
-                        Sse2IntKind::Pmulhw => Sse2ScalarKind::MulHw,
-                        Sse2IntKind::Pmulhuw => Sse2ScalarKind::MulHuw,
-                        Sse2IntKind::Pmaddwd => Sse2ScalarKind::Maddwd,
-                        _ => Sse2ScalarKind::MulUdq,
-                    };
-                    Some(SseForm::VexSse2Scalar {
-                        kind,
-                        bits,
-                        dst: destination,
-                        src1,
-                        src: source,
-                    })
-                }
                 _ => match sse2_shift_dir_elem(kind) {
                     Some((dir, elem)) => Some(SseForm::VexShiftCount {
                         dir,
@@ -4321,7 +4314,20 @@ fn sse2_int_form(
             _ => None,
         };
     }
+    if let Some(kind) = PackedInt::from_sse2(kind) {
+        return Some(SseForm::PackedInt {
+            kind,
+            dst: xmm,
+            src: source41(operand)?,
+            vex: None,
+        });
+    }
     match (kind, operand) {
+        (Sse2IntKind::Pmuludq, operand) => Some(SseForm::Pmuludq {
+            dst: xmm,
+            src: source41(operand)?,
+            vex: None,
+        }),
         // REG-PIN stage 4: PSHUFLW/PSHUFHW (register or aligned m128 source), PSHUFD of a register
         // and PEXTRW (register source only, the only form the decoder gives).
         (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, Sse41Operand::Xmm(src)) => {
@@ -4441,32 +4447,6 @@ fn sse2_int_form(
         }
         (Sse2IntKind::MovdqRegisterStore, Sse41Operand::Xmm(dst)) => {
             Some(SseForm::Copy { dst, src: xmm })
-        }
-        (Sse2IntKind::Psadbw, operand) => Some(SseForm::Psadbw {
-            dst: xmm,
-            src: source41(operand)?,
-            vex: None,
-        }),
-        // TURBO_SSE S4: the packed forms without a one-instruction NEON form (scalar lane
-        // templates) and the shifts by an XMM count (also packed, 16-byte aligned).
-        (
-            Sse2IntKind::Pmulhw
-            | Sse2IntKind::Pmulhuw
-            | Sse2IntKind::Pmaddwd
-            | Sse2IntKind::Pmuludq,
-            operand,
-        ) => {
-            let kind = match kind {
-                Sse2IntKind::Pmulhw => Sse2ScalarKind::MulHw,
-                Sse2IntKind::Pmulhuw => Sse2ScalarKind::MulHuw,
-                Sse2IntKind::Pmaddwd => Sse2ScalarKind::Maddwd,
-                _ => Sse2ScalarKind::MulUdq,
-            };
-            Some(SseForm::Sse2Scalar {
-                kind,
-                dst: xmm,
-                src: source41(operand)?,
-            })
         }
         (
             Sse2IntKind::Psllw
@@ -7937,6 +7917,17 @@ impl<'e> Ctx<'e> {
         }
     }
 
+    // The alignment check keeps both halves of an m256 on one page.
+    fn packed_mem_source(&mut self, bits: u32, mem: &MemoryOperand) {
+        if bits == 256 {
+            self.address(mem, false);
+            let exit = self.exit_before();
+            self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+            self.asm.cbnz_to(true, 15, exit);
+        }
+        self.m128_source(mem);
+    }
+
     /// TURBO_AVX (SSE2-int): both binary operands per lane as host registers:
     /// `((first_lo, second_lo), (first_hi, second_hi))`. Register operands live
     /// in their homes (high halves loaded to v1/v2); a memory second operand
@@ -7957,13 +7948,7 @@ impl<'e> Ctx<'e> {
                 ((flo, slo), (fhi, shi))
             }
             Sse3Source::Memory(mem) => {
-                if bits == 256 {
-                    self.address(&mem, false);
-                    let exit = self.exit_before();
-                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
-                    self.asm.cbnz_to(true, 15, exit);
-                }
-                self.m128_source(&mem);
+                self.packed_mem_source(bits, &mem);
                 self.asm.emit(a64::ldr_q(1, 13, 0));
                 if self.memory_order == super::MemoryOrder::Tso {
                     self.asm.emit(0xD503_39BF); // DMB ISHLD
@@ -8388,10 +8373,53 @@ impl<'e> Ctx<'e> {
         ]);
     }
 
-    fn psadbw_lane(asm: &mut Asm, dst: u32, a: u32, b: u32) {
-        Self::sad_pairs(asm, dst, a, b);
-        asm.words
-            .extend_from_slice(&[a64::uaddlp4s(dst, dst), a64::uaddlp2d(dst, dst)]);
+    // One 128-bit lane. The first write to the destination follows all
+    // reads of both operands, which can alias it. v1, v2 and v6 can hold
+    // the other VEX.256 lane, so only v3/v4/v5/v7 are scratch.
+    fn packed_int_lane(asm: &mut Asm, kind: PackedInt, dst: u32, a: u32, b: u32) {
+        use a64::VecOp::{Add, Addp};
+        match kind {
+            PackedInt::SadBw => {
+                Self::sad_pairs(asm, dst, a, b);
+                asm.words
+                    .extend_from_slice(&[a64::uaddlp4s(dst, dst), a64::uaddlp2d(dst, dst)]);
+            }
+            PackedInt::MaddWd | PackedInt::MulHw | PackedInt::MulHuw => {
+                asm.words.extend_from_slice(&[
+                    a64::smull4s(3, a, b),
+                    a64::ext16b(4, a, a, 8),
+                    a64::ext16b(5, b, b, 8),
+                    a64::smull4s(4, 4, 5),
+                ]);
+                if kind == PackedInt::MaddWd {
+                    // ADDP wraps the exceptional pair of two 0x40000000 products.
+                    asm.emit(a64::vec3(Addp, 2, dst, 3, 4));
+                    return;
+                }
+                if kind == PackedInt::MulHuw {
+                    // Unsigned high = signed high + b if a is negative,
+                    // plus a if b is negative, modulo 2^16.
+                    asm.words.extend_from_slice(&[
+                        a64::sshr8h(5, a, 15),
+                        a64::sshr8h(7, b, 15),
+                        a64::vand(5, 5, b),
+                        a64::vand(7, 7, a),
+                        a64::vec3(Add, 1, 7, 5, 7),
+                    ]);
+                }
+                // A sign-extended high half fits i16, so SQXTN never saturates.
+                asm.words.extend_from_slice(&[
+                    a64::sshr4s(3, 3, 16),
+                    a64::sshr4s(4, 4, 16),
+                    a64::sqxtn4h(dst, 3),
+                    a64::sqxtn4h(4, 4),
+                    a64::ins_d(dst, 4, 1),
+                ]);
+                if kind == PackedInt::MulHuw {
+                    asm.emit(a64::vec3(Add, 1, dst, dst, 7));
+                }
+            }
+        }
     }
 
     fn mpsadbw(&mut self, dst: u8, src: Sse3Source, immediate: u8) {
@@ -8521,7 +8549,7 @@ impl<'e> Ctx<'e> {
                 src: Sse3Source::Register(_),
                 ..
             } | SseForm::Copy { .. }
-                | SseForm::Psadbw { .. }
+                | SseForm::PackedInt { .. }
                 | SseForm::Mpsadbw { .. }
                 | SseForm::ShiftImm {
                     kind: XmmShift::Arith { bits: 16 | 32 },
@@ -9006,107 +9034,6 @@ impl<'e> Ctx<'e> {
                     } else {
                         self.xmm_store_pair_home(dst, T0, 15);
                     }
-                }
-                if bits == 128 {
-                    self.vex_zero_upper(dst);
-                }
-            }
-            SseForm::VexSse2Scalar {
-                kind,
-                bits,
-                dst,
-                src1,
-                src,
-            } => {
-                // Array-based like the legacy scalar form (the file was flushed
-                // at entry): per lane, sq in x14:x15, dq in T0:T1, loops copied
-                // from the legacy arm with src1 as the first operand.
-                self.vex_gate();
-                if bits == 256 {
-                    if let Sse3Source::Memory(mem) = src {
-                        self.address(&mem, false);
-                        let exit = self.exit_before();
-                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
-                        self.asm.cbnz_to(true, 15, exit);
-                    }
-                }
-                let lanes = if bits == 256 { 2 } else { 1 };
-                for lane in 0..lanes {
-                    let is_hi = lane == 1;
-                    // sq (second operand) into x14:x15 (x16 = the operand's array base).
-                    match src {
-                        Sse3Source::Register(r) => {
-                            if is_hi {
-                                self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
-                            } else {
-                                self.xmm_reload();
-                            }
-                            self.asm.emit(a64::ldp(14, 15, 16, at(r)));
-                        }
-                        Sse3Source::Memory(mem) => {
-                            // The scalar loops clobber x13 (a temp there), so the
-                            // high lane re-translates instead of reusing the
-                            // low lane's host pointer at [x13+16].
-                            let mut mem_lane = mem;
-                            if is_hi {
-                                mem_lane.displacement = mem_lane.displacement.wrapping_add(16);
-                            }
-                            self.m128_source(&mem_lane);
-                            self.asm.emit(a64::ldp(14, 15, 13, 0));
-                            if self.memory_order == super::MemoryOrder::Tso {
-                                self.asm.emit(0xD503_39BF); // DMB ISHLD
-                            }
-                            if is_hi {
-                                self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
-                            }
-                        }
-                    }
-                    self.asm.emit(a64::ldp(T0, T1, 16, at(src1)));
-                    let asm = &mut self.asm;
-                    match kind {
-                        Sse2ScalarKind::MulHw | Sse2ScalarKind::MulHuw => {
-                            for i in 0..8u32 {
-                                let (dq, sq) = if i < 4 { (T0, 14) } else { (T1, 15) };
-                                let pos = (i % 4) * 16;
-                                if kind == Sse2ScalarKind::MulHw {
-                                    asm.emit(a64::sbfx(true, 12, dq, pos, 16));
-                                    asm.emit(a64::sbfx(true, 11, sq, pos, 16));
-                                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
-                                    asm.emit(a64::smulh(12, 12, 11));
-                                } else {
-                                    asm.emit(a64::ubfx(true, 12, dq, pos, 16));
-                                    asm.emit(a64::ubfx(true, 11, sq, pos, 16));
-                                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
-                                    asm.emit(a64::umulh(12, 12, 11));
-                                }
-                                asm.emit(a64::bfi(true, dq, 12, pos, 16));
-                            }
-                        }
-                        Sse2ScalarKind::Maddwd => {
-                            for i in 0..4u32 {
-                                let (dq, sq) = if i < 2 { (T0, 14) } else { (T1, 15) };
-                                let pos = (i % 2) * 32;
-                                asm.emit(a64::sbfx(true, 12, dq, pos, 16));
-                                asm.emit(a64::sbfx(true, 11, sq, pos, 16));
-                                asm.emit(a64::mul(true, 12, 12, 11));
-                                asm.emit(a64::sbfx(true, 11, dq, pos + 16, 16));
-                                asm.emit(a64::sbfx(true, 13, sq, pos + 16, 16));
-                                asm.emit(a64::mul(true, 11, 11, 13));
-                                asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
-                                asm.emit(a64::bfi(true, dq, 12, pos, 32));
-                            }
-                        }
-                        Sse2ScalarKind::MulUdq => {
-                            for i in 0..2u32 {
-                                let (dq, sq) = if i == 0 { (T0, 14) } else { (T1, 15) };
-                                asm.emit(a64::ubfx(true, 12, dq, 0, 32));
-                                asm.emit(a64::ubfx(true, 11, sq, 0, 32));
-                                asm.emit(a64::mul(true, 12, 12, 11));
-                                asm.emit(a64::mov_reg(true, dq, 12));
-                            }
-                        }
-                    }
-                    asm.emit(a64::stp(T0, T1, 16, at(dst)));
                 }
                 if bits == 128 {
                     self.vex_zero_upper(dst);
@@ -10252,16 +10179,74 @@ impl<'e> Ctx<'e> {
             } => {
                 self.fp_dot(double, dst, src, immediate);
             }
-            SseForm::Psadbw { dst, src, vex } => {
+            SseForm::Pmuludq { dst, src, vex } => {
+                let (src1, bits) = vex.unwrap_or((dst, 128));
+                if vex.is_some() {
+                    self.vex_gate();
+                }
+                if let Sse3Source::Memory(mem) = src {
+                    self.packed_mem_source(bits, &mem);
+                } else if vex.is_some() {
+                    self.xmm_reload();
+                }
+                // Each product uses only the low dword of each qword.
+                // Read both operands before the store, including for dst == src.
+                let asm = &mut self.asm;
+                for lane in 0..bits / 128 {
+                    if lane != 0 {
+                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                    }
+                    match src {
+                        Sse3Source::Register(r) => {
+                            asm.words.extend_from_slice(&[
+                                a64::ldp(14, 15, 16, at(r)),
+                                a64::ldp(T0, T1, 16, at(src1)),
+                                a64::uxtw(14, 14),
+                                a64::uxtw(15, 15),
+                                a64::uxtw(T0, T0),
+                                a64::uxtw(T1, T1),
+                            ]);
+                        }
+                        Sse3Source::Memory(_) => {
+                            // Keep the full guest load. Only the register operand
+                            // can use zero-extending word loads across the barrier.
+                            asm.emit(a64::ldp(14, 15, 13, (lane * 16) as i32));
+                            if self.memory_order == super::MemoryOrder::Tso {
+                                asm.emit(0xD503_39BF); // DMB ISHLD
+                            }
+                            asm.words.extend_from_slice(&[
+                                a64::uxtw(14, 14),
+                                a64::uxtw(15, 15),
+                                a64::ldr_imm(4, T0, 16, at(src1) as u32),
+                                a64::ldr_imm(4, T1, 16, at(src1) as u32 + 8),
+                            ]);
+                        }
+                    }
+                    asm.words.extend_from_slice(&[
+                        a64::mul(true, T0, T0, 14),
+                        a64::mul(true, T1, T1, 15),
+                        a64::stp(T0, T1, 16, at(dst)),
+                    ]);
+                }
+                if vex.is_some() && bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::PackedInt {
+                kind,
+                dst,
+                src,
+                vex,
+            } => {
                 let (src1, bits) = vex.unwrap_or((dst, 128));
                 if vex.is_some() {
                     self.vex_gate();
                 }
                 let ((a, b), (hi_a, hi_b)) = self.vex_bin_lanes(bits, src1, src);
-                Self::psadbw_lane(&mut self.asm, Self::xmm_home(dst), a, b);
+                Self::packed_int_lane(&mut self.asm, kind, Self::xmm_home(dst), a, b);
                 self.xmm_mark_dirty(dst);
                 if bits == 256 {
-                    Self::psadbw_lane(&mut self.asm, 0, hi_a, hi_b);
+                    Self::packed_int_lane(&mut self.asm, kind, 0, hi_a, hi_b);
                     self.vex_store_hi(0, dst);
                 } else if vex.is_some() {
                     self.vex_zero_upper(dst);
@@ -10525,68 +10510,6 @@ impl<'e> Ctx<'e> {
             } => {
                 self.emit_pcmp(xmm, src, immediate, Some((kind, rex_w)));
             }
-            SseForm::Sse2Scalar { kind, dst, src } => {
-                // TURBO_SSE S4: the source quadwords in x14/x15, the destination in T0/T1;
-                // every lane is read before it is overwritten.
-                match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
-                    Sse3Source::Memory(mem) => {
-                        self.m128_source(&mem);
-                        self.asm.emit(a64::ldp(14, 15, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
-                        }
-                    }
-                }
-                let asm = &mut self.asm;
-                asm.emit(a64::ldp(T0, T1, 16, at(dst)));
-                match kind {
-                    Sse2ScalarKind::MulHw | Sse2ScalarKind::MulHuw => {
-                        // SMULH/UMULH return bits 127:64 of the 64x64 product: the first
-                        // operand shifted left 48 makes that the 16x16 product's bits 31:16.
-                        for i in 0..8u32 {
-                            let (dq, sq) = if i < 4 { (T0, 14) } else { (T1, 15) };
-                            let pos = (i % 4) * 16;
-                            if kind == Sse2ScalarKind::MulHw {
-                                asm.emit(a64::sbfx(true, 12, dq, pos, 16));
-                                asm.emit(a64::sbfx(true, 11, sq, pos, 16));
-                                asm.emit(a64::lsl_imm(true, 12, 12, 48));
-                                asm.emit(a64::smulh(12, 12, 11));
-                            } else {
-                                asm.emit(a64::ubfx(true, 12, dq, pos, 16));
-                                asm.emit(a64::ubfx(true, 11, sq, pos, 16));
-                                asm.emit(a64::lsl_imm(true, 12, 12, 48));
-                                asm.emit(a64::umulh(12, 12, 11));
-                            }
-                            asm.emit(a64::bfi(true, dq, 12, pos, 16));
-                        }
-                    }
-                    Sse2ScalarKind::Maddwd => {
-                        for i in 0..4u32 {
-                            let (dq, sq) = if i < 2 { (T0, 14) } else { (T1, 15) };
-                            let pos = (i % 2) * 32;
-                            asm.emit(a64::sbfx(true, 12, dq, pos, 16));
-                            asm.emit(a64::sbfx(true, 11, sq, pos, 16));
-                            asm.emit(a64::mul(true, 12, 12, 11));
-                            asm.emit(a64::sbfx(true, 11, dq, pos + 16, 16));
-                            asm.emit(a64::sbfx(true, 13, sq, pos + 16, 16));
-                            asm.emit(a64::mul(true, 11, 11, 13));
-                            asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
-                            asm.emit(a64::bfi(true, dq, 12, pos, 32));
-                        }
-                    }
-                    Sse2ScalarKind::MulUdq => {
-                        for i in 0..2u32 {
-                            let (dq, sq) = if i == 0 { (T0, 14) } else { (T1, 15) };
-                            asm.emit(a64::ubfx(true, 12, dq, 0, 32));
-                            asm.emit(a64::ubfx(true, 11, sq, 0, 32));
-                            asm.emit(a64::mul(true, 12, 12, 11));
-                            asm.emit(a64::mov_reg(true, dq, 12));
-                        }
-                    }
-                }
-                asm.emit(a64::stp(T0, T1, 16, at(dst)));
-            }
             SseForm::ShiftCount {
                 dir,
                 elem,
@@ -10729,42 +10652,24 @@ impl<'e> Ctx<'e> {
                 self.mmx_enter();
                 self.mmx_write(dst, 14);
             }
-            SseForm::MmxMaddwd { dst, src } => {
+            SseForm::MmxMaddwd { dst, src } | SseForm::MmxMulHw { dst, src } => {
                 self.mmx_gate();
                 self.mmx_load_src(src, 15);
                 self.mmx_reload();
                 self.mmx_load(dst, 14);
                 let asm = &mut self.asm;
-                asm.emit(a64::movz(true, T0, 0, 0));
-                for i in 0..2u32 {
-                    let pos = i * 32;
-                    asm.emit(a64::sbfx(true, 12, 14, pos, 16));
-                    asm.emit(a64::sbfx(true, 11, 15, pos, 16));
-                    asm.emit(a64::mul(true, 12, 12, 11));
-                    asm.emit(a64::sbfx(true, 11, 14, pos + 16, 16));
-                    asm.emit(a64::sbfx(true, 13, 15, pos + 16, 16));
-                    asm.emit(a64::mul(true, 11, 11, 13));
-                    asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
-                    asm.emit(a64::bfi(true, T0, 12, pos, 32));
+                asm.words.extend_from_slice(&[
+                    a64::fmov_d_x(0, 14),
+                    a64::fmov_d_x(1, 15),
+                    a64::smull4s(0, 0, 1),
+                ]);
+                if matches!(form, SseForm::MmxMaddwd { .. }) {
+                    asm.emit(a64::vec3(a64::VecOp::Addp, 2, 0, 0, 0));
+                } else {
+                    asm.emit(a64::sshr4s(0, 0, 16));
+                    asm.emit(a64::sqxtn4h(0, 0));
                 }
-                self.mmx_enter();
-                self.mmx_write(dst, T0);
-            }
-            SseForm::MmxMulHw { dst, src } => {
-                self.mmx_gate();
-                self.mmx_load_src(src, 15);
-                self.mmx_reload();
-                self.mmx_load(dst, 14);
-                let asm = &mut self.asm;
-                asm.emit(a64::movz(true, T0, 0, 0));
-                for i in 0..4u32 {
-                    // SMULH with the first operand shifted left 48 (as in the SSE2 form).
-                    asm.emit(a64::sbfx(true, 12, 14, i * 16, 16));
-                    asm.emit(a64::sbfx(true, 11, 15, i * 16, 16));
-                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
-                    asm.emit(a64::smulh(12, 12, 11));
-                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
-                }
+                asm.emit(a64::fmov_x_d(T0, 0));
                 self.mmx_enter();
                 self.mmx_write(dst, T0);
             }
