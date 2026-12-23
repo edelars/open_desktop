@@ -1,0 +1,48 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1388,7 +1388,7 @@
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct Label(pub usize);
+
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum FixKind {
+     B26,
+     B19,
+@@ -1584,21 +1584,22 @@
+             let target = self.labels[label.0].ok_or("unbound label")?;
+             let delta = target as i64 - at as i64;
+             let word = &mut self.words[at];
+-            match kind {
+-                FixKind::B26 => *word |= (delta as u32) & 0x03ff_ffff,
+-                FixKind::B19 => {
+-                    if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+-                        return Err("b19 out of range");
+-                    }
+-                    *word |= ((delta as u32) & 0x7ffff) << 5;
+-                }
+-                FixKind::B14 => {
+-                    if !(-(1 << 13)..(1 << 13)).contains(&delta) {
+-                        return Err("b14 out of range");
+-                    }
+-                    *word |= ((delta as u32) & 0x3fff) << 5;
+-                }
++            let direct = kind == FixKind::B26;
++            let narrow = kind == FixKind::B14;
++            let limit = if narrow { 1 << 13 } else { 1 << 18 };
++            if !direct && !(-limit..limit).contains(&delta) {
++                return Err(if narrow {
++                    "b14 out of range"
++                } else {
++                    "b19 out of range"
++                });
+             }
++            let mask = if narrow { 0x3fff } else { 0x7ffff };
++            *word |= if direct {
++                (delta as u32) & 0x03ff_ffff
++            } else {
++                ((delta as u32) & mask) << 5
++            };
+         }
+         for &(at, target) in &self.externals {
+             let here = base + at * 4;

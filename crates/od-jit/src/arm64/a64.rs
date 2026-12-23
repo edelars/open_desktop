@@ -1398,13 +1398,16 @@ enum FixKind {
 /// An assembly buffer with local labels and branches to absolute addresses.
 pub struct Asm {
     pub words: Vec<u32>,
-    labels: Vec<Option<usize>>,
+    labels: Vec<usize>,
     fixups: Vec<(usize, Label, FixKind)>,
     /// (word index, absolute target address): resolved by [`Asm::finish`] (B/BL imm26).
     pub externals: Vec<(usize, usize)>,
 }
 
 impl Asm {
+    // A word offset into Vec<u32> cannot reach usize::MAX.
+    const UNBOUND: usize = usize::MAX;
+
     pub fn new() -> Self {
         Self {
             words: Vec::with_capacity(256),
@@ -1430,11 +1433,11 @@ impl Asm {
         self.words.len()
     }
     pub fn label(&mut self) -> Label {
-        self.labels.push(None);
+        self.labels.push(Self::UNBOUND);
         Label(self.labels.len() - 1)
     }
     pub fn bind(&mut self, label: Label) {
-        self.labels[label.0] = Some(self.words.len());
+        self.labels[label.0] = self.words.len();
     }
     pub fn b_to(&mut self, label: Label) {
         self.fixups.push((self.words.len(), label, FixKind::B26));
@@ -1581,7 +1584,10 @@ impl Asm {
     /// Resolve local fixups and external branches for code placed at `base`.
     pub fn finish(&mut self, base: usize) -> Result<(), &'static str> {
         for &(at, label, kind) in &self.fixups {
-            let target = self.labels[label.0].ok_or("unbound label")?;
+            let target = self.labels[label.0];
+            if target == Self::UNBOUND {
+                return Err("unbound label");
+            }
             let delta = target as i64 - at as i64;
             let word = &mut self.words[at];
             match kind {
@@ -4351,6 +4357,42 @@ mod tests {
             &a,
             &[(0x15ffffff, "b #0x7fffffc"), (0x16000000, "b #-0x8000000")],
         );
+    }
+
+    #[test]
+    fn asm_b14_accepts_its_negative_limit_and_rejects_one_word_beyond() {
+        let mut a = Asm::new();
+        let start = a.label();
+        a.bind(start);
+        for _ in 0..(1 << 13) {
+            a.emit(nop());
+        }
+        a.tbz_to(1, 3, start);
+        a.finish(0).unwrap();
+        assert_eq!(*a.words.last().unwrap(), tbz(1, 3, -(1 << 13)));
+
+        let mut a = Asm::new();
+        let start = a.label();
+        a.bind(start);
+        for _ in 0..(1 << 13) + 1 {
+            a.emit(nop());
+        }
+        a.tbnz_to(2, 4, start);
+        assert_eq!(a.finish(0), Err("b14 out of range"));
+    }
+
+    #[test]
+    fn asm_finish_ignores_unused_labels_and_uses_the_latest_binding() {
+        let mut a = Asm::new();
+        let _unused = a.label();
+        let target = a.label();
+        a.b_to(target);
+        a.emit(nop());
+        a.bind(target);
+        a.emit(nop());
+        a.bind(target); // rebinding selects this position
+        a.finish(0).unwrap();
+        assert_eq!(a.words[0], b(3));
     }
 
     #[test]

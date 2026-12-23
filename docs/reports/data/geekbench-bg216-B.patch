@@ -1,0 +1,38 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1398,7 +1398,7 @@
+ /// An assembly buffer with local labels and branches to absolute addresses.
+ pub struct Asm {
+     pub words: Vec<u32>,
+-    labels: Vec<Option<usize>>,
++    labels: Vec<usize>,
+     fixups: Vec<(usize, Label, FixKind)>,
+     /// (word index, absolute target address): resolved by [`Asm::finish`] (B/BL imm26).
+     pub externals: Vec<(usize, usize)>,
+@@ -1430,11 +1430,12 @@
+         self.words.len()
+     }
+     pub fn label(&mut self) -> Label {
+-        self.labels.push(None);
++        // A word offset into Vec<u32> cannot reach usize::MAX.
++        self.labels.push(usize::MAX);
+         Label(self.labels.len() - 1)
+     }
+     pub fn bind(&mut self, label: Label) {
+-        self.labels[label.0] = Some(self.words.len());
++        self.labels[label.0] = self.words.len();
+     }
+     pub fn b_to(&mut self, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B26));
+@@ -1581,7 +1582,10 @@
+     /// Resolve local fixups and external branches for code placed at `base`.
+     pub fn finish(&mut self, base: usize) -> Result<(), &'static str> {
+         for &(at, label, kind) in &self.fixups {
+-            let target = self.labels[label.0].ok_or("unbound label")?;
++            let target = self.labels[label.0];
++            if target == usize::MAX {
++                return Err("unbound label");
++            }
+             let delta = target as i64 - at as i64;
+             let word = &mut self.words[at];
+             match kind {

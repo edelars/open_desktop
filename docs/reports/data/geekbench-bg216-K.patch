@@ -1,0 +1,92 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1398,13 +1398,16 @@
+ /// An assembly buffer with local labels and branches to absolute addresses.
+ pub struct Asm {
+     pub words: Vec<u32>,
+-    labels: Vec<Option<usize>>,
+-    fixups: Vec<(usize, Label, FixKind)>,
++    labels: Vec<usize>,
++    fixups: Vec<(usize, Label)>,
+     /// (word index, absolute target address): resolved by [`Asm::finish`] (B/BL imm26).
+     pub externals: Vec<(usize, usize)>,
+ }
+
+ impl Asm {
++    // A word offset into Vec<u32> cannot reach usize::MAX.
++    const UNBOUND: usize = usize::MAX;
++
+     pub fn new() -> Self {
+         Self {
+             words: Vec::with_capacity(256),
+@@ -1430,34 +1433,39 @@
+         self.words.len()
+     }
+     pub fn label(&mut self) -> Label {
+-        self.labels.push(None);
++        self.labels.push(Self::UNBOUND);
+         Label(self.labels.len() - 1)
+     }
+     pub fn bind(&mut self, label: Label) {
+-        self.labels[label.0] = Some(self.words.len());
++        self.labels[label.0] = self.words.len();
++    }
++    fn fixup(&mut self, label: Label, kind: FixKind) {
++        // A Vec<u32> word offset always leaves two spare bits.
++        self.fixups
++            .push(((self.words.len() << 2) | kind as usize, label));
+     }
+     pub fn b_to(&mut self, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B26));
++        self.fixup(label, FixKind::B26);
+         self.emit(b(0));
+     }
+     pub fn b_cond_to(&mut self, cond: Cond, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(b_cond(cond, 0));
+     }
+     pub fn cbz_to(&mut self, x64: bool, rt: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(cbz(x64, rt, 0));
+     }
+     pub fn cbnz_to(&mut self, x64: bool, rt: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(cbnz(x64, rt, 0));
+     }
+     pub fn tbz_to(&mut self, rt: u32, bit: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B14));
++        self.fixup(label, FixKind::B14);
+         self.emit(tbz(rt, bit, 0));
+     }
+     pub fn tbnz_to(&mut self, rt: u32, bit: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B14));
++        self.fixup(label, FixKind::B14);
+         self.emit(tbnz(rt, bit, 0));
+     }
+     /// B to an absolute address (resolved at [`Asm::finish`]).
+@@ -1580,8 +1588,20 @@
+
+     /// Resolve local fixups and external branches for code placed at `base`.
+     pub fn finish(&mut self, base: usize) -> Result<(), &'static str> {
+-        for &(at, label, kind) in &self.fixups {
+-            let target = self.labels[label.0].ok_or("unbound label")?;
++        for &(packed, label) in &self.fixups {
++            let at = packed >> 2;
++            let kind = match packed & 3 {
++                tag if tag == FixKind::B26 as usize => FixKind::B26,
++                tag if tag == FixKind::B19 as usize => FixKind::B19,
++                tag => {
++                    debug_assert_eq!(tag, FixKind::B14 as usize);
++                    FixKind::B14
++                }
++            };
++            let target = self.labels[label.0];
++            if target == Self::UNBOUND {
++                return Err("unbound label");
++            }
+             let delta = target as i64 - at as i64;
+             let word = &mut self.words[at];
+             match kind {

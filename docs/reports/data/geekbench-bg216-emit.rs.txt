@@ -1,0 +1,62 @@
+use instr::{Asm, Label};
+use std::hint::black_box;
+use std::time::Instant;
+const BASE: usize = 0x4000_0000;
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len() % 4, 0);
+    let mut input = bytes
+        .chunks_exact(4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+    let mut rows = Vec::new();
+    let mut count = 0usize;
+    let mut words = 0;
+    let mut checksum = 0xcbf29ce484222325u64;
+    while let Some(n) = input.next() {
+        let [nl, nf, ne] = std::array::from_fn(|_| input.next().unwrap());
+        let raw: Vec<_> = input.by_ref().take(n as usize).collect();
+        let mut a = Asm::new();
+        for _ in 0..nl {
+            let at = input.next().unwrap();
+            let label = a.label();
+            if at != u32::MAX {
+                a.words.resize(at as usize, 0);
+                a.bind(label);
+            }
+        }
+        for _ in 0..nf {
+            a.words.resize(input.next().unwrap() as usize, 0);
+            let label = Label(input.next().unwrap() as usize);
+            match input.next().unwrap() {
+                26 => a.b_to(label),
+                19 => a.cbz_to(true, 0, label),
+                14 => a.tbz_to(0, 0, label),
+                _ => unreachable!(),
+            }
+        }
+        for _ in 0..ne {
+            a.words.resize(input.next().unwrap() as usize, 0);
+            a.b_abs((BASE as i64 + input.next().unwrap() as i32 as i64) as usize);
+        }
+        a.words = raw;
+        a.finish(BASE).unwrap();
+        for &word in &a.words {
+            checksum = (checksum ^ u64::from(word)).wrapping_mul(0x100000001b3);
+        }
+        count += (nf + ne) as usize;
+        words += n;
+        rows.push(a);
+    }
+    let repeat = 1_200_000usize.div_ceil(count);
+    let start = Instant::now();
+    for _ in 0..repeat {
+        for a in black_box(&mut rows) {
+            a.finish(BASE).unwrap();
+            black_box(&a.words);
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    println!("{count} {words} {checksum:016x} {repeat} {ns}");
+}

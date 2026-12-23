@@ -1,0 +1,7 @@
+set -eu
+lab=$1
+shift
+for v in "$@"; do
+    rustc --edition 2024 -O --crate-type rlib --crate-name instr "$lab/a64-$v.rs" -o "$lab/libinstr-$v.rlib"
+    rustc --edition 2024 -O --extern instr="$lab/libinstr-$v.rlib" "$lab/emit.rs" -o "$lab/emit-$v"
+done

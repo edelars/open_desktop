@@ -1,0 +1,34 @@
+"""Normalize Asm::finish inputs. Retain local/external destinations in words or bytes."""
+from collections import Counter
+import hashlib
+from pathlib import Path
+import re
+import struct
+
+def write_row(out, row, stats):
+    a,b,c,d=row.removeprefix("BG216 [").removesuffix("]\n").split("] [")
+    labels=[-1 if v=="None" else int(v[5:-1]) for v in a.split(", ") if v]
+    fixups=[(int(at),int(index),int(kind)) for at,index,kind in re.findall(r"\((\d+), Label\((\d+)\), B(\d+)\)",b)]
+    externals=[(int(at),int(delta)) for at,delta in re.findall(r"\((\d+), (-?\d+)\)",c)]
+    words=[int(v) for v in d.split(", ") if v]
+    assert len(fixups)==b.count("Label(") and len(externals)==c.count("(")
+    assert all(labels[idx]!=-1 and at<len(words) and kind in (14,19,26) for at,idx,kind in fixups)
+    assert all(at<len(words) and -(1<<27)<=delta-at*4<(1<<27) and delta%4==0 for at,delta in externals)
+    stats.update(count=1,labels=len(labels),unbound=labels.count(-1),fixups=len(fixups),externals=len(externals),words=len(words),
+                 back=sum(labels[idx]<=at for at,idx,_ in fixups),unbound_blocks=int(-1 in labels))
+    out.write(struct.pack("<4I",len(words),len(labels),len(fixups),len(externals)))
+    out.write(struct.pack(f"<{len(words)}I",*words))
+    out.write(struct.pack(f"<{len(labels)}i",*labels))
+    for f in fixups:out.write(struct.pack("<3I",*f))
+    for e in externals:out.write(struct.pack("<Ii",*e))
+
+if __name__=="__main__":
+    total=Counter()
+    for path in sorted(Path(__file__).parent.glob("*.trace")):
+        packed=path.with_suffix(".bin")
+        stats=Counter()
+        with path.open() as lines,packed.open("wb") as out:
+            for row in lines:write_row(out,row,stats)
+        print(packed.name,hashlib.sha256(packed.read_bytes()).hexdigest(),stats)
+        total.update(stats)
+    print("total",total)

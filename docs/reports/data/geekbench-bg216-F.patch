@@ -1,0 +1,119 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1388,7 +1388,7 @@
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct Label(pub usize);
+
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum FixKind {
+     B26,
+     B19,
+@@ -1398,8 +1398,8 @@
+ /// An assembly buffer with local labels and branches to absolute addresses.
+ pub struct Asm {
+     pub words: Vec<u32>,
+-    labels: Vec<Option<usize>>,
+-    fixups: Vec<(usize, Label, FixKind)>,
++    labels: Vec<usize>,
++    fixups: Vec<(usize, Label)>,
+     /// (word index, absolute target address): resolved by [`Asm::finish`] (B/BL imm26).
+     pub externals: Vec<(usize, usize)>,
+ }
+@@ -1430,34 +1430,40 @@
+         self.words.len()
+     }
+     pub fn label(&mut self) -> Label {
+-        self.labels.push(None);
++        // A word offset into Vec<u32> cannot reach usize::MAX.
++        self.labels.push(usize::MAX);
+         Label(self.labels.len() - 1)
+     }
+     pub fn bind(&mut self, label: Label) {
+-        self.labels[label.0] = Some(self.words.len());
++        self.labels[label.0] = self.words.len();
++    }
++    fn fixup(&mut self, label: Label, kind: FixKind) {
++        // A Vec<u32> word offset always leaves two spare bits.
++        self.fixups
++            .push(((self.words.len() << 2) | kind as usize, label));
+     }
+     pub fn b_to(&mut self, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B26));
++        self.fixup(label, FixKind::B26);
+         self.emit(b(0));
+     }
+     pub fn b_cond_to(&mut self, cond: Cond, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(b_cond(cond, 0));
+     }
+     pub fn cbz_to(&mut self, x64: bool, rt: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(cbz(x64, rt, 0));
+     }
+     pub fn cbnz_to(&mut self, x64: bool, rt: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B19));
++        self.fixup(label, FixKind::B19);
+         self.emit(cbnz(x64, rt, 0));
+     }
+     pub fn tbz_to(&mut self, rt: u32, bit: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B14));
++        self.fixup(label, FixKind::B14);
+         self.emit(tbz(rt, bit, 0));
+     }
+     pub fn tbnz_to(&mut self, rt: u32, bit: u32, label: Label) {
+-        self.fixups.push((self.words.len(), label, FixKind::B14));
++        self.fixup(label, FixKind::B14);
+         self.emit(tbnz(rt, bit, 0));
+     }
+     /// B to an absolute address (resolved at [`Asm::finish`]).
+@@ -1580,25 +1586,31 @@
+
+     /// Resolve local fixups and external branches for code placed at `base`.
+     pub fn finish(&mut self, base: usize) -> Result<(), &'static str> {
+-        for &(at, label, kind) in &self.fixups {
+-            let target = self.labels[label.0].ok_or("unbound label")?;
++        for &(packed, label) in &self.fixups {
++            let at = packed >> 2;
++            let kind = packed & 3;
++            let target = self.labels[label.0];
++            if target == usize::MAX {
++                return Err("unbound label");
++            }
+             let delta = target as i64 - at as i64;
+             let word = &mut self.words[at];
+-            match kind {
+-                FixKind::B26 => *word |= (delta as u32) & 0x03ff_ffff,
+-                FixKind::B19 => {
+-                    if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+-                        return Err("b19 out of range");
+-                    }
+-                    *word |= ((delta as u32) & 0x7ffff) << 5;
+-                }
+-                FixKind::B14 => {
+-                    if !(-(1 << 13)..(1 << 13)).contains(&delta) {
+-                        return Err("b14 out of range");
+-                    }
+-                    *word |= ((delta as u32) & 0x3fff) << 5;
+-                }
++            let direct = kind == FixKind::B26 as usize;
++            let narrow = kind == FixKind::B14 as usize;
++            let limit = if narrow { 1 << 13 } else { 1 << 18 };
++            if !direct && !(-limit..limit).contains(&delta) {
++                return Err(if narrow {
++                    "b14 out of range"
++                } else {
++                    "b19 out of range"
++                });
+             }
++            let mask = if narrow { 0x3fff } else { 0x7ffff };
++            *word |= if direct {
++                (delta as u32) & 0x03ff_ffff
++            } else {
++                ((delta as u32) & mask) << 5
++            };
+         }
+         for &(at, target) in &self.externals {
+             let here = base + at * 4;

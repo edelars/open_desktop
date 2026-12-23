@@ -1,0 +1,13 @@
+set -eu
+src=crates/od-jit/src/arm64/a64.rs
+cmp "$src" "$lab/a64-A.rs"
+sed '/pub fn finish(&mut self, base: usize) -> Result<(), .*str> {/a\
+        let external: Vec<_> = self.externals.iter().map(|\&(at, dst)| (at, dst as i64 - base as i64)).collect();\
+        eprintln!("BG216 {:?} {:?} {:?} {:?}", self.labels, self.fixups, external, self.words);
+' "$lab/a64-A.rs" > "$lab/a64-trace.rs"
+grep -q 'BG216' "$lab/a64-trace.rs"
+trap 'cmp "$lab/a64-trace.rs" "$src" && cp "$lab/a64-A.rs" "$src"' EXIT
+cp "$lab/a64-trace.rs" "$src"
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --offline --locked -p od-machine --features turbo-frame-pointer --lib --no-run > "$lab/capture-build.log" 2>&1 || { tail -22 "$lab/capture-build.log"; exit 1; }
+cp "$(sed -n 's/.*Executable unittests .* (\(.*\))/\1/p' "$lab/capture-build.log")" "$lab/capture"
+tail -2 "$lab/capture-build.log"

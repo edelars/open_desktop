@@ -1,0 +1,45 @@
+"""Replay Turbo Asm::finish inputs against each separately built assembly buffer."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+d = Path(__file__).resolve().parent
+assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS, 0) == -5
+names = {
+    "mov": "moves_and_extensions_match_the_general_step",
+    "control": "stack_and_control_transfers_match_the_general_step",
+    "random": "random_sequences_of_translated_templates_match_the_general_step",
+    "fp": "sse_fp_arithmetic_matches_the_general_step",
+    "high": "shared_memory_call_passes_each_address_width_value_and_high_rip",
+}
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+run, arms = sys.argv[1:]
+order = "".join(arms[i:] + arms[:i] + (arms[i:] + arms[:i])[::-1] for i in range(len(arms)))
+data = dict(order=order, uid=os.getuid(), nice=-5,
+            binaries={v:sha(d/f"emit-{v}") for v in arms},
+            sources={v:sha(d/f"a64-{v}.rs") for v in arms},
+            driver=sha(d/"emit.rs"), cases={})
+for key, name in names.items():
+    trace = d / (name + ".bin")
+    ns, pids, signatures = [], [], set()
+    for v in order:
+        p = subprocess.Popen(["/bin/sh", "-c", 'ps -p $$ -o pid=,uid=,nice=; exec "$@"',
+                              "sh", d / f"emit-{v}", trace], stdout=subprocess.PIPE)
+        info, output = p.communicate()[0].decode().splitlines()
+        assert not p.returncode and list(map(int, info.split())) == [p.pid, os.getuid(), -5]
+        count, words, checksum, repeat, elapsed = output.split()
+        signatures.add((int(count), int(words), checksum, int(repeat)))
+        ns.append(int(elapsed))
+        pids.append(p.pid)
+    assert len(signatures) == 1
+    count, words, checksum, repeat = signatures.pop()
+    data["cases"][key] = dict(name=name, sha256=sha(trace), count=count, words=words,
+                              checksum=checksum, repeat=repeat, pids=pids, ns=ns)
+    print(key, count, words, checksum, flush=True)
+(d/(run+".json")).write_text(json.dumps(data, indent=2)+"\n")
