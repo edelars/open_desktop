@@ -1,0 +1,73 @@
+"""Compare the old and new TLB-hit methods in isolation using the actual ARM64 Asm."""
+from pathlib import Path
+import subprocess, sys
+d = Path(__file__).resolve().parent
+def module(name, src):
+    s = src.read_text()
+    def part(start, stop):
+        i=s.index(start)
+        return s[i:s.index(stop, i)]
+    methods = part("    /// Ordered aligned access" if "fn emit_tso_aligned_load(" in s
+                   else "    /// Emit the TLB-hit load.", "    /// The write of the value of a plain load")
+    return "mod " + name + " {\n" + """
+use instr as a64;
+use a64::{Asm, LSL};
+struct Ctx {
+    asm: Asm,
+    memory_order: super::MemoryOrder,
+}
+""" + part("const ADDR: u32", "\n") + "\n" + part("fn access_size_bits(", "fn lse_al_word(") + """
+impl Ctx {
+""" + methods + """
+}
+pub fn words(memory_order: super::MemoryOrder, size: u32, reg: u32, kind: u32, prefix: u32) -> Vec<u32> {
+    let mut c = Ctx { asm: Asm::new(), memory_order };
+    let top = c.asm.label();
+    let end = c.asm.label();
+    c.asm.bind(top);
+    c.asm.b_to(end);
+    c.asm.words.resize(prefix as usize + 1, 0xd503201f);
+    match kind {
+        0 => c.store_mem_hit(size, reg),
+        1 => c.load_mem_hit(size, reg, 14, 15),
+        2 => c.load_mem_hit(size, reg, 10, 11),
+        _ => unreachable!(),
+    }
+    c.asm.bind(end);
+    c.asm.cbz_to(true, 0, top);
+    c.asm.finish(0x40000000).unwrap();
+    c.asm.words
+}
+}
+"""
+
+source = module("old", d/"jit-A.rs") + module("new", d/f"jit-{sys.argv[1]}.rs") + """
+#[derive(Clone, Copy, PartialEq)]
+enum MemoryOrder { Tso, Relaxed }
+fn main() {
+    let (mut count, mut words) = (0, 0);
+    for order in [MemoryOrder::Tso, MemoryOrder::Relaxed] {
+        for n in [1, 2, 4, 8] {
+            for r in 0..32 {
+                for k in 0..3 {
+                    for p in [0, 1, 7, 252, 255, 256] {
+                        let a = old::words(order, n, r, k, p);
+                        let b = new::words(order, n, r, k, p);
+                        assert_eq!(a, b);
+                        words += a.len() - 2 - p as usize;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{count} buffers, {words} access words");
+}
+"""
+(d/"compare.rs").write_text(source)
+subprocess.run(["rustc", "--edition", "2024", "--crate-type", "rlib", "--crate-name", "instr",
+                "crates/od-jit/src/arm64/a64.rs","-o",d/"libinstr.rlib"],check=True)
+for flags in [[], ["--cfg", 'feature="turbo-weak-order"']]:
+    subprocess.run(["rustc","--edition","2024","--extern",f"instr={d}/libinstr.rlib",
+                    *flags, d/"compare.rs","-o",d/"compare"],check=True)
+    subprocess.run([d/"compare"],check=True)

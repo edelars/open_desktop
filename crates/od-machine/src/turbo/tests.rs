@@ -1338,6 +1338,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
 
 #[test]
 fn tso_scalar_sse_and_fence_templates_emit_expected_barriers() {
+    use od_jit::arm64::a64;
+
     let program = [
         0x48, 0xbe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rsi, DATA
         0x48, 0x8b, 0x06, // mov rax, [rsi]
@@ -1372,44 +1374,45 @@ fn tso_scalar_sse_and_fence_templates_emit_expected_barriers() {
     assert_ne!(rax, 0, "RAX is pinned");
     let ldapr_rax_x13 = 0xF8BF_C000 | (13 << 5) | rax;
     let stlr_rax_x13 = 0xC89F_FC00 | (13 << 5) | rax;
-    let ordinary_load = od_jit::arm64::a64::ldr_reg(8, rax, 12, 14);
-    let ordinary_store = od_jit::arm64::a64::str_reg(8, rax, 12, 14);
-    assert!(
-        words.contains(&ldapr_rax_x13),
-        "missing LDAPR X{rax} (RAX), [X13]"
-    );
-    assert!(
-        words.contains(&stlr_rax_x13),
-        "missing STLR X{rax} (RAX), [X13]"
-    );
+    let ordinary_load = a64::ldr_reg(8, rax, 12, 14);
+    let ordinary_store = a64::str_reg(8, rax, 12, 14);
+    // Resolve both targets with labels independently of the fixed-size fast path.
+    for (op, aligned, unaligned) in [
+        ("load", ldapr_rax_x13, [ordinary_load, 0xD503_39BF]),
+        ("store", stlr_rax_x13, [0xD503_3ABF, ordinary_store]),
+    ] {
+        let mut expected = a64::Asm::new();
+        let split = expected.label();
+        let done = expected.label();
+        expected.emit(a64::and_imm(true, 15, 13, 7).unwrap());
+        expected.cbnz_to(true, 15, split);
+        expected.emit(aligned);
+        expected.b_to(done);
+        expected.bind(split);
+        expected.words.extend_from_slice(&unaligned);
+        expected.bind(done);
+        expected.finish(0).unwrap();
+        assert!(
+            words
+                .windows(expected.words.len())
+                .any(|window| window == expected.words),
+            "wrong TSO scalar {op} branches, access or barrier"
+        );
+    }
     assert!(
         words
             .windows(2)
-            .any(|pair| pair == [ordinary_load, 0xD503_39BF]),
-        "unaligned load fallback lacks ISHLD"
-    );
-    assert!(
-        words
-            .windows(2)
-            .any(|pair| pair == [0xD503_3ABF, ordinary_store]),
-        "unaligned store fallback lacks ISHST"
-    );
-    assert!(
-        words
-            .windows(2)
-            .any(|pair| { pair == [od_jit::arm64::a64::ldp(9, 10, 13, 0), 0xD503_39BF] }),
+            .any(|pair| { pair == [a64::ldp(9, 10, 13, 0), 0xD503_39BF] }),
         "SSE load lacks ISHLD"
     );
     assert!(
         words
             .windows(2)
-            .any(|pair| { pair == [0xD503_3ABF, od_jit::arm64::a64::stp(9, 10, 13, 0)] }),
+            .any(|pair| { pair == [0xD503_3ABF, a64::stp(9, 10, 13, 0)] }),
         "SSE store lacks ISHST"
     );
     assert_eq!(words.iter().filter(|&&word| word == 0xD503_3BBF).count(), 2);
     assert!(words.contains(&0xD503_39BF), "LFENCE lacks ISHLD");
-    assert!(words.contains(&od_jit::arm64::a64::and_imm(true, 15, 13, 7).unwrap()));
-    assert!(words.iter().any(|word| word & 0xFF00_001F == 0xB500_000F));
 }
 
 #[test]

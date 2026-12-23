@@ -1,0 +1,128 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6568,6 +6568,31 @@
+     }
+ }
+
++/// Ordered aligned access through the host address in x13.
++#[cfg(not(feature = "turbo-weak-order"))]
++fn tso_aligned_load(size: u32, dst: u32) -> u32 {
++    0x38BF_C000 | (access_size_bits(size) << 30) | (13 << 5) | dst
++}
++
++#[cfg(not(feature = "turbo-weak-order"))]
++fn tso_aligned_store(size: u32, value: u32) -> u32 {
++    0x089F_FC00 | (access_size_bits(size) << 30) | (13 << 5) | value
++}
++
++/// Multi-byte TSO hit with the host address in x13. Each branch skips exactly
++/// two words, so neither branch needs a label or a fixup.
++#[cfg(not(feature = "turbo-weak-order"))]
++fn emit_tso_access(asm: &mut Asm, size: u32, tag: u32, aligned: u32, unaligned: [u32; 2]) {
++    asm.words.extend_from_slice(&[
++        a64::and_imm(true, tag, 13, u64::from(size - 1)).unwrap(),
++        a64::cbnz(true, tag, 3),
++        aligned,
++        a64::b(3),
++        unaligned[0],
++        unaligned[1],
++    ]);
++}
++
+ fn lse_al_word(opcode: u32, size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+     opcode | (access_size_bits(size) << 30) | (1 << 23) | (1 << 22) | (rs << 16) | (rn << 5) | rt
+ }
+@@ -7292,19 +7317,6 @@
+         });
+     }
+
+-    /// Ordered aligned access through the host address in x13.
+-    #[cfg(not(feature = "turbo-weak-order"))]
+-    fn emit_tso_aligned_load(&mut self, size: u32, dst: u32) {
+-        self.asm
+-            .emit(0x38BF_C000 | (access_size_bits(size) << 30) | (13 << 5) | dst);
+-    }
+-
+-    #[cfg(not(feature = "turbo-weak-order"))]
+-    fn emit_tso_aligned_store(&mut self, size: u32, value: u32) {
+-        self.asm
+-            .emit(0x089F_FC00 | (access_size_bits(size) << 30) | (13 << 5) | value);
+-    }
+-
+     /// Emit the TLB-hit load. The RCpc load requires a single base register, so TSO materializes
+     /// the host address in x13; unaligned 2/4/8-byte loads use an ordinary host LDR followed by
+     /// ISHLD, preserving x86's permitted split-access behavior. The tag register is free for
+@@ -7326,21 +7338,18 @@
+             }
+
+             self.asm.emit(a64::add_reg(true, 13, ADDR, addend, LSL, 0));
++            let aligned = tso_aligned_load(size, dst);
+             if size == 1 {
+-                self.emit_tso_aligned_load(size, dst);
++                self.asm.emit(aligned);
+                 return;
+             }
+-            let unaligned = self.asm.label();
+-            let done = self.asm.label();
+-            self.asm
+-                .emit(a64::and_imm(true, tag, 13, u64::from(size - 1)).unwrap());
+-            self.asm.cbnz_to(true, tag, unaligned);
+-            self.emit_tso_aligned_load(size, dst);
+-            self.asm.b_to(done);
+-            self.asm.bind(unaligned);
+-            self.asm.emit(a64::ldr_reg(size, dst, ADDR, addend));
+-            self.asm.emit(0xD503_39BF); // DMB ISHLD
+-            self.asm.bind(done);
++            emit_tso_access(
++                &mut self.asm,
++                size,
++                tag,
++                aligned,
++                [a64::ldr_reg(size, dst, ADDR, addend), 0xD503_39BF], // LDR, DMB ISHLD
++            );
+         }
+     }
+
+@@ -7362,21 +7371,18 @@
+             }
+
+             self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++            let aligned = tso_aligned_store(size, value);
+             if size == 1 {
+-                self.emit_tso_aligned_store(size, value);
++                self.asm.emit(aligned);
+                 return;
+             }
+-            let unaligned = self.asm.label();
+-            let done = self.asm.label();
+-            self.asm
+-                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+-            self.asm.cbnz_to(true, 15, unaligned);
+-            self.emit_tso_aligned_store(size, value);
+-            self.asm.b_to(done);
+-            self.asm.bind(unaligned);
+-            self.asm.emit(0xD503_3ABF); // DMB ISHST
+-            self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+-            self.asm.bind(done);
++            emit_tso_access(
++                &mut self.asm,
++                size,
++                15,
++                aligned,
++                [0xD503_3ABF, a64::str_reg(size, value, ADDR, 14)], // DMB ISHST, STR
++            );
+         }
+     }
+
+@@ -8130,9 +8136,9 @@
+                 .emit(a64::and_imm(true, 15, 13, u64::from(bytes - 1)).unwrap());
+             self.asm.cbnz_to(true, 15, fallback);
+         }
+-        self.emit_tso_aligned_load(bytes, T0);
++        self.asm.emit(tso_aligned_load(bytes, T0));
+         self.compute(kind, size, T0, T1, false, Some(T2));
+-        self.emit_tso_aligned_store(bytes, T2);
++        self.asm.emit(tso_aligned_store(bytes, T2));
+         if live {
+             self.compute(kind, size, T0, T1, true, None);
+         }
