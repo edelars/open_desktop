@@ -1,0 +1,446 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1778,18 +1778,8 @@ enum SseForm {
+         dst: u8,
+         src1: u8,
+         src: Sse3Source,
+     },
+-    /// TURBO_AVX (SSE2-int): a VEX shift by an XMM count: `dst` := `src1` shifted
+-    /// by the low quadword of `src` (per lane), `dir`/`elem` as a legacy ShiftCount.
+-    VexShiftCount {
+-        dir: ShiftDir,
+-        elem: u32,
+-        bits: u32,
+-        dst: u8,
+-        src1: u8,
+-        src: Sse3Source,
+-    },
+     /// TURBO_AVX (SSE2-int): VPACKSSWB/USWB/SSDW at 128 bits only (the 256-bit
+     /// layout is cross-lane and stays general): `dst` := pack(`src1`, `src`).
+     VexPack {
+         kind: PackKind,
+@@ -1957,14 +1947,16 @@ enum SseForm {
+         immediate: u8,
+         rex_w: bool,
+     },
+     /// TURBO_SSE S4: the SSE2 shifts by an XMM count (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D): the
+-    /// count is the low quadword of the source, clamped per element in generated code.
++    /// low qword of src supplies one count for every element in both lanes.
++    /// For VEX the data register and vector width are explicit.
+     ShiftCount {
+         dir: ShiftDir,
+         elem: u32,
+         dst: u8,
+         src: Sse3Source,
++        vex: Option<(u8, u32)>,
+     },
+     /// TURBO_SSE S4: MASKMOVDQU xmm (data), xmm (mask) through `maskmov_helper`: the merged
+     /// bytes stored at the implicit `[rdi]` operand. No flag or register change.
+     Maskmovdqu {
+@@ -2488,9 +2480,9 @@ fn sse_form_homed(form: &SseForm) -> bool {
+             | SseForm::VexPabs { .. }
+             | SseForm::VexBroadcastq { .. }
+             | SseForm::VexBroadcastss256 { .. }
+             | SseForm::VexVector { .. }
+-            | SseForm::VexShiftCount { .. }
++            | SseForm::ShiftCount { .. }
+             | SseForm::VexPack { .. }
+             | SseForm::VexShuffleWords { .. }
+             | SseForm::FpCmp { .. }
+             | SseForm::FpCvt { .. }
+@@ -3477,15 +3469,14 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
+                     high: kind == Sse2IntKind::Pshufhw,
+                     bits,
+                 }),
+                 _ => match sse2_shift_dir_elem(kind) {
+-                    Some((dir, elem)) => Some(SseForm::VexShiftCount {
++                    Some((dir, elem)) => Some(SseForm::ShiftCount {
+                         dir,
+                         elem,
+-                        bits,
+                         dst: destination,
+-                        src1,
+                         src: source,
++                        vex: Some((src1, bits)),
+                     }),
+                     None => None,
+                 },
+             }
+@@ -4416,8 +4407,9 @@ fn sse2_int_form(
+                 dir,
+                 elem,
+                 dst: xmm,
+                 src: source41(operand)?,
++                vex: None,
+             })
+         }
+         _ => None,
+     }
+@@ -8326,8 +8318,93 @@ impl<'e> Ctx<'e> {
+             a64::uaddlp8h(dst, 3),
+         ]);
+     }
+
++    // x13 contains the full unsigned count. -(count >> log2(width))
++    // has its sign bit set exactly for out-of-range counts, even for
++    // u64::MAX. This preserves NZCV and catches counts masked by LSLV/LSRV.
++    fn packed_shift_count(asm: &mut Asm, dir: ShiftDir, elem: u32) {
++        let width = elem * 8;
++        asm.emit(a64::sub_reg(
++            true,
++            11,
++            XZR,
++            13,
++            a64::LSR,
++            width.trailing_zeros(),
++        ));
++        asm.emit(a64::asr_imm(true, 11, 11, 63));
++        if elem == 8 {
++            return;
++        }
++        // v2 holds a per-element multiplier for left shifts, or a mask
++        // selecting the bits that stay in their original element for right shifts.
++        if dir == ShiftDir::Left {
++            asm.emit(a64::movz(false, 12, 1, 0));
++            asm.emit(a64::lslv(true, 12, 12, 13));
++        } else {
++            asm.mov_imm64(12, (1u64 << width) - 1);
++            asm.emit(a64::lsrv(true, 12, 12, 13));
++        }
++        asm.emit(a64::bic_reg(true, 12, 12, 11));
++        if elem == 2 {
++            asm.emit(a64::dup8h(2, 12));
++        } else {
++            asm.emit(a64::fmov_s_w(2, 12));
++            asm.emit(a64::dup4s(2, 2));
++        }
++    }
++
++    // x11, x13 and v2 survive both halves. MMX uses just the low qword.
++    fn packed_shift_lane(asm: &mut Asm, dir: ShiftDir, elem: u32, dst: u32, src: u32, mmx: bool) {
++        if dir == ShiftDir::Left && elem != 8 {
++            asm.emit(a64::vec3(
++                a64::VecOp::Mul,
++                elem.trailing_zeros(),
++                dst,
++                src,
++                2,
++            ));
++            return;
++        }
++        let shift = if dir == ShiftDir::Left {
++            a64::lslv
++        } else {
++            a64::lsrv
++        };
++        asm.emit(a64::fmov_x_d(T0, src));
++        if !mmx {
++            asm.emit(a64::dup_d(3, src, 1));
++            asm.emit(a64::fmov_x_d(T1, 3));
++        }
++        for reg in [T0, T1] {
++            if mmx && reg == T1 {
++                break;
++            }
++            asm.emit(shift(true, reg, reg, 13));
++            if elem == 8 {
++                asm.emit(a64::bic_reg(true, reg, reg, 11));
++            }
++        }
++        let value = if elem == 8 { dst } else { 4 };
++        asm.emit(a64::fmov_d_x(value, T0));
++        if !mmx {
++            asm.emit(a64::fmov_d_x(3, T1));
++            asm.emit(a64::ins_d(value, 3, 1));
++        }
++        if dir == ShiftDir::ArithRight {
++            // Fill bits outside the mask with the original element's sign.
++            asm.emit(if elem == 2 {
++                a64::sshr8h(dst, src, 15)
++            } else {
++                a64::sshr4s(dst, src, 31)
++            });
++            asm.emit(a64::vbit16b(dst, value, 2));
++        } else if elem != 8 {
++            asm.emit(a64::vand(dst, value, 2));
++        }
++    }
++
+     // One 128-bit PSHUFD lane. v1/v6 may still hold the other VEX lane.
+     // Don't write dst until the last read of src (in-place shuffles).
+     fn shuffle_dwords(asm: &mut Asm, dst: u32, src: u32, control: u8) {
+         use a64::VecOp::Zip1;
+@@ -8538,8 +8615,9 @@ impl<'e> Ctx<'e> {
+         // chains and the forms below reload it themselves when necessary.
+         let loads_own_base = matches!(
+             form,
+             SseForm::Vector { .. }
++                | SseForm::ShiftCount { .. }
+                 | SseForm::ToGpr { .. }
+                 | SseForm::Pcmpistri { .. }
+                 | SseForm::PcmpistriMemory { .. }
+                 | SseForm::PcmpStrx { .. }
+@@ -8809,108 +8887,51 @@ impl<'e> Ctx<'e> {
+                 if bits == 128 {
+                     self.vex_zero_upper(dst);
+                 }
+             }
+-            SseForm::VexShiftCount {
++            SseForm::ShiftCount {
+                 dir,
+                 elem,
+-                bits,
+                 dst,
+-                src1,
+                 src,
++                vex,
+             } => {
+-                self.vex_gate();
+-                // The count is captured ONCE, before any lane store: the low qword of
+-                // the count operand (its register home or the first m128 memory lane),
+-                // clamped here. Both lanes shift by it (Intel VPSLLD and kin); capturing
+-                // it first also keeps a destination aliasing the count register from
+-                // feeding the shifted result back as the upper lane's count.
++                if vex.is_some() {
++                    self.vex_gate();
++                }
++                // Capture the count before either write, including dst == count.
+                 match src {
+                     Sse3Source::Register(r) => {
+                         self.xmm_ensure(r);
+                         self.asm.emit(a64::fmov_x_d(13, Self::xmm_home(r)));
+                     }
+                     Sse3Source::Memory(mem) => {
+                         self.address(&mem, false);
+-                        self.m128_source(&mem);
+-                        self.asm.emit(a64::ldr_q(1, 13, 0));
+-                        self.asm.emit(a64::fmov_x_d(13, 1));
+-                    }
+-                }
+-                let bitsz = elem * 8;
+-                let limit = bitsz - 1;
+-                {
+-                    let asm = &mut self.asm;
+-                    asm.emit(a64::mrs_nzcv(11));
+-                    asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+-                    asm.emit(a64::movz(false, 12, bitsz, 0));
+-                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                    asm.emit(a64::movn(true, 14, 0, 0));
+-                    asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+-                    asm.emit(a64::movz(false, 12, limit, 0));
+-                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                    asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+-                    // NZCV stays saved in the ctx slot until after the lane loop: the
+-                    // clamp's x11 mask must survive the element loop, and the subs
+-                    // above clobbered NZCV in the meantime. Restored below.
+-                }
+-                self.xmm_ensure(src1);
+-                let flo = Self::xmm_home(src1);
+-                let fhi = if bits == 256 {
+-                    self.vex_load_hi(1, src1);
+-                    1
+-                } else {
+-                    1
+-                };
+-                for (f, is_hi) in [(flo, false), (fhi, true)] {
+-                    if bits == 128 && is_hi {
+-                        break;
+-                    }
+-                    let asm = &mut self.asm;
+-                    // The clamped count sits in x13 from before the loop; the legacy
+-                    // per-element loop runs on the GP pair T0:T1.
+-                    // v3 is the dup temp (v1 holds the high-lane data operands
+-                    // loaded up front).
+-                    asm.emit(a64::fmov_x_d(T0, f));
+-                    asm.emit(a64::dup_d(3, f, 1));
+-                    asm.emit(a64::fmov_x_d(T1, 3));
+-                    for i in 0..16 / elem {
+-                        let dq = if i * elem < 8 { T0 } else { T1 };
+-                        let pos = (i % (8 / elem)) * bitsz;
+-                        match dir {
+-                            ShiftDir::Left => {
+-                                asm.emit(a64::ubfx(true, 12, dq, pos, bitsz));
+-                                asm.emit(a64::lslv(true, 12, 12, 13));
+-                                asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                            }
+-                            ShiftDir::LogRight => {
+-                                asm.emit(a64::ubfx(true, 12, dq, pos, bitsz));
+-                                asm.emit(a64::lsrv(true, 12, 12, 13));
+-                                asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                            }
+-                            ShiftDir::ArithRight => {
+-                                asm.emit(a64::sbfx(true, 12, dq, pos, bitsz));
+-                                asm.emit(a64::asrv(true, 12, 12, 13));
+-                            }
++                        self.aligned128();
++                        self.host128(false);
++                        self.asm.emit(a64::ldr_imm(8, 13, 13, 0));
++                        if self.memory_order == super::MemoryOrder::Tso {
++                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                         }
+-                        asm.emit(a64::bfi(true, dq, 12, pos, bitsz));
+-                    }
+-                    if is_hi {
+-                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+-                        asm.emit(a64::stp(T0, T1, 16, i32::from(dst) * 16));
+-                    } else {
+-                        // Inline pair commit (xmm_store_pair_home would clobber
+-                        // v2, which holds the high-lane operands loaded above).
+-                        let dreg = Self::xmm_home(dst);
+-                        asm.emit(a64::fmov_d_x(dreg, T0));
+-                        asm.emit(a64::fmov_d_x(3, T1));
+-                        asm.emit(a64::ins_d(dreg, 3, 1));
+-                        self.xmm_mark_dirty(dst);
+                     }
+                 }
+-                self.asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+-                self.asm.emit(a64::msr_nzcv(11));
+-                if bits == 128 {
++                let (data, bits) = vex.unwrap_or((dst, 128));
++                self.xmm_ensure(data);
++                Self::packed_shift_count(&mut self.asm, dir, elem);
++                Self::packed_shift_lane(
++                    &mut self.asm,
++                    dir,
++                    elem,
++                    Self::xmm_home(dst),
++                    Self::xmm_home(data),
++                    false,
++                );
++                self.xmm_mark_dirty(dst);
++                if bits == 256 {
++                    self.vex_load_hi(1, data);
++                    Self::packed_shift_lane(&mut self.asm, dir, elem, 0, 1, false);
++                    self.vex_store_hi(0, dst);
++                } else if vex.is_some() {
+                     self.vex_zero_upper(dst);
+                 }
+             }
+             SseForm::VexPack {
+@@ -10414,72 +10435,8 @@ impl<'e> Ctx<'e> {
+                 rex_w,
+             } => {
+                 self.emit_pcmp(xmm, src, immediate, Some((kind, rex_w)));
+             }
+-            SseForm::ShiftCount {
+-                dir,
+-                elem,
+-                dst,
+-                src,
+-            } => {
+-                // TURBO_SSE S4: the count (low quadword of the source) in x13, clamped to
+-                // the element width (logical) or width-1 (arithmetic), then each element
+-                // shifted by the register count and inserted back.
+-                match src {
+-                    Sse3Source::Register(s) => self.asm.emit(a64::ldr_imm(8, 13, 16, at(s) as u32)),
+-                    Sse3Source::Memory(mem) => {
+-                        self.m128_source(&mem);
+-                        self.asm.emit(a64::ldr_imm(8, 13, 13, 0));
+-                        if self.memory_order == super::MemoryOrder::Tso {
+-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+-                        }
+-                    }
+-                }
+-                let bits = elem * 8;
+-                let limit = bits - 1;
+-                let asm = &mut self.asm;
+-                // Unsigned clamp of the count (the count is a full quadword, so signed
+-                // tricks overflow): subs+csel, with the guest NZCV saved through the
+-                // context and restored after the loop (the compares set host flags).
+-                // Shift-by-register masks the count to 6 bits, so for logical shifts a
+-                // count of `bits` must never reach it: x11 becomes the all-ones zeroing
+-                // mask for count >= bits (applied by the logical arms below; unused for
+-                // arithmetic shifts, whose clamp to bits-1 already sign-fills).
+-                asm.emit(a64::mrs_nzcv(11));
+-                asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+-                asm.emit(a64::movz(false, 12, bits, 0));
+-                asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                asm.emit(a64::movn(true, 14, 0, 0));
+-                asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+-                asm.emit(a64::movz(false, 12, limit, 0));
+-                asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+-                asm.emit(a64::ldp(T0, T1, 16, at(dst)));
+-                for i in 0..16 / elem {
+-                    let dq = if i * elem < 8 { T0 } else { T1 };
+-                    let pos = (i % (8 / elem)) * bits;
+-                    match dir {
+-                        ShiftDir::Left => {
+-                            asm.emit(a64::ubfx(true, 12, dq, pos, bits));
+-                            asm.emit(a64::lslv(true, 12, 12, 13));
+-                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                        }
+-                        ShiftDir::LogRight => {
+-                            asm.emit(a64::ubfx(true, 12, dq, pos, bits));
+-                            asm.emit(a64::lsrv(true, 12, 12, 13));
+-                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                        }
+-                        ShiftDir::ArithRight => {
+-                            asm.emit(a64::sbfx(true, 12, dq, pos, bits));
+-                            asm.emit(a64::asrv(true, 12, 12, 13));
+-                        }
+-                    }
+-                    asm.emit(a64::bfi(true, dq, 12, pos, bits));
+-                }
+-                asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+-                asm.emit(a64::msr_nzcv(11));
+-                asm.emit(a64::stp(T0, T1, 16, at(dst)));
+-            }
+             SseForm::Maskmovdqu { data, mask, mem } => {
+                 // TURBO_SSE S4: the PCMPISTRI shape (entry NZCV through the context, status 1
+                 // leaves to the general step with it restored); the helper stores the merged
+                 // bytes and touches no flag, so no definedness change follows.
+@@ -10586,49 +10543,14 @@ impl<'e> Ctx<'e> {
+             } => {
+                 self.mmx_gate();
+                 self.mmx_load_src(src, 13);
+                 self.mmx_reload();
+-                let bits = elem * 8;
+-                let limit = bits - 1;
+-                // Unsigned clamp of the count (subs+csel) with the guest NZCV saved
+-                // through the context and restored after the loop; x11 becomes the
+-                // all-ones zeroing mask for count >= bits (see the XMM shift form).
+-                {
+-                    let asm = &mut self.asm;
+-                    asm.emit(a64::mrs_nzcv(11));
+-                    asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+-                    asm.emit(a64::movz(false, 12, bits, 0));
+-                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                    asm.emit(a64::movn(true, 14, 0, 0));
+-                    asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+-                    asm.emit(a64::movz(false, 12, limit, 0));
+-                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+-                    asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+-                }
+                 self.mmx_load(dst, 14);
+                 let asm = &mut self.asm;
+-                for i in 0..8 / elem {
+-                    let pos = i * bits;
+-                    match dir {
+-                        ShiftDir::Left => {
+-                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+-                            asm.emit(a64::lslv(true, 12, 12, 13));
+-                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                        }
+-                        ShiftDir::LogRight => {
+-                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+-                            asm.emit(a64::lsrv(true, 12, 12, 13));
+-                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+-                        }
+-                        ShiftDir::ArithRight => {
+-                            asm.emit(a64::sbfx(true, 12, 14, pos, bits));
+-                            asm.emit(a64::asrv(true, 12, 12, 13));
+-                        }
+-                    }
+-                    asm.emit(a64::bfi(true, 14, 12, pos, bits));
+-                }
+-                asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+-                asm.emit(a64::msr_nzcv(11));
++                asm.emit(a64::fmov_d_x(1, 14));
++                Self::packed_shift_count(asm, dir, elem);
++                Self::packed_shift_lane(asm, dir, elem, 0, 1, true);
++                asm.emit(a64::fmov_x_d(14, 0));
+                 self.mmx_enter();
+                 self.mmx_write(dst, 14);
+             }
+             SseForm::MmxShiftImm {

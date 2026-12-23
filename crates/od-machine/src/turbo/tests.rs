@@ -12876,6 +12876,18 @@ fn pshufd_rechecks_vex_gate_before_memory_on_cached_entry() {
     ]);
 }
 
+#[test]
+fn packed_shift_rechecks_vex_gate_before_memory_on_cached_entry() {
+    check_cached_vex_gate(&[
+        0x48, 0xff, 0xc0, // inc rax
+        0x66, 0x0f, 0xd1, 0xee, // psrlw xmm5,xmm6
+        0xc5, 0xd5, 0xd1, 0x03, // vpsrlw ymm0,ymm5,[rbx]
+        0xc5, 0xf9, 0xe1, 0xca, // vpsraw xmm1,xmm0,xmm2
+        0xc5, 0xfd, 0xf2, 0x13, // vpslld ymm2,ymm0,[rbx]
+        0xf4,
+    ]);
+}
+
 // INC and a legacy XMM operation precede three VEX operations and HLT.
 // The first VEX operation reads [rbx] only after the gate succeeds.
 fn check_cached_vex_gate(code: &[u8]) {
@@ -12948,15 +12960,22 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         // Reusing xmm6 leaves three homes live. Reading xmm1 instead exercises
         // the bounded code-size path with four homes, including a dirty destination.
-        for (opcode, address, src) in [
-            (0x28, DATA, 6),
-            (0x28, DATA, 1),
-            (0x10, DATA + 3, 6),
-            (0x10, DATA + 3, 1),
-            (0x28, DATA + 1, 6),
-            (0x10, UNMAPPED, 6),
-            (0x10, UNMAPPED, 1),
-            (0x10, UNMAPPED - 16, 6),
+        for (prefix, opcode, address, src) in [
+            ([0xc5, 0xfc], 0x28, DATA, 6),
+            ([0xc5, 0xfc], 0x28, DATA, 1),
+            ([0xc5, 0xfc], 0x10, DATA + 3, 6),
+            ([0xc5, 0xfc], 0x10, DATA + 3, 1),
+            ([0xc5, 0xfc], 0x28, DATA + 1, 6),
+            ([0xc5, 0xfc], 0x10, UNMAPPED, 6),
+            ([0xc5, 0xfc], 0x10, UNMAPPED, 1),
+            ([0xc5, 0xfc], 0x10, UNMAPPED - 16, 6),
+            // PSRLW and VPSRLW with a memory count and dirty data operands.
+            ([0x66, 0x0f], 0xd1, DATA, 6),
+            ([0x66, 0x0f], 0xd1, DATA, 1),
+            ([0x66, 0x0f], 0xd1, UNMAPPED, 6),
+            ([0xc5, 0xfd], 0xd1, DATA, 6),
+            ([0xc5, 0xfd], 0xd1, DATA, 1),
+            ([0xc5, 0xfd], 0xd1, UNMAPPED, 6),
         ] {
             let code = [
                 0x66,
@@ -12967,10 +12986,10 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                 0x0f,
                 0xef,
                 0xc0 | src, // pxor xmm0,src
-                0xc5,
-                0xfc,
+                prefix[0],
+                prefix[1],
                 opcode,
-                0x03, // vmovaps/vmovups ymm0,[rbx]
+                0x03, // load or shift using [rbx]
                 0x66,
                 0x0f,
                 0xef,
@@ -12985,6 +13004,9 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                 m.state.gpr[RBX as usize] = address;
                 m.state.rflags |= 1 | (1 << 6);
                 put(&m.bus, DATA, &std::array::from_fn::<_, 64, _>(|i| i as u8));
+                if opcode == 0xd1 {
+                    put_qword(&m.bus, DATA, 3);
+                }
                 m.fp.as_mut().unwrap().sse.ymm_hi[0] = [0x72; 16];
             };
             let mut reference = Machine::new(0x162);
@@ -13009,6 +13031,12 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                 if pass == 0 && src == 6 {
                     use od_jit::arm64::a64;
                     let words = engine.get().generated_words_for_test();
+                    if opcode == 0xd1 {
+                        let fenced = words
+                            .windows(2)
+                            .any(|w| w == [a64::ldr_imm(8, 13, 13, 0), 0xD503_39BF]);
+                        assert_eq!(fenced, order == super::MemoryOrder::Tso);
+                    }
                     let tlb = words
                         .iter()
                         .position(|&w| w == a64::ldp(15, 14, 14, 0))
@@ -19332,6 +19360,160 @@ fn pshufd_and_vpshufd_cover_all_immediates() {
                     };
                     assert_eq!(sse.ymm_hi[reg], upper, "{label}, ymm{reg} upper");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_shifts_use_the_full_count_and_preserve_flags() {
+    // PSRLW/D/Q, PSRAW/D and PSLLW/D/Q. Exercise both signs in each lane.
+    let ops = [0xd1, 0xd2, 0xd3, 0xe1, 0xe2, 0xf1, 0xf2, 0xf3];
+    for count in [
+        0u64,
+        1,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        1 << 32,
+        u64::MAX,
+    ] {
+        for (form, instructions) in [("MMX", 17), ("SSE2", 8), ("VEX.128", 8), ("VEX.256", 9)] {
+            let mut asm = Asm::new(CODE);
+            for (reg, op) in (0u8..).zip(ops) {
+                match form {
+                    "MMX" => {
+                        asm.raw(&[0x0f, 0x6f, 0x43 | reg << 3, 8]); // movq mm,[rbx+8]
+                        asm.raw(&[0x0f, op, 0x03 | reg << 3]); // shift mm,[rbx]
+                    }
+                    "SSE2" => asm.enc(&[0x66], false, false, &[0x0f, op], reg, Rm::R(15), &[]),
+                    _ => asm.enc_vex3wl(
+                        1,
+                        1,
+                        false,
+                        form == "VEX.256",
+                        op,
+                        reg,
+                        8 + reg,
+                        Rm::R(15),
+                        &[],
+                    ),
+                }
+            }
+            if form == "MMX" {
+                asm.raw(&[0x0f, 0x77]); // EMMS
+            } else if form == "VEX.256" {
+                // VPSLLD ymm15,ymm14,xmm15 reads the old count for both lanes.
+                asm.enc_vex3wl(1, 1, false, true, 0xf2, 15, 14, Rm::R(15), &[]);
+            }
+            let code = asm.bytes;
+            let flags = if count & 1 == 0 { ARITHMETIC_FLAGS } else { 0 };
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(233);
+                m.fp_sse_declared = true;
+                m.state.xcr0 = Some(7);
+                m.state.rflags = (m.state.rflags & !ARITHMETIC_FLAGS) | flags;
+                m.state.gpr[RBX as usize] = DATA_PTR;
+                put_qword(&m.bus, DATA_PTR, count);
+                put_qword(&m.bus, DATA_PTR + 8, 0x80ff_7f01_7edc_8385);
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                for reg in 0..16 {
+                    let lane =
+                        |offset: usize| std::array::from_fn(|i| (reg * 37 + offset + i * 45) as u8);
+                    sse.xmm[reg] = lane(0);
+                    sse.ymm_hi[reg] = lane(79);
+                }
+                sse.xmm[15][..8].copy_from_slice(&count.to_le_bytes());
+                sse.xmm[15][8..].copy_from_slice(&(!count).to_le_bytes());
+            };
+            let label = format!("{form}, count={count:#x}");
+            let (relaxed, tso) = Case::new(&label, 233, &prepare)
+                .program(&code)
+                .budget(instructions)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [relaxed, tso] {
+                assert_eq!(out.stats.retired, instructions, "{label}");
+                assert_eq!(out.stats.general_steps, 0, "{label}");
+                assert_eq!(out.turbo.state.rflags & ARITHMETIC_FLAGS, flags, "{label}");
+                if form == "VEX.256" && count >= 32 {
+                    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+                    assert_eq!(sse.xmm[15], [0; 16], "{label}");
+                    assert_eq!(sse.ymm_hi[15], [0; 16], "{label}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_mmx_rechecks_pending_exception_and_reenters_after_emms() {
+    use od_jit::arm64::a64;
+
+    let code = [
+        0x0f, 0x6f, 0x03, // movq mm0,[rbx]
+        0x0f, 0xd1, 0x43, 8, // psrlw mm0,[rbx+8]
+        0x0f, 0x77, // emms
+        0x0f, 0x6f, 0xc8, // movq mm1,mm0
+        0x0f, 0xe1, 0x4b, 8, // psraw mm1,[rbx+8]
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(233);
+            m.state.idtr = None;
+            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 5));
+            m.state.gpr[RBX as usize] = DATA_PTR;
+            put_qword(&m.bus, DATA_PTR, 0x8000_1234_ffff_5678);
+            put_qword(&m.bus, DATA_PTR + 8, 3);
+            m.fp.as_mut().unwrap().x87.status_word = 0x3881;
+        };
+        let mut m = Machine::new(233);
+        let mut reference = Machine::new(233);
+        prepare(&mut m);
+        prepare(&mut reference);
+        let initial = (m.state.clone(), m.fp.clone(), m.defined);
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        for pending in [false, true, false] {
+            for guest in [&mut reference, &mut m] {
+                (guest.state, guest.fp, guest.defined) = initial.clone();
+                if pending {
+                    guest.state.gpr[RBX as usize] = UNMAPPED;
+                    guest.fp.as_mut().unwrap().x87.control_word &= !1;
+                }
+            }
+            e.stats = super::TurboStats::default();
+            let left = run_reference(&mut reference, 6);
+            let right = run_turbo(&mut m, e, 6);
+            assert_eq!(
+                difference(&reference, &m, &view(&left), &view(&right)),
+                None
+            );
+            assert_eq!(e.stats.retired, if pending { 0 } else { 5 });
+            if pending {
+                assert_eq!(e.stats.helper_reads, 0);
+                assert_eq!(e.stats.compiled_blocks, 0);
+            } else {
+                let control = std::mem::offset_of!(od_isa::state::X87State, control_word) as u32;
+                let gate = a64::ldr_imm(2, 14, 16, control);
+                assert_eq!(
+                    e.generated_words_for_test()
+                        .iter()
+                        .filter(|&&w| w == gate)
+                        .count(),
+                    2
+                );
+                assert_eq!(m.fp.as_ref().unwrap().x87.tag_word, 0);
             }
         }
     }
