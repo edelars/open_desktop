@@ -20035,6 +20035,48 @@ fn shared_memory_call_passes_each_address_width_value_and_high_rip() {
 }
 
 #[test]
+fn cold_bt_preserves_the_register_bit_offset_with_and_without_a_shared_call() {
+    const VALUE: u64 = 0x8877_6655_4433_2211;
+    for shared in [false, true] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, DATA);
+        asm.mov_imm(RCX, 65); // bit 1 in the next qword, live in x17 across the load miss
+        asm.op(&[], 8, &[0x0f, 0xa3], RCX, Rm::M(RDI, 0), &[]); // bt [rdi],rcx
+        if shared {
+            // A second memory site selects the shared helper for both accesses.
+            asm.mov_imm(RSI, DATA + 0x1000);
+            asm.mov_imm(R8, VALUE);
+            asm.op(&[], 8, &[0x89], R8, Rm::M(RSI, 0), &[]);
+        }
+        asm.hlt();
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &asm.bytes);
+            put_qword(&m.bus, DATA, 0);
+            put_qword(&m.bus, DATA + 8, 2);
+            put_qword(&m.bus, DATA + 0x1000, 0);
+            m.state.rflags &= !CF;
+        };
+        let (relaxed, tso) = Case::new("cold BT register offset", 0xb208, &prepare)
+            .program(&asm.bytes)
+            .budget(16)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.report.exit, "Run(Halted)");
+            assert_eq!(out.state.rflags & CF, CF);
+            assert_eq!(get_qword(&out.turbo.bus, DATA + 8), 2);
+            assert_eq!(
+                get_qword(&out.turbo.bus, DATA + 0x1000),
+                if shared { VALUE } else { 0 }
+            );
+            assert_eq!(out.stats.helper_reads, 1);
+            assert_eq!(out.stats.helper_writes, u64::from(shared));
+            assert_eq!(out.stats.general_steps, 1); // HLT
+        }
+    }
+}
+
+#[test]
 fn shared_memory_call_preserves_carry_and_takes_the_correct_device_exit() {
     for refused in [false, true] {
         let mut asm = Asm::new(CODE);

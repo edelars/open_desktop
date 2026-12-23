@@ -1,0 +1,30 @@
+import hashlib
+import json
+import os
+import struct
+from control import LAB,launch,tests
+
+assert os.getuid()==os.geteuid()!=0 and os.getpriority(os.PRIO_PROCESS,0)==-5
+meta={}
+bodies={}
+for arm in 'AB':
+    info,raw=launch(LAB/f'words-{arm}',tests['ring'],LAB/f'words-{arm}.log')
+    print(info)
+    meta[arm]=info
+    bodies[arm]={}
+    for line in raw.splitlines():
+        if 'WORDS ' not in line:
+            continue
+        form,mode,words=line.split('WORDS ')[1].split(' ',2)
+        entries=json.loads(words)
+        bodies[arm][f'{form} {mode}']=struct.pack(f'<{len(entries)}I',*entries)
+a,b=bodies['A'],bodies['B']
+assert len(a)==24 and a.keys()==b.keys()
+table=[]
+for key,x in a.items():
+    if x!=b[key]:
+        print(key,len(x),len(b[key]),sum(l!=r for l,r in zip(x,b[key])))
+    table.append([key,len(x)//4,hashlib.sha256(x).hexdigest()])
+assert a==b
+(LAB/'words.json').write_text(json.dumps(dict(pid_uid_nice=meta,words_sha256=table),indent=2)+'\n')
+print(len(table),'identical bodies,',sum(row[1] for row in table),'words total')

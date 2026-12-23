@@ -1,0 +1,50 @@
+"""Check the pair sequence against the previous vector algorithm. Run in the B tree."""
+from pathlib import Path
+import subprocess, sys
+lab = Path(sys.argv[1])
+source = Path("crates/od-machine/src/turbo/jit.rs").read_text()
+start = source.index("    fn spill_pairs(")
+end = source.index("\n    }", start) + 6
+rust = '''
+struct SlowStub<'a> { save: &'a [u32] }
+const ADDR: u32 = 12;
+const XZR: u32 = 31;
+''' + next(line for line in source.splitlines() if line.startswith("pub(crate) const PIN:")) + '''
+impl SlowStub<'_> {
+''' + source[start:end] + '''
+}
+fn main() {
+    let regs = [9, 10, 11, ADDR, 15, 17, XZR];
+    let mut checked = 0;
+    for len in 0..=5 {
+        for mut key in 0..regs.len().pow(len) {
+            let mut save = Vec::new();
+            for _ in 0..len {
+                save.push(regs[key % regs.len()]);
+                key /= regs.len();
+            }
+            let stub = SlowStub { save: &save };
+            for shared in [false, true] {
+                let mut old = save.clone();
+                if !shared && !old.contains(&ADDR) {
+                    old.push(ADDR);
+                }
+                if old.len() % 2 == 1 {
+                    old.push(XZR);
+                }
+                let expected: Vec<_> = old.chunks(2)
+                    .map(|p| (p[0], if p[1] == XZR { 15 } else { p[1] }))
+                    .collect();
+                let pairs = stub.spill_pairs(shared);
+                assert_eq!(pairs.clone().collect::<Vec<_>>(), expected);
+                assert!(pairs.rev().eq(expected.into_iter().rev()));
+                checked += 1;
+            }
+        }
+    }
+    println!("checked {checked}");
+}
+'''
+(lab/"pairs.rs").write_text(rust)
+subprocess.run(["rustc","--edition=2024",str(lab/"pairs.rs"),"-o",str(lab/"pairs")],check=True)
+subprocess.run([str(lab/"pairs")],check=True)

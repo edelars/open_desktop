@@ -1,0 +1,152 @@
+// Append after a newline to crates/od-machine/src/turbo/tests.rs in 7c10ebe.
+#[test]
+#[ignore]
+fn bg208_save_ring() {
+    use std::time::Instant;
+    for (form, width, stride) in [
+        ("jump", 1u64, 32u64),
+        ("short", 4, 64),
+        ("arith", 19, 128),
+        ("store", 19, 128),
+        ("full", 64, 320),
+        ("imm64", 64, 640),
+        ("load", 2, 32),
+        ("single", 2, 32),
+        ("bt", 2, 32),
+        ("bits", 7, 64),
+        ("shift", 7, 64),
+        ("rcl", 7, 64),
+    ] {
+        let per_page = 4096 / stride;
+        let blocks = per_page * CODE_PAGES;
+        let pc = |i: u64| CODE + (i / per_page) * 4096 + (i % per_page) * stride + 3;
+        let mut program = Vec::new();
+        let mut marked = [0u64; 64];
+        for i in 0..blocks {
+            let mut code = Vec::new();
+            for j in 1..width {
+                if form == "load" {
+                    code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax,[rdi]
+                } else if form == "single" || (matches!(form, "shift" | "rcl") && j == 1) {
+                    code.extend_from_slice(&[0x48, 0x89, 0x07]); // mov [rdi],rax
+                } else if matches!(form, "bt" | "bits") {
+                    code.extend_from_slice(&[0x48, 0x0f, 0xa3, 0x0f]); // bt [rdi],rcx
+                } else if form == "shift" {
+                    code.extend_from_slice(&[0x48, 0xd1, 0x27]); // shl qword [rdi],1
+                } else if form == "rcl" {
+                    code.extend_from_slice(&[0x48, 0xd1, 0x17]); // rcl qword [rdi],1
+                } else if form == "imm64" {
+                    code.extend_from_slice(&[0x48, 0xb8]);
+                    code.extend_from_slice(&(0x1234_5678_9abc_def0u64 ^ j ^ i).to_le_bytes());
+                } else if form == "store" && j % 3 == 0 {
+                    code.extend_from_slice(&[0x48, 0x89, 0x07]);
+                } else {
+                    code.extend_from_slice(&[0x48, 0x83, 0xc0, 1]);
+                }
+            }
+            let disp = pc((i + 1) % blocks) as i64 - (pc(i) + code.len() as u64 + 5) as i64;
+            code.push(0xe9);
+            code.extend_from_slice(&(disp as i32).to_le_bytes());
+            assert!(code.len() + 3 <= stride as usize);
+            let offset = (pc(i) as usize) & 4095;
+            for byte in offset..offset + code.len() {
+                marked[byte / 64] |= 1 << (byte % 64);
+            }
+            program.push((pc(i), code));
+        }
+        let make = |execution| {
+            let mut m = Machine::new(0xb201);
+            m.bus.set_execution_mode(execution);
+            for (rip, bytes) in &program {
+                m.code(*rip, bytes);
+            }
+            m.state.rip = pc(0);
+            m.state.gpr[RDI as usize] = DATA;
+            m.state.gpr[RCX as usize] = 1;
+            m.state.gpr[RAX as usize] = 0x1234;
+            m
+        };
+        let budget = blocks * width;
+        let mut r = make(crate::ExecutionMode::Interleaved);
+        let expected = run_reference(&mut r, budget);
+        assert_eq!(expected.instructions_executed, budget);
+        assert_eq!(r.state.rip, pc(0));
+        for (mode, execution, order) in [
+            (
+                "parallel",
+                crate::ExecutionMode::Parallel,
+                super::MemoryOrder::Tso,
+            ),
+            (
+                "serial",
+                crate::ExecutionMode::Interleaved,
+                super::MemoryOrder::Relaxed,
+            ),
+        ] {
+            let mut m = make(execution);
+            let state = m.state.clone();
+            let mut engine = Engine::fresh(&m, order);
+            let e = engine.get();
+            let rounds = if cfg!(debug_assertions) { 1 } else { 10 };
+            let mut cold_ns = 0;
+            let mut rebuild_ns = 0;
+            let mut bytes = 0;
+            let mut last = None;
+            for i in 0..=rounds {
+                if i > 0 {
+                    e.reset(m.bus.physical_memory());
+                    m.state = state.clone();
+                }
+                e.stats = super::TurboStats::default();
+                let t = Instant::now();
+                let out = run_turbo(&mut m, e, budget);
+                let elapsed = t.elapsed().as_nanos();
+                if i == 0 {
+                    cold_ns = elapsed;
+                    bytes = e.arena.used;
+                    assert_eq!(difference(&r, &m, &view(&expected), &view(&out)), None);
+                } else {
+                    rebuild_ns += elapsed;
+                }
+                assert_eq!(e.stats.compiled_blocks, blocks);
+                assert_eq!(e.stats.compiled_instructions, budget);
+                assert_eq!(e.stats.retired, budget);
+                assert_eq!((e.stats.general_steps, e.stats.singles), (0, 0));
+                assert_eq!(e.arena.used, bytes);
+                assert_eq!(e.slow_insns.len() as u64, budget);
+                assert_eq!(e.code_bytes.len() as u64, CODE_PAGES);
+                for page in 0..CODE_PAGES {
+                    assert_eq!(*e.code_bytes[&((CODE >> 12) + page)], marked);
+                }
+                last = Some(out);
+            }
+            assert_eq!(
+                difference(&r, &m, &view(&expected), &view(last.as_ref().unwrap())),
+                None
+            );
+            let repeat = if cfg!(debug_assertions) { 2 } else { 128 };
+            e.stats = super::TurboStats::default();
+            let t = Instant::now();
+            for _ in 0..repeat {
+                m.state = state.clone();
+                let out = run_turbo(&mut m, e, budget);
+                assert_eq!(out.instructions_executed, budget);
+                last = Some(out);
+            }
+            let warm_ns = t.elapsed().as_nanos();
+            assert_eq!(
+                difference(&r, &m, &view(&expected), &view(last.as_ref().unwrap())),
+                None
+            );
+            assert_eq!(e.arena.used, bytes);
+            assert_eq!(e.stats.compiled_blocks, 0);
+            assert_eq!(e.stats.retired, budget * repeat);
+            assert_eq!((e.stats.general_steps, e.stats.singles), (0, 0));
+            let covered = marked.iter().map(|w| w.count_ones() as u64).sum::<u64>() * CODE_PAGES;
+            eprintln!(
+                "RING form={form} mode={mode} width={width} blocks={blocks} budget={budget} rounds={rounds} repeat={repeat} bytes={bytes} covered={covered} cold_ns={cold_ns} rebuild_ns={rebuild_ns} warm_ns={warm_ns} warm_lookups={}",
+                e.stats.lookups
+            );
+        }
+    }
+}

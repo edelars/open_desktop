@@ -1,0 +1,5 @@
+from control import GROUPS, group
+
+for key in ('g','c'):
+    name, order = GROUPS[key+'3']
+    group(name, order.translate(str.maketrans("AB", "BA")), key+'4')

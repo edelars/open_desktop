@@ -1,0 +1,136 @@
+{
+  "pid_uid_nice": {
+    "A": [
+      6216,
+      501,
+      -5
+    ],
+    "B": [
+      6288,
+      501,
+      -5
+    ]
+  },
+  "words_sha256": [
+    [
+      "jump parallel",
+      20416,
+      "b025a66b06af96f8253713ab75d8a71bb2457068dbca6578a8a2ba49dfba842b"
+    ],
+    [
+      "jump serial",
+      12352,
+      "b343758651526f821ae4d0b57b905feaa34117a527432db560e84d812e2c11fa"
+    ],
+    [
+      "short parallel",
+      14272,
+      "e4674bbbd50b51ec816c735ae22e9dd517d362cd95de9683a21cfbd2ebbf9f21"
+    ],
+    [
+      "short serial",
+      10304,
+      "3ef39b91ee763277b5efb3a1bf926c913529facfe07be93e135bd2642907d8f2"
+    ],
+    [
+      "arith parallel",
+      11200,
+      "795b4d6a718d90c671035246b15c197c3ad741b19e0a7c889d93429c8ad6d9dd"
+    ],
+    [
+      "arith serial",
+      9280,
+      "8d6f198734b0a4566e1eea6230c908718fdd5dac2198946273dfd783819f0e9f"
+    ],
+    [
+      "store parallel",
+      84928,
+      "c356f7d0c7d1412c953e55d178b0087e1a2c486a3a51f7732a8862b09f178588"
+    ],
+    [
+      "store serial",
+      73792,
+      "83da7d5c37c32393f7bd4014607d8d6eb80521e757d075fbf231fafdaf892d95"
+    ],
+    [
+      "full parallel",
+      8384,
+      "a10621e86c6b7223ea624de3a073efe6d62c6be6d274e59b1395781d159aecd1"
+    ],
+    [
+      "full serial",
+      7744,
+      "27c9cbd84d9313bfabd1cd04915b68a42f45064cad68528e0c18c96c86c9666d"
+    ],
+    [
+      "imm64 parallel",
+      12992,
+      "a0205a524112f8281072db098b25adfd07ad5bb802784f470400844fff4bd031"
+    ],
+    [
+      "imm64 serial",
+      12736,
+      "9a5f9ad9311803ce487b5af89fd9e023a3ddf7457248719422af96c18e47eda4"
+    ],
+    [
+      "load parallel",
+      94144,
+      "35ae4139ef6f91d49082ce146b7d255ab9066ce174e014e4542b8d65b7ff19a3"
+    ],
+    [
+      "load serial",
+      81984,
+      "6764fd772fbdebd4e6c6b26db3b8b5541a272e5d328aa3c80f36463f7691682b"
+    ],
+    [
+      "single parallel",
+      94144,
+      "bfd38a794fd717e5f399fa3f2df594f78faa930bc95d8b0c822de363065035f7"
+    ],
+    [
+      "single serial",
+      77888,
+      "97adb2fe04b535154b79d59834118f25bd364d53d51a0662a87e321238887f8a"
+    ],
+    [
+      "bt parallel",
+      98272,
+      "176025740c4aa47c1f25f19a33e7d7226a93ce179313b4a74fe72eba4b8c1602"
+    ],
+    [
+      "bt serial",
+      86080,
+      "35d1272ab49faf96ba070c0e6b92adb6c02dc2e2baea9134ca0a5633b52bcc19"
+    ],
+    [
+      "bits parallel",
+      167904,
+      "8a3e1946302dbbe94144593d576f972d990b4a21c24c61d1366622112cfccbf1"
+    ],
+    [
+      "bits serial",
+      147488,
+      "75cfd31e680d5dedc87c7b69ecf06c8e7c17e25fc0d8223addcf5ebfd68e1a51"
+    ],
+    [
+      "shift parallel",
+      245696,
+      "7f4abbf1737dcbbc363dd6f4d7effa410782bd2587c24fb020b14d8443e5e66a"
+    ],
+    [
+      "shift serial",
+      208960,
+      "3ffcc95d24de80d03666b3954f45657e39f7c0ae956104868b1ae63b48d9af8f"
+    ],
+    [
+      "rcl parallel",
+      278496,
+      "d8d0ed213ac6324843ac4605296dd92bbb7ded2e8c4d42f1f494148d9718aaff"
+    ],
+    [
+      "rcl serial",
+      241728,
+      "04a0f760dfa5f913a306f931fb8fee04bb2fe07a7c5000ee0cc820549eb69f46"
+    ]
+  ]
+}

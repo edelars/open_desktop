@@ -5959,7 +5959,8 @@ struct SlowStub {
     op: u64,
     value: Option<u32>,
     dst: Option<u32>,
-    save: Vec<u32>,
+    /// Fixed by the instruction template. ADDR and padding depend on the final call site.
+    save: &'static [u32],
     rip: u64,
     /// S7-32 (`OP_MMIO`): where the code goes on after an access through a device (status 2).
     mmio: Option<Label>,
@@ -6000,6 +6001,23 @@ struct MemoryCall {
 }
 
 impl SlowStub {
+    /// Pair live registers in stack order. Shared helpers already preserve ADDR.
+    /// Use x15 for an unused second slot, as on the existing helper path.
+    fn spill_pairs(&self, shared: bool) -> impl DoubleEndedIterator<Item = (u32, u32)> + Clone {
+        debug_assert!(self.save.iter().all(|r| !PIN.contains(r)));
+        debug_assert!(!shared || !self.save.contains(&13));
+        let addr = (!shared && !self.save.contains(&ADDR)).then_some(ADDR);
+        let pairs = self.save.chunks_exact(2);
+        let last = match pairs.remainder() {
+            [r] => Some((*r, addr.unwrap_or(XZR))),
+            _ => addr.map(|r| (r, XZR)),
+        };
+        pairs
+            .map(|p| (p[0], p[1]))
+            .chain(last)
+            .map(|(a, b)| (a, if b == XZR { 15 } else { b }))
+    }
+
     /// Save the block-local link and ADDR across a nested host call.
     /// x16 carries guest R8 on both sides of block_call.
     fn begin_shared_helper(asm: &mut Asm, gpr: u32) {
@@ -7182,11 +7200,11 @@ impl<'e> Ctx<'e> {
     }
 
     /// Load `size` bytes at ADDR into `dst` (zero-extended). `save`: temps live across the access.
-    fn load_mem(&mut self, size: u32, dst: u32, save: &[u32]) {
+    fn load_mem(&mut self, size: u32, dst: u32, save: &'static [u32]) {
         self.load_mem_with(size, dst, save, None);
     }
 
-    fn load_mem_with(&mut self, size: u32, dst: u32, save: &[u32], mmio: Option<MmioRest>) {
+    fn load_mem_with(&mut self, size: u32, dst: u32, save: &'static [u32], mmio: Option<MmioRest>) {
         self.load_mem_preserving(size, dst, save, mmio, LoadPreserve::None);
     }
 
@@ -7194,7 +7212,7 @@ impl<'e> Ctx<'e> {
         &mut self,
         size: u32,
         dst: u32,
-        save: &[u32],
+        save: &'static [u32],
         mmio: Option<MmioRest>,
         preserve: LoadPreserve,
     ) {
@@ -7232,7 +7250,7 @@ impl<'e> Ctx<'e> {
             op: u64::from(size) | if tail.is_some() { OP_MMIO } else { 0 },
             value: None,
             dst: Some(dst),
-            save: save.to_vec(),
+            save,
             rip: self.rip,
             mmio: tail,
             home_valid,
@@ -7241,13 +7259,13 @@ impl<'e> Ctx<'e> {
     }
 
     /// Store the low `size` bytes of `value` at ADDR.
-    fn store_mem(&mut self, size: u32, value: u32, save: &[u32]) {
+    fn store_mem(&mut self, size: u32, value: u32, save: &'static [u32]) {
         self.store_mem_with(size, value, save, false);
     }
 
     /// [`Self::store_mem`]; with `mmio` the store is the last effect of the instruction and may
     /// go to a device.
-    fn store_mem_with(&mut self, size: u32, value: u32, save: &[u32], mmio: bool) {
+    fn store_mem_with(&mut self, size: u32, value: u32, save: &'static [u32], mmio: bool) {
         // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
         self.xmm_flush_invalidate();
         let slow = self.asm.label();
@@ -7266,7 +7284,7 @@ impl<'e> Ctx<'e> {
             op: u64::from(size) | OP_WRITE | if tail.is_some() { OP_MMIO } else { 0 },
             value: Some(value),
             dst: None,
-            save: save.to_vec(),
+            save,
             rip: self.rip,
             mmio: tail,
             home_valid: 0,
@@ -8048,7 +8066,7 @@ impl<'e> Ctx<'e> {
             op: u64::from(bytes) | OP_WRITE | super::OP_ATOMIC,
             value: None,
             dst: None,
-            save: Vec::new(),
+            save: &[],
             rip: self.rip,
             mmio: None,
             home_valid: 0,
@@ -8801,7 +8819,7 @@ impl<'e> Ctx<'e> {
             op: OP_FILL128 | if write { OP_WRITE } else { 0 },
             value: None,
             dst: None,
-            save: Vec::new(),
+            save: &[],
             rip: self.rip,
             mmio: None,
             home_valid,
@@ -16033,7 +16051,7 @@ impl<'e> Ctx<'e> {
 
     // ---- instructions -----------------------------------------------------------------------
 
-    fn source_value(&mut self, operand: Operand, rd: u32, size: OperandSize, save: &[u32]) {
+    fn source_value(&mut self, operand: Operand, rd: u32, size: OperandSize, save: &'static [u32]) {
         match operand {
             Operand::Register(view) => self.load_reg(rd, view),
             Operand::Immediate(value) => self.mov_imm(rd, value & size.mask()),
@@ -16718,7 +16736,7 @@ impl<'e> Ctx<'e> {
         match dst {
             Operand::Memory(_) => {
                 // The through-carry CF out (x17) must survive the store's helper call.
-                let save: &[u32] = if through_carry {
+                let save: &'static [u32] = if through_carry {
                     &[T0, T2, 17]
                 } else {
                     &[T0, T2]
@@ -20647,7 +20665,7 @@ fn emit_decoded_prefix(
     let mut miss128 = [MemoryCall::default(); 2];
     let share_plain = slow.len() > 1 && slow.iter().filter(|s| s.plain_memory()).nth(1).is_some();
     let mut plain_miss = MemoryCall::default();
-    for mut stub in slow {
+    for stub in slow {
         ctx.asm.bind(stub.entry);
         if stub.fp_on_miss == FpOnMiss::ScalarChain {
             stub.scalar_load_miss(&mut ctx, &mut scalar_miss);
@@ -20675,24 +20693,13 @@ fn emit_decoded_prefix(
         ctx.xmm_flush_mask(stub.home_dirty);
         let asm = &mut ctx.asm;
         let shared = share_plain && stub.plain_memory();
-        // Shared calls save ADDR alongside the local return address.
-        // Spill the site's other live values before setting up arguments.
-        let mut saves = std::mem::take(&mut stub.save);
-        debug_assert!(saves.iter().all(|r| !PIN.contains(r)));
-        debug_assert!(!shared || !saves.contains(&13));
         if !shared {
             asm.emit(a64::mrs_nzcv(16));
             asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-            if !saves.contains(&ADDR) {
-                saves.push(ADDR);
-            }
         }
-        if saves.len() % 2 == 1 {
-            saves.push(XZR);
-        }
-        for pair in saves.chunks(2) {
-            let second = if pair[1] == XZR { 15 } else { pair[1] };
-            asm.emit(a64::stp_pre(pair[0], second, a64::SP, -16));
+        let pairs = stub.spill_pairs(shared);
+        for (first, second) in pairs.clone() {
+            asm.emit(a64::stp_pre(first, second, a64::SP, -16));
         }
         if shared {
             stub.plain_memory_call(&mut ctx, &mut plain_miss);
@@ -20709,9 +20716,8 @@ fn emit_decoded_prefix(
             asm.emit(a64::msr_nzcv(17));
         }
         let asm = &mut ctx.asm;
-        for pair in saves.chunks(2).rev() {
-            let second = if pair[1] == XZR { 15 } else { pair[1] };
-            asm.emit(a64::ldp_post(pair[0], second, a64::SP, 16));
+        for (first, second) in pairs.rev() {
+            asm.emit(a64::ldp_post(first, second, a64::SP, 16));
         }
         let status = if shared { 13 } else { 16 };
         let via_device = stub.mmio.map(|tail| {

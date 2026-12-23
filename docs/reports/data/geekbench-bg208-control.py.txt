@@ -1,0 +1,74 @@
+"""BG208. Run from the workspace root under nice -5."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+ENV = dict(os.environ, OD_HDR_SCALAR_MODE="dual", OD_HDR_EXPECT_NATIVE="1",
+           OD_FPSR_MICRO_ITERS="100000", OD_CVTSI_MICRO_ITERS="100000")
+tests = {
+    "ring": ["bg208_save_ring"],
+    "controls": ["legacy_sse_background_row_microbench","legacy_sse_background_row_subnormal_microbench",
+                 "vex256_background_26_instruction_microbench","cvtsi_lerp_normal_microbench",
+                 "cvtsi_lerp_fallback_range_microbench","hdr_scalar_daz_ftz_microbench",
+                 "object_remover_sse_fpsr_microbench"],
+}
+
+def launch(binary, names, dest):
+    args = [binary, "--ignored", "--nocapture", "--test-threads=1", "--exact"]
+    with dest.open("xb") as f:
+        proc = subprocess.Popen(args + ["turbo::tests::" + n for n in names], stdout=f,
+                                stderr=subprocess.STDOUT, env=ENV)
+        info = [int(v) for v in subprocess.check_output(
+            ["ps", "-p", str(proc.pid), "-o", "pid=,uid=,nice="]).split()]
+        assert info == [proc.pid,os.getuid(),-5], info
+        code = proc.wait()
+    data = dest.read_text()
+    if code or (names and f"test result: ok. {len(names)} passed;" not in data):
+        raise ValueError(data[-1600:])
+    return info, data
+
+def rows(output):
+    name = ""
+    for raw in output.splitlines():
+        if raw.startswith("test turbo::tests::"):
+            name, _, raw = raw[19:].partition(" ... ")
+        if not ("cold_ns=" in raw or raw.startswith(("SIZE ", "ARENA ", "BITMAP "))):
+            continue
+        vals = {k: int(v) if v.isdigit() else v for k,v in re.findall(r"(\w+)=([\w.]+)",raw)}
+        yield dict(test=name, **vals)
+
+def group(scenario, order, prefix):
+    assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS,0) == -5
+    assert set(order) <= set("ABCT") and order
+    stem = "test"
+    digests = {}
+    for arm in set(order):
+        digests[arm] = hashlib.sha256((LAB/f"{stem}-{arm}").read_bytes()).hexdigest()
+    for i, arm in enumerate(order):
+        base = LAB / f"{prefix}-{i}{arm}"
+        meta, raw = launch(LAB / f"{stem}-{arm}",tests[scenario],base.with_suffix(".log"))
+        samples = list(rows(raw))
+        assert len(samples) == {"ring":24, "controls":7}[scenario], samples[:2]
+        base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,sha256=digests[arm],
+            pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+        print(base.name, len(samples), meta, flush=True)
+
+
+GROUPS = {
+    "dry": ("ring","T"),
+    "g1": ("ring","ABBABAABBAABABBA"),
+    "c1": ("controls","ABBABAAB"),
+    "g2": ("ring","BAABABBAABBABAAB"),
+    "c2": ("controls","BAABABBA"),
+    "g3": ("ring","BAABABBAABBABAABABBABAABBAABABBA"),
+    "c3": ("controls","BAABABBAABBABAAB"),
+}
+if __name__ == "__main__":
+    for name in sys.argv[1:] or list(GROUPS)[1:]:
+        scenario, order = GROUPS[name]
+        group(scenario, order, name)
