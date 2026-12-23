@@ -8362,6 +8362,57 @@ impl<'e> Ctx<'e> {
         )
     }
 
+    // PCMPISTRI has dedicated helpers. The other three forms also pass kind
+    // and REX.W. A memory helper reads all 16 bytes or refuses.
+    fn emit_pcmp(&mut self, xmm: u8, src: Sse3Source, immediate: u8, strx: Option<(u8, bool)>) {
+        if let Sse3Source::Memory(mem) = src {
+            self.address(&mem, false);
+        }
+        let exit = self.exit_before();
+        let asm = &mut self.asm;
+        asm.emit(a64::mrs_nzcv(16));
+        asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+        emit_pins(asm, self.gpr, false);
+        asm.emit(a64::mov_reg(true, 0, 21));
+        asm.emit(a64::mov_reg(true, 1, 19));
+        asm.mov_imm64(2, u64::from(xmm));
+        match src {
+            Sse3Source::Register(s) => asm.mov_imm64(3, u64::from(s)),
+            Sse3Source::Memory(_) => asm.emit(a64::mov_reg(true, 3, ADDR)),
+        }
+        asm.mov_imm64(4, u64::from(immediate));
+        let memory = matches!(src, Sse3Source::Memory(_));
+        let helper = if let Some((kind, rex_w)) = strx {
+            asm.mov_imm64(5, u64::from(kind));
+            asm.mov_imm64(6, u64::from(rex_w));
+            if memory {
+                super::CTX_PCMPSTRX_MEMORY_HELPER
+            } else {
+                super::CTX_PCMPSTRX_HELPER
+            }
+        } else if memory {
+            super::CTX_PCMPISTRI_MEMORY_HELPER
+        } else {
+            super::CTX_PCMPISTRI_HELPER
+        };
+        asm.emit(a64::ldr_imm(8, 16, 21, helper));
+        emit_restore_deferred_fpsr(asm);
+        asm.emit(a64::blr(16));
+        emit_pins(asm, self.gpr, true);
+        // MSR takes bits 31:28 only. AND preserves those flags and keeps the
+        // longer reach of CBNZ for the general-step exit of a large block.
+        asm.emit(a64::msr_nzcv(0));
+        asm.emit(a64::and_imm(false, 0, 0, super::PCMP_REFUSED).unwrap());
+        asm.cbnz_to(false, 0, exit);
+        self.emit_defined(Defined {
+            keep: 0,
+            set: od_isa::ARITHMETIC_FLAGS,
+        });
+        // PF and AF are cleared: odd parity and no AF.
+        self.asm.emit(a64::movz(true, 26, 1, 0));
+        self.asm.emit(a64::movz(true, 27, 0, 0));
+    }
+
     fn emit_sse(&mut self, form: SseForm) -> bool {
         let bounded_fma = Self::bounded_fma(form);
         let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
@@ -8425,80 +8476,14 @@ impl<'e> Ctx<'e> {
                 src,
                 immediate,
             } => {
-                let exit = self.exit_before();
-                {
-                    let asm = &mut self.asm;
-                    // The entry flags survive the call through the context (the helper is a Rust
-                    // function and does not preserve NZCV): status 1 restores them, and the general
-                    // step runs the instruction with them.
-                    asm.emit(a64::mrs_nzcv(16));
-                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-                    emit_pins(asm, self.gpr, false);
-                    asm.emit(a64::mov_reg(true, 0, 21));
-                    asm.emit(a64::mov_reg(true, 1, 19));
-                    asm.mov_imm64(2, u64::from(xmm));
-                    asm.mov_imm64(3, u64::from(src));
-                    asm.mov_imm64(4, u64::from(immediate));
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_HELPER));
-                    emit_restore_deferred_fpsr(asm);
-                    asm.emit(a64::blr(16));
-                    emit_pins(asm, self.gpr, true);
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
-                    asm.emit(a64::msr_nzcv(16));
-                    // 1: the general step (the entry flags and definedness stay as they were).
-                    asm.cbnz_to(true, 0, exit);
-                    // 0: the computation's flags of the last compare (the helper left them in
-                    // `ctx.cmp_a`; `ctx.pf` and `ctx.af` are already the new ones).
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
-                    asm.emit(a64::msr_nzcv(16));
-                }
-                self.emit_defined(Defined {
-                    keep: 0,
-                    set: od_isa::ARITHMETIC_FLAGS,
-                });
-                let asm = &mut self.asm;
-                // PF and AF are cleared: a result of odd parity and no AF.
-                asm.emit(a64::movz(true, 26, 1, 0));
-                asm.emit(a64::movz(true, 27, 0, 0));
+                self.emit_pcmp(xmm, Sse3Source::Register(src), immediate, None);
             }
             SseForm::PcmpistriMemory {
                 xmm,
                 mem,
                 immediate,
             } => {
-                // REG-PIN stage 9: the same shape as the register form, with the memory operand's
-                // linear address (ADDR) instead of the second XMM register; the helper reads the
-                // 16 bytes itself (no alignment requirement, a crossing included) and refuses
-                // (status 1) where the general step's read would take another path.
-                self.address(&mem, false);
-                let exit = self.exit_before();
-                {
-                    let asm = &mut self.asm;
-                    asm.emit(a64::mrs_nzcv(16));
-                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-                    emit_pins(asm, self.gpr, false);
-                    asm.emit(a64::mov_reg(true, 0, 21));
-                    asm.emit(a64::mov_reg(true, 1, 19));
-                    asm.mov_imm64(2, u64::from(xmm));
-                    asm.emit(a64::mov_reg(true, 3, ADDR));
-                    asm.mov_imm64(4, u64::from(immediate));
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_MEMORY_HELPER));
-                    emit_restore_deferred_fpsr(asm);
-                    asm.emit(a64::blr(16));
-                    emit_pins(asm, self.gpr, true);
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
-                    asm.emit(a64::msr_nzcv(16));
-                    asm.cbnz_to(true, 0, exit);
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
-                    asm.emit(a64::msr_nzcv(16));
-                }
-                self.emit_defined(Defined {
-                    keep: 0,
-                    set: od_isa::ARITHMETIC_FLAGS,
-                });
-                let asm = &mut self.asm;
-                asm.emit(a64::movz(true, 26, 1, 0));
-                asm.emit(a64::movz(true, 27, 0, 0));
+                self.emit_pcmp(xmm, Sse3Source::Memory(mem), immediate, None);
             }
             SseForm::VexShiftImm {
                 kind,
@@ -10515,56 +10500,7 @@ impl<'e> Ctx<'e> {
                 immediate,
                 rex_w,
             } => {
-                // TURBO_SSE S5: the PCMPISTRI shape (entry NZCV through the context, status 1
-                // leaves to the general step with it restored, status 0 takes the helper's
-                // flags from `ctx.cmp_a`); the register form passes the XMM number, the memory
-                // form the linear address in ADDR.
-                if let Sse3Source::Memory(mem) = src {
-                    self.address(&mem, false);
-                }
-                let exit = self.exit_before();
-                {
-                    let asm = &mut self.asm;
-                    asm.emit(a64::mrs_nzcv(16));
-                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-                    emit_pins(asm, self.gpr, false);
-                    asm.emit(a64::mov_reg(true, 0, 21));
-                    asm.emit(a64::mov_reg(true, 1, 19));
-                    asm.mov_imm64(2, u64::from(xmm));
-                    match src {
-                        Sse3Source::Register(s) => asm.mov_imm64(3, u64::from(s)),
-                        Sse3Source::Memory(_) => asm.emit(a64::mov_reg(true, 3, ADDR)),
-                    }
-                    asm.mov_imm64(4, u64::from(immediate));
-                    asm.mov_imm64(5, u64::from(kind));
-                    asm.mov_imm64(6, u64::from(rex_w));
-                    asm.emit(a64::ldr_imm(
-                        8,
-                        16,
-                        21,
-                        if matches!(src, Sse3Source::Memory(_)) {
-                            super::CTX_PCMPSTRX_MEMORY_HELPER
-                        } else {
-                            super::CTX_PCMPSTRX_HELPER
-                        },
-                    ));
-                    emit_restore_deferred_fpsr(asm);
-                    asm.emit(a64::blr(16));
-                    emit_pins(asm, self.gpr, true);
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
-                    asm.emit(a64::msr_nzcv(16));
-                    asm.cbnz_to(true, 0, exit);
-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
-                    asm.emit(a64::msr_nzcv(16));
-                }
-                self.emit_defined(Defined {
-                    keep: 0,
-                    set: od_isa::ARITHMETIC_FLAGS,
-                });
-                let asm = &mut self.asm;
-                // PF and AF are cleared: a result of odd parity and no AF.
-                asm.emit(a64::movz(true, 26, 1, 0));
-                asm.emit(a64::movz(true, 27, 0, 0));
+                self.emit_pcmp(xmm, src, immediate, Some((kind, rex_w)));
             }
             SseForm::Sse2Scalar { kind, dst, src } => {
                 // TURBO_SSE S4: the source quadwords in x14/x15, the destination in T0/T1;

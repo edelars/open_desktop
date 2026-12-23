@@ -8740,6 +8740,97 @@ fn pcmpistri_memory_matches_the_general_step() {
     }
 }
 
+#[test]
+fn pcmp_flags_feed_setcc_and_survive_a_later_fault() {
+    const STATUS: u64 = CF | PF | AF | ZF | SF | OF;
+    for opcode in 0x60..=0x63 {
+        // CMP sets ZF and clears CF. Equal Each on full, identical inputs
+        // must instead set CF and OF and clear the other arithmetic flags.
+        let prefix = [
+            0x48, 0x39, 0xc0, // cmp rax,rax
+            0x66, 0x0f, 0x3a, opcode, 0xca, 0x08, // pcmpxstrx xmm1,xmm2
+        ];
+        let check = |tail: &[u8]| {
+            let code = [prefix.as_slice(), tail, &[0xf4]].concat();
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(228);
+                m.fp_sse_declared = true;
+                m.idt();
+                m.state.gpr[Register::Rax as usize] = 16;
+                m.state.gpr[Register::Rdx as usize] = 16;
+                m.state.gpr[Register::Rdi as usize] = UNMAPPED;
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                sse.xmm[1] = [0x41; 16];
+                sse.xmm[2] = [0x41; 16];
+            };
+            Case::new("PCMP flags", 228, &prepare)
+                .program(&code)
+                .fresh()
+                .check_both_orders()
+        };
+        let (relaxed, tso) = check(&[
+            0x41, 0x0f, 0x92, 0xc0, // setb r8b
+            0x41, 0x0f, 0x94, 0xc1, // sete r9b
+        ]);
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 4);
+            assert_eq!(out.state.gpr[Register::R8 as usize] & 0xff, 1);
+            assert_eq!(out.state.gpr[Register::R9 as usize] & 0xff, 0);
+            assert_eq!(out.state.rflags & STATUS, CF | OF);
+        }
+        // A failed read must leave the preceding comparison's flags in the #PF frame.
+        let (relaxed, tso) = check(&[0x66, 0x0f, 0x3a, opcode, 0x0f, 0x08]);
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.stats.retired, 2);
+            assert_eq!(out.report.delivered, (1, 1, 0));
+            assert_eq!(
+                delivered_page_fault(out),
+                (0, CODE + prefix.len() as u64, Some(UNMAPPED))
+            );
+            let rsp = out.state.gpr[Register::Rsp as usize];
+            assert_eq!(get_qword(&out.turbo.bus, rsp + 24) & STATUS, CF | OF);
+        }
+    }
+}
+
+#[test]
+fn pcmp_long_block_keeps_comparison_flags() {
+    // MOVUPS miss stubs follow the budget exit but precede the PCMP
+    // refusal exit. Only the latter lies beyond TBNZ range in this row.
+    let mut code = vec![0x66, 0x0f, 0x3a, 0x63, 0xca, 0x08]; // pcmpistri xmm1,xmm2
+    for _ in 0..31 {
+        code.extend_from_slice(&[0x66, 0x0f, 0x3a, 0x42, 0xc3, 0x00]); // mpsadbw xmm0,xmm3
+    }
+    for _ in 0..32 {
+        code.extend_from_slice(&[0x0f, 0x10, 0x03]); // movups xmm0,[rbx]
+    }
+    code.push(0xf4);
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(228);
+        m.fp_sse_declared = true;
+        m.state.gpr[Register::Rbx as usize] = DATA_PTR;
+        put(&m.bus, DATA_PTR, &[0x5a; 16]);
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.xmm[1] = [0x41; 16];
+        sse.xmm[2] = [0x41; 16];
+        sse.xmm[3] = [0x37; 16];
+    };
+    let (relaxed, tso) = Case::new("PCMP long block", 228, &prepare)
+        .program(&code)
+        .budget(64)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [relaxed, tso] {
+        assert_eq!(out.stats.compiled_blocks, 1);
+        assert_eq!(out.stats.retired, 64);
+        assert_eq!(out.stats.general_steps, 0);
+        assert_eq!(out.state.rflags & (CF | PF | AF | ZF | SF | OF), CF | OF);
+    }
+}
+
 /// REG-PIN stage 9: the plan admits exactly the forms of `sse_form` for PCMPISTRI, so an
 /// encoding without a template ends the block before the instruction instead of dropping the
 /// whole block as `Compiled::Slow` at every re-encounter of its RIP. `Some`: the form decodes

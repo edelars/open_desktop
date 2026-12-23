@@ -1,0 +1,51 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8446,12 +8446,8 @@ impl<'e> Ctx<'e> {
+                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                     asm.emit(a64::msr_nzcv(16));
+                     // 1: the general step (the entry flags and definedness stay as they were).
+                     asm.cbnz_to(true, 0, exit);
+-                    // 0: the computation's flags of the last compare (the helper left them in
+-                    // `ctx.cmp_a`; `ctx.pf` and `ctx.af` are already the new ones).
+-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+-                    asm.emit(a64::msr_nzcv(16));
+                 }
+                 self.emit_defined(Defined {
+                     keep: 0,
+                     set: od_isa::ARITHMETIC_FLAGS,
+@@ -8488,10 +8484,8 @@ impl<'e> Ctx<'e> {
+                     emit_pins(asm, self.gpr, true);
+                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                     asm.emit(a64::msr_nzcv(16));
+                     asm.cbnz_to(true, 0, exit);
+-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+-                    asm.emit(a64::msr_nzcv(16));
+                 }
+                 self.emit_defined(Defined {
+                     keep: 0,
+                     set: od_isa::ARITHMETIC_FLAGS,
+@@ -10514,12 +10508,9 @@ impl<'e> Ctx<'e> {
+                 src,
+                 immediate,
+                 rex_w,
+             } => {
+-                // TURBO_SSE S5: the PCMPISTRI shape (entry NZCV through the context, status 1
+-                // leaves to the general step with it restored, status 0 takes the helper's
+-                // flags from `ctx.cmp_a`); the register form passes the XMM number, the memory
+-                // form the linear address in ADDR.
++                // As for PCMPISTRI, the helper replaces the saved NZCV only on success.
+                 if let Sse3Source::Memory(mem) = src {
+                     self.address(&mem, false);
+                 }
+                 let exit = self.exit_before();
+@@ -10553,10 +10544,8 @@ impl<'e> Ctx<'e> {
+                     emit_pins(asm, self.gpr, true);
+                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                     asm.emit(a64::msr_nzcv(16));
+                     asm.cbnz_to(true, 0, exit);
+-                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+-                    asm.emit(a64::msr_nzcv(16));
+                 }
+                 self.emit_defined(Defined {
+                     keep: 0,
+                     set: od_isa::ARITHMETIC_FLAGS,

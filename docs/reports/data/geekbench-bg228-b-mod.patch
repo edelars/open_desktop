@@ -1,0 +1,50 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -7945,9 +7945,9 @@ unsafe extern "C" fn pcmpistri_memory_helper(
+     0
+ }
+
+ /// The computation of PCMPISTRI on `first` and `second` and its effect on the state: ECX and
+-/// `ctx.cmp_a`/`ctx.pf`/`ctx.af`/`ctx.defined` (the template loads them; PF and AF cleared).
++/// the six arithmetic flags.
+ fn pcmpistri_result(
+     ctx: &mut TurboCtx,
+     state: &mut LongModeState,
+     first: [u8; 16],
+@@ -7955,11 +7955,16 @@ fn pcmpistri_result(
+     immediate: u8,
+ ) {
+     let (index, _mask, flags) = od_isa::execute::pcmp_string_result(first, second, immediate, None);
+     state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+-    // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
+-    // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
+-    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
++    commit_pcmp_flags(ctx, flags);
++}
++
++// The template saves NZCV before calling the helper. Only a completed
++// comparison replaces it, so every refusal restores the entry flags.
++fn commit_pcmp_flags(ctx: &mut TurboCtx, flags: u64) {
++    // Host C represents the inverse of guest CF.
++    ctx.nzcv = (u64::from(flags & SF != 0) << 31)
+         | (u64::from(flags & ZF != 0) << 30)
+         | (u64::from(flags & CF == 0) << 29)
+         | (u64::from(flags & OF != 0) << 28);
+     ctx.pf = 1;
+@@ -8066,15 +8071,9 @@ fn pcmpstrx_result(
+         // SAFETY: `ctx.xmm` is the XMM array of the run's FP member; XMM0 is within it.
+         let registers = ctx.xmm as *mut [u8; 16];
+         unsafe { *registers = mask };
+     }
+-    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+-        | (u64::from(flags & ZF != 0) << 30)
+-        | (u64::from(flags & CF == 0) << 29)
+-        | (u64::from(flags & OF != 0) << 28);
+-    ctx.pf = 1;
+-    ctx.af = 0;
+-    ctx.defined = od_isa::ARITHMETIC_FLAGS;
++    commit_pcmp_flags(ctx, flags);
+ }
+
+ /// TURBO_SSE S4: one 16-byte store at `address` that does not cross a page: the write walk
+ /// and region validated by [`lanes`], the watched/code checks of [`cross128`]'s write path,

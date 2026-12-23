@@ -1,0 +1,212 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -7887,115 +7887,123 @@ unsafe extern "C" fn scas_helper(
+     state.rip = rip.wrapping_add(length);
+     4
+ }
+
++// The four PCMPxSTRx helpers take the incoming NZCV as their last argument
++// and return NZCV in bits 31:28 of x0. Bit 0 is set only on refusal, when
++// the caller needs the original flags for the general step.
++const PCMP_REFUSED: u64 = 1;
++
+ /// REG-PIN stage 6: PCMPISTRI of generated code with both operands in XMM registers (`xmm` and
+ /// `src`). The general step's PCMPxSTRx computation (`pcmp_string_result`, S2-56 slice B) writes
+ /// ECX and the six flags: SF, ZF, CF and OF of the comparison, PF and AF cleared (`ctx.pf` is
+-/// then odd so the run end clears PF, `ctx.af` has no AF). Status 1: the run has no XMM state,
++/// then odd so the run end clears PF, `ctx.af` has no AF). Without XMM state the helper refuses,
+ /// so the general step runs the instruction.
+ unsafe extern "C" fn pcmpistri_helper(
+     ctx: *mut TurboCtx,
+     state: *mut LongModeState,
+     xmm: u64,
+     src: u64,
+     immediate: u64,
++    entry_nzcv: u64,
+ ) -> u64 {
+     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+     let ctx = unsafe { &mut *ctx };
+     let state = unsafe { &mut *state };
+     if ctx.xmm == 0 {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     }
+     // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+     let registers = ctx.xmm as *const [u8; 16];
+     let first = unsafe { *registers.add(xmm as usize) };
+     let second = unsafe { *registers.add(src as usize) };
+-    pcmpistri_result(ctx, state, first, second, immediate as u8);
+-    0
++    pcmpistri_result(ctx, state, first, second, immediate as u8)
+ }
+
+ /// REG-PIN stage 9: PCMPISTRI with the second operand in memory (`xmm`, `[m128]`, imm8): the
+ /// 16 bytes at the linear `address` read as the general step reads them ([`read128`]; no
+ /// alignment requirement, a crossing included), then the same computation and the same ECX and
+-/// flags writes as [`pcmpistri_helper`]. Status 0: the instruction retired; 1: the general step
++/// flags writes as [`pcmpistri_helper`]. On refusal the general step
+ /// runs it (a page its read does not cover: not RAM, a fault; the register is unchanged).
+ unsafe extern "C" fn pcmpistri_memory_helper(
+     ctx: *mut TurboCtx,
+     state: *mut LongModeState,
+     xmm: u64,
+     address: u64,
+     immediate: u64,
++    entry_nzcv: u64,
+ ) -> u64 {
+     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+     let ctx = unsafe { &mut *ctx };
+     if ctx.xmm == 0 {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     }
+     // SAFETY: the run's environment, as in `mem_helper`.
+     let env = unsafe { &mut *ctx.env };
+     let engine = unsafe { &mut *env.engine };
+     let Some(operand) = read128(engine, env, address) else {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     };
+     let state = unsafe { &mut *state };
+     // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+     let registers = ctx.xmm as *const [u8; 16];
+     let first = unsafe { *registers.add(xmm as usize) };
+-    pcmpistri_result(ctx, state, first, operand, immediate as u8);
+-    0
++    pcmpistri_result(ctx, state, first, operand, immediate as u8)
+ }
+
+ /// The computation of PCMPISTRI on `first` and `second` and its effect on the state: ECX and
+-/// `ctx.cmp_a`/`ctx.pf`/`ctx.af`/`ctx.defined` (the template loads them; PF and AF cleared).
++/// the six arithmetic flags.
+ fn pcmpistri_result(
+     ctx: &mut TurboCtx,
+     state: &mut LongModeState,
+     first: [u8; 16],
+     second: [u8; 16],
+     immediate: u8,
+-) {
++) -> u64 {
+     let (index, _mask, flags) = od_isa::execute::pcmp_string_result(first, second, immediate, None);
+     state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+-    // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
+-    // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
+-    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+-        | (u64::from(flags & ZF != 0) << 30)
+-        | (u64::from(flags & CF == 0) << 29)
+-        | (u64::from(flags & OF != 0) << 28);
++    pcmp_flags(ctx, flags)
++}
++
++fn pcmp_flags(ctx: &mut TurboCtx, flags: u64) -> u64 {
+     ctx.pf = 1;
+     ctx.af = 0;
+     ctx.defined = od_isa::ARITHMETIC_FLAGS;
++    // Host C represents the inverse of guest CF.
++    (u64::from(flags & SF != 0) << 31)
++        | (u64::from(flags & ZF != 0) << 30)
++        | (u64::from(flags & CF == 0) << 29)
++        | (u64::from(flags & OF != 0) << 28)
+ }
+
+ /// TURBO_SSE S5: PCMPISTRM (kind 0), PCMPESTRI (kind 1) and PCMPESTRM (kind 2) of generated
+-/// code with both operands in XMM registers, through [`pcmpstrx_result`]. Status 1: no XMM
+-/// state, so the general step runs the instruction.
++/// code with both operands in XMM registers, through [`pcmpstrx_result`]. Without XMM
++/// state the general step runs the instruction.
+ unsafe extern "C" fn pcmpstrx_helper(
+     ctx: *mut TurboCtx,
+     state: *mut LongModeState,
+     xmm: u64,
+     src: u64,
+     immediate: u64,
+     kind: u64,
+     rex_w: u64,
++    entry_nzcv: u64,
+ ) -> u64 {
+     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+     let ctx = unsafe { &mut *ctx };
+     let state = unsafe { &mut *state };
+     if ctx.xmm == 0 {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     }
+     // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+     let registers = ctx.xmm as *const [u8; 16];
+     let first = unsafe { *registers.add(xmm as usize) };
+     let second = unsafe { *registers.add(src as usize) };
+-    pcmpstrx_result(ctx, state, first, second, immediate as u8, kind, rex_w != 0);
+-    0
++    pcmpstrx_result(ctx, state, first, second, immediate as u8, kind, rex_w != 0)
+ }
+
+ /// TURBO_SSE S5: the same three forms with the second operand in memory (16 bytes at the linear
+-/// `address`, no alignment requirement, as [`pcmpistri_memory_helper`]). Status 1: the general
++/// `address`, no alignment requirement, as [`pcmpistri_memory_helper`]). On refusal the general
+ /// step runs the instruction.
+ unsafe extern "C" fn pcmpstrx_memory_helper(
+     ctx: *mut TurboCtx,
+     state: *mut LongModeState,
+@@ -8003,19 +8011,20 @@ unsafe extern "C" fn pcmpstrx_memory_helper(
+     address: u64,
+     immediate: u64,
+     kind: u64,
+     rex_w: u64,
++    entry_nzcv: u64,
+ ) -> u64 {
+     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+     let ctx = unsafe { &mut *ctx };
+     if ctx.xmm == 0 {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     }
+     // SAFETY: the run's environment, as in `mem_helper`.
+     let env = unsafe { &mut *ctx.env };
+     let engine = unsafe { &mut *env.engine };
+     let Some(operand) = read128(engine, env, address) else {
+-        return 1;
++        return entry_nzcv | PCMP_REFUSED;
+     };
+     let state = unsafe { &mut *state };
+     // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+     let registers = ctx.xmm as *const [u8; 16];
+@@ -8027,10 +8036,9 @@ unsafe extern "C" fn pcmpstrx_memory_helper(
+         operand,
+         immediate as u8,
+         kind,
+         rex_w != 0,
+-    );
+-    0
++    )
+ }
+
+ /// The computation of PCMPISTRM/PCMPESTRI/PCMPESTRM (`kind` 0/1/2) on `first` and `second` and
+ /// its effect on the state: the index to ECX (kind 1) or the mask to XMM0 (kinds 0 and 2), and
+@@ -8043,9 +8051,9 @@ fn pcmpstrx_result(
+     second: [u8; 16],
+     immediate: u8,
+     kind: u64,
+     rex_w: bool,
+-) {
++) -> u64 {
+     let lengths = if kind == 0 {
+         None
+     } else {
+         let length = |register: od_isa::Register| {
+@@ -8066,15 +8074,9 @@ fn pcmpstrx_result(
+         // SAFETY: `ctx.xmm` is the XMM array of the run's FP member; XMM0 is within it.
+         let registers = ctx.xmm as *mut [u8; 16];
+         unsafe { *registers = mask };
+     }
+-    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+-        | (u64::from(flags & ZF != 0) << 30)
+-        | (u64::from(flags & CF == 0) << 29)
+-        | (u64::from(flags & OF != 0) << 28);
+-    ctx.pf = 1;
+-    ctx.af = 0;
+-    ctx.defined = od_isa::ARITHMETIC_FLAGS;
++    pcmp_flags(ctx, flags)
+ }
+
+ /// TURBO_SSE S4: one 16-byte store at `address` that does not cross a page: the write walk
+ /// and region validated by [`lanes`], the watched/code checks of [`cross128`]'s write path,
