@@ -1,0 +1,100 @@
+// BG196. Append to turbo/tests.rs at 0c7efcc for both builds.
+#[test]
+#[ignore]
+fn bg196_links() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG196_MODE").unwrap();
+    let (execution, order, with_stop) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "null" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Tso,
+            false,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let stop = AtomicU8::new(0);
+    for high in [false, true] {
+        let base = CODE + if high { HIGH } else { 0 };
+        for mixed in [false, true] {
+            for n in [16_u64, 128, 512, 1024] {
+                let stride = if mixed { 32 } else { 8 };
+                let make = || {
+                    let mut m = Machine::new(0xb196);
+                    for i in 0..n {
+                        let pc = CODE + i * stride;
+                        let target = CODE + ((i + 1) % n) * stride;
+                        let mut a = Asm::new(pc);
+                        if mixed {
+                            a.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+                            a.raw(&[0xa8, 1]); // test al,1
+                            a.raw(&[0x0f, 0x85]); // jnz target
+                            let rel = target as i64 - (a.pc() + 4) as i64;
+                            a.raw(&(rel as i32).to_le_bytes());
+                        }
+                        a.raw(&[0xe9]); // jmp target
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        m.code(pc, &a.bytes);
+                    }
+                    m.state.rip = base;
+                    m.state.gpr[RAX as usize] = 0;
+                    m
+                };
+                let budget = if mixed { 7 * n / 2 } else { n };
+                let mut r = make();
+                let expected = run_reference(&mut r, budget);
+                assert_eq!(
+                    (r.state.rip, expected.instructions_executed),
+                    (base, budget)
+                );
+                let mut m = make();
+                m.bus.set_execution_mode(execution);
+                let initial = m.state.clone();
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let stop = with_stop.then_some(&stop);
+                let start = Instant::now();
+                let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                let cold_ns = start.elapsed().as_nanos();
+                assert_eq!(difference(&r, &m, &view(&expected), &view(&cold)), None);
+                let first = e.stats;
+                let bytes = e.arena.used;
+                assert_eq!(first.general_steps, 0);
+                assert_eq!(first.compiled_blocks, if mixed { n * 3 / 2 } else { n });
+                let repeat = 32;
+                let laps = 16384 / n;
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                for _ in 0..repeat {
+                    m.state = initial.clone();
+                    let report = run_turbo_with_stop(&mut m, e, laps * budget, stop);
+                    assert_eq!(report.instructions_executed, laps * budget);
+                    assert_eq!(m.state.rip, base);
+                    assert_eq!(m.state.gpr[RAX as usize], if mixed { n * laps } else { 0 });
+                }
+                let warm_ns = start.elapsed().as_nanos();
+                let w = e.stats;
+                assert_eq!(
+                    (w.compiled_blocks, w.general_steps, e.arena.used),
+                    (0, 0, bytes)
+                );
+                assert_eq!(w.retired, repeat * laps * budget);
+                println!(
+                    "LINK mode={mode} high={high} mixed={mixed} n={n} repeat={repeat} laps={laps} budget={budget} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes} blocks={} warm_lookups={} warm_singles={}",
+                    first.compiled_blocks, w.lookups, w.singles
+                );
+            }
+        }
+    }
+}

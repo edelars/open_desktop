@@ -11177,6 +11177,48 @@ fn narrow_mulsd_memory_faults_match_general_step() {
 }
 
 #[test]
+fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
+    use od_jit::arm64::a64;
+    let mut m = Machine::new(0xb198);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    m.code(CODE, &[0x48, 0x83, 0xc0, 1, 0xeb, 0x1a]); // add rax,1; jmp +0x1a
+    m.code(CODE + 0x20, &[0x48, 0x83, 0xc0, 2, 0xeb, 0xda]); // add rax,2; jmp back
+    let rip = HIGH + CODE;
+    let target = rip + 0x20;
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let (mut quantum, mut budget) = (0, 4);
+    let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+    e.code_for(&mut env, rip).unwrap();
+    let site = e.chain_pending[&(CODE >> 12)][&(target, env.mode)][0];
+    let i = (site - e.arena.base - e.stubs_end) / 4;
+    let before = e.generated_words_for_test();
+    assert_eq!(before[i - 3], a64::cbz(true, 10, 3)); // no stop pointer -> site
+    assert_eq!(before[i - 1], a64::cbnz(false, 11, 2)); // kick -> site + 1
+    assert_eq!(before[i], a64::nop());
+    let mut load = a64::Asm::new();
+    load.mov_imm64(0, target);
+    assert_eq!(&before[i + 1..][..load.words.len()], &load.words);
+    // The first run uses the unresolved edge and links both directions.
+    m.state.rip = rip;
+    m.state.gpr[RAX as usize] = 0;
+    let stop = std::sync::atomic::AtomicU8::new(0);
+    let report = run_turbo_with_stop(&mut m, e, 4, Some(&stop));
+    assert_eq!(report.instructions_executed, 4);
+    assert_eq!((m.state.rip, m.state.gpr[RAX as usize]), (rip, 3));
+    let dest = e.lookup[e.lookup_index(target).unwrap()].code as usize;
+    let after = e.generated_words_for_test();
+    assert_eq!(after[i], a64::b(((dest as i64 - site as i64) / 4) as i32));
+    assert_eq!(&before[..i], &after[..i]);
+    assert_eq!(&before[i + 1..], &after[i + 1..before.len()]);
+
+    // A null stop pointer now takes the patched path.
+    let report = run_turbo(&mut m, e, 4);
+    assert_eq!(report.instructions_executed, 4);
+    assert_eq!((m.state.rip, m.state.gpr[RAX as usize]), (rip, 6));
+}
+
+#[test]
 fn pc_detail_marks_mutable_direct_links_without_changing_ranges() {
     let mut machine = Machine::new(322);
     machine.code(CODE, &[0xeb, 0xfe]); // jmp to itself; published link is patched afterwards.

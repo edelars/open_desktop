@@ -1,0 +1,23 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7458,10 +7458,18 @@
+                 // lookup path, which leaves with `EXIT_KICK`.
+                 let kicked = self.asm.label();
+                 self.tso_stop_check(kicked);
+                 self.links.push((self.asm.words.len(), target));
+-                self.mov_imm(0, target);
+-                self.asm.b_abs(self.engine.lookup_stub);
++                if matches!(target >> 32, 0 | 0xffff_ffff) {
++                    // Preserve the spacing of short jumps on M3 when MOVZ
++                    // or MOVN plus at most one MOVK can form the target.
++                    self.mov_imm(0, target);
++                    self.asm.b_abs(self.engine.lookup_stub);
++                } else {
++                    // Unresolved links fall through to the same lookup as a
++                    // kick. Once linked, a kick skips the direct branch.
++                    self.asm.emit(a64::nop());
++                }
+                 self.asm.bind(kicked);
+             } else {
+                 self.links.push((self.asm.words.len(), target));
+             }

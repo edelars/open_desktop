@@ -1,0 +1,17 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7458,10 +7458,12 @@
+                 // lookup path, which leaves with `EXIT_KICK`.
+                 let kicked = self.asm.label();
+                 self.tso_stop_check(kicked);
+                 self.links.push((self.asm.words.len(), target));
+-                self.mov_imm(0, target);
+-                self.asm.b_abs(self.engine.lookup_stub);
++                // The unresolved edge falls through. A kick must skip this
++                // word even after it becomes a direct branch. Both paths
++                // enter the lookup stub with the same target RIP in x0.
++                self.asm.emit(a64::nop());
+                 self.asm.bind(kicked);
+             } else {
+                 self.links.push((self.asm.words.len(), target));
+             }
