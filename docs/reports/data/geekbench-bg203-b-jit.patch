@@ -1,0 +1,133 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -16032,7 +16032,12 @@
+         }
+     }
+
+-    fn emit_insn(&mut self, insn: &Instruction, live_after: u8) -> bool {
++    fn emit_insn(
++        &mut self,
++        insn: &Instruction,
++        live_after: u8,
++        effects: long_decode::FlagEffects,
++    ) -> bool {
+         if let Some((load, mem)) = mxcsr_form(insn) {
+             return self.emit_mxcsr(load, mem);
+         }
+@@ -16433,7 +16438,7 @@
+                 self.store_reg(T2, view, size == OperandSize::Dword);
+                 true
+             }
+-            _ => self.emit_rest(insn, live_after, size),
++            _ => self.emit_rest(insn, live_after, size, effects),
+         }
+     }
+
+@@ -16914,7 +16919,13 @@
+         self.asm.bind(done);
+     }
+
+-    fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
++    fn emit_rest(
++        &mut self,
++        insn: &Instruction,
++        live_after: u8,
++        size: OperandSize,
++        effects: long_decode::FlagEffects,
++    ) -> bool {
+         match insn.operation {
+             Operation::Mov { dst, src } => {
+                 match (dst, src) {
+@@ -17184,7 +17195,7 @@
+                     C::Popfd | C::Popfw => {
+                         let word = matches!(op, C::Popfw);
+                         let len = if word { 2u32 } else { 4u32 };
+-                        let after = self.defined.then(effects_of(insn));
++                        let after = self.defined.then(effects);
+                         self.esp_in(ADDR);
+                         self.compat_ss_gate(ADDR, len);
+                         self.load_mem(len, T1, &[]);
+@@ -17519,7 +17530,7 @@
+                                     );
+                                     self.load_mem(size, T1, &[]);
+                                     self.load_reg(T0, RegisterView::low(Register::Rax, op_size));
+-                                    let after = self.defined.then(effects_of(insn));
++                                    let after = self.defined.then(effects);
+                                     self.emit_defined(after);
+                                     self.arith_flags(
+                                         ArithmeticKind::Cmp,
+@@ -17555,7 +17566,7 @@
+                                         super::CTX_ES_LIMIT,
+                                     );
+                                     self.load_mem(size, T1, &[T2]);
+-                                    let after = self.defined.then(effects_of(insn));
++                                    let after = self.defined.then(effects);
+                                     // emit_defined writes T2 on partial definedness: park
+                                     // the source in x13 across it (x13 is dead here) and
+                                     // restore before the compare reads it.
+@@ -17910,7 +17921,7 @@
+             Operation::WriteControl { cr: 8, src } => {
+                 let exit = self.exit_before();
+                 let boundary = self.asm.label();
+-                let after = self.defined.then(effects_of(insn));
++                let after = self.defined.then(effects);
+                 self.boundaries_after.push((
+                     boundary,
+                     self.next_rip,
+@@ -18695,7 +18706,7 @@
+                 // Retire INVLPG first, then leave at its architectural boundary so the set loop
+                 // can drain this engine's journal before executing the next instruction.
+                 let boundary = self.asm.label();
+-                let after = self.defined.then(effects_of(insn));
++                let after = self.defined.then(effects);
+                 self.boundaries_after.push((
+                     boundary,
+                     self.next_rip,
+@@ -20435,6 +20446,8 @@
+     // The same for the definedness of the flags: needed after an instruction until the static
+     // effects of the instructions after it set or clear every one of them.
+     let mut live_after = [0u8; MAX_BLOCK];
++    // Reuse the static effects during emission, including partial exits inside a template.
++    let mut flag_effects = [long_decode::FlagEffects::default(); MAX_BLOCK];
+     let mut defined_dead_after = [false; MAX_BLOCK];
+     let mut live = F_ALL;
+     let mut defined_live = od_isa::ARITHMETIC_FLAGS;
+@@ -20449,6 +20462,7 @@
+             (live & !plan.writes) | plan.reads
+         };
+         let effects = effects_of(insn);
++        flag_effects[index] = effects;
+         defined_live &= !(effects.defined | effects.undefined);
+         if plan.can_exit {
+             before = F_ALL;
+@@ -20528,12 +20542,13 @@
+         ctx.rip = *insn_rip;
+         ctx.next_rip = insn_rip.wrapping_add(u64::from(insn.length));
+         ctx.k = index;
++        let effects = flag_effects[index];
+         ctx.exit_here = None;
+         let ok = if let Some(entry) = resident_entry.filter(|_| plan.role == Role::Terminator) {
+             let Operation::Branch { condition, .. } = insn.operation else {
+                 unreachable!()
+             };
+-            ctx.defined = ctx.defined.then(effects_of(insn));
++            ctx.defined = ctx.defined.then(effects);
+             let defined = ctx.defined;
+             ctx.emit_defined(defined);
+             let taken = ctx.asm.label();
+@@ -20577,12 +20592,12 @@
+             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
+             ctx.xmm_flush();
+             // The terminator's definedness is applied before it (none of them change it).
+-            ctx.defined = ctx.defined.then(effects_of(insn));
++            ctx.defined = ctx.defined.then(effects);
+             ctx.emit_terminator(insn)
+         } else {
+             ctx.defined_dead = defined_dead_after[index];
+-            let ok = ctx.emit_insn(insn, live_after[index]);
+-            ctx.defined = ctx.defined.then(effects_of(insn));
++            let ok = ctx.emit_insn(insn, live_after[index], effects);
++            ctx.defined = ctx.defined.then(effects);
+             ok
+         };
+         if capture_detail {

@@ -8323,13 +8323,15 @@ pub(super) fn definedness_before_a_shift_by_cl_cases_at_order(
     user: bool,
     order: super::MemoryOrder,
 ) {
-    let forms: [(&str, &[u8]); 6] = [
+    let forms: [(&str, &[u8]); 8] = [
         ("rol edx, cl", &[0xD3, 0xC2]),
         ("ror rax, cl", &[0x48, 0xD3, 0xC8]),
         ("rol r9, cl", &[0x49, 0xD3, 0xC1]),
         ("shl ah, cl", &[0xD2, 0xE4]),
         ("sar dx, cl", &[0x66, 0xD3, 0xFA]),
         ("shr r9b, cl", &[0x41, 0xD2, 0xE9]),
+        ("shl edx, cl", &[0xD3, 0xE2]),
+        ("shr r9, cl", &[0x49, 0xD3, 0xE9]),
     ];
     let mut failures = Vec::new();
     for (index, (form, bytes)) in forms.iter().enumerate() {

@@ -20434,27 +20434,28 @@ fn emit_decoded_prefix(
     // Flag liveness (backward): everything is live at the end and at every possible exit.
     // The same for the definedness of the flags: needed after an instruction until the static
     // effects of the instructions after it set or clear every one of them.
-    let mut live_after = [0u8; MAX_BLOCK];
+    let mut live_after = [F_ALL; MAX_BLOCK];
     let mut defined_dead_after = [false; MAX_BLOCK];
     let mut live = F_ALL;
     let mut defined_live = od_isa::ARITHMETIC_FLAGS;
-    for (index, (_, insn, plan)) in insns.iter().enumerate().rev() {
+    // Only the state after each instruction is consumed. The last slot already
+    // describes the block exit. Propagate each successor's input to its predecessor.
+    for (index, (_, insn, plan)) in insns[1..].iter().enumerate().rev() {
+        if plan.can_exit {
+            live = F_ALL;
+            defined_live = od_isa::ARITHMETIC_FLAGS;
+        } else {
+            // A variable count can be zero, so a shift by CL retains the live mask.
+            if !shift_by_cl_wide(insn) {
+                live = (live & !plan.writes) | plan.reads;
+            }
+            if defined_live != 0 {
+                let effects = effects_of(insn);
+                defined_live &= !(effects.defined | effects.undefined);
+            }
+        }
         live_after[index] = live;
         defined_dead_after[index] = defined_live == 0;
-        let mut before = if shift_by_cl_wide(insn) {
-            // Each flag keeps its value (a count of 0) or gets a new one: needed before exactly
-            // when it is needed after.
-            live
-        } else {
-            (live & !plan.writes) | plan.reads
-        };
-        let effects = effects_of(insn);
-        defined_live &= !(effects.defined | effects.undefined);
-        if plan.can_exit {
-            before = F_ALL;
-            defined_live = od_isa::ARITHMETIC_FLAGS;
-        }
-        live = before;
     }
     let len = insns.len();
     let detail_guest_bytes =
