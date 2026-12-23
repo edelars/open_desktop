@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG188 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG189 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG188. Ускорение существующих операций Turbo JIT
+## BG160–BG189. Ускорение существующих операций Turbo JIT
 
 К 23 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5352,15 +5352,17 @@ attributed by this sample path. Implementation checks do not launch a VM.
 загружать одинаковые аргументы для нескольких мест вызова.
 В BG188 для 16-байтной проверки TLB сдвиг адреса последнего байта
 совмещён со сравнением тега.
-Эффект BG172–BG188 измерен на хосте.
+В BG189 после доказательства, что весь операнд лежит на одной странице,
+тег проверяется по первому байту без вычисления адреса последнего.
+Эффект BG172–BG189 измерен на хосте.
 
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии дерева BG188 начните с итогового
+конкретного опыта. В отдельной копии дерева BG189 начните с итогового
 `crates/od-machine/src/turbo/jit.rs`. В таблице строки идут в порядке
-обратного применения патчей. После отмены BG188 получается BG187 E,
-после отмены BG187 получается BG186 C.
+обратного применения патчей. После отмены BG189 получается BG188 D.
+Отмена BG188 возвращает BG187 E, а отмена BG187 возвращает BG186 C.
 Для перехода к BG185 H отмените [патч BG186](../reports/data/geekbench-bg186-mod.patch)
 в `mod.rs`. Для возврата к BG184 и более ранним
 вариантам также отмените [изменение обработчика BG185](../reports/data/geekbench-bg185-mod.patch)
@@ -5370,6 +5372,7 @@ attributed by this sample path. Implementation checks do not launch a VM.
 
 | Отчёт | До обратного применения | Патч генератора | После обратного применения |
 |---|---|---|---|
+| [BG189](../reports/GEEKBENCH_BACKGROUND_BG189_2026-12-23.md) | BG189 D | [bg189-jit.patch](../reports/data/geekbench-bg189-jit.patch) | BG189 A = BG188 D |
 | [BG188](../reports/GEEKBENCH_BACKGROUND_BG188_2026-12-23.md) | BG188 D | [bg188-jit.patch](../reports/data/geekbench-bg188-jit.patch) | BG188 A = BG187 E |
 | [BG187](../reports/GEEKBENCH_BACKGROUND_BG187_2026-12-23.md) | BG187 E | [bg187-jit.patch](../reports/data/geekbench-bg187-jit.patch) | BG187 A = [BG186 C](../reports/GEEKBENCH_BACKGROUND_BG186_2026-12-23.md) |
 | [BG185](../reports/GEEKBENCH_BACKGROUND_BG185_2026-12-22.md) | BG185 H | [bg185-jit.patch](../reports/data/geekbench-bg185-jit.patch) | BG185 A = BG184 E |
@@ -5398,9 +5401,10 @@ attributed by this sample path. Implementation checks do not launch a VM.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG188 выполните следующие команды.
+копии BG189 выполните следующие команды.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg189-jit.patch
 git apply -R docs/reports/data/geekbench-bg188-jit.patch
 git apply -R docs/reports/data/geekbench-bg187-jit.patch
 git apply -R docs/reports/data/geekbench-bg186-mod.patch
@@ -5996,3 +6000,24 @@ MMIO, сохранение регистров, отказ второй стра�
 В обеих конфигурациях прошли по 625 тестов Turbo, по 17 пропущено.
 Независимое ревью завершено без замечаний.
 Общий балл Geekbench в Debian не измерялся.
+
+### BG189. Проверка тега по первому байту
+
+[Измерения и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG189_2026-12-23.md).
+Выровненные обращения m128 и проверенные обращения ymm используют
+первый байт для сравнения тега TLB. MOVUPS и MOVDQU, которые могут
+пересекать страницу, сохраняют проверку последнего байта.
+Набор команд CPU прежний.
+
+Размер кода уменьшился в 358 из 576 последовательностей, роста нет.
+В TSO на 4096 MOVAPS затраты арены снизились на 16 КиБ,
+время 128 повторов уменьшилось на 4,99–6,14% при 14–15 победах
+из 16. У двух загрузок в TSO медиана выросла на 2,08% при семи
+победах из 16. В измерении на 768 инструкциях ymm все операции
+выполнил JIT, проба на 4096 VMOVAPS ymm исключена из сравнения
+из-за двух общих шагов сверх HLT ([ISSUE-877](../KNOWN_ISSUES.md#issue-877)).
+
+Сверены последний допустимый адрес и сдвиг на байт в отсутствующую
+страницу, включая приоритет #GP перед #PF. В обеих конфигурациях
+прошли по 626 тестов Turbo, по 17 пропущено. Независимое ревью
+завершено без замечаний. Общий балл Geekbench в Debian не измерялся.

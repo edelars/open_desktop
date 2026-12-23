@@ -1267,6 +1267,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // The locked and branch signatures stay unchanged.
     // BG188 folds the last-byte page shift into the TLB tag comparison
     // for MOVDQU and CMPXCHG16B. Scalar and branch words are unchanged.
+    // BG189 uses the first byte for the aligned CMPXCHG16B probe.
+    // MOVDQU can still cross the page and keeps its last-byte check.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1303,8 +1305,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (244, 0xb678_4793_82f5_9483),
-            (236, 0x6573_4d2d_6911_dcfa),
+            (244, 0xc874_5a34_ae66_a6fd),
+            (236, 0x0cb5_cc6a_48b6_6e36),
         ),
         (
             "branch",
@@ -28191,6 +28193,76 @@ fn packed_fp_ldmxcsr_ftz_breaks_admission_before_memory_operation() {
         );
         assert_eq!(engine.get().stats.general_steps, 1);
         assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x8000, 0);
+    }
+}
+
+/// A checked operand can end exactly at the last byte of a mapped page.
+/// One byte later, alignment takes precedence over the missing second
+/// page for MOVAPS, VMOVAPS and CMPXCHG16B. VMOVUPS checks both lanes.
+#[test]
+fn single_page_tlb_probes_preserve_vector_and_atomic_fault_priority() {
+    let end = DATA + 0x3000;
+    for (name, program, width, page_fault) in [
+        ("movaps load", &[0x0f, 0x28, 0x37, 0xf4][..], 16, None),
+        ("movaps store", &[0x0f, 0x29, 0x37, 0xf4], 16, None),
+        ("vmovaps load", &[0xc5, 0xfc, 0x28, 0x37, 0xf4], 32, None),
+        ("vmovaps store", &[0xc5, 0xfc, 0x29, 0x37, 0xf4], 32, None),
+        ("vmovups load", &[0xc5, 0xfc, 0x10, 0x37, 0xf4], 32, Some(0)),
+        (
+            "vmovups store",
+            &[0xc5, 0xfc, 0x11, 0x37, 0xf4],
+            32,
+            Some(2),
+        ),
+        (
+            "cmpxchg16b",
+            &[0xf0, 0x48, 0x0f, 0xc7, 0x0f, 0xf4],
+            16,
+            None,
+        ),
+    ] {
+        for crossing in [false, true] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, program);
+                m.idt();
+                m.sse(0xb189);
+                m.fp_sse_declared = true;
+                m.state.xcr0 = Some(7);
+                m.state.gpr[RDI as usize] = end - width + u64::from(crossing);
+                m.state.gpr[RAX as usize] = 0x1111_1111_1111_1111;
+                m.state.gpr[RDX as usize] = 0x1111_1111_1111_1111;
+                m.state.gpr[RBX as usize] = 0x1234;
+                m.state.gpr[RCX as usize] = 0x5678;
+                put_qword(&m.bus, PT_A + (end >> 12) * 8, 0);
+                put(&m.bus, end - 32, &[0x11; 32]);
+            };
+            let case = format!("{name} page end, crossing={crossing}");
+            let (relaxed, tso) = Case::new(&case, 0xb189, &prepare)
+                .program(program)
+                .fresh()
+                .check_both_orders();
+            for out in [&relaxed, &tso] {
+                assert_eq!(out.report.exit, "Run(Halted)", "{case}");
+                if !crossing {
+                    assert_eq!(out.report.delivered, (0, 0, 0), "{case}");
+                    assert_eq!(
+                        (out.stats.retired, out.stats.general_steps),
+                        (1, 1),
+                        "{case}"
+                    );
+                } else if let Some(error) = page_fault {
+                    assert_eq!(out.report.delivered.1, 1, "{case}");
+                    assert_eq!(
+                        delivered_page_fault(out),
+                        (error, CODE, Some(end)),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(out.report.delivered.2, 1, "{case}");
+                    assert_eq!(out.report.delivered.1, 0, "{case}");
+                }
+            }
+        }
     }
 }
 

@@ -5924,6 +5924,14 @@ fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
     }
 }
 
+/// How a TLB probe establishes that the whole access is on the first page.
+enum TlbSpan {
+    Scalar(u32),
+    /// Alignment or an explicit check already rules out a crossing.
+    SinglePage,
+    MaySplit128,
+}
+
 /// State kept across a narrow load on a TLB hit and refreshed on a fill.
 #[derive(Clone, Copy)]
 enum LoadPreserve {
@@ -7121,11 +7129,18 @@ impl<'e> Ctx<'e> {
     /// TLB lookup of an access of `size` bytes at ADDR; on a hit x14 holds the addend. Branches to
     /// a slow stub on a miss.
     fn tlb_check(&mut self, size: u32, write: bool, slow: Label) {
-        self.tlb_check_regs(size, write, slow, 14, 15);
+        self.tlb_check_regs(TlbSpan::Scalar(size), write, slow, 14, 15);
     }
 
-    fn tlb_check_regs(&mut self, size: u32, write: bool, slow: Label, addend: u32, tag: u32) {
+    fn tlb_check_regs(&mut self, span: TlbSpan, write: bool, slow: Label, addend: u32, tag: u32) {
         let asm = &mut self.asm;
+        // A separate page shift is faster in several integer loops on M3.
+        // Vector accesses can fold it into EOR and often skip the ADD too.
+        let (size, fold_shift) = match span {
+            TlbSpan::Scalar(size) => (size, false),
+            TlbSpan::SinglePage => (1, true),
+            TlbSpan::MaySplit128 => (16, true),
+        };
         // The first byte selects the entry. Compare its tag to the page of
         // the last byte so a crossing still goes through the slow path.
         let last = if size > 1 {
@@ -7134,9 +7149,6 @@ impl<'e> Ctx<'e> {
         } else {
             ADDR
         };
-        // Folding the page shift into EOR helps 16-byte moves, but slows
-        // down several integer loops on M3. Keep their independent shift.
-        let fold_shift = size == 16;
         if !fold_shift {
             asm.emit(a64::lsr_imm(true, 13, last, 12));
         }
@@ -7195,7 +7207,7 @@ impl<'e> Ctx<'e> {
         } else {
             (14, 15, FpOnMiss::None)
         };
-        self.tlb_check_regs(size, false, slow, addend, tag);
+        self.tlb_check_regs(TlbSpan::Scalar(size), false, slow, addend, tag);
         self.load_mem_hit(size, dst, addend, tag);
         self.asm.bind(resume);
         let exit = self.exit_before();
@@ -8748,14 +8760,14 @@ impl<'e> Ctx<'e> {
         } else {
             (14, 15)
         };
-        // Aligned packed memory cannot cross a page. The tag of the first
-        // byte suffices. A split-capable MOVUPS still checks the last byte.
-        let tag_width = if previous.is_some() && cross128.is_none() {
-            1
+        // Without a split handler the caller has proved alignment or
+        // checked that both halves of a 256-bit move fit on one page.
+        let span = if cross128.is_some() {
+            TlbSpan::MaySplit128
         } else {
-            16
+            TlbSpan::SinglePage
         };
-        self.tlb_check_regs(tag_width, write, slow, addend, tag);
+        self.tlb_check_regs(span, write, slow, addend, tag);
         let exit = self.exit_before();
         self.slow.push(SlowStub {
             fp_on_miss: match previous {
