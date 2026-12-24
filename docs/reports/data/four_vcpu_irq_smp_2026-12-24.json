@@ -1418,5 +1418,74 @@
       "docs/reports/data/four_vcpu_irq_smp_2026-12-24-file158-abba.json",
       "docs/reports/data/four_vcpu_irq_smp_2026-12-24-file158-baab.json"
     ]
+  },
+  "debian_geekbench": {
+    "run_dir": "work/debian-bench/runs/20261224-202356-firmware-geekbench-4vcpu",
+    "runner_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+    "artifacts_dir": "work/debian-bench/out-geekbench-pc-snapshot",
+    "vcpus": 4,
+    "ram_mib": 4096,
+    "quantum": 65536,
+    "budget": 12000000000000,
+    "host_wall_seconds": 4963.462,
+    "retired": 5806874649901,
+    "exit": 0,
+    "completed": false,
+    "benchmark_completed": false,
+    "stop_exit_kind": "shutdown",
+    "stop_exit_detail": "Shutdown",
+    "odbench_begin": "ODBENCH-BEGIN mode=geekbench cpus=4 kernel=6.12.117+deb13-amd64 date=2024-01-01T00:00:06Z",
+    "odbench_end": "ODBENCH-END mode=geekbench seconds=6014 status=255",
+    "single_core_sections": [
+      "File Compression",
+      "Navigation",
+      "HTML5 Browser",
+      "PDF Renderer",
+      "Photo Library",
+      "Clang",
+      "Text Processing",
+      "Asset Compression",
+      "Object Detection",
+      "Background Blur",
+      "Horizon Detection",
+      "Object Remover",
+      "HDR",
+      "Photo Filter",
+      "Ray Tracer",
+      "Structure from Motion"
+    ],
+    "multi_core_sections": [
+      "File Compression",
+      "Navigation",
+      "HTML5 Browser",
+      "PDF Renderer",
+      "Photo Library",
+      "Clang",
+      "Text Processing",
+      "Asset Compression",
+      "Object Detection",
+      "Background Blur",
+      "Horizon Detection",
+      "Object Remover",
+      "HDR",
+      "Photo Filter",
+      "Ray Tracer",
+      "Structure from Motion"
+    ],
+    "single_core_complete": true,
+    "multi_core_complete": true,
+    "geekbench_lines": [
+      "Geekbench 6.3.0 : https://www.geekbench.com/",
+      "Geekbench 6 requires an active internet connection and automatically uploads ",
+      "benchmark results to the Geekbench Browser.",
+      "Upgrade to Geekbench 6 Pro to enable offline use and unlock other features:",
+      "Enter your Geekbench 6 Pro license using the following command line:",
+      "Uploading results to the Geekbench Browser. This could take a minute or two "
+    ],
+    "console_sha256": "ce0973744fd0f0f61c027b52d9e15043e2f25804edee56bbaf0d1404da97f387",
+    "evidence_files": [
+      "docs/reports/data/four_vcpu_irq_smp_2026-12-24-geekbench-summary.json",
+      "docs/reports/data/four_vcpu_irq_smp_2026-12-24-geekbench-console.txt"
+    ]
   }
 }

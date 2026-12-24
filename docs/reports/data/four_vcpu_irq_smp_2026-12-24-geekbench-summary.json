@@ -1,0 +1,67 @@
+{
+  "path": "firmware",
+  "mode": "geekbench",
+  "artifacts_dir": "work/debian-bench/out-geekbench-pc-snapshot",
+  "diagnostic_only": false,
+  "stop_snapshot": {
+    "requested": false,
+    "diagnostic_opt_in": false
+  },
+  "host_sampling": {
+    "requested": false,
+    "tool": null,
+    "selected_multicore_sections": [],
+    "sample_seconds": null,
+    "sample_interval_ms": null,
+    "artifact_manifest": null,
+    "profiles": [],
+    "interpretation": "hypothesis-ranking-only; profiling may perturb host timing"
+  },
+  "elf_map_capture_status": null,
+  "elf_map_lines": [],
+  "rip_hit_spec": null,
+  "rip_hit_sidecar": null,
+  "rip_hit_load_bias_status": null,
+  "rip_hit_stop_marker_reached": null,
+  "diagnostic_complete": false,
+  "diagnostic_capture_conclusion": "incomplete",
+  "vcpus": 4,
+  "runner": {
+    "path": "/Users/senya/projects/open_desktop/target/release/od-runner",
+    "sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+    "profile": "release"
+  },
+  "host": {
+    "model": "Apple M3 Max",
+    "os": "macOS-26.7.4-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "hw_memsize": "38654705664"
+  },
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "initrd_sha256": "768119d86b741725de3881230a3e7088bbd68fd97d22ccb34f4d3604aaa1ded5",
+  "nonce": "bench-geekbench",
+  "budget": 12000000000000,
+  "timeout_s": null,
+  "host_timeout": false,
+  "host_timeout_s": null,
+  "host_timeout_grace_s": null,
+  "host_timeout_forced_kill": false,
+  "rootfs_write_cache": true,
+  "exit": 0,
+  "completed": false,
+  "benchmark_completed": false,
+  "stop_exit_kind": "shutdown",
+  "stop_exit_detail": "Shutdown",
+  "host_wall_seconds": 4963.462,
+  "retired": 5806874649901,
+  "console_sha256": "ce0973744fd0f0f61c027b52d9e15043e2f25804edee56bbaf0d1404da97f387",
+  "geekbench_lines": [
+    "Geekbench 6.3.0 : https://www.geekbench.com/",
+    "Geekbench 6 requires an active internet connection and automatically uploads ",
+    "benchmark results to the Geekbench Browser.",
+    "Upgrade to Geekbench 6 Pro to enable offline use and unlock other features:",
+    "Enter your Geekbench 6 Pro license using the following command line:",
+    "Uploading results to the Geekbench Browser. This could take a minute or two "
+  ],
+  "fio_lines": []
+}
