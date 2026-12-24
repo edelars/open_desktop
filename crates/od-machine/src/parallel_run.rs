@@ -74,6 +74,8 @@ use crate::vcpu::{BOOT_VCPU_INDEX, NmiBoundary, Vcpu};
 use crate::{
     ExecutionMode, LocalApicHandle, MachineStopReason, PhysicalMemory, VirtualClockHandle,
 };
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -83,6 +85,21 @@ use std::time::{Duration, Instant};
 const SEQ: Ordering = Ordering::SeqCst;
 /// `split_owner` while no vCPU holds the split-lock gate.
 const NO_OWNER: usize = usize::MAX;
+
+struct ActiveDescriptorRequest<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveDescriptorRequest<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, SEQ);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveDescriptorRequest<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SEQ);
+    }
+}
 
 /// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,9 +306,11 @@ pub(crate) enum ParallelStopError {
 }
 
 /// One kick cell: the flag the sleeping thread watches and the thread to unpark.
+#[repr(align(128))]
 struct KickCell {
     irq_epoch: Arc<AtomicU64>,
     flag: AtomicBool,
+    irq_wake: AtomicBool,
     native_stop: Option<Arc<AtomicU8>>,
     thread: OnceLock<Thread>,
 }
@@ -316,6 +335,7 @@ impl Kicks {
                 .map(|cpu| KickCell {
                     irq_epoch: Arc::new(AtomicU64::new(0)),
                     flag: AtomicBool::new(false),
+                    irq_wake: AtomicBool::new(false),
                     native_stop: native_stops.as_ref().map(|stops| Arc::clone(&stops[cpu])),
                     thread: OnceLock::new(),
                 })
@@ -353,8 +373,24 @@ impl Kicks {
         }
     }
 
+    /// Kick a vCPU only to make it acknowledge the exclusive gate: the gate itself
+    /// (`other_split`) is the stop, so the generic call-ending flag stays clear.
+    fn kick_gate(&self, cpu: usize) {
+        let cell = &self.cells[cpu];
+        if let Some(byte) = &cell.native_stop {
+            byte.store(1, SEQ);
+        }
+        if let Some(thread) = cell.thread.get() {
+            thread.unpark();
+        }
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+    }
+
     /// Called only after an APIC request is queued and before the wake.
     fn kick_irq(&self, cpu: usize) {
+        self.cells[cpu].irq_wake.store(true, SEQ);
         self.cells[cpu]
             .irq_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -399,6 +435,7 @@ fn decode_activity(code: u8) -> SchedActivity {
 
 /// What the other threads may know of a vCPU between its passes. Its state is initialized before
 /// spawn and published by the worker or, during STOP, by the controller.
+#[repr(align(128))]
 struct Cell {
     /// The thread is doing something other than sleeping or standing still. The idle arbiter
     /// concludes "nobody runs" only when no thread is busy and no kick is pending.
@@ -521,35 +558,35 @@ pub(crate) type ThreadExitFn<'f> = dyn Fn(usize) + Sync + 'f;
 
 /// The host quantum borrows the board source through this adapter. The source lock ends at
 /// each method return, before the guest interrupt frame or an instruction can run.
-struct ScopedBoardSource<'a, 'board>(&'a Mutex<&'board mut dyn BoardIrqSource>);
+struct ScopedBoardSource<'a, 'board>(&'a SpinMutex<&'board mut dyn BoardIrqSource>);
 
 impl BoardIrqSource for ScopedBoardSource<'_, '_> {
     fn stable_between_device_accesses(&self) -> bool {
-        lock(self.0).stable_between_device_accesses()
+        self.0.lock().stable_between_device_accesses()
     }
 
     fn pending_vector(&self) -> Option<u8> {
-        lock(self.0).pending_vector()
+        self.0.lock().pending_vector()
     }
 
     fn acknowledge(&mut self, vector: u8) {
-        lock(self.0).acknowledge(vector);
+        self.0.lock().acknowledge(vector);
     }
 
     fn next_deadline_ns(&self) -> Option<u64> {
-        lock(self.0).next_deadline_ns()
+        self.0.lock().next_deadline_ns()
     }
 
     fn pit_write_ends_quantum(&self) -> bool {
-        lock(self.0).pit_write_ends_quantum()
+        self.0.lock().pit_write_ends_quantum()
     }
 
     fn irq0_edges(&self) -> u64 {
-        lock(self.0).irq0_edges()
+        self.0.lock().irq0_edges()
     }
 
     fn wake_ns(&self) -> Option<u64> {
-        lock(self.0).wake_ns()
+        self.0.lock().wake_ns()
     }
 }
 
@@ -649,7 +686,7 @@ fn retry_device_line_refresh(
             std::hint::spin_loop();
         } else {
             tries = 0;
-            thread::park_timeout(Duration::from_micros(200));
+            thread::yield_now();
         }
     }
 }
@@ -681,15 +718,21 @@ struct SharedState<'a> {
     split_owner: AtomicUsize,
     /// Scheduling hint only: the last eligible descriptor requester.
     last_descriptor_request: AtomicUsize,
+    /// Eligible descriptor requests currently in `acquire_exclusive`.
+    active_descriptor_requests: AtomicUsize,
     controller: OnceLock<Thread>,
     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
     /// the APIC lock under it); nothing takes it under the APIC lock.
-    owner: Mutex<&'a mut ClockOwner>,
+    owner: SpinMutex<&'a mut ClockOwner>,
+    /// The board clock when it is the clock of the owner: workers may advance it directly.
+    direct_clock: Option<crate::VirtualClockHandle>,
+    /// Shared lower bound of the next LAPIC timer deadline.
+    timer_bound: Option<Arc<AtomicU64>>,
     /// Run-local retired count, updated and sampled only under `owner`.
     accounted_retired: AtomicU64,
     /// The interrupt source of the board, used by the boot processor's thread for its quantum, its
     /// deadline and its wake test, and by the idle arbiter only when every thread is idle.
-    irq: Mutex<&'a mut dyn BoardIrqSource>,
+    irq: SpinMutex<&'a mut dyn BoardIrqSource>,
     pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     /// Retirements available to reserve for a new call. The per-vCPU counters hold spent credits.
     remaining: AtomicU64,
@@ -716,6 +759,77 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct SpinMutex<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the lock serializes all accesses to the value.
+unsafe impl<T: Send> Sync for SpinMutex<T> {}
+
+impl<T> SpinMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    fn lock(&self) -> SpinMutexGuard<'_, T> {
+        loop {
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return SpinMutexGuard {
+                    lock: self,
+                    _not_sync: std::marker::PhantomData,
+                };
+            }
+            while self.locked.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn try_lock(&self) -> Option<SpinMutexGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SpinMutexGuard {
+                lock: self,
+                _not_sync: std::marker::PhantomData,
+            })
+    }
+}
+
+struct SpinMutexGuard<'a, T> {
+    lock: &'a SpinMutex<T>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+impl<T> Deref for SpinMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
 fn select_deadline_reader(
     source: &dyn BoardIrqSource,
     source_free: bool,
@@ -729,12 +843,12 @@ fn select_deadline_reader(
 }
 
 fn board_deadline(
-    irq: &Mutex<&mut dyn BoardIrqSource>,
+    irq: &SpinMutex<&mut dyn BoardIrqSource>,
     reader: Option<&crate::irq_source::DeadlineReader>,
 ) -> Option<u64> {
     match reader {
         Some(reader) => reader(),
-        None => lock(irq).next_deadline_ns(),
+        None => irq.lock().next_deadline_ns(),
     }
 }
 
@@ -751,7 +865,7 @@ impl SharedState<'_> {
     /// End an idle frame episode only after a worker consumes a real wake or startup.
     fn reset_idle_frame_after_progress(&self) {
         if let Some(observer) = self.frame_observer {
-            let _owner = lock(&self.owner);
+            let _owner = self.owner.lock();
             observer.idle_sampled.store(false, SEQ);
         }
     }
@@ -780,9 +894,9 @@ impl SharedState<'_> {
         {
             return;
         }
-        let now = lock(&self.owner).now_ns();
+        let now = self.owner.lock().now_ns();
         match self.irq.try_lock() {
-            Ok(source) => {
+            Some(source) => {
                 if source.wake_ns().is_some_and(|wake| wake <= now) {
                     self.kicks.kick(BOOT_VCPU_INDEX);
                 }
@@ -790,22 +904,25 @@ impl SharedState<'_> {
             // A thread holds the source and may be about to move its deadline: the look is lost,
             // so wake the boot processor anyway (a spurious wake-up is harmless; a lost one
             // leaves the line unserved while the others sleep).
-            Err(std::sync::TryLockError::WouldBlock) => self.kicks.kick(BOOT_VCPU_INDEX),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                if poisoned
-                    .into_inner()
-                    .wake_ns()
-                    .is_some_and(|wake| wake <= now)
-                {
-                    self.kicks.kick(BOOT_VCPU_INDEX);
-                }
-            }
+            None => self.kicks.kick(BOOT_VCPU_INDEX),
         }
     }
 
     fn wake_controller(&self) {
         if let Some(thread) = self.controller.get() {
             thread.unpark();
+        }
+    }
+
+    /// Withdraw a stop: sleepers get a normal kick (the flag wakes `sleep`), while busy
+    /// workers are only unparked so they re-read the cleared stop without an extra stop.
+    fn release_stop(&self) {
+        for cpu in 0..self.count {
+            if !self.cells[cpu].busy.load(SEQ) {
+                self.kicks.kick(cpu);
+            } else {
+                self.kicks.unpark(cpu);
+            }
         }
     }
 
@@ -860,11 +977,8 @@ impl SharedState<'_> {
     fn refresh_device_lines_until_stop(&self, cpu: usize) -> bool {
         retry_device_line_refresh(
             || match self.irq.try_lock() {
-                Ok(source) => source.try_refresh_device_lines(),
-                Err(std::sync::TryLockError::Poisoned(error)) => {
-                    error.into_inner().try_refresh_device_lines()
-                }
-                Err(std::sync::TryLockError::WouldBlock) => false,
+                Some(source) => source.try_refresh_device_lines(),
+                None => false,
             },
             || self.call_must_end(cpu),
         )
@@ -943,6 +1057,7 @@ impl SharedState<'_> {
             if owner != NO_OWNER {
                 self.kicks.unpark(owner);
             }
+            let mut spins = 0u32;
             loop {
                 if self.finish.load(SEQ) {
                     return true;
@@ -957,12 +1072,90 @@ impl SharedState<'_> {
                 if !stopping_now && !self.other_split(cpu) {
                     break;
                 }
+                if spins < 4096 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                    continue;
+                }
                 thread::park();
             }
         }
     }
 
     /// Whether every vCPU thread other than `cpu` is quiet (see [`Cell::quiet`]).
+    /// Wait at a set-loop boundary while another vCPU owns the gate, acknowledging quiet.
+    fn quiet_until_gate_released(&self, cpu: usize) -> bool {
+        if self.finish.load(SEQ)
+            || self.stop_all.load(SEQ)
+            || self.kicks.flag(cpu)
+            || !self.other_split(cpu)
+        {
+            return false;
+        }
+        let cell = &self.cells[cpu];
+        cell.quiet.store(true, SEQ);
+        let owner = self.split_owner.load(SEQ);
+        if owner != NO_OWNER && owner != cpu {
+            self.kicks.unpark(owner);
+        }
+        let mut spins = 0u32;
+        loop {
+            if self.finish.load(SEQ) || self.stop_all.load(SEQ) || self.kicks.flag(cpu) {
+                cell.quiet.store(false, SEQ);
+                return false;
+            }
+            if self.split_owner.load(SEQ) == NO_OWNER {
+                cell.quiet.store(false, SEQ);
+                if self.split_owner.load(SEQ) == NO_OWNER {
+                    if let Some(byte) = &self.kicks.cells[cpu].native_stop {
+                        byte.store(0, SEQ);
+                    }
+                    return true;
+                }
+                cell.quiet.store(true, SEQ);
+            }
+            spins = spins.wrapping_add(1);
+            if spins & ((1 << 20) - 1) == 0 {
+                thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// A vCPU whose call stopped because another vCPU owns the gate acknowledges quiet
+    /// before its post-call work and waits for the release with a Dekker handshake.
+    fn wait_quiet_for_gate(&self, cpu: usize) {
+        if !self.other_split(cpu) {
+            return;
+        }
+        let cell = &self.cells[cpu];
+        cell.quiet.store(true, SEQ);
+        let owner = self.split_owner.load(SEQ);
+        if owner != NO_OWNER && owner != cpu {
+            self.kicks.unpark(owner);
+        }
+        let mut spins = 0u32;
+        loop {
+            if self.finish.load(SEQ) || self.stop_all.load(SEQ) {
+                return;
+            }
+            if self.split_owner.load(SEQ) == NO_OWNER {
+                cell.quiet.store(false, SEQ);
+                if self.split_owner.load(SEQ) == NO_OWNER {
+                    return;
+                }
+                cell.quiet.store(true, SEQ);
+            }
+            spins = spins.wrapping_add(1);
+            if spins & ((1 << 20) - 1) == 0 {
+                thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     fn others_quiet(&self, cpu: usize) -> bool {
         (0..self.count)
             .filter(|&other| other != cpu)
@@ -975,7 +1168,7 @@ impl SharedState<'_> {
     fn kick_nonquiet_peers(&self, owner: usize) {
         for cpu in 0..self.count {
             if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
-                self.kicks.kick(cpu);
+                self.kicks.kick_gate(cpu);
             }
         }
     }
@@ -1015,6 +1208,8 @@ impl SharedState<'_> {
         let cell = &self.cells[cpu];
         let deadline = Instant::now() + self.config.split_timeout;
         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
+        let _active_request =
+            eligible.then(|| ActiveDescriptorRequest::enter(&self.active_descriptor_requests));
         let previous = if eligible {
             self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
         } else {
@@ -1023,6 +1218,7 @@ impl SharedState<'_> {
         let gathering = previous != NO_OWNER
             && previous != cpu
             && self.split_owner.load(SEQ) == NO_OWNER
+            && self.active_descriptor_requests.load(SEQ) > 1
             && !self.others_quiet(cpu)
             && !self.stop_all.load(SEQ)
             && !self.finish.load(SEQ);
@@ -1035,19 +1231,22 @@ impl SharedState<'_> {
                 hook(cpu);
             }
             let until = Instant::now() + Duration::from_micros(20);
+            let mut gather_spins = 0u32;
             loop {
                 let owner = self.split_owner.load(SEQ);
                 if owner != NO_OWNER {
                     self.kicks.unpark(owner);
                     break;
                 }
-                if self.others_quiet(cpu)
-                    || self.stop_all.load(SEQ)
-                    || self.finish.load(SEQ)
-                    || Instant::now() >= until
-                    || Instant::now() >= deadline
-                {
+                if self.others_quiet(cpu) || self.stop_all.load(SEQ) || self.finish.load(SEQ) {
                     break;
+                }
+                gather_spins = gather_spins.wrapping_add(1);
+                if gather_spins & 31 == 0 {
+                    let now = Instant::now();
+                    if now >= until || now >= deadline {
+                        break;
+                    }
                 }
                 std::hint::spin_loop();
             }
@@ -1072,13 +1271,19 @@ impl SharedState<'_> {
                     // One bounded owner-only poll before the first park. This does not change
                     // the deadline, the quiet proof, or the ordinary stop/timeout handling.
                     if eligible && !self.others_quiet(cpu) {
-                        let spin_until = Instant::now() + Duration::from_micros(2);
+                        let spin_until = Instant::now() + Duration::from_micros(20);
+                        let mut spins = 0u32;
                         while !self.others_quiet(cpu)
                             && !self.stop_all.load(SEQ)
                             && !self.finish.load(SEQ)
-                            && Instant::now() < deadline
-                            && Instant::now() < spin_until
                         {
+                            spins = spins.wrapping_add(1);
+                            if spins & 31 == 0 {
+                                let now = Instant::now();
+                                if now >= deadline || now >= spin_until {
+                                    break;
+                                }
+                            }
                             std::hint::spin_loop();
                         }
                     }
@@ -1112,14 +1317,20 @@ impl SharedState<'_> {
                     if gathering && let Some(hook) = self.config.cohort_lost {
                         hook(cpu);
                     }
+                    let mut loser_spins = 0u32;
                     while self.split_owner.load(SEQ) != NO_OWNER {
                         if self.finish.load(SEQ) {
                             cell.quiet.store(false, SEQ);
                             return Err("the run is ending".to_owned());
                         }
-                        if Instant::now() >= deadline {
+                        if loser_spins & 15 == 0 && Instant::now() >= deadline {
                             cell.quiet.store(false, SEQ);
                             return Err("the exclusive vCPU did not release in time".to_owned());
+                        }
+                        if loser_spins < 256 {
+                            loser_spins += 1;
+                            std::hint::spin_loop();
+                            continue;
                         }
                         thread::park_timeout(Duration::from_micros(200));
                     }
@@ -1203,7 +1414,7 @@ impl SharedState<'_> {
         if !self.quiescent_for_idle() {
             return;
         }
-        let mut owner = lock(&self.owner);
+        let mut owner = self.owner.lock();
         let realtime = self.kicks.idle.pacing == crate::IdlePacing::Realtime;
         let mut passes = 0u32;
         let mut anchor: Option<crate::host_wake::IdleAnchor> = None;
@@ -1245,10 +1456,9 @@ impl SharedState<'_> {
             let boot_halted = views[BOOT_VCPU_INDEX].activity == SchedActivity::Halted
                 && views[BOOT_VCPU_INDEX].if_set;
             let source = match self.irq.try_lock() {
-                Ok(source) => source,
+                Some(source) => source,
                 // A thread has the source: it is not idle.
-                Err(std::sync::TryLockError::WouldBlock) => return,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                None => return,
             };
             let bsp_deadline = if boot_halted { source.wake_ns() } else { None };
             drop(source);
@@ -1306,7 +1516,7 @@ impl SharedState<'_> {
                     // at once (the anchor), and what happened meanwhile is looked at again below.
                     drop(owner);
                     self.kicks.idle.wake.wait(wake_epoch, chunk);
-                    owner = lock(&self.owner);
+                    owner = self.owner.lock();
                     if let Some(reason) = self.idle_machine_stop() {
                         drop(owner);
                         self.finish_with(ParallelFinish::GuestStop(reason));
@@ -1363,7 +1573,7 @@ impl SharedState<'_> {
                     self.finish_with(ParallelFinish::GuestStop(reason));
                     return;
                 }
-                owner = lock(&self.owner);
+                owner = self.owner.lock();
             }
             self.idle_ns.fetch_add(step.idle_ns, SEQ);
             self.idle_jumps.fetch_add(u64::from(step.idle_ns > 0), SEQ);
@@ -1486,6 +1696,33 @@ impl SplitLockGate for WorkerGate<'_, '_> {
             .acquire_exclusive(self.cpu, false, self.preserve_owner_kick)
     }
 
+    fn quiet_until_gate_released(&self) -> bool {
+        self.shared.quiet_until_gate_released(self.cpu)
+    }
+
+    fn resume_after_kick(&self) -> bool {
+        let sh = self.shared;
+        let cpu = self.cpu;
+        if sh.finish.load(SEQ) || sh.stop_all.load(SEQ) {
+            return false;
+        }
+        let apic = &sh.lapics[cpu];
+        if apic.pending_nmi() {
+            return false;
+        }
+        let startup = apic.pending_startup();
+        if startup.init || startup.sipi.is_some() {
+            return false;
+        }
+        if !sh.kicks.cells[cpu].irq_wake.swap(false, SEQ) {
+            return false;
+        }
+        if sh.kicks.flag(cpu) {
+            sh.kicks.cells[cpu].flag.store(false, SEQ);
+        }
+        true
+    }
+
     fn release(&self) {
         self.shared
             .split_release(self.cpu, self.preserve_owner_kick);
@@ -1540,6 +1777,7 @@ impl Worker<'_, '_, '_, '_> {
                 byte.store(0, SEQ);
             }
             sh.kicks.cells[cpu].flag.store(false, SEQ);
+            sh.kicks.cells[cpu].irq_wake.store(false, SEQ);
             if SERVICE_NVME && !nvme_pending && sh.remaining.load(SEQ) == 0 {
                 if !sh.finish_budget::<SERVICE_NVME>() {
                     // Stay busy for the idle arbiter, but hold no vCPU or device lock while
@@ -1597,7 +1835,7 @@ impl Worker<'_, '_, '_, '_> {
             cell.init_applied.fetch_add(u64::from(applied.init), SEQ);
             cell.started.fetch_add(u64::from(applied.started), SEQ);
             if applied.started {
-                let owner = lock(&sh.owner);
+                let owner = sh.owner.lock();
                 lock(&cell.first_sipi_ns).get_or_insert(owner.now_ns());
                 lock(&cell.first_sipi_vector)
                     .get_or_insert(pending.sipi.expect("started SIPI has a vector"));
@@ -1693,9 +1931,9 @@ impl Worker<'_, '_, '_, '_> {
 
     /// Whether the board's source has a vector for the halted boot processor now.
     fn board_wakes(&self) -> bool {
-        let now = lock(&self.shared.owner).now_ns();
+        let now = self.shared.owner.lock().now_ns();
         let wake = if self.cpu == BOOT_VCPU_INDEX {
-            lock(&self.shared.irq).wake_ns()
+            self.shared.irq.lock().wake_ns()
         } else {
             self.shared
                 .pit_ioapic_source
@@ -1712,7 +1950,7 @@ impl Worker<'_, '_, '_, '_> {
                 .shared
                 .pit_ioapic_source
                 .as_ref()
-                .and_then(BoardIrqSource::next_deadline_ns);
+                .and_then(|pit| pit.next_deadline_hint());
             let deadline = board_deadline
                 .into_iter()
                 .chain(pit_deadline)
@@ -1751,6 +1989,10 @@ impl Worker<'_, '_, '_, '_> {
             return Ok(false);
         }
         self.publish_parallel_deadline();
+        let device_access_counter = self.env.bus.device_access_counter_ref();
+        let accesses_before = device_access_counter.load(Ordering::Relaxed);
+        let nvme_service_possible = SERVICE_NVME
+            && (*nvme_pending || self.env.nvme.iter().any(crate::NvmeHandle::pending_fast));
         let gate = WorkerGate {
             shared: sh,
             cpu,
@@ -1776,11 +2018,9 @@ impl Worker<'_, '_, '_, '_> {
             // The lock of the board's source and the clock owner's lock are held for the budget
             // only: the call itself runs under none of them.
             let budget = {
-                let source = lock(&sh.irq);
-                let owner = lock(&sh.owner);
+                let owner = sh.owner.lock();
                 let now = owner.now_ns();
-                let deadline = source
-                    .next_deadline_ns()
+                let deadline = board_deadline(&sh.irq, self.deadline_reader)
                     .into_iter()
                     .chain(sh.frame_deadline())
                     .filter(|deadline| *deadline > now)
@@ -1801,9 +2041,9 @@ impl Worker<'_, '_, '_, '_> {
                 pending,
             )
         } else if cpu == BOOT_VCPU_INDEX {
-            let mut source = lock(&sh.irq);
+            let mut source = sh.irq.lock();
             let budget = {
-                let owner = lock(&sh.owner);
+                let owner = sh.owner.lock();
                 let now = owner.now_ns();
                 let deadline = source
                     .next_deadline_ns()
@@ -1829,9 +2069,9 @@ impl Worker<'_, '_, '_, '_> {
             let deadline = sh
                 .pit_ioapic_source
                 .as_ref()
-                .and_then(BoardIrqSource::next_deadline_ns);
+                .and_then(|pit| pit.next_deadline_hint());
             let budget = {
-                let owner = lock(&sh.owner);
+                let owner = sh.owner.lock();
                 let deadline = deadline
                     .into_iter()
                     .chain(sh.frame_deadline())
@@ -1852,6 +2092,7 @@ impl Worker<'_, '_, '_, '_> {
                 pending,
             )
         };
+        sh.wait_quiet_for_gate(cpu);
         let (executed, machine_stop, guest_exit, failure) = match dispatched {
             Ok((executed, reason, guest_exit)) => (executed, reason, guest_exit, None),
             Err(failure) => {
@@ -1872,7 +2113,48 @@ impl Worker<'_, '_, '_, '_> {
         }
         // The charge: the clock owner is the only mover of time (D7).
         let charge = (|| {
-            let mut owner = lock(&sh.owner);
+            if let (Some(clock), Some(domain), Some(timer_bound)) = (
+                sh.direct_clock.as_ref(),
+                self.env.parallel_time.as_deref(),
+                sh.timer_bound.as_ref(),
+            ) && vcpu.pending_tsc_write.is_none()
+                && !was_legacy
+                && sh.frame_observer.is_none()
+            {
+                if executed.retired != 0 {
+                    clock.charge_shared(executed.retired).map_err(|_| {
+                        FirmwareBoardError::Config("parallel: the clock refused the retired charge")
+                    })?;
+                    sh.accounted_retired.fetch_add(executed.retired, SEQ);
+                    let now = clock.snapshot().now_ns();
+                    domain.publish_now(now);
+                    if now >= timer_bound.load(Ordering::Acquire) {
+                        let mut owner = sh.owner.lock();
+                        owner.account_retired(0).map_err(|_| {
+                            FirmwareBoardError::Config(
+                                "parallel: the clock refused the retired charge",
+                            )
+                        })?;
+                    }
+                }
+                if executed.device_ns != 0 {
+                    clock.charge_shared(executed.device_ns).map_err(|_| {
+                        FirmwareBoardError::Config("parallel: the clock refused the device charge")
+                    })?;
+                    let now = clock.snapshot().now_ns();
+                    domain.publish_now(now);
+                    if now >= timer_bound.load(Ordering::Acquire) {
+                        let mut owner = sh.owner.lock();
+                        owner.account_device_ns(0).map_err(|_| {
+                            FirmwareBoardError::Config(
+                                "parallel: the clock refused the device charge",
+                            )
+                        })?;
+                    }
+                }
+                return Ok(None);
+            }
+            let mut owner = sh.owner.lock();
             if executed.retired != 0 {
                 owner.account_retired(executed.retired).map_err(|_| {
                     FirmwareBoardError::Config("parallel: the clock refused the retired charge")
@@ -1950,11 +2232,13 @@ impl Worker<'_, '_, '_, '_> {
         // A completion may target an AP even with the BSP masked. Likewise, a CQ-head write
         // must publish the new level before the guest reaches EOI. Keep a deferred sample
         // with the same device-only continuation used by an interrupted drain.
+        let device_activity = device_access_counter.load(Ordering::Relaxed) != accesses_before;
         if SERVICE_NVME
             && sh.refresh_device_lines
             && machine_stop.is_none()
             && !guest_exit
             && !*nvme_pending
+            && (device_activity || nvme_service_possible || sh.xhci.is_some() || sh.nic.is_some())
         {
             *nvme_pending = !sh.refresh_device_lines_until_stop(cpu);
         }
@@ -2095,7 +2379,7 @@ impl ParallelControl<'_, '_> {
 
     /// The virtual time (ns).
     pub(crate) fn now_ns(&self) -> u64 {
-        lock(&self.shared.owner).now_ns()
+        self.shared.owner.lock().now_ns()
     }
 
     /// The board's virtual clock identity, including on boards without LAPIC timers.
@@ -2183,7 +2467,7 @@ impl ParallelControl<'_, '_> {
             let acknowledged = if unacked.is_empty() {
                 // The idle jump that may have been in progress finishes under the owner's lock
                 // and takes no further step while the request stands: read the time under it.
-                let now_ns = lock(&sh.owner).now_ns();
+                let now_ns = sh.owner.lock().now_ns();
                 let acks = (0..sh.count).map(|cpu| sh.ack_of(cpu)).collect();
                 Some((acks, now_ns))
             } else {
@@ -2210,7 +2494,7 @@ impl ParallelControl<'_, '_> {
             if Instant::now() >= deadline {
                 *lock(&self.active_stop) = None;
                 sh.stop_all.store(false, SEQ);
-                sh.kicks.kick_all();
+                sh.release_stop();
                 return Err(ParallelStopError::Timeout { unacked });
             }
             for &cpu in &unacked {
@@ -2225,7 +2509,7 @@ impl ParallelControl<'_, '_> {
         let sh = self.shared;
         *lock(&self.active_stop) = None;
         sh.stop_all.store(false, Ordering::Release);
-        sh.kicks.kick_all();
+        sh.release_stop();
         // If every vCPU was asleep at the stop, nobody runs the idle arbiter: do it here.
         sh.idle_check();
     }
@@ -2480,6 +2764,8 @@ fn run_threads_inner<R>(
         // pending tick may belong to any vCPU and must be accounted for.
         env.take_device_ticks();
     }
+    let timer_bound = owner.timer_deadline_bound();
+    let direct_clock = rdtsc_clock.filter(|clock_ref| *clock_ref == clock).cloned();
     let shared = SharedState {
         count,
         config,
@@ -2499,10 +2785,13 @@ fn run_threads_inner<R>(
         reason: Mutex::new(None),
         split_owner: AtomicUsize::new(NO_OWNER),
         last_descriptor_request: AtomicUsize::new(NO_OWNER),
+        active_descriptor_requests: AtomicUsize::new(0),
         controller: OnceLock::new(),
-        owner: Mutex::new(owner),
+        owner: SpinMutex::new(owner),
+        direct_clock,
+        timer_bound,
         accounted_retired: AtomicU64::new(0),
-        irq: Mutex::new(irq_source),
+        irq: SpinMutex::new(irq_source),
         pit_ioapic_source,
         remaining: AtomicU64::new(config.budget),
         idle_ns: AtomicU64::new(0),
@@ -2537,9 +2826,13 @@ fn run_threads_inner<R>(
     if let Some(domain) = &env.parallel_time {
         let domain = Arc::clone(domain);
         let sink_kicks = Arc::clone(&kicks);
+        let quantum_ns = config.quantum;
         lapics[0].set_timer_deadline_sink(Some(Arc::new(move |deadline| {
-            domain.publish_earlier_deadline(deadline);
-            sink_kicks.kick_all();
+            let lowered = domain.publish_earlier_deadline(deadline);
+            let horizon = domain.now_ns().saturating_add(quantum_ns);
+            if lowered && deadline <= horizon {
+                sink_kicks.kick_all();
+            }
         })));
     }
     let _ = shared.controller.set(thread::current());
@@ -2692,10 +2985,10 @@ mod tests {
         let mut chain = NvmeIoapicIrqSource::new(Box::new(tail), nvme, io);
         let reader = select_deadline_reader(&chain, true, true).expect("certified chain");
         let source: &mut dyn BoardIrqSource = &mut chain;
-        let locked = Mutex::new(source);
+        let locked = SpinMutex::new(source);
         let query = || {
             std::thread::scope(|scope| {
-                let guard = lock(&locked);
+                let guard = locked.lock();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let irq = &locked;
                 let reader = &reader;
@@ -2769,10 +3062,10 @@ mod tests {
         assert_eq!(offered.load(Ordering::Relaxed), 0);
         let reader = select_deadline_reader(&source, true, true).unwrap();
         assert_eq!(offered.load(Ordering::Relaxed), 1);
-        let locked = Mutex::new(&mut source as &mut dyn BoardIrqSource);
+        let locked = SpinMutex::new(&mut source as &mut dyn BoardIrqSource);
         // A broken implementation can wait for the held lock; release it before asserting.
         std::thread::scope(|scope| {
-            let guard = lock(&locked);
+            let guard = locked.lock();
             let (send, recv) = std::sync::mpsc::sync_channel(1);
             let irq = &locked;
             let reader = &reader;
@@ -5122,7 +5415,7 @@ mod tests {
         a0.set_wake_sink(Some(Arc::new(move |cpu| wake.kick_irq(cpu))));
         let mut inert = NoIrqSource;
         let source_ref: &mut dyn BoardIrqSource = &mut inert;
-        let locked = Mutex::new(source_ref);
+        let locked = SpinMutex::new(source_ref);
         let mut scoped = ScopedBoardSource(&locked);
         assert!(scoped.stable_between_device_accesses());
         let mut source = BootProcessorSource::new(
@@ -6063,6 +6356,7 @@ mod tests {
                     .shared
                     .last_descriptor_request
                     .store(1, Ordering::Relaxed);
+                control.shared.active_descriptor_requests.store(1, SEQ);
                 start_zero.store(true, SEQ);
                 assert!(control.wait_until(WAIT, || COHORT_TEST_ENTERED.load(SEQ)));
                 assert!(control.shared.cells[0].quiet.load(SEQ));
@@ -6257,6 +6551,7 @@ mod tests {
                     .shared
                     .last_descriptor_request
                     .store(1, Ordering::Relaxed);
+                control.shared.active_descriptor_requests.store(1, SEQ);
                 begin[0].store(true, SEQ);
                 assert!(control.wait_until(WAIT, || LOSER_TIMEOUT_ENTERED.load(SEQ)));
                 assert!(control.shared.cells[0].quiet.load(SEQ));
@@ -6351,6 +6646,7 @@ mod tests {
                     !control.shared.cells[1].quiet.load(SEQ),
                     "peer must be active"
                 );
+                control.shared.active_descriptor_requests.store(1, SEQ);
                 control
                     .shared
                     .last_descriptor_request
@@ -7326,8 +7622,8 @@ mod tests {
                         control.wait_until(WAIT, || inside.load(SEQ)),
                         "the quantum is not entered"
                     );
-                    let irq_free = control.shared.irq.try_lock().is_ok();
-                    let owner_free = control.shared.owner.try_lock().is_ok();
+                    let irq_free = control.shared.irq.try_lock().is_some();
+                    let owner_free = control.shared.owner.try_lock().is_some();
                     release.store(true, SEQ);
                     control.finish();
                     (irq_free, owner_free)

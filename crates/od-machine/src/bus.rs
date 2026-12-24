@@ -191,6 +191,11 @@ pub trait BusDevice: Send {
         true
     }
 
+    /// Whether this particular write needs the board's service before the next instruction.
+    fn write_needs_board_service_for(&self, _access: DeviceAccess) -> bool {
+        self.write_needs_board_service()
+    }
+
     /// Whether every access of the guest to this device is quiet: it changes nothing but the
     /// device's own answers to later accesses. No interrupt line moves, no flag the board or its
     /// stop conditions look at is raised, nothing depends on the time of the access, and no write
@@ -358,6 +363,11 @@ pub struct MachineBus {
     /// accesses are quiet ([`BusDevice::quiet_accesses`], NVRAM) raises no such flag and is not
     /// counted.
     device_accesses: Arc<AtomicU64>,
+    /// Per-vCPU device access counts: a vCPU's own LAPIC accesses are distinguished from
+    /// accesses of its peers.
+    device_accesses_by_cpu: [AtomicU64; crate::vcpu::MAX_VCPUS],
+    /// Direct handle of the Local APIC device for the set-step fast path.
+    local_apic: Option<crate::LocalApicHandle>,
     /// S7-32 diagnostic (`--device-errors log`): the log of refused guest accesses the general
     /// step of the set loop absorbs; `None` (the default) keeps every refusal a stop.
     device_errors: Option<Arc<DeviceErrorLog>>,
@@ -514,6 +524,18 @@ impl MachineBus {
     /// PERF-04: the shared cell of the guest device-access count (see the field).
     pub(crate) fn device_access_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.device_accesses)
+    }
+
+    pub(crate) fn device_access_counter_ref(&self) -> &AtomicU64 {
+        &self.device_accesses
+    }
+
+    pub(crate) fn device_access_counter_ref_for(&self, cpu: usize) -> &AtomicU64 {
+        &self.device_accesses_by_cpu[cpu.min(crate::vcpu::MAX_VCPUS - 1)]
+    }
+
+    pub(crate) fn set_local_apic(&mut self, lapic: crate::LocalApicHandle) {
+        self.local_apic = Some(lapic);
     }
 
     /// Diagnostic-only read of one guest virtual range. The page walk uses a no-op A/D writer,
@@ -926,6 +948,8 @@ pub(crate) struct MachineBusSetStepIo<'a> {
     /// one before the device is called, except an access to a device whose accesses are quiet
     /// ([`BusDevice::quiet_accesses`]: nothing a reader of the count looks at can change by it).
     device_accesses: &'a AtomicU64,
+    local_device_accesses: &'a AtomicU64,
+    local_apic: Option<&'a crate::LocalApicHandle>,
     /// S7-32 diagnostic: the log of the bus, if it has one. A refusal is absorbed only when the
     /// view also has the instruction (`device_error_context`): the general step of the set loop
     /// gives it; the views of the turbo engine and of every other loop do not, so their refusals
@@ -1029,6 +1053,8 @@ impl<'a> MachineBusSetStepIo<'a> {
         f: impl FnOnce(&mut [Box<dyn BusDevice>]) -> R,
     ) -> Result<R, DeviceTableBusy> {
         self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+        self.local_device_accesses
+            .fetch_add(1, AtomicOrdering::Relaxed);
         self.devices.with(f)
     }
 
@@ -1253,6 +1279,18 @@ pub(crate) trait SplitLockGate {
         self.acquire()
     }
 
+    /// At a safe boundary while another vCPU owns the gate: acknowledge quiet and wait for
+    /// the release. Returns true when the caller may keep executing the same call.
+    fn quiet_until_gate_released(&self) -> bool {
+        false
+    }
+
+    /// After a stop-byte kick: whether the current call may keep executing (the pending
+    /// event is an IRQ the loop polls, not a startup, NMI, stop or end).
+    fn resume_after_kick(&self) -> bool {
+        false
+    }
+
     fn release(&self);
 }
 
@@ -1341,6 +1379,49 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                 "MMIO address {address:?} is outside the windows the set loop serves"
             )));
         }
+        if self.device_errors.is_none()
+            && self.absorbed_read.get().is_none()
+            && let Some(lapic) = self.local_apic
+            && address.get() >= crate::LOCAL_APIC_MMIO_BASE
+            && address.get() < crate::LOCAL_APIC_MMIO_BASE + crate::LOCAL_APIC_MMIO_SIZE
+        {
+            let access = DeviceAccess {
+                space: IoSpace::Mmio,
+                offset: address.get() - crate::LOCAL_APIC_MMIO_BASE,
+                width,
+            };
+            let vcpu = self.vcpu;
+            match operation {
+                RamAccessOperation::Read { .. } => {
+                    self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.local_device_accesses
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    return lapic
+                        .read_mmio_from_cpu(vcpu, access)
+                        .map(|value| value & width.mask())
+                        .map_err(|error| Backend(format!("MMIO device 1 read failed: {error:?}")));
+                }
+                RamAccessOperation::Write { value, .. } => {
+                    self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.local_device_accesses
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    let service = matches!(access.offset, 0x320 | 0x380 | 0x390 | 0x3e0);
+                    return lapic
+                        .write_mmio_from_cpu(vcpu, access, value & width.mask())
+                        .map(|()| {
+                            self.mmio_written.set(true);
+                            if service {
+                                self.mmio_service_written.set(true);
+                            }
+                            0
+                        })
+                        .map_err(|error| {
+                            Backend(format!("MMIO device 1 write failed: {error:?}"))
+                        });
+                }
+                _ => {}
+            }
+        }
         let (binding, _) = self
             .mmio
             .iter()
@@ -1369,6 +1450,8 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                     if !quiet {
                         // Counted before the device is called, as `with_counted_devices` does.
                         self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                        self.local_device_accesses
+                            .fetch_add(1, AtomicOrdering::Relaxed);
                     }
                     device.read_from_cpu(vcpu, access).inspect(|_| {
                         self.quiet.set(quiet);
@@ -1410,8 +1493,10 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                     if !quiet {
                         // Counted before the device is called, as `with_counted_devices` does.
                         self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                        self.local_device_accesses
+                            .fetch_add(1, AtomicOrdering::Relaxed);
                     }
-                    let service = device.write_needs_board_service();
+                    let service = device.write_needs_board_service_for(access);
                     device
                         .write_from_cpu(vcpu, access, value & width.mask())
                         .map(|()| (service, quiet))
@@ -1591,6 +1676,8 @@ impl MachineBus {
             firmware_set_windows,
             ports,
             device_accesses,
+            device_accesses_by_cpu,
+            local_apic,
             device_errors,
             msr_gp_journal: _,
             ..
@@ -1615,6 +1702,9 @@ impl MachineBus {
                     .unwrap_or(set_step_windows.as_slice()),
                 vcpu,
                 device_accesses,
+                local_device_accesses: &device_accesses_by_cpu
+                    [vcpu.min(crate::vcpu::MAX_VCPUS - 1)],
+                local_apic: local_apic.as_ref(),
                 device_errors: device_errors.as_deref(),
                 device_error_context: None,
                 absorbed_read: Cell::new(None),
@@ -1649,6 +1739,9 @@ impl MachineBus {
                     .unwrap_or(&self.set_step_windows),
                 vcpu,
                 device_accesses: &self.device_accesses,
+                local_device_accesses: &self.device_accesses_by_cpu
+                    [vcpu.min(crate::vcpu::MAX_VCPUS - 1)],
+                local_apic: self.local_apic.as_ref(),
                 device_errors: self.device_errors.as_deref(),
                 device_error_context: None,
                 absorbed_read: Cell::new(None),
@@ -2302,6 +2395,8 @@ impl MachineBus {
             nic_pio_binding: None,
             nic_pio_status: NicPioMappingStatus::Unconfigured,
             device_accesses: Arc::new(AtomicU64::new(0)),
+            device_accesses_by_cpu: std::array::from_fn(|_| AtomicU64::new(0)),
+            local_apic: None,
             device_errors: None,
             msr_gp_journal: None,
         })

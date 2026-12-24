@@ -200,9 +200,10 @@ fn run_threaded(
             call.irq_epoch,
             false,
             None,
-            |report, cpu| {
+            |report, irq, device_ns, rdtsc_cpl, cpu| {
                 let mut observed = observed.lock().expect("Linux report accumulator");
-                let progress = observed.record(report, cpu, call.deadline_cut)?;
+                let progress =
+                    observed.record(report, irq, device_ns, rdtsc_cpl, cpu, call.deadline_cut)?;
                 *call.guest_exit = observed.has_terminal(cpu.index);
                 Ok(progress)
             },

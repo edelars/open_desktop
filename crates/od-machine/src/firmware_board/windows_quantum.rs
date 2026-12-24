@@ -309,22 +309,20 @@ pub(crate) fn run_windows_vcpu_quantum(
         irq_epoch,
         true,
         page_fault_signature.as_deref(),
-        |mut report, vcpu| {
-            *cpl3_retired += report.cpu.cpl3_retired;
-            observations.exceptions += report.cpu.delivered_exceptions;
-            observations.page_faults += report.cpu.delivered_page_faults;
-            observations.general_protection_faults +=
-                report.cpu.delivered_general_protection_faults;
-            observations.irq.irqs_delivered += report.irq.irqs_delivered;
-            observations.irq.irq_refused_masked += report.irq.irq_refused_masked;
-            observations.irq.irq_refused_shadow += report.irq.irq_refused_shadow;
+        |report, irq, device_ns, _rdtsc_cpl, vcpu| {
+            *cpl3_retired += report.cpl3_retired;
+            observations.exceptions += report.delivered_exceptions;
+            observations.page_faults += report.delivered_page_faults;
+            observations.general_protection_faults += report.delivered_general_protection_faults;
+            observations.irq.irqs_delivered += irq.irqs_delivered;
+            observations.irq.irq_refused_masked += irq.irq_refused_masked;
+            observations.irq.irq_refused_shadow += irq.irq_refused_shadow;
             observations
                 .cr3_changes
-                .append(&mut report.cpu.translation_context_changes);
-            observations.record_page_fault_signature_snapshot(
-                report.cpu.page_fault_signature_snapshot.take(),
-            );
-            super::vcpu_quantum::quantum_result(report.cpu, cpu, vcpu, report.device_ns)
+                .append(&mut report.translation_context_changes);
+            observations
+                .record_page_fault_signature_snapshot(report.page_fault_signature_snapshot.take());
+            super::vcpu_quantum::quantum_result(report, cpu, vcpu, device_ns)
         },
     );
     if let Some(detail) = engine

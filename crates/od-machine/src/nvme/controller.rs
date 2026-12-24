@@ -32,6 +32,7 @@ use crate::{
     AccessWidth, BusDevice, DeviceAccess, DeviceError, GuestPhysicalRange, IoSpace, MachineBus,
 };
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Number of I/O queue pairs the controller offers (queue ids `1..=MAX_IO_QUEUES`).
@@ -796,12 +797,14 @@ fn lock(state: &Mutex<NvmeState>) -> std::sync::MutexGuard<'_, NvmeState> {
 /// The NVMe controller as an MMIO `BusDevice`.
 pub struct NvmeDevice {
     state: Arc<Mutex<NvmeState>>,
+    pending: Arc<AtomicBool>,
 }
 
 /// Host-side handle aliasing the controller state; drives command servicing.
 #[derive(Clone, Debug)]
 pub struct NvmeHandle {
     state: Arc<Mutex<NvmeState>>,
+    pending: Arc<AtomicBool>,
 }
 
 /// The ECAM/conf1 frontend for a controller on a Linux board. BAR registers,
@@ -832,6 +835,7 @@ impl NvmeDevice {
     pub(crate) fn mmio_endpoint(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            pending: Arc::clone(&self.pending),
         }
     }
 
@@ -839,11 +843,13 @@ impl NvmeDevice {
     pub fn new_with_handle(config: NvmeConfig) -> Result<(Self, NvmeHandle), NvmeConfigError> {
         config.validate()?;
         let state = Arc::new(Mutex::new(NvmeState::new(config)));
+        let pending = Arc::new(AtomicBool::new(false));
         Ok((
             Self {
                 state: Arc::clone(&state),
+                pending: Arc::clone(&pending),
             },
-            NvmeHandle { state },
+            NvmeHandle { state, pending },
         ))
     }
 
@@ -1053,7 +1059,9 @@ impl NvmeHandle {
     /// Takes the controller back to its power-on state (S7-26, the platform reset of the
     /// board). The attached backend and its contents are kept.
     pub(crate) fn platform_reset(&self) {
-        lock(&self.state).platform_reset();
+        let mut state = lock(&self.state);
+        state.platform_reset();
+        self.pending.store(state.pending, Ordering::Release);
     }
 
     /// Samples MSI-X and INTx state without waiting for a worker inside the storage provider.
@@ -1079,8 +1087,11 @@ impl NvmeHandle {
 
     /// Observe possible work without waiting for a peer inside the storage provider.
     pub(crate) fn doorbell_pending_or_contended(&self) -> bool {
-        self.try_state()
-            .is_none_or(|state| state.pending && state.dma_enabled())
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pending_fast(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     fn try_state(&self) -> Option<std::sync::MutexGuard<'_, NvmeState>> {
@@ -1104,12 +1115,10 @@ impl NvmeHandle {
         bus: &mut MachineBus,
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> NvmeServiceReport {
-        Self::service_ram(
-            &mut lock(&self.state),
-            bus.physical_memory(),
-            committed_write,
-            false,
-        )
+        let mut state = lock(&self.state);
+        let report = Self::service_ram(&mut state, bus.physical_memory(), committed_write, false);
+        self.pending.store(state.pending, Ordering::Release);
+        report
     }
 
     /// Service through RAM without taking the device table lock. The RAM stores publish their code
@@ -1120,7 +1129,9 @@ impl NvmeHandle {
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> Option<NvmeServiceReport> {
         let mut state = self.try_state()?;
-        Some(Self::service_ram(&mut state, memory, committed_write, true))
+        let report = Self::service_ram(&mut state, memory, committed_write, true);
+        self.pending.store(state.pending, Ordering::Release);
+        Some(report)
     }
 
     fn service_ram(
@@ -1164,22 +1175,31 @@ impl NvmeDevice {
         if access.space != IoSpace::Mmio {
             return Err(DeviceError::UnsupportedSpace);
         }
+        if access.offset >= reg::DOORBELLS && access.offset < msix::TABLE_OFFSET {
+            self.pending.store(true, Ordering::Release);
+        }
         let mut state = lock(&self.state);
         if !state.memory_decode_enabled() {
+            self.pending.store(state.pending, Ordering::Release);
             return Ok(());
         }
         if access.offset >= msix::TABLE_OFFSET
             && let Some(pci) = &mut state.pci
         {
-            pci.msix.write_bar(access.offset, access.width, value)?;
-            pci.deliver_pending();
-            return Ok(());
+            let result = pci
+                .msix
+                .write_bar(access.offset, access.width, value)
+                .inspect(|_| pci.deliver_pending());
+            self.pending.store(state.pending, Ordering::Release);
+            return result;
         }
-        if access.offset >= reg::DOORBELLS {
+        let result = if access.offset >= reg::DOORBELLS {
             state.write_doorbell(access.offset, access.width, value)
         } else {
             state.write_register(access.offset, access.width, value)
-        }
+        };
+        self.pending.store(state.pending, Ordering::Release);
+        result
     }
 }
 

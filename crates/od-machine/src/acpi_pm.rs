@@ -219,6 +219,9 @@ impl AcpiPmHandle {
     /// ISSUE-067), leaving zero. The clock owner advances its clock by the
     /// returned amount; the device never moves the clock itself.
     pub(crate) fn take_timer_tick_ns(&self) -> u64 {
+        if !self.quantum_boundary_pending(false) {
+            return 0;
+        }
         let mut state = self.state.lock();
         let tick = std::mem::take(&mut state.timer_tick_pending_ns);
         if tick != 0 {
@@ -230,6 +233,9 @@ impl AcpiPmHandle {
     /// The first stop the guest asked for, if any. It stays latched: only
     /// [`Self::platform_reset`] (S7-26) clears it.
     pub fn stop_request(&self) -> Option<MachineStopReason> {
+        if self.state.pending.load(Ordering::Acquire) & PM_STOP_PENDING == 0 {
+            return None;
+        }
         self.state.lock().stop
     }
 

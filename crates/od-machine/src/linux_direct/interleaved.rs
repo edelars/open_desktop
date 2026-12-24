@@ -92,7 +92,15 @@ pub fn run_linux_direct_board_set_user_mode_interleaved(
                 );
                 let vcpu = board.vcpu_mut(cpu).expect("scheduled vCPU");
                 cells.commit(vcpu);
-                let progress = observed.record(report?, vcpu, false)?;
+                let mut report = report?;
+                let progress = observed.record(
+                    &mut report.cpu,
+                    report.irq,
+                    report.device_ns,
+                    report.rdtsc_cpl,
+                    vcpu,
+                    false,
+                )?;
                 stop_reason = board.acpi_pm().and_then(|pm| pm.stop_request());
                 if stop_reason.is_some() || observed.terminal_vcpu().is_some() {
                     stop_request.request();

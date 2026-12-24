@@ -851,6 +851,7 @@ pub(crate) enum PrivilegedKind {
 /// needs from the set loop beyond `ram`/`paging`/`context`. The cells are the set's own
 /// (`Cpl0ProfileSet` accessors in `od-isa`); a set without a member leaves the pointer `None`
 /// and the helper leaves before the instruction, exactly as the general step refuses it.
+#[derive(Clone, Copy)]
 pub(crate) struct PrivilegedEnv {
     /// The set's control-register policy (the `MOV CRn` write gates).
     pub policy: od_isa::execute::ControlRegisterPolicy,
@@ -1583,6 +1584,8 @@ pub(crate) struct TurboOutcome {
     pub exit: TurboExit,
     /// The last boundary observed by an exact-poll run, if any.
     pub boundary: Option<TurboBoundary>,
+    /// The run left because the scheduler stop byte was observed.
+    pub kicked: bool,
 }
 
 /// Result of the paged loop's checks at one exact guest boundary.
@@ -4200,7 +4203,6 @@ impl TurboEngine {
                 .note_execution_mode(env.ram.execution_mode() == crate::ExecutionMode::Interleaved);
             profile.enter();
         }
-        self.drain_code_watch(env.ram);
         self.check_paging(state, &env.paging, env.mode);
         env.engine = self as *mut _;
         // Guest flags into the host form.
@@ -4256,17 +4258,18 @@ impl TurboEngine {
         // is there and its gate is open (CR0.EM = 0, CR4.OSFXSR = 1, CR0.TS = 0; CR0 and CR4 do
         // not change inside a run: their writes are general steps; CR8 is written inside a run
         // since S7-32 J1c, and the gate does not read it).
-        self.ctx.xmm = match env.fp {
+        let fp_open = env.fp.filter(|_| sse_gate_open(state));
+        self.ctx.xmm = match fp_open {
             // SAFETY: the cell of the set's FP member, alive and not borrowed for the run.
-            Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.xmm.as_mut_ptr() as usize },
+            Some(fp) => unsafe { (*fp).sse.xmm.as_mut_ptr() as usize },
             _ => 0,
         };
         // TURBO_SSE S4: the x87 register file beside it, under the same gate (the MMX
         // templates exit to the general step when it is closed; the general step decides
         // the #UD/#NM/#MF outcomes, including the pending-exception check of the template).
-        self.ctx.ymm_hi = match env.fp {
+        self.ctx.ymm_hi = match fp_open {
             // SAFETY: as for XMM above.
-            Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.ymm_hi.as_mut_ptr() as usize },
+            Some(fp) => unsafe { (*fp).sse.ymm_hi.as_mut_ptr() as usize },
             _ => 0,
         };
         self.ctx.count_features = env.privileged.as_ref().map_or(0, |p| p.count_features);
@@ -4274,18 +4277,14 @@ impl TurboEngine {
         self.ctx.xcr0_yumm = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b100 != 0));
         self.ctx.xcr0_sse = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b010 != 0));
         self.ctx.xcr0_evex = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0xe6 == 0xe6));
-        self.ctx.x87 = match env.fp {
+        self.ctx.x87 = match fp_open {
             // SAFETY: as for XMM above.
-            Some(fp) if sse_gate_open(state) => unsafe {
-                std::ptr::addr_of_mut!((*fp).x87) as usize
-            },
+            Some(fp) => unsafe { std::ptr::addr_of_mut!((*fp).x87) as usize },
             _ => 0,
         };
         // SAFETY: the FP cell is alive and exclusively available to this run, as for XMM above.
-        self.ctx.mxcsr = match env.fp {
-            Some(fp) if sse_gate_open(state) => unsafe {
-                std::ptr::addr_of_mut!((*fp).sse.mxcsr) as usize
-            },
+        self.ctx.mxcsr = match fp_open {
+            Some(fp) => unsafe { std::ptr::addr_of_mut!((*fp).sse.mxcsr) as usize },
             _ => 0,
         };
         self.ctx.mxcsr_sse = if env.fp_sse_declared {
@@ -4319,32 +4318,36 @@ impl TurboEngine {
         self.ctx.privileged = u64::from(env.privileged.is_some());
         // TURBO_GEEKBENCH T10: the SS/DS/ES/CS/FS/GS windows of the run for the compat
         // templates — the modeled (base, limit) pair; `u64::MAX` in the base slot is the
-        // not-modeled sentinel (the gates leave before the instruction then).
-        let flat = |segment| match od_isa::compatibility32::segment_window(state, segment) {
-            Some((base, limit)) => (u64::from(base), u64::from(limit)),
-            None => (u64::MAX, 0),
-        };
-        let (ss_base, ss_limit) = flat(od_isa::compatibility32::Segment::Ss);
-        self.ctx.ss_base = ss_base;
-        self.ctx.ss_limit = ss_limit;
-        let (ds_base, ds_limit) = flat(od_isa::compatibility32::Segment::Ds);
-        self.ctx.ds_base = ds_base;
-        self.ctx.ds_limit = ds_limit;
-        let (es_base, es_limit) = flat(od_isa::compatibility32::Segment::Es);
-        self.ctx.es_base = es_base;
-        self.ctx.es_limit = es_limit;
-        let (cs_base, cs_limit) = flat(od_isa::compatibility32::Segment::Cs);
-        self.ctx.cs_base = cs_base;
-        self.ctx.cs_limit = cs_limit;
-        let (fs_base, fs_limit) = flat(od_isa::compatibility32::Segment::Fs);
-        self.ctx.fs_base = fs_base;
-        self.ctx.fs_limit = fs_limit;
-        let (gs_base, gs_limit) = flat(od_isa::compatibility32::Segment::Gs);
-        self.ctx.gs_base = gs_base;
-        self.ctx.gs_limit = gs_limit;
+        // not-modeled sentinel (the gates leave before the instruction then). Long64 code
+        // has no compat templates, so the windows are computed only in that mode.
+        if env.mode == CodeMode::Compatibility32 {
+            let flat = |segment| match od_isa::compatibility32::segment_window(state, segment) {
+                Some((base, limit)) => (u64::from(base), u64::from(limit)),
+                None => (u64::MAX, 0),
+            };
+            let (ss_base, ss_limit) = flat(od_isa::compatibility32::Segment::Ss);
+            self.ctx.ss_base = ss_base;
+            self.ctx.ss_limit = ss_limit;
+            let (ds_base, ds_limit) = flat(od_isa::compatibility32::Segment::Ds);
+            self.ctx.ds_base = ds_base;
+            self.ctx.ds_limit = ds_limit;
+            let (es_base, es_limit) = flat(od_isa::compatibility32::Segment::Es);
+            self.ctx.es_base = es_base;
+            self.ctx.es_limit = es_limit;
+            let (cs_base, cs_limit) = flat(od_isa::compatibility32::Segment::Cs);
+            self.ctx.cs_base = cs_base;
+            self.ctx.cs_limit = cs_limit;
+            let (fs_base, fs_limit) = flat(od_isa::compatibility32::Segment::Fs);
+            self.ctx.fs_base = fs_base;
+            self.ctx.fs_limit = fs_limit;
+            let (gs_base, gs_limit) = flat(od_isa::compatibility32::Segment::Gs);
+            self.ctx.gs_base = gs_base;
+            self.ctx.gs_limit = gs_limit;
+        }
         self.ctx.cr2_reads = u64::from(state.cr2.is_some());
         self.ctx.cr2_value = state.cr2.unwrap_or(0);
         let mut exit = TurboExit::Budget;
+        let mut kicked = false;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
         // A single instruction ran because a block did not fit ([`Self::short_quantum`]: the run
@@ -4389,6 +4392,7 @@ impl TurboEngine {
                 .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
             {
                 exit = TurboExit::Kick;
+                kicked = true;
                 break;
             }
             if self.ctx.budget <= 0 {
@@ -4520,6 +4524,7 @@ impl TurboEngine {
                             .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
                         {
                             exit = TurboExit::Kick;
+                            kicked = true;
                             break;
                         }
                         if state.rip == refused_rip && !env.ram.watch_pending_for(self.engine_index)
@@ -4629,6 +4634,7 @@ impl TurboEngine {
                                 }
                                 EXIT_KICK => {
                                     exit = TurboExit::Kick;
+                                    kicked = true;
                                     break;
                                 }
                                 other => panic!("turbo: unknown exit {other}"),
@@ -4679,6 +4685,7 @@ impl TurboEngine {
                 }
                 EXIT_KICK => {
                     exit = TurboExit::Kick;
+                    kicked = true;
                     break;
                 }
                 other => panic!("turbo: unknown exit {other}"),
@@ -4702,6 +4709,7 @@ impl TurboEngine {
                 && !matches!(boundary_result, Some(TurboBoundary::Irq(_)))
             {
                 exit = TurboExit::Kick;
+                kicked = true;
             }
         }
         if exit == TurboExit::Kick
@@ -4818,6 +4826,7 @@ impl TurboEngine {
             retired,
             exit,
             boundary: boundary_result,
+            kicked,
         }
     }
 

@@ -786,6 +786,9 @@ impl Pit8254Handle {
     /// channel 2 counter reads (the port tick), leaving zero. The clock owner
     /// advances its clock by the returned amount.
     pub fn take_port_tick_ns(&self) -> u64 {
+        if !self.shared.port_tick_pending.load(Ordering::Acquire) {
+            return 0;
+        }
         let mut tick = self.shared.lock_port_tick();
         let pending = std::mem::take(&mut tick.pending_ns);
         if pending != 0 {

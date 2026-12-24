@@ -65,6 +65,7 @@ pub(crate) struct BootProcessorSource<'a> {
     board: &'a mut dyn BoardIrqSource,
     lapic: LapicIrqSource,
     selected_board_vector: Cell<Option<u8>>,
+    board_stable: Cell<Option<bool>>,
 }
 
 impl<'a> BootProcessorSource<'a> {
@@ -73,6 +74,7 @@ impl<'a> BootProcessorSource<'a> {
             board,
             lapic,
             selected_board_vector: Cell::new(None),
+            board_stable: Cell::new(None),
         }
     }
 }
@@ -80,6 +82,7 @@ impl<'a> BootProcessorSource<'a> {
 impl BoardIrqSource for BootProcessorSource<'_> {
     fn pending_vector(&self) -> Option<u8> {
         let board_vector = self.board.pending_vector();
+        self.board_stable.set(None);
         self.selected_board_vector.set(board_vector);
         board_vector.or_else(|| self.lapic.pending_vector())
     }
@@ -97,10 +100,21 @@ impl BoardIrqSource for BootProcessorSource<'_> {
     fn pending_vector_epoch(&self) -> Option<u64> {
         // The LAPIC epoch covers only its own asynchronous events. The board side must
         // independently guarantee no change between guest device accesses.
-        if self.board.stable_between_device_accesses() {
+        if self.stable_between_device_accesses() {
             self.lapic.pending_vector_epoch()
         } else {
             None
+        }
+    }
+
+    fn stable_between_device_accesses(&self) -> bool {
+        match self.board_stable.get() {
+            Some(value) => value,
+            None => {
+                let value = self.board.stable_between_device_accesses();
+                self.board_stable.set(Some(value));
+                value
+            }
         }
     }
 
@@ -189,6 +203,8 @@ struct QuantumEnv<'a> {
     stop_after_mmio: bool,
     stop_on_pit_write: bool,
     irq_epoch: Option<&'a std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    device_accesses: Option<&'a std::sync::atomic::AtomicU64>,
+    local_device_accesses: Option<&'a std::sync::atomic::AtomicU64>,
     windows_interleaved: bool,
     nic: Option<&'a crate::nic_e1000::NicHandle>,
 }
@@ -247,6 +263,8 @@ fn quantum_loop(
         stop_after_mmio,
         stop_on_pit_write,
         irq_epoch,
+        device_accesses: shared_device_accesses,
+        local_device_accesses: shared_local_device_accesses,
         windows_interleaved,
         nic,
     } = env;
@@ -306,16 +324,25 @@ fn quantum_loop(
         }
     };
     let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
-    let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
+    let fallback_accesses = (shared_device_accesses.is_none()
+        && (cache_ap_boundary
+            || (cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some())
+            || (windows_interleaved
+                && bus.machine().execution_mode() == crate::ExecutionMode::Interleaved)))
+        .then(|| bus.machine().device_access_counter());
+    let device_access = shared_device_accesses.or(fallback_accesses.as_deref());
+    let local_device_access = shared_local_device_accesses.or(fallback_accesses.as_deref());
     // Retain the last observation in the serialized Windows path even without an epoch.
     // Reuse still requires a cacheable source; the timer stop-check remains AP-only.
     let irq_device_accesses = if (cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some())
         || (windows_interleaved
             && bus.machine().execution_mode() == crate::ExecutionMode::Interleaved)
     {
-        Some(bus.machine().device_access_counter())
+        device_access
+    } else if cache_ap_boundary {
+        local_device_access
     } else {
-        device_accesses.clone()
+        None
     };
     // Timer register writes by this vCPU go through the bus; the first stop check
     // still reads the APIC. Later checks can skip it until a device access occurs.
@@ -326,7 +353,7 @@ fn quantum_loop(
             || rdtsc_read.get()
             || uart.holding_occupied()
             || {
-                if let Some(counter) = &device_accesses {
+                if let Some(counter) = local_device_access {
                     let current = counter.load(std::sync::atomic::Ordering::Relaxed);
                     if timer_devices_seen.replace(Some(current)) == Some(current) {
                         false
@@ -347,7 +374,7 @@ fn quantum_loop(
         delivered_mirror: None,
         counters: &mut counters,
         boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, cr8),
-        device_accesses: irq_device_accesses.as_deref(),
+        device_accesses: irq_device_accesses,
         polled: None,
         observation_policy: crate::irq_source::IrqObservationPolicy::for_mode(
             bus.machine().execution_mode(),
@@ -472,15 +499,21 @@ pub(crate) fn quantum_progress(report: &PagedCpl0SetReport, device_ns: u64) -> E
 }
 
 pub(crate) fn quantum_result(
-    report: PagedCpl0SetReport,
+    report: &mut PagedCpl0SetReport,
     cpu: usize,
     vcpu: &Vcpu,
     device_ns: u64,
 ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
-    let executed = quantum_progress(&report, device_ns);
+    let executed = quantum_progress(report, device_ns);
     if !is_quantum_boundary(&report.exit) {
-        let (page_fault, memory_error) = (report.page_fault, report.memory_error);
-        let error = match set_exit_to_probe_exit(report.exit) {
+        let exit = std::mem::replace(
+            &mut report.exit,
+            crate::paged_memory_adapter::PagedCpl0SetExit::Run(
+                od_isa::execute::RunExit::StopRequested,
+            ),
+        );
+        let (page_fault, memory_error) = (report.page_fault.take(), report.memory_error.take());
+        let error = match set_exit_to_probe_exit(exit) {
             Err(error) => error.into_board_error(&vcpu.state),
             Ok((_, text)) => FirmwareBoardError::VcpuQuantum {
                 cpu,
@@ -516,8 +549,8 @@ impl LoadedFirmwareBoard {
         stop: &mut dyn FnMut() -> bool,
         set: &Cpl0ProfileSet<'_>,
     ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
-        let report = self.run_exclusive_set_quantum(cpu, budget, stop, set, None, None)?;
-        quantum_result(report.cpu, cpu, &self.vcpus[cpu], report.device_ns)
+        let mut report = self.run_exclusive_set_quantum(cpu, budget, stop, set, None, None)?;
+        quantum_result(&mut report.cpu, cpu, &self.vcpus[cpu], report.device_ns)
     }
 
     /// Run one long-mode quantum on the exclusive bus. Linux carries the delivered-fault
@@ -563,7 +596,7 @@ impl LoadedFirmwareBoard {
             *set
         };
         let mut turbo = None;
-        let (report, rdtsc_ns, irq, time_error) = quantum_loop(
+        let (mut report, rdtsc_ns, irq, time_error) = quantum_loop(
             &mut self.vcpus[cpu],
             cpu,
             LoopBus::Exclusive(&mut self.bus),
@@ -581,6 +614,8 @@ impl LoadedFirmwareBoard {
                 stop_after_mmio: service_nvme,
                 stop_on_pit_write: linux,
                 irq_epoch: None,
+                device_accesses: None,
+                local_device_accesses: None,
                 windows_interleaved: false,
                 nic: None,
             },
@@ -694,7 +729,7 @@ impl ThreadQuantumEnv<'_> {
                     })
                 else {
                     // Do not wait for a contended provider without polling STOP again.
-                    std::thread::park_timeout(std::time::Duration::from_micros(200));
+                    std::thread::yield_now();
                     continue;
                 };
                 for range in written.drain(..) {
@@ -851,7 +886,7 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         None,
         false,
         None,
-        |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
+        |report, _irq, device_ns, _rdtsc_cpl, vcpu| quantum_result(report, cpu, vcpu, device_ns),
     )
 }
 
@@ -884,7 +919,10 @@ pub(crate) fn run_shared_set_quantum(
     windows_interleaved: bool,
     page_fault_signature: Option<&[u8]>,
     report_result: impl FnOnce(
-        SetQuantumReport,
+        &mut PagedCpl0SetReport,
+        IrqCounters,
+        u64,
+        Option<usize>,
         &Vcpu,
     ) -> Result<Executed, RunFailure<FirmwareBoardError>>,
 ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
@@ -922,7 +960,7 @@ pub(crate) fn run_shared_set_quantum(
     env.pump_uart_transmit();
     let set = set.route_pci_config_through_port_io();
 
-    let (report, rdtsc_ns, irq, time_error) = quantum_loop(
+    let (mut report, rdtsc_ns, irq, time_error) = quantum_loop(
         vcpu,
         cpu,
         LoopBus::Shared(env.bus),
@@ -940,6 +978,8 @@ pub(crate) fn run_shared_set_quantum(
             stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some() || env.nic.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
             irq_epoch,
+            device_accesses: Some(env.bus.device_access_counter_ref()),
+            local_device_accesses: Some(env.bus.device_access_counter_ref_for(cpu)),
             windows_interleaved,
             nic: env.nic.as_ref().map(|line| line.nic()),
         },
@@ -965,15 +1005,7 @@ pub(crate) fn run_shared_set_quantum(
     let revocation_error = turbo
         .as_mut()
         .and_then(|hook| hook.engine.take_revocation_wait_error());
-    let executed = report_result(
-        SetQuantumReport {
-            cpu: report,
-            irq,
-            device_ns,
-            rdtsc_cpl,
-        },
-        vcpu,
-    );
+    let executed = report_result(&mut report, irq, device_ns, rdtsc_cpl, vcpu);
     let executed = if let Some(error) = time_error {
         match executed {
             Ok(executed) => Err(RunFailure::after(
@@ -993,8 +1025,10 @@ pub(crate) fn run_shared_set_quantum(
     }?;
     // The instruction and its device-table access have ended. Drain before the next instruction
     // or before the worker publishes budget exhaustion for an exact-budget doorbell write.
-    if mmio_written && let Some(pending) = nvme_pending {
-        *pending = env.service_nvme_until(stop, &mut |_| {});
+    if let Some(pending) = nvme_pending {
+        if env.nvme.iter().any(crate::NvmeHandle::pending_fast) {
+            *pending = env.service_nvme_until(stop, &mut |_| {});
+        }
     }
     if mmio_written {
         env.service_xhci();
@@ -1044,7 +1078,8 @@ pub(crate) fn run_litmus_ram_quantum(
         None,
         None,
     );
-    quantum_result(report, cpu, vcpu, 0)
+    let mut report = report;
+    quantum_result(&mut report, cpu, vcpu, 0)
 }
 
 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
@@ -2877,6 +2912,7 @@ mod tests {
             board: &mut ioapic_source,
             lapic: LapicIrqSource::new(boot_lapic.clone()),
             selected_board_vector: Cell::new(None),
+            board_stable: Cell::new(None),
         };
         sender.write_icr(1, 0, 0x30).unwrap();
         assert_eq!(source.pending_vector(), Some(0x30));

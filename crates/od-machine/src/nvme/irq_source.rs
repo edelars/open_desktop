@@ -98,6 +98,10 @@ impl BoardIrqSource for NvmeIoapicIrqSource {
         self.inner.irq0_edges()
     }
 
+    fn stable_between_device_accesses(&self) -> bool {
+        self.inner.stable_between_device_accesses()
+    }
+
     fn wake_ns(&self) -> Option<u64> {
         self.sample();
         self.inner.wake_ns()

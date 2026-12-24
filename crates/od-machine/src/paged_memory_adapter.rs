@@ -3260,6 +3260,37 @@ fn run_cpl0_set_loop_impl<
     // S7-32 slice T: the journal of MSR #GP(0) of absent MSRs, taken once per call (not per
     // instruction: the hot path stays as it was).
     let msr_gp_journal = bus.machine().msr_gp_journal().cloned();
+    let turbo_fp = set.fp_state().map(std::cell::RefCell::as_ptr);
+    let turbo_fp_sse_declared = set.fp_sse_declared();
+    let turbo_cr8 = set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>);
+    let turbo_tick = turbo
+        .as_ref()
+        .and_then(|hook| hook.tick)
+        .map(|tick| tick as *const AtomicBool);
+    let mut privileged_template = crate::turbo::PrivilegedEnv {
+        policy: set.turbo_control_policy(),
+        leaf1_edx: set.turbo_leaf1_edx(),
+        count_features: set.turbo_count_features(),
+        cpu_owned_cr3: set.turbo_cpu_owned_cr3(),
+        popf_cpl0: set.turbo_popf_cpl0(),
+        efer,
+        allow_compat_target: set.turbo_allow_compat_target(),
+        syscall_cells: set.turbo_syscall_cells().map(|(efer, star, lstar, fmask)| {
+            (
+                efer as *const std::cell::Cell<u64>,
+                star as *const std::cell::Cell<u64>,
+                lstar as *const std::cell::Cell<u64>,
+                fmask as *const std::cell::Cell<u64>,
+            )
+        }),
+        kernel_gs_base: set
+            .turbo_kernel_gs_base_cell()
+            .map(|cell| cell as *const std::cell::Cell<u64>),
+        committed_write: None,
+        fp_cell: set
+            .fp_state()
+            .map(|cell| cell as *const std::cell::RefCell<od_isa::execute::GuestFpState>),
+    };
     let (exit, page_fault, memory_error) = loop {
         let compatibility32 = set.has_iretq_compatibility32()
             && od_isa::execute::cpl3_compatibility32_state(state, paging.efer());
@@ -3285,6 +3316,15 @@ fn run_cpl0_set_loop_impl<
             mmio_written
         };
         if stopped || (stop_after_mmio && mmio_stop) {
+            if stopped
+                && !mmio_stop
+                && !pit_write_pending
+                && !parallel_boundary.get()
+                && let Some(gate) = split_gate
+                && gate.quiet_until_gate_released()
+            {
+                continue;
+            }
             // The turbo engine: a quantum ended by the RDTSC tick alone goes on here, after
             // the board did what it does between two such quanta.
             if stopped
@@ -3648,9 +3688,7 @@ fn run_cpl0_set_loop_impl<
                 } else {
                     None
                 };
-                // TURBO_GEEKBENCH T6/T7/T8: the committed-write note of this loop's watch for
-                // the privileged helper's memory adapter (the general step passes `&mut
-                // watch` the same way; it is idle while the run lasts).
+                let turbo_control_before = (state.cr0, state.cr4);
                 // SAFETY (the transmute): lifetime only; `run` alone uses the view, and the
                 // closure lives until after it.
                 let committed_write_ptr = unsafe {
@@ -3659,7 +3697,8 @@ fn run_cpl0_set_loop_impl<
                         *mut (dyn FnMut(GuestPhysicalRange) + 'static),
                     >(&mut watch as &mut dyn FnMut(GuestPhysicalRange))
                 };
-                let turbo_control_before = (state.cr0, state.cr4);
+                privileged_template.efer = efer;
+                privileged_template.committed_write = Some(committed_write_ptr);
                 let mut env = crate::turbo::RunEnv {
                     ram,
                     paging,
@@ -3674,46 +3713,21 @@ fn run_cpl0_set_loop_impl<
                     instruction_budget: &mut instruction_budget,
                     cpl: if cpl3 { 3 } else { 0 },
                     mode,
-                    tick: hook.tick.map(|tick| tick as *const AtomicBool),
+                    tick: turbo_tick,
                     tsc_next: None,
-                    fp: set.fp_state().map(std::cell::RefCell::as_ptr),
-                    fp_sse_declared: set.fp_sse_declared(),
+                    fp: turbo_fp,
+                    fp_sse_declared: turbo_fp_sse_declared,
                     mmio: Some(mmio_ptr),
                     port: Some(port_ptr),
                     // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
                     // so the general step admits `MOV CR8` exactly when the cell is there).
-                    cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
+                    cr8: turbo_cr8,
                     native_stop: hook.native_stop,
                     kick_peer: hook.kick_peer,
                     // TURBO_GEEKBENCH T6/T7/T8: the set's privileged plumbing for the turbo
                     // helpers: the control policy and its gates, the SYSCALL/SYSRET cells,
                     // the SWAPGS cell and the watch note (see `PrivilegedEnv`).
-                    privileged: Some(crate::turbo::PrivilegedEnv {
-                        policy: set.turbo_control_policy(),
-                        leaf1_edx: set.turbo_leaf1_edx(),
-                        count_features: set.turbo_count_features(),
-                        cpu_owned_cr3: set.turbo_cpu_owned_cr3(),
-                        popf_cpl0: set.turbo_popf_cpl0(),
-                        efer,
-                        allow_compat_target: set.turbo_allow_compat_target(),
-                        syscall_cells: set.turbo_syscall_cells().map(
-                            |(efer, star, lstar, fmask)| {
-                                (
-                                    efer as *const std::cell::Cell<u64>,
-                                    star as *const std::cell::Cell<u64>,
-                                    lstar as *const std::cell::Cell<u64>,
-                                    fmask as *const std::cell::Cell<u64>,
-                                )
-                            },
-                        ),
-                        kernel_gs_base: set
-                            .turbo_kernel_gs_base_cell()
-                            .map(|cell| cell as *const std::cell::Cell<u64>),
-                        committed_write: Some(committed_write_ptr),
-                        fp_cell: set.fp_state().map(|cell| {
-                            cell as *const std::cell::RefCell<od_isa::execute::GuestFpState>
-                        }),
-                    }),
+                    privileged: Some(privileged_template),
                 };
                 // In the STI shadow: one instruction, then the shadow clears (as after any
                 // retired instruction of the set loop).
@@ -4017,6 +4031,16 @@ fn run_cpl0_set_loop_impl<
                         continue;
                     }
                     crate::turbo::TurboExit::Kick => {
+                        if !parallel_boundary.get()
+                            && let Some(gate) = split_gate
+                        {
+                            if gate.quiet_until_gate_released() {
+                                continue;
+                            }
+                            if outcome.kicked && gate.resume_after_kick() {
+                                continue;
+                            }
+                        }
                         break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
                     }
                     crate::turbo::TurboExit::RevocationTimeout => {

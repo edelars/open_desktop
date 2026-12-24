@@ -135,7 +135,7 @@ impl Inner {
         {
             return None;
         }
-        let now = self.clock.snapshot().now_ns();
+        let now = self.clock.now_ns();
         self.queue
             .next_deadline()
             .filter(|deadline| *deadline > now)
@@ -215,7 +215,7 @@ impl Inner {
         if self.stats.queue_faults != 0 {
             return;
         }
-        let now = self.clock.snapshot().now_ns();
+        let now = self.clock.now_ns();
         self.sync_generation();
         if self.stats.queue_faults != 0 {
             // The old generation could not be dropped: its edges must not be applied.
@@ -248,6 +248,20 @@ struct Shared {
 pub(crate) struct PitIoapicIrqSource(Arc<Shared>);
 
 impl PitIoapicIrqSource {
+    /// Non-mutating deadline query for the scheduler's hot path: when the empty certificate
+    /// is open for the current PIT generation no edge can be due, so it answers `None`
+    /// without touching the clock or the source state.
+    pub(crate) fn next_deadline_hint(&self) -> Option<u64> {
+        let time = self.0.empty_time.load(Ordering::Acquire);
+        if time != u64::MAX {
+            let generation = self.0.empty_generation.load(Ordering::Acquire);
+            if generation != u64::MAX && self.0.pit.channel0_generation() == generation {
+                return None;
+            }
+        }
+        self.next_deadline_ns()
+    }
+
     /// Deadline for the LAPIC of `cpu`, including a PIT edge routed to an AP.
     pub(crate) fn wake_ns_for(&self, cpu: usize) -> Option<u64> {
         let mut inner = self.inner();
@@ -267,7 +281,7 @@ impl PitIoapicIrqSource {
             return false;
         }
         let generation = self.0.empty_generation.load(Ordering::Acquire);
-        let now = self.0.clock.snapshot().now_ns();
+        let now = self.0.clock.now_ns();
         generation != u64::MAX
             && now != u64::MAX
             && now >= time
@@ -308,7 +322,7 @@ impl PitIoapicIrqSource {
         lapic: LocalApicHandle,
         clock: VirtualClockHandle,
     ) -> Self {
-        let now = clock.snapshot().now_ns();
+        let now = clock.now_ns();
         Self(Arc::new(Shared {
             pit: pit.clone(),
             clock: clock.clone(),
@@ -367,7 +381,7 @@ impl BoardIrqSource for PitIoapicIrqSource {
 
     fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
         let source = self.clone();
-        Some(Box::new(move || source.next_deadline_ns()))
+        Some(Box::new(move || source.next_deadline_hint()))
     }
 
     fn next_deadline_ns(&self) -> Option<u64> {
@@ -380,7 +394,7 @@ impl BoardIrqSource for PitIoapicIrqSource {
         if inner.stats.queue_faults != 0 {
             return None;
         }
-        let now = inner.clock.snapshot().now_ns();
+        let now = inner.clock.now_ns();
         let deadline = inner
             .queue
             .next_deadline()
@@ -395,6 +409,12 @@ impl BoardIrqSource for PitIoapicIrqSource {
 
     fn pit_write_ends_quantum(&self) -> bool {
         true
+    }
+
+    fn stable_between_device_accesses(&self) -> bool {
+        let time = self.0.empty_time.load(Ordering::Acquire);
+        let generation = self.0.empty_generation.load(Ordering::Acquire);
+        time != u64::MAX && self.0.pit.channel0_generation() == generation
     }
 
     fn irq0_edges(&self) -> u64 {
@@ -1058,6 +1078,21 @@ mod tests {
         rig.pit.reset();
         assert_eq!(rig.source.next_deadline_ns(), None);
         assert_eq!(rig.pit.channel0_generation(), u64::MAX);
+    }
+
+    #[test]
+    fn empty_certificate_makes_the_source_stable_and_hint_non_mutating() {
+        let mut rig = Rig::new();
+        let source = rig.source.clone();
+        assert!(!source.stable_between_device_accesses());
+        assert_eq!(source.next_deadline_ns(), None);
+        assert!(source.stable_between_device_accesses());
+        let time = source.0.empty_time.load(Ordering::Acquire);
+        assert_eq!(source.next_deadline_hint(), None);
+        assert_eq!(source.0.empty_time.load(Ordering::Acquire), time);
+        rig.program(0x34, 10);
+        assert_eq!(source.next_deadline_ns(), Some(deadline(10)));
+        assert!(!source.stable_between_device_accesses());
     }
 
     #[test]

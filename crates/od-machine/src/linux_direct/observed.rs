@@ -1,9 +1,7 @@
 use super::*;
 use crate::FirmwareBoardError;
 use crate::firmware_board::set_exit_to_probe_exit;
-use crate::firmware_board::vcpu_quantum::{
-    SetQuantumReport, is_quantum_boundary, quantum_progress,
-};
+use crate::firmware_board::vcpu_quantum::{is_quantum_boundary, quantum_progress};
 use crate::paged_memory_adapter::{PagedCpl0SetExit, SyscallEvent, SyscallUserContext};
 use crate::smp_scheduler::{Executed, RunFailure};
 use crate::vcpu::{MAX_VCPUS, Vcpu};
@@ -72,26 +70,29 @@ impl ObservedRun {
 
     pub(super) fn record(
         &mut self,
-        report: SetQuantumReport,
+        report: &mut crate::paged_memory_adapter::PagedCpl0SetReport,
+        irq: IrqCounters,
+        device_ns: u64,
+        rdtsc_cpl: Option<usize>,
         vcpu: &Vcpu,
         deadline_cut: bool,
     ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
-        let cpu = report.cpu;
-        let progress = quantum_progress(&cpu, report.device_ns);
-        self.irq.irqs_delivered += report.irq.irqs_delivered;
-        self.irq.irq_refused_masked += report.irq.irq_refused_masked;
-        self.irq.irq_refused_shadow += report.irq.irq_refused_shadow;
+        let cpu = report;
+        let progress = quantum_progress(cpu, device_ns);
+        self.irq.irqs_delivered += irq.irqs_delivered;
+        self.irq.irq_refused_masked += irq.irq_refused_masked;
+        self.irq.irq_refused_shadow += irq.irq_refused_shadow;
         self.irq.quantum_cut_by_deadline += u64::from(deadline_cut);
-        if let Some(cpl) = report.rdtsc_cpl {
+        if let Some(cpl) = rdtsc_cpl {
             self.rdtsc[cpl] += 1;
         }
         let changes = match &mut self.per_cpu_changes {
             Some(per_cpu) => &mut per_cpu[vcpu.index],
             None => &mut self.changes,
         };
-        changes.extend(cpu.translation_context_changes);
+        changes.append(&mut cpu.translation_context_changes);
         self.cpl3_retired += cpu.cpl3_retired;
-        for event in cpu.syscall_events {
+        for event in std::mem::take(&mut cpu.syscall_events) {
             self.record_syscall(event);
         }
         self.exceptions += cpu.delivered_exceptions;
@@ -103,7 +104,11 @@ impl ObservedRun {
                 PagedCpl0SetExit::UserEntry(entry) => Some(entry.clone()),
                 _ => None,
             };
-            let (exit, detail) = set_exit_to_probe_exit(cpu.exit).map_err(|error| {
+            let exit = std::mem::replace(
+                &mut cpu.exit,
+                PagedCpl0SetExit::Run(od_isa::execute::RunExit::StopRequested),
+            );
+            let (exit, detail) = set_exit_to_probe_exit(exit).map_err(|error| {
                 RunFailure::after(progress, error.into_board_error(&vcpu.state))
             })?;
             match exit {
@@ -127,8 +132,8 @@ impl ObservedRun {
                 cpu: vcpu.index,
                 exit,
                 detail,
-                page_fault: cpu.page_fault,
-                memory_error: cpu.memory_error,
+                page_fault: cpu.page_fault.take(),
+                memory_error: cpu.memory_error.take(),
                 user_entry,
             });
         }

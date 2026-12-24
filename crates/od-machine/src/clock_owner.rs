@@ -83,8 +83,9 @@ impl ParallelTimeDomain {
         self.now_mirror.load(Ordering::Acquire)
     }
 
-    fn publish_now(&self, now_ns: u64) {
-        self.now_mirror.store(now_ns, Ordering::Release);
+    pub(crate) fn publish_now(&self, now_ns: u64) {
+        // Concurrent fast-path charges may publish out of order; virtual time is monotonic.
+        self.now_mirror.fetch_max(now_ns, Ordering::AcqRel);
     }
 
     /// The owner publishes the minimum LAPIC and board deadline. MAX is a conservative
@@ -94,10 +95,10 @@ impl ParallelTimeDomain {
             .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
     }
 
-    pub(crate) fn publish_earlier_deadline(&self, deadline: u64) {
+    pub(crate) fn publish_earlier_deadline(&self, deadline: u64) -> bool {
         #[cfg(test)]
         self.last_timer_arm_ns.store(deadline, Ordering::Release);
-        self.deadline_hint.fetch_min(deadline, Ordering::AcqRel);
+        self.deadline_hint.fetch_min(deadline, Ordering::AcqRel) > deadline
     }
 
     pub(crate) fn deadline_hint(&self) -> u64 {
@@ -324,7 +325,11 @@ impl ClockOwner {
     }
 
     pub(crate) fn now_ns(&self) -> u64 {
-        self.advancer.snapshot().now_ns()
+        self.advancer.now_ns()
+    }
+
+    pub(crate) fn timer_deadline_bound(&self) -> Option<Arc<AtomicU64>> {
+        self.timer_bound.clone()
     }
 
     /// Earliest virtual-time deadline of the owner's LAPIC timers, merged with one optional
@@ -385,26 +390,18 @@ impl ClockOwner {
         {
             return Ok(vec![false; self.apics.len()]);
         }
-        let mut fired = Vec::with_capacity(self.apics.len());
-        for (cpu, apic) in self.apics.iter().enumerate() {
-            let raised = apic
-                .dispatch_timer_after_advance(&clock)
-                .map_err(|error| ClockOwnerError::Dispatch { cpu, error })?;
-            #[cfg(test)]
-            if raised {
-                if let Some(domain) = &self.parallel_time {
-                    let _ = domain.first_timer_post_ns.compare_exchange(
-                        u64::MAX,
-                        clock.now_ns(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            }
-            fired.push(raised);
-        }
-        if self.timer_bound.is_some() {
-            self.apics[0].refresh_timer_bound();
+        let fired = LocalApicHandle::dispatch_timers_after_advance(&self.apics, &clock)
+            .map_err(|(cpu, error)| ClockOwnerError::Dispatch { cpu, error })?;
+        #[cfg(test)]
+        if fired.iter().any(|&raised| raised)
+            && let Some(domain) = &self.parallel_time
+        {
+            let _ = domain.first_timer_post_ns.compare_exchange(
+                u64::MAX,
+                clock.now_ns(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         Ok(fired)
     }
@@ -828,6 +825,27 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn publish_earlier_deadline_reports_only_a_lowering() {
+        let domain = ParallelTimeDomain::new(0, 1_000_000_000);
+        assert_eq!(domain.deadline_hint(), u64::MAX);
+        assert!(domain.publish_earlier_deadline(100));
+        assert_eq!(domain.deadline_hint(), 100);
+        assert!(!domain.publish_earlier_deadline(100));
+        assert!(!domain.publish_earlier_deadline(200));
+        assert_eq!(domain.deadline_hint(), 100);
+        assert!(domain.publish_earlier_deadline(50));
+        assert_eq!(domain.deadline_hint(), 50);
+    }
+
+    #[test]
+    fn parallel_now_mirror_cannot_move_backwards() {
+        let domain = ParallelTimeDomain::new(10, 1_000_000_000);
+        domain.publish_now(20);
+        domain.publish_now(15);
+        assert_eq!(domain.now_ns(), 20);
     }
 
     #[test]

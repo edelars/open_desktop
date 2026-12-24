@@ -1,5 +1,6 @@
 //! Explicit caller-driven virtual time and its deterministic TSC conversion.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -61,28 +62,63 @@ impl VirtualClock {
     }
 }
 
+fn clock_at(now_ns: u64, tsc_hz: u64) -> VirtualClock {
+    let tsc = (u128::from(now_ns) * u128::from(tsc_hz) / NANOS_PER_SECOND) as u64;
+    VirtualClock {
+        now_ns,
+        tsc_hz,
+        tsc,
+    }
+}
+
 /// Cloneable observation handle for one virtual time domain.
 ///
 /// The vCPU session remains the only public time advancer. Devices can share
 /// this handle so guest-visible timers and RDTSC observe the same clock.
 #[derive(Debug)]
 struct VirtualClockState {
-    clock: VirtualClock,
-    advancer_claimed: bool,
-    dispatch_allowed: bool,
+    now_ns: AtomicU64,
+    tsc_hz: u64,
+    advancer_claimed: AtomicBool,
+    dispatch_allowed: AtomicBool,
+    write_lock: Mutex<()>,
+}
+
+impl VirtualClockState {
+    fn snapshot(&self) -> VirtualClock {
+        clock_at(self.now_ns.load(Ordering::Acquire), self.tsc_hz)
+    }
+
+    fn advance(&self, delta_ns: u64) -> Result<VirtualClock, VirtualClockError> {
+        let mut now = self.now_ns.load(Ordering::Acquire);
+        loop {
+            let mut clock = clock_at(now, self.tsc_hz);
+            clock.advance_time_ns(delta_ns)?;
+            match self.now_ns.compare_exchange_weak(
+                now,
+                clock.now_ns(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(clock),
+                Err(actual) => now = actual,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
-pub struct VirtualClockHandle(Arc<Mutex<VirtualClockState>>);
+pub struct VirtualClockHandle(Arc<VirtualClockState>);
 
 /// Unique advancement capability claimed by one vCPU session.
 #[derive(Debug)]
-pub(crate) struct VirtualClockAdvancer(Arc<Mutex<VirtualClockState>>);
+pub(crate) struct VirtualClockAdvancer(Arc<VirtualClockState>);
 
 /// A time sampled by the unique advancer, which remains exclusively borrowed for the dispatch.
 pub(crate) struct AdvancedClock<'a> {
     advancer: &'a mut VirtualClockAdvancer,
     now_ns: u64,
+    dispatch_allowed: bool,
 }
 
 impl AdvancedClock<'_> {
@@ -92,6 +128,10 @@ impl AdvancedClock<'_> {
 
     pub(crate) fn is_clock(&self, clock: &VirtualClockHandle) -> bool {
         Arc::ptr_eq(&self.advancer.0, &clock.0)
+    }
+
+    pub(crate) fn dispatch_allowed(&self) -> bool {
+        self.dispatch_allowed
     }
 }
 
@@ -110,34 +150,48 @@ impl VirtualClockHandle {
 
     #[cfg(test)]
     pub(crate) fn test_while_locked<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.0.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
 
     pub fn snapshot(&self) -> VirtualClock {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
+        self.0.snapshot()
+    }
+
+    /// Current virtual nanoseconds without computing the TSC projection.
+    #[inline]
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.0.now_ns.load(Ordering::Acquire)
     }
 
     pub(crate) fn with_dispatch_guard<R>(&self, f: impl FnOnce(VirtualClock, bool) -> R) -> R {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        f(state.clock, state.dispatch_allowed)
+        f(
+            self.0.snapshot(),
+            self.0.dispatch_allowed.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn advance_standalone(&self, delta_ns: u64) -> Result<(), VirtualClockError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.advancer_claimed {
+        let _guard = self.0.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.advancer_claimed.load(Ordering::Acquire) {
             return Err(VirtualClockError::ClockAlreadyOwned);
         }
-        state.clock.advance_time_ns(delta_ns)
+        self.0.advance(delta_ns)?;
+        Ok(())
+    }
+
+    pub(crate) fn charge_shared(&self, delta_ns: u64) -> Result<(), VirtualClockError> {
+        self.0.advance(delta_ns)?;
+        Ok(())
     }
 
     pub(crate) fn claim_advancer(&self) -> Result<VirtualClockAdvancer, VirtualClockError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.advancer_claimed {
+        let _guard = self.0.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.advancer_claimed.load(Ordering::Acquire) {
             return Err(VirtualClockError::ClockAlreadyOwned);
         }
-        state.advancer_claimed = true;
-        state.dispatch_allowed = true;
+        self.0.advancer_claimed.store(true, Ordering::Release);
+        self.0.dispatch_allowed.store(true, Ordering::Release);
         Ok(VirtualClockAdvancer(Arc::clone(&self.0)))
     }
 }
@@ -147,51 +201,49 @@ impl VirtualClockAdvancer {
         &mut self,
         delta_ns: u64,
     ) -> Result<AdvancedClock<'_>, VirtualClockError> {
-        let now_ns = {
-            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.clock.advance_time_ns(delta_ns)?;
-            state.clock.now_ns()
-        };
+        let clock = self.0.advance(delta_ns)?;
+        let dispatch_allowed = self.0.dispatch_allowed.load(Ordering::Acquire);
         Ok(AdvancedClock {
             advancer: self,
-            now_ns,
+            now_ns: clock.now_ns(),
+            dispatch_allowed,
         })
     }
 
     pub(crate) fn snapshot(&self) -> VirtualClock {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
+        self.0.snapshot()
+    }
+
+    #[inline]
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.0.now_ns.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_dispatch_allowed(&self, allowed: bool) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dispatch_allowed = allowed;
+        self.0.dispatch_allowed.store(allowed, Ordering::Release);
     }
 
     pub(crate) fn advance_time_ns(&self, delta_ns: u64) -> Result<(), VirtualClockError> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clock
-            .advance_time_ns(delta_ns)
+        self.0.advance(delta_ns)?;
+        Ok(())
     }
 }
 
 impl From<VirtualClock> for VirtualClockHandle {
     fn from(clock: VirtualClock) -> Self {
-        Self(Arc::new(Mutex::new(VirtualClockState {
-            clock,
-            advancer_claimed: false,
-            dispatch_allowed: true,
-        })))
+        Self(Arc::new(VirtualClockState {
+            now_ns: AtomicU64::new(clock.now_ns()),
+            tsc_hz: clock.tsc_hz(),
+            advancer_claimed: AtomicBool::new(false),
+            dispatch_allowed: AtomicBool::new(true),
+            write_lock: Mutex::new(()),
+        }))
     }
 }
 
 impl Drop for VirtualClockAdvancer {
     fn drop(&mut self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.dispatch_allowed = false;
+        self.0.dispatch_allowed.store(false, Ordering::Release);
     }
 }
 
@@ -252,6 +304,18 @@ mod tests {
             VirtualClock::new(0),
             Err(VirtualClockError::ZeroTscFrequency)
         );
+    }
+
+    #[test]
+    fn now_ns_tracks_the_advancer_without_a_tsc_projection() {
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut advancer = clock.claim_advancer().unwrap();
+        let advanced = advancer.advance_for_dispatch(1234).unwrap();
+        assert_eq!(advanced.now_ns(), 1234);
+        assert_eq!(clock.now_ns(), 1234);
+        assert_eq!(clock.snapshot().tsc(), 1234);
+        clock.charge_shared(6).unwrap();
+        assert_eq!(clock.now_ns(), 1240);
     }
 
     #[test]

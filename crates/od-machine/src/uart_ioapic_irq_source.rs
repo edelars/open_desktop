@@ -47,6 +47,7 @@ struct Inner {
     /// S6-33 lock order) and is held across the sample.
     line: Mutex<Line>,
     accepted_generation: AtomicU64,
+    com2_accepted_generation: AtomicU64,
     /// The COM2 agent channel UART on INTIN3 (S11-21), with its own sample state.
     com2: Option<Com2>,
 }
@@ -123,6 +124,7 @@ impl UartIoapicIrqSource {
             io_apic,
             line: Mutex::new(Line::default()),
             accepted_generation: AtomicU64::new(u64::MAX),
+            com2_accepted_generation: AtomicU64::new(u64::MAX),
             com2,
         }))
     }
@@ -174,10 +176,14 @@ impl UartIoapicIrqSource {
             }
         }
         if let Some(com2) = &inner.com2 {
+            let (level, generation) = com2.uart.irq_snapshot();
             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
-            Self::sample_line(&mut state, com2.uart.interrupt_line(), |level| {
-                inner.io_apic.set_intin3(level)
-            });
+            Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin3(level));
+            if state.level == level {
+                inner
+                    .com2_accepted_generation
+                    .store(generation, Ordering::Release);
+            }
         }
     }
 
@@ -235,6 +241,25 @@ impl BoardIrqSource for UartIoapicIrqSource {
 
     fn irq0_edges(&self) -> u64 {
         self.0.pit_ioapic.irq0_edges()
+    }
+
+    fn stable_between_device_accesses(&self) -> bool {
+        let inner = &*self.0;
+        if !inner.pit_ioapic.stable_between_device_accesses() {
+            return false;
+        }
+        let generation = inner.uart.irq_generation();
+        let accepted = inner.accepted_generation.load(Ordering::Acquire);
+        if accepted == u64::MAX || accepted != generation {
+            return false;
+        }
+        if let Some(com2) = &inner.com2 {
+            let current = com2.uart.irq_generation();
+            if inner.com2_accepted_generation.load(Ordering::Acquire) != current {
+                return false;
+            }
+        }
+        true
     }
 
     fn wake_ns(&self) -> Option<u64> {
@@ -329,6 +354,29 @@ mod irq_generation_tests {
             thread.join().unwrap();
         }
         assert_eq!(second.0.accepted_generation.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn asynchronous_host_receive_clears_the_stable_answer_until_sampled() {
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let pit = Pit8254Devices::new(clock.clone());
+        let lapic = LocalApic::with_cpus(1).unwrap().handle();
+        let io = IoApic::new(lapic.clone());
+        let pit_source = PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic, clock);
+        assert_eq!(pit_source.next_deadline_ns(), None);
+        let (mut uart, handle) = Uart16550PollingTx::new_with_handle();
+        let source = UartIoapicIrqSource::new(pit_source, handle.clone(), io.handle());
+        source.sample();
+        assert!(source.stable_between_device_accesses());
+        write(&mut uart, 4, 8);
+        write(&mut uart, 1, 1);
+        handle.inject_received_byte(1).unwrap();
+        assert!(
+            !source.stable_between_device_accesses(),
+            "a host receive byte must invalidate the cached answer"
+        );
+        source.sample();
+        assert!(source.stable_between_device_accesses());
     }
 
     #[test]

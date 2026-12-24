@@ -7394,6 +7394,7 @@ fn assemble_board_with_layout(
         ports,
     )
     .map_err(FirmwareBoardError::BusBuild)?;
+    bus.set_local_apic(lapic_handle.clone());
     if let Some(device_index) = nic_pio_device_index {
         bus.register_nic_pio_slot(
             device_index,

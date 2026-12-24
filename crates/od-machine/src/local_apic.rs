@@ -31,6 +31,7 @@ pub const LOCAL_APIC_MMIO_BASE: u64 = 0xfee0_0000;
 pub const LOCAL_APIC_MMIO_SIZE: u64 = 0x1000;
 
 #[derive(Default)]
+#[repr(align(128))]
 struct ApicCacheSlot {
     tpr: AtomicU8,
     timer_writes: AtomicU64,
@@ -42,6 +43,20 @@ struct ApicCacheSlot {
     pending_sipi: AtomicU8,
     pending_sipi_valid: AtomicBool,
     pending_nmi: AtomicBool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SlotValues {
+    tpr: u8,
+    timer_writes: u64,
+    eligible: u8,
+    eligible_valid: bool,
+    deadline_ns: u64,
+    deadline_valid: bool,
+    pending_init: bool,
+    pending_sipi: u8,
+    pending_sipi_valid: bool,
+    pending_nmi: bool,
 }
 
 /// Live-pair wrapper: cached atomics are not part of `PairState`, its clones, or snapshots.
@@ -64,7 +79,10 @@ impl std::fmt::Debug for ApicPairMutex {
 impl ApicPairMutex {
     fn new(pair: PairState) -> Self {
         let slots = std::array::from_fn(|_| ApicCacheSlot::default());
-        let count = Self::write_slots(&slots, &pair);
+        let count = pair.cpus.len().min(MAX_VCPUS);
+        for (index, cpu) in pair.cpus.iter().take(count).enumerate() {
+            Self::store_slot(&slots[index], Self::slot_values(cpu));
+        }
         Self {
             inner: MeasuredMutex::new(pair),
             sequence: AtomicU64::new(2),
@@ -74,35 +92,57 @@ impl ApicPairMutex {
         }
     }
 
-    fn write_slots(slots: &[ApicCacheSlot; MAX_VCPUS], pair: &PairState) -> usize {
-        let count = pair.cpus.len().min(MAX_VCPUS);
-        for (index, cpu) in pair.cpus.iter().take(count).enumerate() {
-            let slot = &slots[index];
-            let deadline = cpu.timer.as_ref().and_then(|timer| {
-                (timer.lvt & MASK == 0)
-                    .then(|| timer.queue.next_deadline())
-                    .flatten()
-            });
-            let eligible = cpu.local.eligible();
-            slot.tpr.store(cpu.local.tpr, Ordering::SeqCst);
-            slot.timer_writes.store(cpu.timer_writes, Ordering::SeqCst);
-            slot.eligible.store(eligible.unwrap_or(0), Ordering::SeqCst);
-            slot.eligible_valid
-                .store(eligible.is_some(), Ordering::SeqCst);
-            slot.deadline_ns
-                .store(deadline.unwrap_or(0), Ordering::SeqCst);
-            slot.deadline_valid
-                .store(deadline.is_some(), Ordering::SeqCst);
-            slot.pending_init
-                .store(cpu.local.pending_init, Ordering::SeqCst);
-            slot.pending_sipi
-                .store(cpu.local.pending_sipi.unwrap_or(0), Ordering::SeqCst);
-            slot.pending_sipi_valid
-                .store(cpu.local.pending_sipi.is_some(), Ordering::SeqCst);
-            slot.pending_nmi
-                .store(cpu.local.pending_nmi, Ordering::SeqCst);
+    fn slot_values(cpu: &crate::apic_pair::CpuApic) -> SlotValues {
+        let deadline = cpu.timer.as_ref().and_then(|timer| {
+            (timer.lvt & MASK == 0)
+                .then(|| timer.queue.next_deadline())
+                .flatten()
+        });
+        let eligible = cpu.local.eligible();
+        SlotValues {
+            tpr: cpu.local.tpr,
+            timer_writes: cpu.timer_writes,
+            eligible: eligible.unwrap_or(0),
+            eligible_valid: eligible.is_some(),
+            deadline_ns: deadline.unwrap_or(0),
+            deadline_valid: deadline.is_some(),
+            pending_init: cpu.local.pending_init,
+            pending_sipi: cpu.local.pending_sipi.unwrap_or(0),
+            pending_sipi_valid: cpu.local.pending_sipi.is_some(),
+            pending_nmi: cpu.local.pending_nmi,
         }
-        count
+    }
+
+    fn store_slot(slot: &ApicCacheSlot, values: SlotValues) {
+        slot.tpr.store(values.tpr, Ordering::SeqCst);
+        slot.timer_writes
+            .store(values.timer_writes, Ordering::SeqCst);
+        slot.eligible.store(values.eligible, Ordering::SeqCst);
+        slot.eligible_valid
+            .store(values.eligible_valid, Ordering::SeqCst);
+        slot.deadline_ns.store(values.deadline_ns, Ordering::SeqCst);
+        slot.deadline_valid
+            .store(values.deadline_valid, Ordering::SeqCst);
+        slot.pending_init
+            .store(values.pending_init, Ordering::SeqCst);
+        slot.pending_sipi
+            .store(values.pending_sipi, Ordering::SeqCst);
+        slot.pending_sipi_valid
+            .store(values.pending_sipi_valid, Ordering::SeqCst);
+        slot.pending_nmi.store(values.pending_nmi, Ordering::SeqCst);
+    }
+
+    fn slot_matches(slot: &ApicCacheSlot, values: SlotValues) -> bool {
+        slot.tpr.load(Ordering::SeqCst) == values.tpr
+            && slot.timer_writes.load(Ordering::SeqCst) == values.timer_writes
+            && slot.eligible.load(Ordering::SeqCst) == values.eligible
+            && slot.eligible_valid.load(Ordering::SeqCst) == values.eligible_valid
+            && slot.deadline_ns.load(Ordering::SeqCst) == values.deadline_ns
+            && slot.deadline_valid.load(Ordering::SeqCst) == values.deadline_valid
+            && slot.pending_init.load(Ordering::SeqCst) == values.pending_init
+            && slot.pending_sipi.load(Ordering::SeqCst) == values.pending_sipi
+            && slot.pending_sipi_valid.load(Ordering::SeqCst) == values.pending_sipi_valid
+            && slot.pending_nmi.load(Ordering::SeqCst) == values.pending_nmi
     }
 
     pub(crate) fn lock(&self) -> LockResult<ApicPairGuard<'_>> {
@@ -153,24 +193,45 @@ impl ApicPairMutex {
         self.inner.reset_metrics();
     }
 
-    fn cached<T>(&self, cpu: usize, read: impl FnOnce(&ApicCacheSlot) -> T) -> Option<T> {
+    fn cached<T>(&self, cpu: usize, read: impl Fn(&ApicCacheSlot) -> T) -> Option<T> {
         if cpu >= MAX_VCPUS || self.disabled.load(Ordering::SeqCst) {
             return None;
         }
-        let before = self.sequence.load(Ordering::SeqCst);
-        if before & 1 != 0 {
-            return None;
+        let attempts = 64;
+        for attempt in 0..attempts {
+            let before = self.sequence.load(Ordering::SeqCst);
+            if before & 1 != 0 {
+                if attempt + 1 < attempts {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return None;
+            }
+            let slot = &self.slots[cpu];
+            let value = read(slot);
+            let count = self.cpu_count.load(Ordering::SeqCst);
+            let after = self.sequence.load(Ordering::SeqCst);
+            if before == after && after & 1 == 0 && (cpu as u64) < count {
+                return Some(value);
+            }
+            if attempt + 1 < attempts {
+                std::hint::spin_loop();
+            }
         }
-        let slot = &self.slots[cpu];
-        let value = read(slot);
-        let count = self.cpu_count.load(Ordering::SeqCst);
-        let after = self.sequence.load(Ordering::SeqCst);
-        (before == after && after & 1 == 0 && (cpu as u64) < count).then_some(value)
+        None
     }
 
     fn publish_locked(&self, pair: &PairState) {
-        let count = Self::write_slots(&self.slots, pair);
+        let count = pair.cpus.len().min(MAX_VCPUS);
         self.cpu_count.store(count as u64, Ordering::SeqCst);
+        for (index, cpu) in pair.cpus.iter().take(count).enumerate() {
+            let values = Self::slot_values(cpu);
+            let slot = &self.slots[index];
+            if Self::slot_matches(slot, values) {
+                continue;
+            }
+            Self::store_slot(slot, values);
+        }
     }
 }
 
@@ -457,6 +518,29 @@ fn dispatch_timer_locked(
     })
 }
 
+fn dispatch_timer_after_advance_locked(
+    pair: &mut crate::apic_pair::PairState,
+    cpu: usize,
+    clock: &crate::virtual_clock::AdvancedClock<'_>,
+) -> Result<bool, DeviceError> {
+    let Some(timer) = pair.cpus[cpu].timer.as_ref() else {
+        return Ok(false);
+    };
+    if clock.is_clock(&timer.clock) {
+        match timer
+            .queue
+            .peek_due(timer.queue.generation(), clock.now_ns())
+        {
+            Ok(None) => return Ok(false),
+            Ok(Some(_)) => {
+                return dispatch_due_locked(pair, cpu, clock.now_ns(), clock.dispatch_allowed());
+            }
+            Err(_) => return dispatch_timer_locked(pair, cpu),
+        }
+    }
+    dispatch_timer_locked(pair, cpu)
+}
+
 /// Dispatch one due timer event of `cpu` while the pair is locked: consume (or re-arm the
 /// periodic) queue entry and publish the vector to the IRR. `now_ns` and `dispatch_allowed`
 /// come from the caller's clock guard, so the clock is never locked twice.
@@ -507,6 +591,24 @@ fn dispatch_due_locked(
 }
 
 impl LocalApicHandle {
+    /// Direct MMIO access to this vCPU's Local APIC without the device-table lock.
+    pub(crate) fn read_mmio_from_cpu(
+        &self,
+        cpu: usize,
+        a: DeviceAccess,
+    ) -> Result<u64, DeviceError> {
+        read_local_apic(&self.0, cpu, a)
+    }
+
+    pub(crate) fn write_mmio_from_cpu(
+        &self,
+        cpu: usize,
+        a: DeviceAccess,
+        value: u64,
+    ) -> Result<(), DeviceError> {
+        write_local_apic(&self.0, cpu, a, value)
+    }
+
     /// Certify one pair whose every timer observes the owner's clock. The bound is
     /// conservative for all of its timers, including masked entries and omitted vCPUs.
     pub(crate) fn shared_timer_bound(
@@ -570,7 +672,7 @@ impl LocalApicHandle {
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus[self.1].local)
     }
-    fn cached<T>(&self, read: impl FnOnce(&ApicCacheSlot) -> T) -> Option<T> {
+    fn cached<T>(&self, read: impl Fn(&ApicCacheSlot) -> T) -> Option<T> {
         self.0.cached(self.1, read)
     }
     /// The INIT and SIPI waiting in this LAPIC, without consuming them (S6-13).
@@ -815,20 +917,51 @@ impl LocalApicHandle {
         clock: &crate::virtual_clock::AdvancedClock<'_>,
     ) -> Result<bool, DeviceError> {
         let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(timer) = pair.cpus[self.1].timer.as_ref() else {
-            return Ok(false);
+        dispatch_timer_after_advance_locked(&mut pair, self.1, clock)
+    }
+
+    /// Dispatch the timers of all vCPUs of one board after a clock advance, taking the APIC
+    /// pair lock once instead of once per vCPU, and refresh the pair's timer lower bound under
+    /// the same lock.
+    pub(crate) fn dispatch_timers_after_advance(
+        apics: &[Self],
+        clock: &crate::virtual_clock::AdvancedClock<'_>,
+    ) -> Result<Vec<bool>, (usize, DeviceError)> {
+        let Some(first) = apics.first() else {
+            return Ok(Vec::new());
         };
-        if clock.is_clock(&timer.clock)
-            && matches!(
-                timer
-                    .queue
-                    .peek_due(timer.queue.generation(), clock.now_ns()),
-                Ok(None)
-            )
-        {
-            return Ok(false);
+        if !apics.iter().all(|apic| Arc::ptr_eq(&apic.0, &first.0)) {
+            let mut fired = Vec::with_capacity(apics.len());
+            for apic in apics {
+                fired.push(
+                    apic.dispatch_timer_after_advance(clock)
+                        .map_err(|error| (apic.1, error))?,
+                );
+            }
+            return Ok(fired);
         }
-        dispatch_timer_locked(&mut pair, self.1)
+        let mut pair = first.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fired = Vec::with_capacity(apics.len());
+        for apic in apics {
+            fired.push(
+                dispatch_timer_after_advance_locked(&mut pair, apic.1, clock)
+                    .map_err(|error| (apic.1, error))?,
+            );
+        }
+        let bound = pair
+            .cpus
+            .iter()
+            .filter_map(|cpu| {
+                cpu.timer
+                    .as_ref()
+                    .and_then(|timer| timer.queue.next_deadline())
+            })
+            .min()
+            .unwrap_or(u64::MAX);
+        pair.timer_deadline_bound
+            .0
+            .store(bound, std::sync::atomic::Ordering::Release);
+        Ok(fired)
     }
 
     /// S7-32: the TPR (offset 0x80), read without any other effect.
@@ -1282,56 +1415,14 @@ impl BusDevice for LocalApic {
     fn write(&mut self, a: DeviceAccess, value: u64) -> Result<(), DeviceError> {
         self.write_from_cpu(BOOT_VCPU_INDEX, a, value)
     }
-    /// The window of the LAPIC of vCPU `cpu`; there is no such LAPIC when the board has fewer
-    /// vCPUs, which is `UnsupportedConfiguration`.
+    fn write_needs_board_service_for(&self, access: DeviceAccess) -> bool {
+        // Timer register writes create a deadline the current quantum budget does not know:
+        // those end the quantum. EOI and other LAPIC register writes only change local APIC
+        // state, which the boundary poll observes without a worker round trip.
+        matches!(access.offset, 0x320 | 0x380 | 0x390 | 0x3e0)
+    }
     fn read_from_cpu(&mut self, cpu: usize, a: DeviceAccess) -> Result<u64, DeviceError> {
-        let offset = validate(a)?;
-        let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let apic = pair
-            .cpus
-            .get_mut(cpu)
-            .ok_or(DeviceError::UnsupportedConfiguration)?;
-        if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
-            if !apic.local.global_enabled {
-                return Err(DeviceError::UnsupportedConfiguration);
-            }
-            let t = apic.timer.as_ref().ok_or(DeviceError::UnknownOffset)?;
-            return Ok(u64::from(match offset {
-                0x320 => t.lvt,
-                0x380 => t.initial,
-                0x390 => t.current(),
-                _ => t.divide,
-            }));
-        }
-        {
-            let s = &mut apic.local;
-            if !s.global_enabled {
-                return Err(DeviceError::UnsupportedConfiguration);
-            }
-            let value = match offset {
-                // The xAPIC ID register holds the APIC ID in bits 31:24; APIC ID = vCPU index.
-                0x20 => (cpu as u32) << 24,
-                0x30 => VERSION,
-                0xd0 => s.ldr,
-                0xe0 => s.dfr,
-                0x280 => s.esr,
-                0x340 => s.pmc_lvt,
-                0x350 => s.lint0,
-                0x360 => s.lint1,
-                0x370 => s.error_lvt,
-                0x80 => u32::from(s.tpr),
-                0xa0 => u32::from(s.ppr()),
-                0xb0 => return Err(DeviceError::WriteOnly),
-                0xf0 => u32::from(s.svr),
-                0x300 => s.icr_low,
-                0x310 => s.icr_high,
-                _ if bank(offset, 0x100).is_some() => s.isr[bank(offset, 0x100).unwrap()],
-                _ if bank(offset, 0x180).is_some() => s.tmr[bank(offset, 0x180).unwrap()],
-                _ if bank(offset, 0x200).is_some() => s.irr[bank(offset, 0x200).unwrap()],
-                _ => return Err(DeviceError::UnknownOffset),
-            };
-            Ok(u64::from(value))
-        }
+        read_local_apic(&self.0, cpu, a)
     }
     fn write_from_cpu(
         &mut self,
@@ -1339,251 +1430,324 @@ impl BusDevice for LocalApic {
         a: DeviceAccess,
         value: u64,
     ) -> Result<(), DeviceError> {
-        let offset = validate(a)?;
-        let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if cpu >= pair.cpus.len() {
-            return Err(DeviceError::UnsupportedConfiguration);
-        }
-        {
-            if !pair.cpus[cpu].local.global_enabled {
-                return Err(DeviceError::UnsupportedConfiguration);
-            }
-            if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
-                // Invalidate before reading time: an arm may commit after the owner advances.
-                if matches!(offset, 0x380 | 0x3e0) {
-                    pair.timer_deadline_bound
-                        .0
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
-                let (mut now_ns, due, clock) = {
-                    let timer = pair.cpus[cpu]
-                        .timer
-                        .as_ref()
-                        .ok_or(DeviceError::UnknownOffset)?;
-                    let now_ns = timer.clock.snapshot().now_ns();
-                    (now_ns, timer.due_at(now_ns), timer.clock.clone())
-                };
-                #[cfg(test)]
-                if offset == 0x380 {
-                    TIMER_ARM_TEST_HOOK.with(|slot| {
-                        if let Some(hook) = slot.borrow_mut().take() {
-                            hook();
-                        }
-                    });
-                }
-                if offset == 0x390 {
-                    return Err(DeviceError::ReadOnly);
-                }
-                // A due event is dispatched before the write, not refused: the guest's write is
-                // architectural and the pending interrupt must not be lost (ISSUE-840). The
-                // refusal stays only if the dispatch cannot consume the event; a periodic
-                // re-arm that falls due again is the next event, which the guest write may
-                // legitimately replace.
-                if due {
-                    let dispatched = clock.with_dispatch_guard(|clock, dispatch_allowed| {
-                        dispatch_due_locked(&mut pair, cpu, clock.now_ns(), dispatch_allowed)
-                    })?;
-                    if !dispatched {
-                        return Err(DeviceError::Busy);
-                    }
-                    now_ns = clock.snapshot().now_ns();
-                }
-                match offset {
-                    0x320 => {
-                        // Intel SDM rev. 090, Vol. 3A §13.5.4: changing modes does
-                        // not start the timer. Keep the active countdown; the new mode
-                        // determines whether it reloads when the count reaches zero.
-                        // A masked LVT is accepted even when its vector is below 16. The SDM
-                        // permits an APIC to report that illegal vector through ESR regardless
-                        // of the mask bit; that optional ESR source is outside this model.
-                        if value & !u64::from(MASK | PERIODIC | 0xff) != 0
-                            || (value & u64::from(MASK) == 0 && value & 0xff < 16)
-                            || (value & u64::from(MASK) == 0
-                                && pair.cpus[cpu].local.svr & 0x100 == 0)
-                            || (value & u64::from(MASK) == 0
-                                && pair.level_vector_reserved(cpu, value as u8))
-                        {
-                            return Err(DeviceError::UnsupportedConfiguration);
-                        }
-                        pair.cpus[cpu].timer.as_mut().unwrap().lvt = value as u32;
-                        pair.cpus[cpu].timer_writes += 1;
-                        let timer = pair.cpus[cpu].timer.as_ref().unwrap();
-                        let deadline = (timer.lvt & MASK == 0)
-                            .then(|| timer.queue.next_deadline())
-                            .flatten();
-                        pair.timer_deadline_sink.notify(deadline);
-                        return Ok(());
-                    }
-                    0x380 if value <= u64::from(u32::MAX) => {
-                        let armed = pair.cpus[cpu]
-                            .timer
-                            .as_mut()
-                            .unwrap()
-                            .arm_at(now_ns, value as u32);
-                        if armed.is_ok() {
-                            pair.cpus[cpu].timer_writes += 1;
-                            let timer = pair.cpus[cpu].timer.as_ref().unwrap();
-                            let deadline = (timer.lvt & MASK == 0)
-                                .then(|| timer.queue.next_deadline())
-                                .flatten();
-                            pair.timer_deadline_sink.notify(deadline);
-                        }
-                        return armed;
-                    }
-                    0x3e0 if value & !0xb == 0 => {
-                        let result = pair.cpus[cpu]
-                            .timer
-                            .as_mut()
-                            .unwrap()
-                            .set_divide_at(now_ns, value as u32);
-                        if result.is_ok() {
-                            pair.cpus[cpu].timer_writes += 1;
-                            let timer = pair.cpus[cpu].timer.as_ref().unwrap();
-                            let deadline = (timer.lvt & MASK == 0)
-                                .then(|| timer.queue.next_deadline())
-                                .flatten();
-                            pair.timer_deadline_sink.notify(deadline);
-                        }
-                        return result;
-                    }
-                    _ => return Err(DeviceError::UnsupportedConfiguration),
-                }
-            }
-            match offset {
-                0x80 if value <= 0xff => {
-                    pair.cpus[cpu].local.tpr = value as u8;
-                    Ok(())
-                }
-                // S7-32: bit 9 (focus processor checking disable) is stored; with one target per
-                // message it changes nothing. Bit 12 (EOI broadcast suppression) stays refused:
-                // VERSION does not advertise it.
-                0xf0 if value & !0x3ff == 0 => {
-                    if value & 0x100 == 0 {
-                        if pair.awaits_eoi(cpu) {
-                            return Err(DeviceError::UnsupportedConfiguration);
-                        }
-                        // Software disable masks every LVT entry (SDM 13.4.7.2): the
-                        // timer cannot deliver, so its queued deadline is dropped too.
-                        // The LVT keeps its vector and mode but is masked; only a new
-                        // initial count arms it again.
-                        if let Some(timer) = pair.cpus[cpu].timer.as_mut() {
-                            timer.lvt |= MASK;
-                            let generation = timer.queue.generation();
-                            timer
-                                .queue
-                                .replace_single(generation, None)
-                                .map_err(|_| DeviceError::UnsupportedConfiguration)?;
-                        }
-                        pair.cpus[cpu].local.lint0 |= MASK;
-                        pair.cpus[cpu].local.lint1 |= MASK;
-                        pair.cpus[cpu].local.error_lvt |= MASK;
-                        pair.cpus[cpu].local.pmc_lvt |= MASK;
-                    }
-                    pair.cpus[cpu].local.svr = value as u16;
-                    Ok(())
-                }
-                0xb0 if value == 0 => pair.eoi(cpu),
-                // Interprocessor interrupt by the matrix of SMP_CONTRACT.md 5 (S6-12, S6-13).
-                // Delivery completes here: a Fixed request is in the IRR of every target, an INIT
-                // or SIPI is pending in the LAPIC of its target. Delivery Status (bit 12) is
-                // device-owned, always Idle, and dropped from the stored command. A refused
-                // command changes nothing.
-                0x300 => {
-                    let command = decode_icr(&pair, cpu, value)?;
-                    let (kind, targets) = match &command {
-                        IpiCommand::Fixed { targets, vector } => {
-                            let word = usize::from(*vector / 32);
-                            let bit = 1u32 << (*vector % 32);
-                            let accepted = targets
-                                .iter()
-                                .copied()
-                                .filter(|&target| pair.cpus[target].local.irr[word] & bit == 0)
-                                .collect();
-                            pair.edge_all(targets, *vector)?;
-                            (Some(0), accepted)
-                        }
-                        IpiCommand::Nmi { targets } => {
-                            let accepted = targets
-                                .iter()
-                                .copied()
-                                .filter(|&target| !pair.cpus[target].local.pending_nmi)
-                                .collect();
-                            pair.queue_nmi(targets)?;
-                            (Some(1), accepted)
-                        }
-                        IpiCommand::InitAssert { target } => {
-                            let accepted = !pair.cpus[*target].local.pending_init;
-                            pair.queue_init(*target)?;
-                            (Some(2), if accepted { vec![*target] } else { Vec::new() })
-                        }
-                        IpiCommand::Startup { target, vector } => {
-                            let accepted = pair.cpus[*target].local.pending_sipi.is_none();
-                            pair.queue_sipi(*target, *vector)?;
-                            (Some(3), if accepted { vec![*target] } else { Vec::new() })
-                        }
-                        IpiCommand::InitDeassert => (None, Vec::new()),
-                    };
-                    if let Some(kind) = kind {
-                        pair.cpus[cpu].ipi_sent[kind] += 1;
-                        for target in targets {
-                            pair.cpus[target].ipi_received[kind] += 1;
-                        }
-                    }
-                    pair.cpus[cpu].local.icr_low = value as u32 & !ICR_DELIVERY_STATUS;
-                    Ok(())
-                }
-                0x310 if value & !0xff00_0000 == 0 => {
-                    pair.cpus[cpu].local.icr_high = value as u32;
-                    Ok(())
-                }
-                // PMC/LINT0/LINT1/Error LVT (S4-25f, S7-32 slice M): storage and mask only.
-                // Unmasking is refused while software disabled, like the Timer LVT.
-                0x340 | 0x350 | 0x360 | 0x370
-                    if storage_lvt_write_valid(offset, value)
-                        && (value & u64::from(MASK) != 0
-                            || pair.cpus[cpu].local.svr & 0x100 != 0) =>
-                {
-                    let stored = value as u32 & !LVT_READ_ONLY_BITS;
-                    match offset {
-                        0x340 => pair.cpus[cpu].local.pmc_lvt = stored,
-                        0x350 => pair.cpus[cpu].local.lint0 = stored,
-                        0x360 => pair.cpus[cpu].local.lint1 = stored,
-                        _ => pair.cpus[cpu].local.error_lvt = stored,
-                    }
-                    Ok(())
-                }
-                // Logical destination routing is not modelled. DFR keeps only
-                // the model nibble (flat 0xf, cluster 0x0); bits 27:0 read 1.
-                0xe0 if value <= u64::from(u32::MAX) && matches!(value >> 28, 0 | 0xf) => {
-                    pair.cpus[cpu].local.dfr = value as u32 | 0x0fff_ffff;
-                    Ok(())
-                }
-                0xd0 if value & !0xff00_0000 == 0 => {
-                    pair.cpus[cpu].local.ldr = value as u32;
-                    Ok(())
-                }
-                // The written value is ignored: the write latches the errors
-                // accumulated since the last write and clears the log.
-                0x280 if value <= u64::from(u32::MAX) => {
-                    pair.cpus[cpu].local.esr =
-                        std::mem::take(&mut pair.cpus[cpu].local.esr_pending);
-                    Ok(())
-                }
-                0x80 | 0xb0 | 0xf0 | 0x310 | 0x340 | 0x350 | 0x360 | 0x370 | 0xd0 | 0xe0
-                | 0x280 => Err(DeviceError::UnsupportedConfiguration),
-                0x20 | 0x30 | 0xa0 => Err(DeviceError::ReadOnly),
-                _ if bank(offset, 0x100).is_some()
-                    || bank(offset, 0x180).is_some()
-                    || bank(offset, 0x200).is_some() =>
-                {
-                    Err(DeviceError::ReadOnly)
-                }
-                _ => Err(DeviceError::UnknownOffset),
-            }
-        }
+        write_local_apic(&self.0, cpu, a, value)
     }
 }
 
+/// The window of the LAPIC of vCPU `cpu`; there is no such LAPIC when the board has fewer
+/// vCPUs, which is `UnsupportedConfiguration`.
+fn read_local_apic(
+    pair_lock: &ApicPairMutex,
+    cpu: usize,
+    a: DeviceAccess,
+) -> Result<u64, DeviceError> {
+    let offset = validate(a)?;
+    let mut pair = pair_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let apic = pair
+        .cpus
+        .get_mut(cpu)
+        .ok_or(DeviceError::UnsupportedConfiguration)?;
+    if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
+        if !apic.local.global_enabled {
+            return Err(DeviceError::UnsupportedConfiguration);
+        }
+        let t = apic.timer.as_ref().ok_or(DeviceError::UnknownOffset)?;
+        return Ok(u64::from(match offset {
+            0x320 => t.lvt,
+            0x380 => t.initial,
+            0x390 => t.current(),
+            _ => t.divide,
+        }));
+    }
+    {
+        let s = &mut apic.local;
+        if !s.global_enabled {
+            return Err(DeviceError::UnsupportedConfiguration);
+        }
+        let value = match offset {
+            // The xAPIC ID register holds the APIC ID in bits 31:24; APIC ID = vCPU index.
+            0x20 => (cpu as u32) << 24,
+            0x30 => VERSION,
+            0xd0 => s.ldr,
+            0xe0 => s.dfr,
+            0x280 => s.esr,
+            0x340 => s.pmc_lvt,
+            0x350 => s.lint0,
+            0x360 => s.lint1,
+            0x370 => s.error_lvt,
+            0x80 => u32::from(s.tpr),
+            0xa0 => u32::from(s.ppr()),
+            0xb0 => return Err(DeviceError::WriteOnly),
+            0xf0 => u32::from(s.svr),
+            0x300 => s.icr_low,
+            0x310 => s.icr_high,
+            _ if bank(offset, 0x100).is_some() => s.isr[bank(offset, 0x100).unwrap()],
+            _ if bank(offset, 0x180).is_some() => s.tmr[bank(offset, 0x180).unwrap()],
+            _ if bank(offset, 0x200).is_some() => s.irr[bank(offset, 0x200).unwrap()],
+            _ => return Err(DeviceError::UnknownOffset),
+        };
+        Ok(u64::from(value))
+    }
+}
+
+fn write_local_apic(
+    pair_lock: &ApicPairMutex,
+    cpu: usize,
+    a: DeviceAccess,
+    value: u64,
+) -> Result<(), DeviceError> {
+    let offset = validate(a)?;
+    let mut notify: Option<(crate::apic_pair::TimerDeadlineSink, Option<u64>)> = None;
+    let result = {
+        let mut pair = pair_lock.lock().unwrap_or_else(|e| e.into_inner());
+        (|| -> Result<(), DeviceError> {
+            if cpu >= pair.cpus.len() {
+                return Err(DeviceError::UnsupportedConfiguration);
+            }
+            {
+                if !pair.cpus[cpu].local.global_enabled {
+                    return Err(DeviceError::UnsupportedConfiguration);
+                }
+                if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
+                    // Invalidate before reading time: an arm may commit after the owner advances.
+                    if matches!(offset, 0x380 | 0x3e0) {
+                        pair.timer_deadline_bound
+                            .0
+                            .store(0, std::sync::atomic::Ordering::Release);
+                    }
+                    let (mut now_ns, due, clock) = {
+                        let timer = pair.cpus[cpu]
+                            .timer
+                            .as_ref()
+                            .ok_or(DeviceError::UnknownOffset)?;
+                        let now_ns = timer.clock.now_ns();
+                        (now_ns, timer.due_at(now_ns), timer.clock.clone())
+                    };
+                    #[cfg(test)]
+                    if offset == 0x380 {
+                        TIMER_ARM_TEST_HOOK.with(|slot| {
+                            if let Some(hook) = slot.borrow_mut().take() {
+                                hook();
+                            }
+                        });
+                    }
+                    if offset == 0x390 {
+                        return Err(DeviceError::ReadOnly);
+                    }
+                    // A due event is dispatched before the write, not refused: the guest's write is
+                    // architectural and the pending interrupt must not be lost (ISSUE-840). The
+                    // refusal stays only if the dispatch cannot consume the event; a periodic
+                    // re-arm that falls due again is the next event, which the guest write may
+                    // legitimately replace.
+                    if due {
+                        let dispatched = clock.with_dispatch_guard(|clock, dispatch_allowed| {
+                            dispatch_due_locked(&mut pair, cpu, clock.now_ns(), dispatch_allowed)
+                        })?;
+                        if !dispatched {
+                            return Err(DeviceError::Busy);
+                        }
+                        now_ns = clock.now_ns();
+                    }
+                    match offset {
+                        0x320 => {
+                            // Intel SDM rev. 090, Vol. 3A §13.5.4: changing modes does
+                            // not start the timer. Keep the active countdown; the new mode
+                            // determines whether it reloads when the count reaches zero.
+                            // A masked LVT is accepted even when its vector is below 16. The SDM
+                            // permits an APIC to report that illegal vector through ESR regardless
+                            // of the mask bit; that optional ESR source is outside this model.
+                            if value & !u64::from(MASK | PERIODIC | 0xff) != 0
+                                || (value & u64::from(MASK) == 0 && value & 0xff < 16)
+                                || (value & u64::from(MASK) == 0
+                                    && pair.cpus[cpu].local.svr & 0x100 == 0)
+                                || (value & u64::from(MASK) == 0
+                                    && pair.level_vector_reserved(cpu, value as u8))
+                            {
+                                return Err(DeviceError::UnsupportedConfiguration);
+                            }
+                            pair.cpus[cpu].timer.as_mut().unwrap().lvt = value as u32;
+                            pair.cpus[cpu].timer_writes += 1;
+                            let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                            let deadline = (timer.lvt & MASK == 0)
+                                .then(|| timer.queue.next_deadline())
+                                .flatten();
+                            notify = Some((pair.timer_deadline_sink.clone(), deadline));
+                            return Ok(());
+                        }
+                        0x380 if value <= u64::from(u32::MAX) => {
+                            let armed = pair.cpus[cpu]
+                                .timer
+                                .as_mut()
+                                .unwrap()
+                                .arm_at(now_ns, value as u32);
+                            if armed.is_ok() {
+                                pair.cpus[cpu].timer_writes += 1;
+                                let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                                let deadline = (timer.lvt & MASK == 0)
+                                    .then(|| timer.queue.next_deadline())
+                                    .flatten();
+                                notify = Some((pair.timer_deadline_sink.clone(), deadline));
+                            }
+                            return armed;
+                        }
+                        0x3e0 if value & !0xb == 0 => {
+                            let result = pair.cpus[cpu]
+                                .timer
+                                .as_mut()
+                                .unwrap()
+                                .set_divide_at(now_ns, value as u32);
+                            if result.is_ok() {
+                                pair.cpus[cpu].timer_writes += 1;
+                                let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                                let deadline = (timer.lvt & MASK == 0)
+                                    .then(|| timer.queue.next_deadline())
+                                    .flatten();
+                                notify = Some((pair.timer_deadline_sink.clone(), deadline));
+                            }
+                            return result;
+                        }
+                        _ => return Err(DeviceError::UnsupportedConfiguration),
+                    }
+                }
+                match offset {
+                    0x80 if value <= 0xff => {
+                        pair.cpus[cpu].local.tpr = value as u8;
+                        Ok(())
+                    }
+                    // S7-32: bit 9 (focus processor checking disable) is stored; with one target per
+                    // message it changes nothing. Bit 12 (EOI broadcast suppression) stays refused:
+                    // VERSION does not advertise it.
+                    0xf0 if value & !0x3ff == 0 => {
+                        if value & 0x100 == 0 {
+                            if pair.awaits_eoi(cpu) {
+                                return Err(DeviceError::UnsupportedConfiguration);
+                            }
+                            // Software disable masks every LVT entry (SDM 13.4.7.2): the
+                            // timer cannot deliver, so its queued deadline is dropped too.
+                            // The LVT keeps its vector and mode but is masked; only a new
+                            // initial count arms it again.
+                            if let Some(timer) = pair.cpus[cpu].timer.as_mut() {
+                                timer.lvt |= MASK;
+                                let generation = timer.queue.generation();
+                                timer
+                                    .queue
+                                    .replace_single(generation, None)
+                                    .map_err(|_| DeviceError::UnsupportedConfiguration)?;
+                            }
+                            pair.cpus[cpu].local.lint0 |= MASK;
+                            pair.cpus[cpu].local.lint1 |= MASK;
+                            pair.cpus[cpu].local.error_lvt |= MASK;
+                            pair.cpus[cpu].local.pmc_lvt |= MASK;
+                        }
+                        pair.cpus[cpu].local.svr = value as u16;
+                        Ok(())
+                    }
+                    0xb0 if value == 0 => pair.eoi(cpu),
+                    // Interprocessor interrupt by the matrix of SMP_CONTRACT.md 5 (S6-12, S6-13).
+                    // Delivery completes here: a Fixed request is in the IRR of every target, an INIT
+                    // or SIPI is pending in the LAPIC of its target. Delivery Status (bit 12) is
+                    // device-owned, always Idle, and dropped from the stored command. A refused
+                    // command changes nothing.
+                    0x300 => {
+                        let command = decode_icr(&pair, cpu, value)?;
+                        let (kind, targets) = match &command {
+                            IpiCommand::Fixed { targets, vector } => {
+                                let word = usize::from(*vector / 32);
+                                let bit = 1u32 << (*vector % 32);
+                                let accepted = targets
+                                    .iter()
+                                    .copied()
+                                    .filter(|&target| pair.cpus[target].local.irr[word] & bit == 0)
+                                    .collect();
+                                pair.edge_all(targets, *vector)?;
+                                (Some(0), accepted)
+                            }
+                            IpiCommand::Nmi { targets } => {
+                                let accepted = targets
+                                    .iter()
+                                    .copied()
+                                    .filter(|&target| !pair.cpus[target].local.pending_nmi)
+                                    .collect();
+                                pair.queue_nmi(targets)?;
+                                (Some(1), accepted)
+                            }
+                            IpiCommand::InitAssert { target } => {
+                                let accepted = !pair.cpus[*target].local.pending_init;
+                                pair.queue_init(*target)?;
+                                (Some(2), if accepted { vec![*target] } else { Vec::new() })
+                            }
+                            IpiCommand::Startup { target, vector } => {
+                                let accepted = pair.cpus[*target].local.pending_sipi.is_none();
+                                pair.queue_sipi(*target, *vector)?;
+                                (Some(3), if accepted { vec![*target] } else { Vec::new() })
+                            }
+                            IpiCommand::InitDeassert => (None, Vec::new()),
+                        };
+                        if let Some(kind) = kind {
+                            pair.cpus[cpu].ipi_sent[kind] += 1;
+                            for target in targets {
+                                pair.cpus[target].ipi_received[kind] += 1;
+                            }
+                        }
+                        pair.cpus[cpu].local.icr_low = value as u32 & !ICR_DELIVERY_STATUS;
+                        Ok(())
+                    }
+                    0x310 if value & !0xff00_0000 == 0 => {
+                        pair.cpus[cpu].local.icr_high = value as u32;
+                        Ok(())
+                    }
+                    // PMC/LINT0/LINT1/Error LVT (S4-25f, S7-32 slice M): storage and mask only.
+                    // Unmasking is refused while software disabled, like the Timer LVT.
+                    0x340 | 0x350 | 0x360 | 0x370
+                        if storage_lvt_write_valid(offset, value)
+                            && (value & u64::from(MASK) != 0
+                                || pair.cpus[cpu].local.svr & 0x100 != 0) =>
+                    {
+                        let stored = value as u32 & !LVT_READ_ONLY_BITS;
+                        match offset {
+                            0x340 => pair.cpus[cpu].local.pmc_lvt = stored,
+                            0x350 => pair.cpus[cpu].local.lint0 = stored,
+                            0x360 => pair.cpus[cpu].local.lint1 = stored,
+                            _ => pair.cpus[cpu].local.error_lvt = stored,
+                        }
+                        Ok(())
+                    }
+                    // Logical destination routing is not modelled. DFR keeps only
+                    // the model nibble (flat 0xf, cluster 0x0); bits 27:0 read 1.
+                    0xe0 if value <= u64::from(u32::MAX) && matches!(value >> 28, 0 | 0xf) => {
+                        pair.cpus[cpu].local.dfr = value as u32 | 0x0fff_ffff;
+                        Ok(())
+                    }
+                    0xd0 if value & !0xff00_0000 == 0 => {
+                        pair.cpus[cpu].local.ldr = value as u32;
+                        Ok(())
+                    }
+                    // The written value is ignored: the write latches the errors
+                    // accumulated since the last write and clears the log.
+                    0x280 if value <= u64::from(u32::MAX) => {
+                        pair.cpus[cpu].local.esr =
+                            std::mem::take(&mut pair.cpus[cpu].local.esr_pending);
+                        Ok(())
+                    }
+                    0x80 | 0xb0 | 0xf0 | 0x310 | 0x340 | 0x350 | 0x360 | 0x370 | 0xd0 | 0xe0
+                    | 0x280 => Err(DeviceError::UnsupportedConfiguration),
+                    0x20 | 0x30 | 0xa0 => Err(DeviceError::ReadOnly),
+                    _ if bank(offset, 0x100).is_some()
+                        || bank(offset, 0x180).is_some()
+                        || bank(offset, 0x200).is_some() =>
+                    {
+                        Err(DeviceError::ReadOnly)
+                    }
+                    _ => Err(DeviceError::UnknownOffset),
+                }
+            }
+        })()
+    };
+    if let Some((sink, deadline)) = notify {
+        sink.notify(deadline);
+    }
+    result
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4025,6 +4189,22 @@ mod tests {
         assert_eq!(domain.deadline_hint(), u64::MAX);
         apic.publish_timer_deadline(&domain, Some(20));
         assert_eq!(domain.deadline_hint(), 20);
+    }
+
+    #[test]
+    fn timer_register_writes_ask_for_board_service_and_eoi_does_not() {
+        use crate::bus::BusDevice;
+        let device = LocalApic::new();
+        let mmio = |offset| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width: AccessWidth::Dword,
+        };
+        assert!(device.write_needs_board_service_for(mmio(0x320)));
+        assert!(device.write_needs_board_service_for(mmio(0x380)));
+        assert!(device.write_needs_board_service_for(mmio(0x3e0)));
+        assert!(!device.write_needs_board_service_for(mmio(0xb0)));
+        assert!(!device.write_needs_board_service_for(mmio(0x80)));
     }
 
     #[test]
