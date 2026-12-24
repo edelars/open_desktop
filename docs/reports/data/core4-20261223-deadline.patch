@@ -1,0 +1,169 @@
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -17,8 +17,10 @@
+ use crate::vcpu::{BOOT_VCPU_INDEX, MAX_VCPUS};
+ use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+ use std::ops::{Deref, DerefMut};
++#[cfg(test)]
++use std::sync::TryLockError;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+-use std::sync::{Arc, LockResult, MutexGuard, PoisonError, TryLockError};
++use std::sync::{Arc, LockResult, MutexGuard, PoisonError};
+
+ #[cfg(test)]
+ thread_local! {
+@@ -706,12 +708,40 @@
+             .timer_deadline_sink = crate::apic_pair::TimerDeadlineSink(sink);
+     }
+
+-    /// Publish a fresh minimum while holding the same lock used by timer writes.
++    /// Publish a fresh minimum, skipping the lock only when a stable snapshot matches the hint.
+     pub(crate) fn publish_timer_deadline(
+         &self,
+         domain: &crate::clock_owner::ParallelTimeDomain,
+         board_deadline: Option<u64>,
+     ) {
++        if !self.0.disabled.load(Ordering::SeqCst) {
++            let before = self.0.sequence.load(Ordering::SeqCst);
++            if before & 1 == 0 {
++                let count = self.0.cpu_count.load(Ordering::SeqCst);
++                if let Ok(count) = usize::try_from(count)
++                    && count <= MAX_VCPUS
++                {
++                    let mut deadline = board_deadline;
++                    for slot in &self.0.slots[..count] {
++                        if slot.deadline_valid.load(Ordering::SeqCst) {
++                            let candidate = slot.deadline_ns.load(Ordering::SeqCst);
++                            deadline =
++                                Some(deadline.map_or(candidate, |current| current.min(candidate)));
++                        }
++                    }
++                    let hint = domain.deadline_hint();
++                    let after = self.0.sequence.load(Ordering::SeqCst);
++                    if before == after
++                        && after & 1 == 0
++                        && !self.0.disabled.load(Ordering::SeqCst)
++                        && deadline.unwrap_or(u64::MAX) == hint
++                    {
++                        return;
++                    }
++                }
++            }
++        }
++
+         let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+         let deadline = pair
+             .cpus
+@@ -3891,6 +3921,112 @@
+         (device, clock)
+     }
+
++    fn deadline_domain(
++        device: &LocalApic,
++        clock: &crate::VirtualClockHandle,
++    ) -> Arc<crate::clock_owner::ParallelTimeDomain> {
++        let apics = (0..device.handle().cpu_count())
++            .map(|cpu| device.handle_for(cpu).unwrap())
++            .collect();
++        let mut owner = crate::clock_owner::ClockOwner::new(clock, apics).unwrap();
++        owner.enable_parallel_time()
++    }
++
++    fn replace_timer_deadline(apic: &LocalApicHandle, cpu: usize, lvt: u32, deadline: Option<u64>) {
++        let mut pair = apic.0.lock().unwrap();
++        let timer = pair.cpus[cpu].timer.as_mut().unwrap();
++        timer.lvt = lvt;
++        let generation = timer.queue.generation();
++        timer.queue.replace_single(generation, deadline).unwrap();
++    }
++
++    #[test]
++    fn equal_deadline_hint_bypasses_a_held_read_only_pair_lock() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let device = LocalApic::with_cpus(1).unwrap();
++        let apic = device.handle();
++        let domain = deadline_domain(&device, &clock);
++        let guard = apic.0.lock().unwrap();
++        let (started_tx, started_rx) = std::sync::mpsc::channel();
++        let (done_tx, done_rx) = std::sync::mpsc::channel();
++        let (early, late, joined) = std::thread::scope(|scope| {
++            let reader = apic.clone();
++            let domain = Arc::clone(&domain);
++            let worker = scope.spawn(move || {
++                started_tx.send(()).unwrap();
++                reader.publish_timer_deadline(&domain, None);
++                done_tx.send(()).unwrap();
++            });
++            started_rx
++                .recv_timeout(std::time::Duration::from_secs(1))
++                .unwrap();
++            let early = done_rx.recv_timeout(std::time::Duration::from_secs(1));
++            drop(guard);
++            let late = done_rx.recv_timeout(std::time::Duration::from_secs(1));
++            (early, late, worker.join())
++        });
++        assert!(early.is_ok(), "equal hint should bypass the held lock");
++        assert!(late.is_err());
++        joined.unwrap();
++    }
++
++    #[test]
++    fn concurrent_timer_arms_keep_the_earliest_sink_deadline() {
++        // Each real timer arm notifies this sink under the APIC lock; the domain's atomic
++        // `publish_earlier_deadline` must retain the shorter of the concurrent deadlines.
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 2).unwrap();
++        let domain = deadline_domain(&device, &clock);
++        for cpu in 0..2 {
++            device.write_from_cpu(cpu, dword(0xf0), 0x1ff).unwrap();
++            device.write_from_cpu(cpu, dword(0x320), 0x40).unwrap();
++            device.write_from_cpu(cpu, dword(0x3e0), 0xb).unwrap();
++        }
++        let sink_domain = Arc::clone(&domain);
++        device
++            .handle()
++            .set_timer_deadline_sink(Some(Arc::new(move |deadline| {
++                sink_domain.publish_earlier_deadline(deadline);
++            })));
++
++        let start = Arc::new(std::sync::Barrier::new(4));
++        std::thread::scope(|scope| {
++            for (cpu, count) in [(0, 100), (1, 50)] {
++                let mut writer = device.clone();
++                let start = Arc::clone(&start);
++                scope.spawn(move || {
++                    start.wait();
++                    writer.write_from_cpu(cpu, dword(0x380), count).unwrap();
++                });
++            }
++            let publisher = device.handle();
++            let publish_domain = Arc::clone(&domain);
++            let start_publisher = Arc::clone(&start);
++            scope.spawn(move || {
++                start_publisher.wait();
++                publisher.publish_timer_deadline(&publish_domain, None);
++            });
++            start.wait();
++        });
++        assert_eq!(domain.deadline_hint(), 50);
++    }
++
++    #[test]
++    fn deadline_hint_covers_masked_none_max_and_earlier_board_deadlines() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 3).unwrap();
++        let apic = device.handle();
++        let domain = deadline_domain(&device, &clock);
++        replace_timer_deadline(&apic, 0, MASK, Some(5));
++        replace_timer_deadline(&apic, 1, 0x40, None);
++        replace_timer_deadline(&apic, 2, 0x40, Some(u64::MAX));
++
++        apic.publish_timer_deadline(&domain, None);
++        assert_eq!(domain.deadline_hint(), u64::MAX);
++        apic.publish_timer_deadline(&domain, Some(20));
++        assert_eq!(domain.deadline_hint(), 20);
++    }
++
+     #[test]
+     fn apic_id_register_is_the_index_of_the_vcpu_that_reads_it() {
+         let mut device = LocalApic::with_cpus(3).unwrap();

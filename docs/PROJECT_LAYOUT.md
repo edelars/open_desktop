@@ -84,7 +84,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Брендбук: знак, иконка приложения, токены, голос, правила товарного знака | `docs/brand/` |
 | Стенд и методики проверки | `docs/testing/` |
 | ADR с обоснованием решений | `docs/decisions/` |
-| Фактические результаты и необходимые сырые данные | `docs/reports/`, `docs/reports/data/` |
+| Фактические результаты и необходимые сырые данные | `docs/reports/`, `docs/reports/data/`, в том числе [эффективность четырёх vCPU](reports/FOUR_VCPU_EFFICIENCY_2026-12-23.md) и [повторный замер](reports/FOUR_VCPU_EFFICIENCY_2026-12-24.md) |
 | Временные прогоны этапа 0 | `work/stage-0/<run-id>/` |
 | Логи, scratch и локальные VM; `work/stage4/` (ignored; S4-35 - Linux-артефакт, другие срезы этапа 4 - свои каталоги) | `work/logs/`, `work/tmp/`, `work/vms/`, `work/stage4/` |
 | Готовые deliverables | `outputs/` |

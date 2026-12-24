@@ -16,7 +16,11 @@ use crate::apic_pair::{CpuApic, MASK, PERIODIC, PairState, PendingStartup, Timer
 use crate::lock_wait_metrics::MeasuredMutex;
 use crate::vcpu::{BOOT_VCPU_INDEX, MAX_VCPUS};
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+#[cfg(test)]
+use std::sync::TryLockError;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, LockResult, MutexGuard, PoisonError};
 
 #[cfg(test)]
 thread_local! {
@@ -26,17 +30,213 @@ thread_local! {
 pub const LOCAL_APIC_MMIO_BASE: u64 = 0xfee0_0000;
 pub const LOCAL_APIC_MMIO_SIZE: u64 = 0x1000;
 
+#[derive(Default)]
+struct ApicCacheSlot {
+    tpr: AtomicU8,
+    timer_writes: AtomicU64,
+    eligible: AtomicU8,
+    eligible_valid: AtomicBool,
+    deadline_ns: AtomicU64,
+    deadline_valid: AtomicBool,
+    pending_init: AtomicBool,
+    pending_sipi: AtomicU8,
+    pending_sipi_valid: AtomicBool,
+    pending_nmi: AtomicBool,
+}
+
+/// Live-pair wrapper: cached atomics are not part of `PairState`, its clones, or snapshots.
+pub(crate) struct ApicPairMutex {
+    inner: MeasuredMutex<PairState>,
+    sequence: AtomicU64,
+    disabled: AtomicBool,
+    cpu_count: AtomicU64,
+    slots: [ApicCacheSlot; MAX_VCPUS],
+}
+
+impl std::fmt::Debug for ApicPairMutex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApicPairMutex")
+            .field("inner", &"PairState")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApicPairMutex {
+    fn new(pair: PairState) -> Self {
+        let slots = std::array::from_fn(|_| ApicCacheSlot::default());
+        let count = Self::write_slots(&slots, &pair);
+        Self {
+            inner: MeasuredMutex::new(pair),
+            sequence: AtomicU64::new(2),
+            disabled: AtomicBool::new(false),
+            cpu_count: AtomicU64::new(count as u64),
+            slots,
+        }
+    }
+
+    fn write_slots(slots: &[ApicCacheSlot; MAX_VCPUS], pair: &PairState) -> usize {
+        let count = pair.cpus.len().min(MAX_VCPUS);
+        for (index, cpu) in pair.cpus.iter().take(count).enumerate() {
+            let slot = &slots[index];
+            let deadline = cpu.timer.as_ref().and_then(|timer| {
+                (timer.lvt & MASK == 0)
+                    .then(|| timer.queue.next_deadline())
+                    .flatten()
+            });
+            let eligible = cpu.local.eligible();
+            slot.tpr.store(cpu.local.tpr, Ordering::SeqCst);
+            slot.timer_writes.store(cpu.timer_writes, Ordering::SeqCst);
+            slot.eligible.store(eligible.unwrap_or(0), Ordering::SeqCst);
+            slot.eligible_valid
+                .store(eligible.is_some(), Ordering::SeqCst);
+            slot.deadline_ns
+                .store(deadline.unwrap_or(0), Ordering::SeqCst);
+            slot.deadline_valid
+                .store(deadline.is_some(), Ordering::SeqCst);
+            slot.pending_init
+                .store(cpu.local.pending_init, Ordering::SeqCst);
+            slot.pending_sipi
+                .store(cpu.local.pending_sipi.unwrap_or(0), Ordering::SeqCst);
+            slot.pending_sipi_valid
+                .store(cpu.local.pending_sipi.is_some(), Ordering::SeqCst);
+            slot.pending_nmi
+                .store(cpu.local.pending_nmi, Ordering::SeqCst);
+        }
+        count
+    }
+
+    pub(crate) fn lock(&self) -> LockResult<ApicPairGuard<'_>> {
+        match self.inner.lock() {
+            Ok(guard) => Ok(ApicPairGuard {
+                owner: self,
+                guard,
+                dirty: false,
+            }),
+            Err(poisoned) => {
+                self.disabled.store(true, Ordering::SeqCst);
+                Err(PoisonError::new(ApicPairGuard {
+                    owner: self,
+                    guard: poisoned.into_inner(),
+                    dirty: false,
+                }))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock(&self) -> Result<ApicPairGuard<'_>, TryLockError<ApicPairGuard<'_>>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(ApicPairGuard {
+                owner: self,
+                guard,
+                dirty: false,
+            }),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                self.disabled.store(true, Ordering::SeqCst);
+                Err(TryLockError::Poisoned(PoisonError::new(ApicPairGuard {
+                    owner: self,
+                    guard: poisoned.into_inner(),
+                    dirty: false,
+                })))
+            }
+        }
+    }
+
+    #[cfg(feature = "lock-wait-metrics")]
+    pub(crate) fn metrics(&self) -> crate::lock_wait_metrics::MutexAcquisitionMetrics {
+        self.inner.metrics()
+    }
+
+    #[cfg(feature = "lock-wait-metrics")]
+    pub(crate) fn reset_metrics(&self) {
+        self.inner.reset_metrics();
+    }
+
+    fn cached<T>(&self, cpu: usize, read: impl FnOnce(&ApicCacheSlot) -> T) -> Option<T> {
+        if cpu >= MAX_VCPUS || self.disabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let before = self.sequence.load(Ordering::SeqCst);
+        if before & 1 != 0 {
+            return None;
+        }
+        let slot = &self.slots[cpu];
+        let value = read(slot);
+        let count = self.cpu_count.load(Ordering::SeqCst);
+        let after = self.sequence.load(Ordering::SeqCst);
+        (before == after && after & 1 == 0 && (cpu as u64) < count).then_some(value)
+    }
+
+    fn publish_locked(&self, pair: &PairState) {
+        let count = Self::write_slots(&self.slots, pair);
+        self.cpu_count.store(count as u64, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct ApicPairGuard<'a> {
+    owner: &'a ApicPairMutex,
+    guard: MutexGuard<'a, PairState>,
+    dirty: bool,
+}
+
+impl std::fmt::Debug for ApicPairGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApicPairGuard").finish_non_exhaustive()
+    }
+}
+
+impl Deref for ApicPairGuard<'_> {
+    type Target = PairState;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ApicPairGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if !self.dirty {
+            let sequence = self.owner.sequence.load(Ordering::SeqCst);
+            if sequence & 1 == 0 && sequence >= u64::MAX - 1 {
+                // Never let a wrapped token make a stale reader appear current again.
+                self.owner.sequence.store(u64::MAX, Ordering::SeqCst);
+                self.owner.disabled.store(true, Ordering::SeqCst);
+            } else if sequence & 1 == 0 {
+                self.owner
+                    .sequence
+                    .store(sequence.wrapping_add(1), Ordering::SeqCst);
+            }
+            self.dirty = true;
+        }
+        &mut self.guard
+    }
+}
+
+impl Drop for ApicPairGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty && !self.owner.disabled.load(Ordering::SeqCst) && !std::thread::panicking() {
+            self.owner.publish_locked(&self.guard);
+            let sequence = self.owner.sequence.load(Ordering::SeqCst);
+            if sequence & 1 != 0 {
+                self.owner
+                    .sequence
+                    .store(sequence.wrapping_add(1), Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 /// The Local APICs of the board, one per vCPU, behind the one bus window `0xFEE0_0000` (S6-11).
 /// A window access reaches the LAPIC of the vCPU that makes it: the bus passes that vCPU's index
 /// to [`BusDevice::read_from_cpu`]/[`BusDevice::write_from_cpu`]; [`BusDevice::read`] and
 /// [`BusDevice::write`] are the accesses of the boot processor.
 #[derive(Clone, Debug)]
-pub struct LocalApic(Arc<MeasuredMutex<PairState>>);
+pub struct LocalApic(Arc<ApicPairMutex>);
 
 /// Control operations address the same state as the device on the bus, for the LAPIC of one
 /// vCPU (the second field). [`LocalApic::handle`] is the boot processor's.
 #[derive(Clone, Debug)]
-pub struct LocalApicHandle(pub(crate) Arc<MeasuredMutex<PairState>>, pub(crate) usize);
+pub struct LocalApicHandle(pub(crate) Arc<ApicPairMutex>, pub(crate) usize);
 
 /// Read-only stop-time timer state; queue information includes masked events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,13 +374,13 @@ pub enum InterruptAcknowledge {
 
 impl LocalApic {
     pub fn new() -> Self {
-        Self(Arc::new(MeasuredMutex::new(PairState::default())))
+        Self(Arc::new(ApicPairMutex::new(PairState::default())))
     }
     /// `count` Local APICs without timers, APIC IDs `0..count`; `count` is `1..=MAX_VCPUS`.
     pub fn with_cpus(count: usize) -> Result<Self, DeviceError> {
         Self::checked_count(count)?;
         let cpus = vec![CpuApic::default(); count];
-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(cpus)))))
+        Ok(Self(Arc::new(ApicPairMutex::new(PairState::new(cpus)))))
     }
     /// Create an opt-in one-shot/periodic timer with its own caller-driven
     /// clock. This does not connect a vCPU clock, NMI, MOV-SS, a Linux profile,
@@ -190,7 +390,7 @@ impl LocalApic {
             timer: Some(Timer::new(clock, timer_hz)?),
             ..CpuApic::default()
         };
-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(vec![
+        Ok(Self(Arc::new(ApicPairMutex::new(PairState::new(vec![
             cpu,
         ])))))
     }
@@ -218,7 +418,7 @@ impl LocalApic {
                 })
             })
             .collect::<Result<Vec<_>, DeviceError>>()?;
-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(cpus)))))
+        Ok(Self(Arc::new(ApicPairMutex::new(PairState::new(cpus)))))
     }
     fn checked_count(count: usize) -> Result<(), DeviceError> {
         if (1..=MAX_VCPUS).contains(&count) {
@@ -363,15 +563,31 @@ impl LocalApicHandle {
     fn with_state_pair<R>(&self, f: impl FnOnce(&crate::apic_pair::CpuApic) -> R) -> R {
         f(&self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus[self.1])
     }
+    fn with_state_read<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&pair.cpus[self.1].local)
+    }
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus[self.1].local)
+    }
+    fn cached<T>(&self, read: impl FnOnce(&ApicCacheSlot) -> T) -> Option<T> {
+        self.0.cached(self.1, read)
     }
     /// The INIT and SIPI waiting in this LAPIC, without consuming them (S6-13).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pending_startup(&self) -> PendingStartup {
-        self.with_state(|s| PendingStartup {
-            init: s.pending_init,
-            sipi: s.pending_sipi,
+        self.cached(|slot| PendingStartup {
+            init: slot.pending_init.load(Ordering::SeqCst),
+            sipi: slot
+                .pending_sipi_valid
+                .load(Ordering::SeqCst)
+                .then(|| slot.pending_sipi.load(Ordering::SeqCst)),
+        })
+        .unwrap_or_else(|| {
+            self.with_state_read(|s| PendingStartup {
+                init: s.pending_init,
+                sipi: s.pending_sipi,
+            })
         })
     }
     /// Accepted ICR commands and newly queued requests (not interrupt acknowledgements).
@@ -384,6 +600,18 @@ impl LocalApicHandle {
     /// [`PairState::take_startup`]). On an error nothing is taken.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_startup(&self) -> Result<PendingStartup, DeviceError> {
+        if self
+            .cached(|slot| PendingStartup {
+                init: slot.pending_init.load(Ordering::SeqCst),
+                sipi: slot
+                    .pending_sipi_valid
+                    .load(Ordering::SeqCst)
+                    .then(|| slot.pending_sipi.load(Ordering::SeqCst)),
+            })
+            .is_some_and(|startup| !startup.init && startup.sipi.is_none())
+        {
+            return Ok(PendingStartup::default());
+        }
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -392,7 +620,8 @@ impl LocalApicHandle {
     /// Whether an NMI waits in this LAPIC, without consuming it (S6-12b).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pending_nmi(&self) -> bool {
-        self.with_state(|s| s.pending_nmi)
+        self.cached(|slot| slot.pending_nmi.load(Ordering::SeqCst))
+            .unwrap_or_else(|| self.with_state_read(|s| s.pending_nmi))
     }
     /// Take the pending NMI of this LAPIC: `true` when one was waiting (S6-12b). The owning vCPU
     /// calls it only after the NMI was delivered through vector 2.
@@ -479,12 +708,40 @@ impl LocalApicHandle {
             .timer_deadline_sink = crate::apic_pair::TimerDeadlineSink(sink);
     }
 
-    /// Publish a fresh minimum while holding the same lock used by timer writes.
+    /// Publish a fresh minimum, skipping the lock only when a stable snapshot matches the hint.
     pub(crate) fn publish_timer_deadline(
         &self,
         domain: &crate::clock_owner::ParallelTimeDomain,
         board_deadline: Option<u64>,
     ) {
+        if !self.0.disabled.load(Ordering::SeqCst) {
+            let before = self.0.sequence.load(Ordering::SeqCst);
+            if before & 1 == 0 {
+                let count = self.0.cpu_count.load(Ordering::SeqCst);
+                if let Ok(count) = usize::try_from(count)
+                    && count <= MAX_VCPUS
+                {
+                    let mut deadline = board_deadline;
+                    for slot in &self.0.slots[..count] {
+                        if slot.deadline_valid.load(Ordering::SeqCst) {
+                            let candidate = slot.deadline_ns.load(Ordering::SeqCst);
+                            deadline =
+                                Some(deadline.map_or(candidate, |current| current.min(candidate)));
+                        }
+                    }
+                    let hint = domain.deadline_hint();
+                    let after = self.0.sequence.load(Ordering::SeqCst);
+                    if before == after
+                        && after & 1 == 0
+                        && !self.0.disabled.load(Ordering::SeqCst)
+                        && deadline.unwrap_or(u64::MAX) == hint
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
         let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = pair
             .cpus
@@ -576,7 +833,8 @@ impl LocalApicHandle {
 
     /// S7-32: the TPR (offset 0x80), read without any other effect.
     pub(crate) fn tpr(&self) -> u8 {
-        self.with_state(|state| state.tpr)
+        self.cached(|slot| slot.tpr.load(Ordering::SeqCst))
+            .unwrap_or_else(|| self.with_state_read(|state| state.tpr))
     }
 
     /// S7-32: the TPR written by `MOV CR8, r64` (TPR = CR8 << 4, TPR[3:0] cleared; SDM Vol. 3A
@@ -589,7 +847,8 @@ impl LocalApicHandle {
     /// accepted (S6-16d). Read-only; a refused write does not count.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn timer_register_writes(&self) -> u64 {
-        self.with_state_pair(|cpu| cpu.timer_writes)
+        self.cached(|slot| slot.timer_writes.load(Ordering::SeqCst))
+            .unwrap_or_else(|| self.with_state_pair(|cpu| cpu.timer_writes))
     }
     /// Whether this LAPIC has an opt-in timer (S4-27i2). Read-only.
     pub fn has_timer(&self) -> bool {
@@ -618,6 +877,13 @@ impl LocalApicHandle {
     /// masked (a masked expiry only re-arms and never raises an IRQ). Read-only:
     /// it consumes no event and does not read or advance the clock.
     pub fn next_timer_deadline(&self) -> Option<u64> {
+        if let Some(deadline) = self.cached(|slot| {
+            slot.deadline_valid
+                .load(Ordering::SeqCst)
+                .then(|| slot.deadline_ns.load(Ordering::SeqCst))
+        }) {
+            return deadline;
+        }
         let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let timer = pair.cpus[self.1].timer.as_ref()?;
         if timer.lvt & MASK != 0 {
@@ -672,11 +938,11 @@ impl LocalApicHandle {
     }
     /// Observe the highest pending vector without consuming it.
     pub fn pending(&self) -> Option<u8> {
-        self.with_state(|s| State::highest(&s.irr))
+        self.with_state_read(|s| State::highest(&s.irr))
     }
     /// Observe the IRR and ISR bits of one vector without side effects.
     pub fn vector_state(&self, vector: u8) -> (bool, bool) {
-        self.with_state(|s| {
+        self.with_state_read(|s| {
             let index = usize::from(vector / 32);
             let bit = 1 << (vector % 32);
             (s.irr[index] & bit != 0, s.isr[index] & bit != 0)
@@ -686,13 +952,18 @@ impl LocalApicHandle {
     /// (global and SVR software enable) and the priority class of `vector` is above the processor
     /// priority (TPR and ISR). A question that changes nothing; IRR is not looked at.
     pub(crate) fn would_accept(&self, vector: u8) -> bool {
-        self.with_state(|s| {
+        self.with_state_read(|s| {
             s.global_enabled && s.svr & 0x100 != 0 && (vector & 0xf0) > (s.ppr() & 0xf0)
         })
     }
     /// Observe the highest eligible vector without consuming it.
     pub fn eligible(&self) -> Option<u8> {
-        self.with_state(|s| s.eligible())
+        self.cached(|slot| {
+            slot.eligible_valid
+                .load(Ordering::SeqCst)
+                .then(|| slot.eligible.load(Ordering::SeqCst))
+        })
+        .unwrap_or_else(|| self.with_state_read(|s| s.eligible()))
     }
     /// Move one eligible IRR bit to ISR. This does not execute a guest handler.
     pub fn acknowledge(&self) -> Option<u8> {
@@ -705,7 +976,7 @@ impl LocalApicHandle {
     /// Spurious vector `SVR[7:0]`, or `None` while the Local APIC is globally
     /// disabled.
     pub fn spurious_vector(&self) -> Option<u8> {
-        self.with_state(|s| s.global_enabled.then_some(s.svr as u8))
+        self.with_state_read(|s| s.global_enabled.then_some(s.svr as u8))
     }
     /// Acknowledge cycle that resolves at acknowledge time, not at an earlier
     /// selection: the highest eligible request now moves to ISR; when none is
@@ -769,7 +1040,7 @@ pub fn step_apic_base_msr(
     budget: u64,
     stop: bool,
 ) -> Result<od_isa::msr::ApicBaseExit, DeviceError> {
-    let enabled = apic.with_state(|s| s.global_enabled);
+    let enabled = apic.with_state_read(|s| s.global_enabled);
     if enabled != (cpu.apic_base() == od_isa::msr::ApicBaseCpu::ENABLED) {
         return Err(DeviceError::UnsupportedConfiguration);
     }
@@ -802,7 +1073,7 @@ pub fn step_local_apic_cr8(
     if budget == 0 {
         return od_isa::cr8::Cr8Exit::Budget;
     }
-    let tpr = apic.with_state(|s| (s.global_enabled && s.svr & 0x100 != 0).then_some(s.tpr));
+    let tpr = apic.with_state_read(|s| (s.global_enabled && s.svr & 0x100 != 0).then_some(s.tpr));
     let Some(tpr) = tpr else {
         return od_isa::cr8::Cr8Exit::Unsupported;
     };
@@ -3650,6 +3921,112 @@ mod tests {
         (device, clock)
     }
 
+    fn deadline_domain(
+        device: &LocalApic,
+        clock: &crate::VirtualClockHandle,
+    ) -> Arc<crate::clock_owner::ParallelTimeDomain> {
+        let apics = (0..device.handle().cpu_count())
+            .map(|cpu| device.handle_for(cpu).unwrap())
+            .collect();
+        let mut owner = crate::clock_owner::ClockOwner::new(clock, apics).unwrap();
+        owner.enable_parallel_time()
+    }
+
+    fn replace_timer_deadline(apic: &LocalApicHandle, cpu: usize, lvt: u32, deadline: Option<u64>) {
+        let mut pair = apic.0.lock().unwrap();
+        let timer = pair.cpus[cpu].timer.as_mut().unwrap();
+        timer.lvt = lvt;
+        let generation = timer.queue.generation();
+        timer.queue.replace_single(generation, deadline).unwrap();
+    }
+
+    #[test]
+    fn equal_deadline_hint_bypasses_a_held_read_only_pair_lock() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let device = LocalApic::with_cpus(1).unwrap();
+        let apic = device.handle();
+        let domain = deadline_domain(&device, &clock);
+        let guard = apic.0.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (early, late, joined) = std::thread::scope(|scope| {
+            let reader = apic.clone();
+            let domain = Arc::clone(&domain);
+            let worker = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                reader.publish_timer_deadline(&domain, None);
+                done_tx.send(()).unwrap();
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
+            let early = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(guard);
+            let late = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            (early, late, worker.join())
+        });
+        assert!(early.is_ok(), "equal hint should bypass the held lock");
+        assert!(late.is_err());
+        joined.unwrap();
+    }
+
+    #[test]
+    fn concurrent_timer_arms_keep_the_earliest_sink_deadline() {
+        // Each real timer arm notifies this sink under the APIC lock; the domain's atomic
+        // `publish_earlier_deadline` must retain the shorter of the concurrent deadlines.
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 2).unwrap();
+        let domain = deadline_domain(&device, &clock);
+        for cpu in 0..2 {
+            device.write_from_cpu(cpu, dword(0xf0), 0x1ff).unwrap();
+            device.write_from_cpu(cpu, dword(0x320), 0x40).unwrap();
+            device.write_from_cpu(cpu, dword(0x3e0), 0xb).unwrap();
+        }
+        let sink_domain = Arc::clone(&domain);
+        device
+            .handle()
+            .set_timer_deadline_sink(Some(Arc::new(move |deadline| {
+                sink_domain.publish_earlier_deadline(deadline);
+            })));
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            for (cpu, count) in [(0, 100), (1, 50)] {
+                let mut writer = device.clone();
+                let start = Arc::clone(&start);
+                scope.spawn(move || {
+                    start.wait();
+                    writer.write_from_cpu(cpu, dword(0x380), count).unwrap();
+                });
+            }
+            let publisher = device.handle();
+            let publish_domain = Arc::clone(&domain);
+            let start_publisher = Arc::clone(&start);
+            scope.spawn(move || {
+                start_publisher.wait();
+                publisher.publish_timer_deadline(&publish_domain, None);
+            });
+            start.wait();
+        });
+        assert_eq!(domain.deadline_hint(), 50);
+    }
+
+    #[test]
+    fn deadline_hint_covers_masked_none_max_and_earlier_board_deadlines() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 3).unwrap();
+        let apic = device.handle();
+        let domain = deadline_domain(&device, &clock);
+        replace_timer_deadline(&apic, 0, MASK, Some(5));
+        replace_timer_deadline(&apic, 1, 0x40, None);
+        replace_timer_deadline(&apic, 2, 0x40, Some(u64::MAX));
+
+        apic.publish_timer_deadline(&domain, None);
+        assert_eq!(domain.deadline_hint(), u64::MAX);
+        apic.publish_timer_deadline(&domain, Some(20));
+        assert_eq!(domain.deadline_hint(), 20);
+    }
+
     #[test]
     fn apic_id_register_is_the_index_of_the_vcpu_that_reads_it() {
         let mut device = LocalApic::with_cpus(3).unwrap();
@@ -4774,5 +5151,171 @@ mod tests {
             cpu0.request_msi_edge(2, false, 0x73, false),
             Err(DeviceError::UnsupportedConfiguration)
         );
+    }
+
+    #[test]
+    fn live_snapshot_reads_match_locked_apic_and_preserve_max_deadline() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut timer = Timer::new_shared(clock, 1_000_000_000).unwrap();
+        timer.lvt = 0x40;
+        let generation = timer.queue.generation();
+        timer
+            .queue
+            .replace_single(generation, Some(u64::MAX))
+            .unwrap();
+        let mut cpu = CpuApic {
+            timer: Some(timer),
+            timer_writes: 17,
+            ..CpuApic::default()
+        };
+        cpu.local.tpr = 0x30;
+        cpu.local.svr |= 0x100;
+        cpu.local.irr[2] = 1 << (0x41 % 32);
+        let pair = PairState::new(vec![cpu]);
+        let device = LocalApic(Arc::new(ApicPairMutex::new(pair)));
+        let apic = device.handle();
+        // A reader whose token is valid must finish while the authoritative mutex is held.
+        let guard = apic.0.lock().unwrap();
+        let expected = (
+            guard.cpus[0].local.tpr,
+            guard.cpus[0].timer_writes,
+            guard.cpus[0].local.eligible(),
+            guard.cpus[0].timer.as_ref().and_then(|timer| {
+                (timer.lvt & MASK == 0)
+                    .then(|| timer.queue.next_deadline())
+                    .flatten()
+            }),
+        );
+        assert_eq!(expected, (0x30, 17, Some(0x41), Some(u64::MAX)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let reader = apic.clone();
+            let worker = scope.spawn(move || {
+                let _ = tx.send((
+                    reader.tpr(),
+                    reader.timer_register_writes(),
+                    reader.eligible(),
+                    reader.next_timer_deadline(),
+                ));
+            });
+            let received = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(guard);
+            (received, worker.join())
+        });
+        assert_eq!(result.0.unwrap(), expected);
+        result.1.unwrap();
+    }
+
+    #[test]
+    fn mutable_guard_invalidates_before_writer_and_repairs_snapshot_on_drop() {
+        let device = LocalApic::with_cpus(1).unwrap();
+        let apic = device.handle();
+        let mut guard = apic.0.lock().unwrap();
+        guard.cpus[0].local.tpr = 0x40;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (early, late, joined) = std::thread::scope(|scope| {
+            let reader = apic.clone();
+            let worker = scope.spawn(move || {
+                let _ = tx.send(reader.tpr());
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_millis(20));
+            drop(guard);
+            let late = rx.recv_timeout(std::time::Duration::from_secs(1));
+            (early, late, worker.join())
+        });
+        assert!(early.is_err(), "invalid snapshot must use the held mutex");
+        assert_eq!(late.unwrap(), 0x40);
+        joined.unwrap();
+        assert_eq!(apic.tpr(), 0x40);
+    }
+
+    #[test]
+    fn sequence_exhaustion_disables_snapshot_before_mutation() {
+        let device = LocalApic::with_cpus(1).unwrap();
+        let apic = device.handle();
+        apic.0.sequence.store(u64::MAX - 1, Ordering::SeqCst);
+        let mut guard = apic.0.lock().unwrap();
+        guard.cpus[0].local.tpr = 0x40;
+        assert_eq!(apic.0.sequence.load(Ordering::SeqCst), u64::MAX);
+        assert!(apic.0.disabled.load(Ordering::SeqCst));
+        drop(guard);
+        assert_eq!(apic.tpr(), 0x40);
+    }
+
+    #[test]
+    fn published_snapshot_tracks_nmi_restore_reset_and_wake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let device = LocalApic::with_cpus(2).unwrap();
+        let apic = device.handle();
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_cpu = Arc::new(AtomicUsize::new(usize::MAX));
+        let count = Arc::clone(&wake_count);
+        let last_cpu = Arc::clone(&wake_cpu);
+        apic.set_wake_sink(Some(Arc::new(move |cpu| {
+            last_cpu.store(cpu, Ordering::Relaxed);
+            count.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        apic.write_icr(0, 1, icr(NMI, PHYSICAL, NO_SHORTHAND, LT_00, 0) as u32)
+            .unwrap();
+        let target = device.handle_for(1).unwrap();
+        assert!(wake_count.load(Ordering::Relaxed) > 0);
+        assert_eq!(wake_cpu.load(Ordering::Relaxed), 1);
+        assert!(target.pending_nmi());
+
+        let saved = apic.snapshot_pair();
+        assert!(target.take_nmi());
+        assert!(!target.pending_nmi());
+        apic.restore_pair(&saved).unwrap();
+        assert!(target.pending_nmi());
+        apic.reset_all().unwrap();
+        assert!(!target.pending_nmi());
+    }
+
+    #[test]
+    fn empty_startup_fast_path_and_nonempty_startup_race_are_linearizable() {
+        let device = LocalApic::with_cpus(1).unwrap();
+        let apic = device.handle();
+        let guard = apic.0.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let empty = std::thread::scope(|scope| {
+            let reader = apic.clone();
+            let worker = scope.spawn(move || {
+                let _ = tx.send(reader.take_startup());
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(1));
+            drop(guard);
+            (result, worker.join())
+        });
+        assert_eq!(empty.0.unwrap().unwrap(), PendingStartup::default());
+        empty.1.unwrap();
+
+        let mut guard = apic.0.lock().unwrap();
+        guard.queue_init(0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (early, late, joined) = std::thread::scope(|scope| {
+            let reader = apic.clone();
+            let worker = scope.spawn(move || {
+                let _ = tx.send(reader.take_startup());
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_millis(20));
+            drop(guard);
+            let late = rx.recv_timeout(std::time::Duration::from_secs(1));
+            (early, late, worker.join())
+        });
+        assert!(
+            early.is_err(),
+            "queued startup must invalidate the empty snapshot"
+        );
+        assert_eq!(
+            late.unwrap().unwrap(),
+            PendingStartup {
+                init: true,
+                sipi: None
+            }
+        );
+        joined.unwrap();
+        assert_eq!(apic.pending_startup(), PendingStartup::default());
     }
 }

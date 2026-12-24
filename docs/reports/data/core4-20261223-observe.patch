@@ -1,0 +1,305 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -84,6 +84,133 @@
+ /// `split_owner` while no vCPU holds the split-lock gate.
+ const NO_OWNER: usize = usize::MAX;
+
++// Diagnostic-only per-worker counters. A worker's barrier ends before its next call; gate wait
++// and hold happen inside that call, so these scopes do not overlap on one worker. Gate wait can
++// overlap a peer's barrier by design; do not sum wall time across workers.
++pub(crate) mod diag_d {
++    use std::{cell::RefCell, time::Instant};
++    const PERIOD: u64 = 1 << 25;
++    #[derive(Default)]
++    struct State {
++        start: Option<Instant>,
++        cpu: usize,
++        cpl3: u64,
++        irqs_delivered: u64,
++        reports: u64,
++        retired: u64,
++        calls: u64,
++        virtual_now_ns: u64,
++        gate_wait_ns: u128,
++        gate_waits: u64,
++        gate_descriptor_waits: u64,
++        gate_hold_ns: u128,
++        gate_holds: u64,
++        gate_started: Option<Instant>,
++        barrier_ns: u128,
++        barriers: u64,
++        owner_budget_ns: u128,
++        owner_budget_scopes: u64,
++        owner_charge_ns: u128,
++        owner_charge_scopes: u64,
++        next: u64,
++        samples: Vec<String>,
++    }
++    thread_local! { static LOCAL: RefCell<State> = RefCell::new(State::default()); }
++    pub(super) fn init(cpu: usize, start: Instant) {
++        LOCAL.with(|s| {
++            *s.borrow_mut() = State {
++                start: Some(start),
++                cpu,
++                next: PERIOD,
++                ..State::default()
++            }
++        });
++    }
++    pub(crate) fn quantum_report(cpl3: u64, irqs_delivered: u64) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                s.reports += 1;
++                s.cpl3 = s.cpl3.saturating_add(cpl3);
++                s.irqs_delivered = s.irqs_delivered.saturating_add(irqs_delivered);
++            }
++        });
++    }
++    pub(super) fn call(retired: u64, virtual_now_ns: u64) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_none() { return; }
++            s.calls += 1;
++            s.virtual_now_ns = virtual_now_ns;
++            s.retired = s.retired.saturating_add(retired);
++            while s.cpl3 >= s.next {
++                let elapsed = s.start.unwrap().elapsed().as_nanos();
++                let sample = format!("DIAG-D cpu={} threshold={} mono_ns={} virtual_now_ns={} cpl3={} irqs_delivered={} reports={} retired={} supervisor={} calls={} gate_waits={} gate_descriptor_waits={} gate_wait_ns={} gate_holds={} gate_hold_ns={} barriers={} barrier_ns={} owner_budget_scopes={} owner_budget_ns={} owner_charge_scopes={} owner_charge_ns={}", s.cpu, s.next, elapsed, s.virtual_now_ns, s.cpl3, s.irqs_delivered, s.reports, s.retired, s.retired.saturating_sub(s.cpl3), s.calls, s.gate_waits, s.gate_descriptor_waits, s.gate_wait_ns, s.gate_holds, s.gate_hold_ns, s.barriers, s.barrier_ns, s.owner_budget_scopes, s.owner_budget_ns, s.owner_charge_scopes, s.owner_charge_ns);
++                s.samples.push(sample);
++                s.next = s.next.saturating_add(PERIOD);
++            }
++        });
++    }
++    pub(super) fn gate_wait(ns: u128, acquired: bool, descriptor: bool) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                s.gate_waits += 1;
++                s.gate_descriptor_waits += u64::from(descriptor);
++                s.gate_wait_ns += ns;
++                if acquired {
++                    s.gate_started = Some(Instant::now());
++                }
++            }
++        });
++    }
++    pub(super) fn gate_release() {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                if let Some(start) = s.gate_started.take() {
++                    s.gate_holds += 1;
++                    s.gate_hold_ns += start.elapsed().as_nanos();
++                }
++            }
++        });
++    }
++    pub(super) fn barrier(ns: u128) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                s.barriers += 1;
++                s.barrier_ns += ns;
++            }
++        });
++    }
++    pub(super) fn owner_budget(ns: u128) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                s.owner_budget_scopes += 1;
++                s.owner_budget_ns += ns;
++            }
++        });
++    }
++    pub(super) fn owner_charge(ns: u128) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                s.owner_charge_scopes += 1;
++                s.owner_charge_ns += ns;
++            }
++        });
++    }
++    pub(super) fn finish() {
++        LOCAL.with(|s| {
++            let s=s.borrow();
++            for sample in &s.samples { eprintln!("{sample}"); }
++            if let Some(start)=s.start { eprintln!("DIAG-D cpu={} kind=final mono_ns={} virtual_now_ns={} cpl3={} irqs_delivered={} reports={} retired={} supervisor={} calls={} gate_waits={} gate_descriptor_waits={} gate_wait_ns={} gate_holds={} gate_hold_ns={} barriers={} barrier_ns={} owner_budget_scopes={} owner_budget_ns={} owner_charge_scopes={} owner_charge_ns={}", s.cpu, start.elapsed().as_nanos(), s.virtual_now_ns, s.cpl3, s.irqs_delivered, s.reports, s.retired, s.retired.saturating_sub(s.cpl3), s.calls, s.gate_waits, s.gate_descriptor_waits, s.gate_wait_ns, s.gate_holds, s.gate_hold_ns, s.barriers, s.barrier_ns, s.owner_budget_scopes, s.owner_budget_ns, s.owner_charge_scopes, s.owner_charge_ns); }
++        });
++    }
++}
++
+ /// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum VcpuQos {
+@@ -1477,16 +1604,25 @@
+     }
+
+     fn acquire(&self) -> Result<(), String> {
+-        self.shared
+-            .acquire_exclusive(self.cpu, true, self.preserve_owner_kick)
++        let start = Instant::now();
++        let result = self
++            .shared
++            .acquire_exclusive(self.cpu, true, self.preserve_owner_kick);
++        diag_d::gate_wait(start.elapsed().as_nanos(), result.is_ok(), false);
++        result
+     }
+
+     fn acquire_for_descriptor(&self) -> Result<(), String> {
+-        self.shared
+-            .acquire_exclusive(self.cpu, false, self.preserve_owner_kick)
++        let start = Instant::now();
++        let result = self
++            .shared
++            .acquire_exclusive(self.cpu, false, self.preserve_owner_kick);
++        diag_d::gate_wait(start.elapsed().as_nanos(), result.is_ok(), true);
++        result
+     }
+
+     fn release(&self) {
++        diag_d::gate_release();
+         self.shared
+             .split_release(self.cpu, self.preserve_owner_kick);
+     }
+@@ -1532,7 +1668,10 @@
+         let mut nvme_pending = SERVICE_NVME && cell.nvme_work.load(SEQ);
+         loop {
+             cell.busy.store(true, SEQ);
+-            if sh.barrier(cpu) {
++            let barrier_start = Instant::now();
++            let at_end = sh.barrier(cpu);
++            diag_d::barrier(barrier_start.elapsed().as_nanos());
++            if at_end {
+                 break;
+             }
+             // Clear the kick BEFORE looking at the APIC (see the module documentation).
+@@ -1759,6 +1898,8 @@
+         let mut stop = || sh.call_must_end(cpu);
+         let mut inert = NoIrqSource;
+         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);
++        // This is the per-engine cumulative CPL3 counter used by the report path for the
++        // Turbo worker; taking its per-call delta avoids shared instrumentation or a second run.
+         let dispatched = if device_only {
+             self.dispatch(
+                 vcpu,
+@@ -1775,6 +1916,7 @@
+         } else if cpu == BOOT_VCPU_INDEX && sh.source_free {
+             // The lock of the board's source and the clock owner's lock are held for the budget
+             // only: the call itself runs under none of them.
++            let owner_budget_start = Instant::now();
+             let budget = {
+                 let source = lock(&sh.irq);
+                 let owner = lock(&sh.owner);
+@@ -1787,6 +1929,7 @@
+                     .min();
+                 owner.step_budget(left, deadline)
+             };
++            diag_d::owner_budget(owner_budget_start.elapsed().as_nanos());
+             let mut source = ScopedBoardSource(&sh.irq);
+             self.dispatch(
+                 vcpu,
+@@ -1802,6 +1945,7 @@
+             )
+         } else if cpu == BOOT_VCPU_INDEX {
+             let mut source = lock(&sh.irq);
++            let owner_budget_start = Instant::now();
+             let budget = {
+                 let owner = lock(&sh.owner);
+                 let now = owner.now_ns();
+@@ -1813,6 +1957,7 @@
+                     .min();
+                 owner.step_budget(left, deadline)
+             };
++            diag_d::owner_budget(owner_budget_start.elapsed().as_nanos());
+             self.dispatch(
+                 vcpu,
+                 engine,
+@@ -1830,6 +1975,7 @@
+                 .pit_ioapic_source
+                 .as_ref()
+                 .and_then(BoardIrqSource::next_deadline_ns);
++            let owner_budget_start = Instant::now();
+             let budget = {
+                 let owner = lock(&sh.owner);
+                 let deadline = deadline
+@@ -1839,6 +1985,7 @@
+                     .min();
+                 owner.step_budget(left, deadline)
+             };
++            diag_d::owner_budget(owner_budget_start.elapsed().as_nanos());
+             self.dispatch(
+                 vcpu,
+                 engine,
+@@ -1871,6 +2018,8 @@
+             ));
+         }
+         // The charge: the clock owner is the only mover of time (D7).
++        let owner_charge_start = Instant::now();
++        let mut virtual_now_ns = 0;
+         let charge = (|| {
+             let mut owner = lock(&sh.owner);
+             if executed.retired != 0 {
+@@ -1902,6 +2051,7 @@
+                 lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
+             }
+             let now = owner.now_ns();
++            virtual_now_ns = now;
+             if executed.retired != 0 || executed.partial_rep {
+                 if let Some(observer) = sh.frame_observer {
+                     observer.idle_sampled.store(false, SEQ);
+@@ -1918,6 +2068,7 @@
+                 .and_then(|observer| observer.claim(now))
+                 .map(|ticket| (now, ticket, retired)))
+         })();
++        diag_d::owner_charge(owner_charge_start.elapsed().as_nanos());
+         if charge.is_ok() {
+             // Guest timer programming ends this quantum. Publish its new deadline
+             // immediately so a peer already in a run can observe it at RDTSC.
+@@ -1932,6 +2083,7 @@
+         // These instructions already changed guest state even if clock accounting failed.
+         cell.calls.fetch_add(1, SEQ);
+         cell.retired.fetch_add(executed.retired, SEQ);
++        diag_d::call(executed.retired, virtual_now_ns);
+         cell.steps
+             .fetch_add(executed.retired + u64::from(executed.partial_rep), SEQ);
+         if was_running && vcpu.activity() == od_isa::CpuActivity::Halted {
+@@ -2543,6 +2695,7 @@
+         })));
+     }
+     let _ = shared.controller.set(thread::current());
++    let diag_start = Instant::now();
+     let result = thread::scope(|scope| {
+         for cpu in 0..count {
+             let (page_table_root, nmi_efer) = match nmi_paging {
+@@ -2562,6 +2715,7 @@
+             thread::Builder::new()
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
++                    diag_d::init(cpu, diag_start);
+                     let _ = shared.kicks.cells[cpu].thread.set(thread::current());
+                     shared.started.fetch_add(1, SEQ);
+                     #[cfg(test)]
+@@ -2602,6 +2756,7 @@
+                             }),
+                         }
+                         .run();
++                        diag_d::finish();
+                     }))
+                     .is_err()
+                     {
+--- a/crates/od-machine/src/firmware_board/windows_quantum.rs
++++ b/crates/od-machine/src/firmware_board/windows_quantum.rs
+@@ -310,6 +310,10 @@
+         true,
+         page_fault_signature.as_deref(),
+         |mut report, vcpu| {
++            crate::parallel_run::diag_d::quantum_report(
++                report.cpu.cpl3_retired,
++                report.irq.irqs_delivered,
++            );
+             *cpl3_retired += report.cpu.cpl3_retired;
+             observations.exceptions += report.cpu.delivered_exceptions;
+             observations.page_faults += report.cpu.delivered_page_faults;

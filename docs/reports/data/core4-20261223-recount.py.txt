@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Recount published S/P, File Compression and E/H summaries from one JSON."""
+import json
+import statistics
+import sys
+
+PERIOD = 1 << 25
+WINDOWS = {'INT': (4, 24), 'FP': (2, 12)}
+HIST_LIMITS = (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 30, 50, 100)
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def med(values):
+    return statistics.median(values) if values else None
+
+
+def fmt(value):
+    return 'n/a' if value is None else f'{value:.2f}'
+
+
+def phase_us(point):
+    # Published phase rows use the slowest vCPU's warm-to-D duration.
+    return max(x['us'] for x in point['warm_to_D_us'])
+
+
+def phase_table(kind, tag, order, points):
+    values = {(mode, arm): med([phase_us(p) for p in points
+                                if p.get('mode') == mode and p.get('arm') == arm])
+              for mode in ('S', 'P') for arm in ('A', tag)}
+    delta = {mode: (values[mode, tag] / values[mode, 'A'] - 1) * 100
+             for mode in ('S', 'P')}
+    check(all(values[key] is not None and values[key] > 0 for key in
+              (('S', 'A'), ('S', tag), ('P', 'A'), ('P', tag))),
+          f'{kind}/{tag}: missing or non-positive phase metric')
+    p_points = [p for p in points if p.get('mode') == 'P']
+    check(len(p_points) % 2 == 0, f'{kind}/{tag}: P pairs are incomplete')
+    changes = []
+    for first, second in zip(p_points[::2], p_points[1::2]):
+        check({first.get('arm'), second.get('arm')} == {'A', tag},
+              f'{kind}/{tag}: neighboring P pair arm mismatch')
+        a = phase_us(first if first['arm'] == 'A' else second)
+        b = phase_us(first if first['arm'] == tag else second)
+        changes.append((b / a - 1) * 100)
+    print(f'CONF {kind}/{tag} {order} S_A_us={fmt(values["S", "A"])} '
+          f'S_{tag}_us={fmt(values["S", tag])} dS_pct={fmt(delta["S"])} '
+          f'P_A_us={fmt(values["P", "A"])} P_{tag}_us={fmt(values["P", tag])} '
+          f'dP_pct={fmt(delta["P"])} eff_A_pct={fmt(100 * values["S", "A"] / values["P", "A"])} '
+          f'eff_{tag}_pct={fmt(100 * values["S", tag] / values["P", tag])} '
+          f'P_wins={sum(x < 0 for x in changes)}/{len(changes)} '
+          f'pair_pct={[round(x, 2) for x in changes]}')
+
+
+def confirmation_rows(doc):
+    series = list(doc.get('confirmations', []))
+    pilot = doc.get('int_confirmation_100_131', [])
+    if pilot:
+        series.append({'kind': 'INT', 'tag': 'B', 'points': pilot, 'count': len(pilot)})
+    blocks = {}
+    for s in series:
+        kind, tag, points = s['kind'], s['tag'], s['points']
+        check(len(points) == s['count'] and len(points) % 8 == 0,
+              f'{kind}/{tag}: confirmation count mismatch')
+        check(all(a['started_ns'] < b['started_ns'] for a, b in zip(points, points[1:])),
+              f'{kind}/{tag}: started_ns order mismatch')
+        for p in points:
+            check(p['pid_uid_nice'][1:] == [501, -5], f'{kind}/{tag}: UID/nice mismatch')
+        for offset in range(0, len(points), 8):
+            block, baab = points[offset:offset + 8], offset // 8 % 2 == 1
+            arms = ((tag, tag, 'A', 'A', 'A', 'A', tag, tag) if baab
+                    else ('A', 'A', tag, tag, tag, tag, 'A', 'A'))
+            modes = (('P', 'S', 'S', 'P', 'P', 'S', 'S', 'P') if baab
+                     else ('S', 'P', 'P', 'S', 'S', 'P', 'P', 'S'))
+            check(tuple(p['arm'] for p in block) == arms and
+                  tuple(p['mode'] for p in block) == modes,
+                  f'{kind}/{tag}: ABBA/BAAB schedule mismatch')
+            order = 'BAAB' if baab else 'ABBA'
+            blocks.setdefault((kind, tag, order), []).extend(block)
+            blocks.setdefault((kind, tag, 'ALL'), []).extend(block)
+    for (kind, tag, order), points in blocks.items():
+        phase_table(kind, tag, order, points)
+
+
+def file_compression(doc):
+    expected = ('A', 'F', 'F', 'A', 'F', 'A', 'A', 'F')
+    keys = [k for k in doc if k == 'file_compression' or k.startswith('file_compression_')]
+    for key in keys:
+        points = doc[key]['points']
+        check(len(points) == 8 and tuple(p['arm'] for p in points) == expected,
+              f'{key}: expected exact A/F ABBA BAAB eight-point order')
+        check(all(p.get('uid') == 501 and p.get('nice') == -5 for p in points),
+              f'{key}: UID/nice mismatch')
+        check(all(a['start_mono_ns'] < b['start_mono_ns']
+                  for a, b in zip(points, points[1:])), f'{key}: timestamp order mismatch')
+        for order, group in (('ABBA', points[:4]), ('BAAB', points[4:]), ('ALL', points)):
+            a_values = [p['total_ns'] for p in group if p['arm'] == 'A']
+            f_values = [p['total_ns'] for p in group if p['arm'] == 'F']
+            pairs = ((group[0], group[1]), (group[3], group[2])) if order == 'ABBA' else (
+                     ((group[1], group[0]), (group[2], group[3])) if order == 'BAAB' else
+                     ((points[0], points[1]), (points[3], points[2]),
+                      (points[5], points[4]), (points[6], points[7])))
+            pct = [(f['total_ns'] / a['total_ns'] - 1) * 100 for a, f in pairs]
+            print(f'FILE {key} {order} A_ns={fmt(med(a_values))} F_ns={fmt(med(f_values))} '
+                  f'delta_pct={fmt((med(f_values) / med(a_values) - 1) * 100)} '
+                  f'F_wins={sum(x < 0 for x in pct)}/{len(pct)} pair_pct={[fmt(x) for x in pct]}')
+
+
+def histogram_floor(delta):
+    finished = delta['irq_finished']
+    previous_us, previous_count, floor = 0, 0, 0
+    for limit in HIST_LIMITS:
+        count = delta[f'irq_hist_us_le_{limit}']
+        check(previous_count <= count <= finished, 'cumulative histogram out of range')
+        floor += (finished - count) * (limit - previous_us) * 1000
+        previous_us, previous_count = limit, count
+    return floor
+
+
+def cpu0(cpus):
+    return next((cpu for cpu in cpus if cpu['vcpu'] == 0), None)
+
+
+def diagnostic_rows(doc):
+    series = doc.get('observations_E', [])
+    if not series:
+        print('E no data')
+    for item in series:
+        kind, tag = item['kind'], item.get('tag', '?')
+        check(kind in WINDOWS, f'{kind}/{tag}: unsupported kind')
+        points = item['points']
+        d_modes = [p['mode'] for p in doc['diagnostic_201_208'] if p['test'] == kind]
+        modes = [p['mode'] for p in points]
+        check(modes == d_modes, f'E {kind}/{tag}: S/P order does not match D201..208')
+        rows, strict = {'S': [], 'P': []}, True
+        for i, point in enumerate(points):
+            mode = point['mode']
+            identity = point['pid_uid_nice']
+            check(len(identity) == 3 and identity[1:] == [501, -5],
+                  f'E {kind}/{tag}/{i}: UID/nice mismatch')
+            ecpu = cpu0(point['e_window']['cpus'])
+            dcpu = cpu0(point['diagnostic_intervals']['cpus'])
+            check(ecpu is not None and dcpu is not None, f'E {kind}/{tag}/{i}: missing CPU0 interval')
+            delta = ecpu['delta']
+            pending0, pending1 = ecpu['irq_pending_k0'], ecpu['irq_pending_k1']
+            interrupted = delta['irq_interrupted']
+            check(interrupted >= 0, f'E {kind}/{tag}/{i}: negative interrupted count')
+            strict &= pending0 == pending1 == interrupted == 0
+            cpl3 = dcpu['window']['delta']['cpl3']
+            check(cpl3 > 0, f'E {kind}/{tag}/{i}: invalid delta CPL3')
+            factor = (WINDOWS[kind][1] - WINDOWS[kind][0]) * PERIOD / cpl3
+            body, finished = delta['irq_total_ns'], delta['irq_finished']
+            floor = histogram_floor(delta)
+            check(0 <= body and 0 <= finished, f'E {kind}/{tag}/{i}: negative IRQ delta')
+            internal = (ecpu['k1_mono_ns'] - ecpu['k0_mono_ns']) * factor
+            rows[mode].append((internal, body * factor, finished * factor, floor * factor))
+        check(rows['S'] and rows['P'], f'{kind}/{tag}: missing S/P observations')
+        med_col = lambda mode, col: med([row[col] for row in rows[mode]])
+        max_s = max(row[0] for row in rows['S'])
+        max_s_body = max(row[1] for row in rows['S'])
+        min_p = min(row[1] for row in rows['P'])
+        min_floor = min(row[3] for row in rows['P'])
+        margin = max_s * (1 / 0.92 - 1)
+        print(f'EH {kind}/{tag} strict_window={"yes" if strict else "NO"} '
+              f'SP_window_ns={fmt(med_col("S", 0))}/{fmt(med_col("P", 0))} '
+              f'SP_body_ns={fmt(med_col("S", 1))}/{fmt(med_col("P", 1))} '
+              f'SP_finished={fmt(med_col("S", 2))}/{fmt(med_col("P", 2))} '
+              f'minP_body_minus_maxS_body_ns={fmt(min_p - max_s_body)} '
+              f'minP_floor_minus_maxS_body_ns={fmt(min_floor - max_s_body)} '
+              f'maxS_window_margin_ns={fmt(margin)}')
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit('usage: recount.py series.json')
+    with open(sys.argv[1], encoding='utf-8') as stream:
+        doc = json.load(stream)
+    confirmation_rows(doc)
+    file_compression(doc)
+    diagnostic_rows(doc)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as error:
+        print(f'recount: {type(error).__name__}: {error}', file=sys.stderr)
+        sys.exit(1)

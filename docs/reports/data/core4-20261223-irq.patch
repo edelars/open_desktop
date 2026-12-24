@@ -1,0 +1,157 @@
+--- a/crates/od-machine/src/irq_source.rs
++++ b/crates/od-machine/src/irq_source.rs
+@@ -577,4 +577,126 @@
+         assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 3);
+         assert_eq!(hook.polled, None);
+     }
++
++    #[test]
++    fn no_device_counter_skips_cache_queries_but_keeps_polling_changed_vectors() {
++        use std::sync::Arc;
++        use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
++
++        struct Source(Arc<ObservedSource>);
++
++        struct ObservedSource {
++            vector: AtomicU8,
++            polls: AtomicU64,
++            epoch_queries: AtomicU64,
++            stability_queries: AtomicU64,
++        }
++
++        impl BoardIrqSource for Source {
++            fn pending_vector(&self) -> Option<u8> {
++                self.0.polls.fetch_add(1, Ordering::Relaxed);
++                match self.0.vector.load(Ordering::Relaxed) {
++                    0 => None,
++                    vector => Some(vector),
++                }
++            }
++
++            fn pending_vector_epoch(&self) -> Option<u64> {
++                self.0.epoch_queries.fetch_add(1, Ordering::Relaxed);
++                Some(1)
++            }
++
++            fn stable_between_device_accesses(&self) -> bool {
++                self.0.stability_queries.fetch_add(1, Ordering::Relaxed);
++                true
++            }
++
++            fn acknowledge(&mut self, _: u8) {}
++
++            fn next_deadline_ns(&self) -> Option<u64> {
++                None
++            }
++        }
++
++        let observed = Arc::new(ObservedSource {
++            vector: AtomicU8::new(0),
++            polls: AtomicU64::new(0),
++            epoch_queries: AtomicU64::new(0),
++            stability_queries: AtomicU64::new(0),
++        });
++        let mut source = Source(observed.clone());
++        let mut counters = IrqCounters::default();
++        let mut hook = IrqBoundaryHook {
++            source: &mut source,
++            counters: &mut counters,
++            delivered_mirror: None,
++            boundary_flags: 0,
++            device_accesses: None,
++            polled: None,
++            observation_policy: IrqObservationPolicy::CacheableOnly,
++            cr8: None,
++        };
++        let mut state = od_isa::LongModeState::default();
++        state.rflags = 0x202;
++        state.sti_shadow = Some(od_isa::StiShadow::Clear);
++
++        assert_eq!(
++            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
++            None
++        );
++        observed.vector.store(0x51, Ordering::Relaxed);
++        assert_eq!(
++            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
++            Some(0x51)
++        );
++        assert_eq!(observed.polls.load(Ordering::Relaxed), 2);
++        assert_eq!(observed.epoch_queries.load(Ordering::Relaxed), 0);
++        assert_eq!(observed.stability_queries.load(Ordering::Relaxed), 0);
++        assert_eq!(hook.polled, None);
++    }
++
++    #[test]
++    fn no_device_counter_still_applies_cr8_at_each_irq_boundary() {
++        let apic = crate::LocalApic::new();
++        let handle = apic.handle();
++        handle.set_global_enabled(true).unwrap();
++        handle.0.lock().unwrap().cpus[0].local.svr = 0x1ff;
++        handle.request_fixed_edge(0x50).unwrap();
++        let cell = std::cell::Cell::new(0u8);
++        let link = Cr8TprLink::new(&cell, handle.clone());
++        let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
++        let mut source =
++            crate::lapic_irq_source::LapicIrqSource::new(handle.clone()).with_epoch(epoch);
++        let mut counters = IrqCounters::default();
++        let mut hook = IrqBoundaryHook {
++            source: &mut source,
++            counters: &mut counters,
++            delivered_mirror: None,
++            boundary_flags: boundary_flags(false, Some(&link)),
++            device_accesses: None,
++            polled: None,
++            observation_policy: IrqObservationPolicy::CacheableOnly,
++            cr8: Some(&link),
++        };
++        let mut state = od_isa::LongModeState::default();
++        state.rflags = 0x202;
++        state.sti_shadow = Some(od_isa::StiShadow::Clear);
++
++        assert_eq!(
++            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
++            Some(0x50)
++        );
++        cell.set(15);
++        assert_eq!(
++            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
++            None
++        );
++        assert_eq!(handle.tpr(), 0xf0);
++        cell.set(0);
++        assert_eq!(
++            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
++            Some(0x50)
++        );
++        assert_eq!(handle.tpr(), 0);
++    }
+ }
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -5572,7 +5572,14 @@
+     // One test for the rare flags (a partial REP, the CR8 link of S7-32): a hook with neither
+     // runs the same checks per boundary as before S7-32.
+     // A single token covers both TPR readback and the pending-vector answer.
+-    let epoch = hook.source.pending_vector_epoch();
++    // Without a device-access counter the answer cannot be retained, so neither token nor
++    // stability query can affect this poll. Keep the epoch sample in its original position
++    // whenever a counter is present, since it covers both the TPR readback and vector poll.
++    let epoch = if hook.device_accesses.is_some() {
++        hook.source.pending_vector_epoch()
++    } else {
++        None
++    };
+     if hook.boundary_flags != 0 && boundary_flags_hold_back(hook, epoch) {
+         return None;
+     }
+@@ -5584,7 +5591,8 @@
+     let accesses = hook
+         .device_accesses
+         .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+-    let cacheable = epoch.is_some() || hook.source.stable_between_device_accesses();
++    let cacheable =
++        accesses.is_some() && (epoch.is_some() || hook.source.stable_between_device_accesses());
+     let answer = match (hook.polled, accesses) {
+         (Some(polled), Some(accesses))
+             if cacheable && polled.device_accesses == accesses && polled.epoch == epoch =>

@@ -1,8 +1,10 @@
+#[cfg(test)]
+use crate::apic_pair::PairState;
 use crate::apic_pair::{
     AUDIO_PIN, COM2_PIN, DELIVERY_LOWEST_PRIORITY, DEST_LOGICAL, EXTRA_NVME_PINS, LEVEL, MASK,
-    NIC_PIN, NVME_PIN, POLARITY_LOW, PairState, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
+    NIC_PIN, NVME_PIN, POLARITY_LOW, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
 };
-use crate::lock_wait_metrics::MeasuredMutex;
+use crate::local_apic::ApicPairMutex;
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, LocalApicHandle};
 use std::sync::Arc;
 
@@ -16,9 +18,9 @@ const IO_APIC_VERSION: u32 = 0x0017_0020;
 /// IOAPIC register window; INTIN4 and INTIN3 (edge/level), INTIN2 (edge only) and the SCI on INTIN9 (level,
 /// active low, S4-38L8e) route to the vCPU whose
 /// APIC ID the entry's destination field holds (physical mode; APIC ID 0 at reset).
-pub struct IoApic(Arc<MeasuredMutex<PairState>>);
+pub struct IoApic(Arc<ApicPairMutex>);
 #[derive(Clone)]
-pub struct IoApicHandle(Arc<MeasuredMutex<PairState>>);
+pub struct IoApicHandle(Arc<ApicPairMutex>);
 
 impl IoApic {
     pub fn new(destination: LocalApicHandle) -> Self {

@@ -1,0 +1,34 @@
+--- a/scale.py
++++ b/scale.py
+@@ -87,7 +87,7 @@
+     if not isinstance(faults, int) or not isinstance(exceptions, int) or faults < 8192 * workers or exceptions < faults:
+         raise ValueError(f'page-fault or exception counter invalid: faults={faults!r} exceptions={exceptions!r}')
+     retired = report.get('retired')
+-    if type(retired) is not int or retired < 31 * ITERATIONS * workers * 4:
++    if type(retired) is not int or retired < 5 * ITERATIONS * workers * 8:
+         raise ValueError(f'retired counter too small for the guest loop: {retired!r}')
+     if parallel:
+         byid = {v['vcpu']: v for v in vcpus}
+@@ -95,7 +95,7 @@
+             raise ValueError('invalid vCPU ids')
+         for i in range(cpus):
+             n = byid[i]['cpl3_retired']
+-            if type(n) is not int or n < 0 or (n >= 2080374784) != (i < workers):
++            if type(n) is not int or n < 0 or (n >= 671088640) != (i < workers):
+                 raise ValueError('vCPU CPL3 retired mismatch')
+     return {'page_faults_delivered': faults, 'exceptions_delivered': exceptions,
+             'retired': retired, 'online_cpus': int(matches[0])}
+@@ -237,6 +237,13 @@
+         'sh->result[0]==0', 1)
+     if source1 != expected1 or '#define PAGES 8192UL' not in source1 or '#define ITERATIONS 16777216UL' not in source1:
+         raise SystemExit('guest sources differ beyond the single-worker configuration')
++    expected_sources = {
++        'longpages/init.c': '9517e41820d7446ac36bbef29d0058f08a55839eb6636eab8c989c4c07cd918d',
++        'longonepage/init.c': '17af364b7a69d7f1f2756ab286b219dc825d87dda3f6c89d3e89dcd75d37b631',
++    }
++    for relative, digest in expected_sources.items():
++        if sha(L / relative) != digest:
++            raise SystemExit(f'guest source differs from BG157: {relative}')
+     reference = {'runner': sha(RUNNER), 'firmware': sha(FIRMWARE),
+                  'kernel': sha(ROOT / 'work/debian-bench/out/vmlinuz'),
+                  'rootfs_size': (L / 'longonepage/working.raw').stat().st_size}

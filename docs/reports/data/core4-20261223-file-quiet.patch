@@ -1,0 +1,57 @@
+--- a/repeat.py
++++ b/repeat.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Run the prepared BG158 ABBA and BAAB scripts sequentially with sparse host-load notes."""
++"""Run one prepared BG158 block with sparse host-load notes."""
+ from __future__ import annotations
+
+ import json
+@@ -10,7 +10,7 @@
+ import time
+
+ ROOT = Path(__file__).resolve().parents[4]
+-LAB = ROOT / 'work/tmp/core4-eff/file158-repeat'
++LAB = ROOT / 'work/tmp/core4-eff/file158-quiet'
+ STAGE = ROOT / 'work/tmp/core4-eff/file158'
+ AUDIT = STAGE / 'audit-bm14.py'
+ WRAPPER = STAGE / 'work/debian-bench/smp_order_control_runner.py'
+@@ -19,7 +19,6 @@
+ RUNNER_F = STAGE / 'runner-F'
+ PS_COMMAND = ['ps', '-axo', 'pcpu=,comm=']
+ SAMPLE_NS = 5_000_000_000
+-CPU_LOG = LAB / 'background-cpu.jsonl'
+ SERIES = (
+     ('bg158-prep', ('A', 'B', 'B', 'A')),
+     ('bg158r-prep', ('B', 'A', 'A', 'B')),
+@@ -134,6 +133,12 @@
+
+
+ def main() -> int:
++    need(len(sys.argv) == 2 and sys.argv[1] in ('ABBA', 'BAAB'), 'pass exactly ABBA or BAAB')
++    block = sys.argv[1]
++    if block == 'BAAB':
++        validate_result(LAB / SERIES[0][0] / 'result.json', SERIES[0][1])
++    selected = SERIES[0 if block == 'ABBA' else 1]
++    cpu_log_path = LAB / f'background-cpu-{block}.jsonl'
+     need(Path.cwd().resolve() == ROOT, 'run from the project root')
+     need(os.getuid() == os.geteuid() == 501, 'UID and EUID 501 are required')
+     need(os.getpriority(os.PRIO_PROCESS, 0) == -5, 'nice -5 is required')
+@@ -142,13 +147,13 @@
+     need(sha(RUNNER_A) == RUNNER_SHA['A'] and sha(RUNNER_F) == RUNNER_SHA['B'],
+          'pinned runner-A or runner-F changed')
+
+-    # Use the exact same ps invocation as the timed sampler; failure stops before either series.
++    # Use the exact same ps invocation as the timed sampler; failure stops before the selected block.
+     aggregate_ps(subprocess.run(PS_COMMAND, check=True, capture_output=True, text=True).stdout)
+-    need(not CPU_LOG.exists() and not CPU_LOG.is_symlink(), 'background CPU log already exists')
++    need(not cpu_log_path.exists() and not cpu_log_path.is_symlink(), 'background CPU log already exists')
+     codes = []
+     total_samples = 0
+-    with CPU_LOG.open('x') as cpu_log:
+-        for name, order in SERIES:
++    with cpu_log_path.open('x') as cpu_log:
++        for name, order in (selected,):
+             code, samples = child_series(name, order, cpu_log)
+             codes.append(code)
+             total_samples += samples

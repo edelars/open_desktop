@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Run the prepared BG158 ABBA and BAAB scripts sequentially with sparse host-load notes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[4]
+LAB = ROOT / 'work/tmp/core4-eff/file158-repeat'
+STAGE = ROOT / 'work/tmp/core4-eff/file158'
+AUDIT = STAGE / 'audit-bm14.py'
+WRAPPER = STAGE / 'work/debian-bench/smp_order_control_runner.py'
+BENCH = STAGE / 'tools/bench/debian_bench.py'
+RUNNER_A = STAGE / 'runner-A'
+RUNNER_F = STAGE / 'runner-F'
+PS_COMMAND = ['ps', '-axo', 'pcpu=,comm=']
+SAMPLE_NS = 5_000_000_000
+CPU_LOG = LAB / 'background-cpu.jsonl'
+SERIES = (
+    ('bg158-prep', ('A', 'B', 'B', 'A')),
+    ('bg158r-prep', ('B', 'A', 'A', 'B')),
+)
+RUNNER_SHA = {
+    'A': '2ce96a9e52c5bdbd86bd0121fbace4afbb332e62690b42e09f961877af069ace',
+    'B': '968865a31e465ebbbd10b048cf9858e71b70ae4d27a3dbebd0820b0612ecddaa',
+}
+AUDIT_SHA = 'a7733fc1026a31e821549ae0711568653048a13427a8644734263d75cea9181b'
+WRAPPER_SHA = 'd054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34'
+BENCH_SHA = 'fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e'
+
+
+def need(ok: bool, message: str) -> None:
+    if not ok:
+        raise RuntimeError(message)
+
+
+def sha(path: Path) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def aggregate_ps(stdout: str) -> tuple[float, float, float]:
+    other_heavy = 0.0
+    runner_a = 0.0
+    runner_f = 0.0
+    for line in stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2:
+            raise ValueError('ps output row is malformed')
+        cpu = float(fields[0])
+        name = os.path.basename(fields[1].strip())
+        if name == 'runner-A':
+            runner_a += cpu
+        elif name == 'runner-F':
+            runner_f += cpu
+        elif name in ('rustc', 'cargo', 'od-runner', 'graphify') or name.startswith('od_machine-'):
+            other_heavy += cpu
+    return other_heavy, runner_a, runner_f
+
+
+def sample_cpu() -> tuple[float, float, float]:
+    result = subprocess.run(PS_COMMAND, check=True, capture_output=True, text=True)
+    return aggregate_ps(result.stdout)
+
+
+def validate_result(result_path: Path, expected_order: tuple[str, ...]) -> int:
+    data = json.loads(result_path.read_text())
+    need(data.get('endpoint') == 'navigation' and data.get('date_utc') == '20261223',
+         'series result has the wrong endpoint/date')
+    need(tuple(data.get('order', ())) == expected_order and len(data.get('runs', ())) == 4,
+         'series result order or run count mismatch')
+    need(data.get('audit_sha256') == AUDIT_SHA and data.get('wrapper_sha256') == WRAPPER_SHA
+         and data.get('bench_sha256') == BENCH_SHA and data.get('rootfs_sha256') ==
+         'a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d',
+         'series result input pin mismatch')
+    expected_runners = {'A': RUNNER_SHA['A'], 'B': RUNNER_SHA['B']}
+    need(data.get('runner_sha256') == expected_runners,
+         'series result runner pins mismatch')
+    need(type(data.get('non_regression_5_percent')) is bool,
+         'series result method status is missing or invalid')
+    method_code = 0 if data.get('non_regression_5_percent') is True else 2
+    return method_code
+
+
+def child_series(name: str, order: tuple[str, ...], cpu_log) -> tuple[int, int]:
+    script = LAB / name / 'file.py'
+    result_path = LAB / name / 'result.json'
+    need(not result_path.exists() and not result_path.is_symlink(),
+         f'{name} result already exists')
+    for index in range(len(order)):
+        run_log = LAB / name / f'result.json.{index}.log'
+        need(not run_log.exists() and not run_log.is_symlink(), f'{name} run log already exists')
+    progress = LAB / name / 'result.json.progress.jsonl'
+    need(not progress.exists() and not progress.is_symlink(), f'{name} progress already exists')
+
+    process = subprocess.Popen([sys.executable, str(script)], cwd=ROOT)
+    next_sample = time.monotonic_ns() + SAMPLE_NS
+    samples = 0
+    ps_error = None
+    while process.poll() is None:
+        now = time.monotonic_ns()
+        if now >= next_sample:
+            try:
+                other_heavy, runner_a, runner_f = sample_cpu()
+            except BaseException as error:
+                ps_error = error
+                break
+            observed = time.monotonic_ns()
+            if process.poll() is None:
+                cpu_log.write(json.dumps({'monotonic_ns': observed,
+                                          'other_heavy_cpu_percent': round(other_heavy, 2),
+                                          'runner_a_cpu_percent': round(runner_a, 2),
+                                          'runner_f_cpu_percent': round(runner_f, 2)},
+                                         separators=(',', ':')) + '\n')
+                cpu_log.flush()
+                samples += 1
+            next_sample = observed + SAMPLE_NS
+        time.sleep(0.2)
+    exit_code = process.wait()
+    if ps_error is not None:
+        raise ps_error
+    need(result_path.is_file(), f'{name} did not produce result.json')
+    method_code = validate_result(result_path, order)
+    need(exit_code == method_code, f'{name} exit status disagrees with method result')
+    return exit_code, samples
+
+
+def main() -> int:
+    need(Path.cwd().resolve() == ROOT, 'run from the project root')
+    need(os.getuid() == os.geteuid() == 501, 'UID and EUID 501 are required')
+    need(os.getpriority(os.PRIO_PROCESS, 0) == -5, 'nice -5 is required')
+    need(sha(AUDIT) == AUDIT_SHA and sha(WRAPPER) == WRAPPER_SHA and sha(BENCH) == BENCH_SHA,
+         'pinned audit, wrapper, or historical bench changed')
+    need(sha(RUNNER_A) == RUNNER_SHA['A'] and sha(RUNNER_F) == RUNNER_SHA['B'],
+         'pinned runner-A or runner-F changed')
+
+    # Use the exact same ps invocation as the timed sampler; failure stops before either series.
+    aggregate_ps(subprocess.run(PS_COMMAND, check=True, capture_output=True, text=True).stdout)
+    need(not CPU_LOG.exists() and not CPU_LOG.is_symlink(), 'background CPU log already exists')
+    codes = []
+    total_samples = 0
+    with CPU_LOG.open('x') as cpu_log:
+        for name, order in SERIES:
+            code, samples = child_series(name, order, cpu_log)
+            codes.append(code)
+            total_samples += samples
+    print(json.dumps({'method_exit_codes': codes, 'background_samples': total_samples},
+                     separators=(',', ':'), sort_keys=True))
+    return max(codes, default=0)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError,
+            subprocess.SubprocessError) as error:
+        print(f'file158-repeat: {type(error).__name__}: {error}', file=sys.stderr)
+        sys.exit(1)
