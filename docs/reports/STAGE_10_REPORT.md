@@ -18,7 +18,9 @@
 | v1 wire сохранён; v2 host, Rust owner/C ABI, headless ConIn path и подписанный app/window smoke с causal READY/DOWN/UP поколения 2/3/4 проверены; guest OS delivery остаётся открытой | 1 | S10-16 |
 | Кодовый срез реализован и прошёл независимое review; критерий приёмки открыт | 1 | S10-12 (локальный test-only PCI profile; без standard OS enumeration, guest OS/GOP или product/distribution claims) |
 | Изолированный XPC/IOSurface bootstrap harness прошёл; продуктовая интеграция и критерий S10-17 открыты | 1 | S10-17; per-user broker/endpoint/right/lifetime доказаны отдельно от app/VMHost; B-путь и A/B не проводились |
-| `not_started` | 14 | остальные задачи, см. таблицу ниже |
+| Повторно проверен GOP на фиксированном MMIO, без привязки к PCI | 1 | S10-18 |
+| Подготовлены проекты документов, архитектурное ревью пройдено, G6 открыт | 5 | S10-30…34 |
+| `not_started` | 8 | S10-19…23, S10-25, S10-40, S10-41 |
 
 Чекбоксы в плане отражают закрытие исходных критериев конкретной задачи после review. S10-10 принята в пределах измерительного среза; S10-15 принята в исходном freestanding scope (два независимых экрана, auxiliary window, явный disabled и парные точные dumps), а не как поддержка гостевой ОС или production driver. По S10-17 прошёл изолированный cross-process bootstrap/lifetime harness; целевой app→VMHost integration и оценка IOSurface B/A-B остаются открытыми. S10-26 принимает G1–G3 в проверенных границах; G4–G5 и этап 10 целиком не приняты.
 
@@ -44,20 +46,20 @@
 | S10-15 | принято 2026-11-29 после независимого `gpt-6.1-sol/high` re-review в исходном freestanding scope | f4dc5aa + последующие bounded slices | TwoScreenTransport 16/16, DisplayProbe 6/6, paired profile4/profile16 exact dumps, native AppKit probe smoke PASS; product-window lifecycle 5/5; lifecycle oracle regression 5/5 | ISSUE-653 и viewer-path ISSUE-654 решены. Guest OS/driver CAPS+error, production reset/re-init/disable flows и full driver sequence вынесены в ISSUE-764, не являются исходным DoD S10-15 |
 | S10-16 | wire v1 сохранён; v2 host, Rust owner/C ABI, headless firmware ConIn and signed app/window smoke checked; task remains partial/open for guest OS delivery | host v2 commit + current Rust/C ABI/firmware/app smoke evidence | v2 host, owner contract/C ABI, raw-report and ConIn probe reviews PASS; combined ODIT/ODFT independent review PASS (2026-11-28); native app/window smoke PASS (2026-12-01, independent review pending) | Same-owner ODIT v2 DOWN/UP → firmware xHCI → UEFI ConIn and persistent ODFT generations 2/3/4 checked headless and through the signed product app/window. Synthetic A HID DOWN/UP passed after NSApp activation and key-window gates; PAUSE/RESUME/STOP/reap/teardown passed. Physical keyboard and guest OS delivery remain unverified; `GUEST_DELIVERY = 0` |
 | S10-17 | bounded signed offscreen six-mode evidence PASS (2026-12-02); product criterion open | `dd10192` + bounded app/helper evidence | `gpt-6.1-sol/high` harness and raw evidence reviews PASS; 18/18 harness tests, signed six-mode 6/6 | App→bundled VMHost test-only offscreen generations, death/cleanup identities подтверждены; window PRESENTED/redraw, active GPU-reader death и A/B не проверены. См. [ADR-0033](../decisions/ADR-0033-iosurface-frame-transport.md), [ISSUE-762](../KNOWN_ISSUES.md#issue-762) и раздел S10-17 |
-| S10-18 | not_started | — | — | GOP этапа 7 (blocked до этапа 7) |
+| S10-18 | частично | `315c80a` | Sol high, PASS | [Проверка GOP и EBS](#s10-18-video) на фиксированном MMIO, PCI не проверен |
 | S10-19 | not_started | — | — | Linux на GOP (blocked до этапов 5 и 7) |
 | S10-20 | not_started | — | — | Windows Setup на GOP (blocked до этапов 7 и 8) |
 | S10-21 | not_started | — | — | Linux display-only (blocked до этапа 5) |
 | S10-22 | not_started | — | — | Windows display-only WDDM (blocked до этапа 8) |
-| S10-23 | not_started | — | — | Динамическое разрешение и т. д. в Windows |
+| S10-23 | not_started | — | — | [Проверены зависимости без Windows](#s10-18-video). Нужен драйвер S10-22 |
 | S10-24 | принято после review; открыто ограничение платформы | 4d3b9a9 | review fixes включены в merge | Сценарии отказов реализованы; повторный `ftruncate` проверен только на macOS 26.7.1, см. [ISSUE-672](../KNOWN_ISSUES.md#issue-672-s10-24-отказ-повторного-ftruncate-posix-shm-подтверждён-только-на-одной-версии-macos) |
 | S10-25 | not_started | — | — | Длительный прогон ступени 2 |
 | S10-26 | принято 2026-11-28: G1–G3 в проверенных границах | текущий docs-only срез | gpt-6.1-sol/high; независимое review фиксации PASS, конкретных замечаний нет | Gate-by-gate evidence и ограничения — в разделе S10-26; G4–G5 не приняты, ISSUE-672 открыта |
-| S10-30 | not_started | — | — | Scope ускоренного пути (после S10-23) |
-| S10-31 | not_started | — | — | Контракт графического протокола |
-| S10-32 | not_started | — | — | Контракт трансляции шейдеров |
-| S10-33 | not_started | — | — | Контракт синхронизации и device loss |
-| S10-34 | not_started | — | — | План ступеней 3–5 |
+| S10-30 | проект | `91bc59a` | Sol high, PASS после исправления | [Две сцены Direct3D 11](#s10-30-34-video) |
+| S10-31 | проект | `c708c21` | Sol high, PASS | [Очередь, объекты и результаты](#s10-30-34-video) |
+| S10-32 | проект | `01edaee` | Sol high, PASS | [Вход SM 4.0, IR и генерация MSL](#s10-30-34-video) |
+| S10-33 | проект | `0299d2e` | Sol high, PASS после исправления | [Память, синхронизация и сброс](#s10-30-34-video) |
+| S10-34 | проект | `c477e36` | Sol high, PASS | [План ступеней 3–5](#s10-30-34-video) |
 | S10-40 | not_started | — | — | Итоговое ревью ступеней 1–2 |
 | S10-41 | not_started | — | — | Приёмка ступеней 1–2 |
 
@@ -683,8 +685,97 @@ Endpoint после close предъявлен новому helper с други
 
 Проверки: `cargo test -p od-machine --offline --lib stage10_display_probe::tests` — 12/12; `python3 -m unittest tools.build.test_build_stage10_display_probe` — 17/17; `cargo check -p od-machine --offline`, `cargo fmt --all -- --check` и `git diff --check` — PASS. `cargo check` сообщает два предупреждения dead code в `page_walk.rs` и `physical_memory.rs`. Независимое ревью `gpt-6.1-sol/high` 2026-11-29 — PASS. Это headless probe: guest OS/driver и product UI/transport reset не проверены (ISSUE-764); исходное S10-15 этим не расширяется.
 
+<a id="s10-18-video"></a>
+### S10-18 и зависимости S10-23 без гостевой ОС, 25 декабря 2026 года
+
+Ветка `video` от `7e87c0a`, Apple Silicon, macOS 26.7.4. В `315c80a`
+уточнено [соответствие GOP](../specs/DISPLAY_DEVICE.md#11-соответствие-uefi-gop).
+Собственная прошивка [S7-15](STAGE_7_REPORT.md#s7-15--gop-на-основном-дисплее)
+уже предоставляет GOP. Воспроизведена [проверка gop и ebs](../testing/DISPLAY.md#s10-18-gop-и-сохранение-framebuffer-после-exitbootservices)
+с чистой сборкой release runner и тестовой прошивки. Каждый сценарий
+прошёл пять раз, включая сверку COM1 и результатов runner.
+
+| Приложение | Итог | Проверка изображения |
+|---|---|---|
+| `gop` | Останов 0x21, detail 0, 7 678 745 инструкций, 3046 квантов | 640×480, stride 2560, generation 15, mode_change_count 4. Во всех пяти сравнениях `bars` нет отличий из 307 200 пикселей при допуске 0 |
+| `ebs` | Halted, 6 529 638 инструкций, 2889 квантов | Контрольный пиксель прочитан после ExitBootServices. Это проверка физической доступности framebuffer |
+
+SHA-256 последнего кадра GOP из 1 228 800 байт —
+`d55dc0933410a97cfb907717b9af05c64268771da6b1897f69bda751da1bc714`.
+Независимое ревью описания и методики `gpt-6.1-sol/high` прошло.
+Связь с PCI остаётся открытой. Обнаружение устройства стандартным
+перечислением ОС не проверялось.
+
+Повторены локальные проверки S10-12…15. В командах ниже допускается
+отдельный `CARGO_TARGET_DIR` для тестов Rust. Перед сборкой Swift вернуть
+обычный каталог артефактов `od-host`.
+
+```sh
+cargo test -p od-machine --offline --lib display_device::tests
+cargo test -p od-machine --offline --test display_device
+cargo test -p od-machine --offline --lib stage10_display_probe::tests
+cargo test -p od-machine --offline --lib display_pci_
+cargo build -p od-host --offline
+swift build --package-path apps
+viewer=apps/.build/debug/open-desktop-display-viewer
+vmhost=apps/.build/debug/od-vmhost
+python3 tests/system/cursor_overlay_smoke.py "$viewer" "$vmhost"
+python3 tests/system/display_viewer_scaled_smoke.py "$viewer" "$vmhost"
+python3 tests/system/display_viewer_two_screen_dump_smoke.py "$viewer" "$vmhost"
+```
+
+Прошли соответственно 50, 11, 12 и 2 теста, обе сборки и все три проверки
+без окна. В последней совпали оба эталона. Результаты относятся к модели,
+гостевому probe и показу в offscreen Metal. Реальная ОС не запускалась.
+Не проверялись установка Windows, WDK, системный курсор и изменение режима
+из приложения через установленный драйвер. Для S10-20 нужны S8-24 и
+S10-18, для S10-22 — также перечисление устройства и сама реализация
+KMDOD, для S10-23 — полный путь драйвера и окон. Ограничение
+[ISSUE-764](../KNOWN_ISSUES.md#issue-764) сохраняется.
+
+Дополнительно `python3 tests/system/display_end_to_end_smoke.py --repeat 5`
+прошёл пять раз. Кадр 64×48 гостевого probe совпал с эталоном во всех
+3072 пикселях каждого запуска. `python3 tests/system/display_failure_smoke.py`
+прошёл во всех 12 случаях, включая задержку чтения, смену режима и
+переполнение уведомлений. Эти проверки относятся к существующему
+транспорту кадров.
+
+<a id="s10-30-34-video"></a>
+### S10-30…34. Проекты контрактов и плана, 25 декабря 2026 года
+
+- **S10-30.** [Два тестовых приложения](../specs/GRAPHICS_ACCELERATION_SCOPE.md)
+  закреплены редакцией, по описаниям и спискам запросов проверены API и
+  нижний уровень. Расчёт по ориентированным площадям на удвоенных
+  целочисленных координатах даёт 60 000 центров внутри треугольника,
+  420 000 снаружи, на границе 0. Это проверка эталона.
+- **S10-31.** Для [графической очереди](../../protocols/guest/GRAPHICS_PROTOCOL_V1.md)
+  проверены выравнивание и уникальность смещений, границы IMAGE,
+  нумерация восьми операций и 17 кодов, преобразование каналов в примере
+  CLEAR и верхняя граница суммарного объёма данных объектов.
+- **S10-32.** В [контракте трансляции](../specs/SHADER_TRANSLATION.md)
+  сверены редакция формата, ограничения операций, привязки ресурсов,
+  собственный IR и интерфейс системного компилятора. Получение реальных
+  токенов UMD и исполнение новых шейдеров не проверены.
+- **S10-33.** В [контракте восстановления](../specs/GRAPHICS_SYNC_AND_RECOVERY.md)
+  разобраны нормальный исход, отказ выделения, потеря устройства, позднее
+  завершение, тайм-аут и повторное открытие. Это анализ переходов без
+  инъекции ошибок в GPU.
+- **S10-34.** В [плане 10B](../plans/STAGE_10B.md) проверены десять задач,
+  совпадение заголовков с таблицей, топологический порядок, отсутствие
+  циклов, пять полей в каждой задаче и существование путей. Ссылки из
+  дорожной карты и карты проекта разрешаются. `python3 tools/check_layout.py`
+  прошёл до и после изменений, 59 каталогов, 9 библиотек, 14 областей
+  инструкций. Проверены новые локальные Markdown-ссылки и `git diff --check`.
+
+Независимое архитектурное ревью `gpt-6.1-sol/high` по каждой задаче прошло.
+Исправлены два замечания P1. Восстановление проверяет собственный клиент,
+так как выбранные приложения не пересоздают устройство при сбое.
+[Архитектура, §8](../ARCHITECTURE.md#8-гостевые-компоненты-и-графика)
+разделяет действующий показ в UI и предложение об исполнении команд
+в VMHost каждой машины. Оба исправления прошли повторное ревью.
+
 ## 4. Открытые ограничения
 
 - G4–G5 не приняты: S10-18…23 и соответствующие гостевые OS/display-driver критерии остаются открытыми. Наличие собственной UEFI или частичных результатов этапов 5/7/8 не является приёмкой этих gates.
 - S10-12: независимое review `gpt-6.1-sol/high` PASS (2026-11-28) для test-only diff `00d733e`; критерий задачи остаётся открытым. Dynamic BAR0/BAR1 decode ограничен одноэкранным single-vCPU test profile. Standard OS enumeration, guest OS, GOP и product/distribution path не проверялись; временный VID `0x4F44` не выделен PCI-SIG и не подтверждён как свободный/уникальный. Non-PCI probe продолжает использовать фиксированные адреса.
-- Ускоренный путь (ступени 3–5) не начат и зависит от принятой ступени 2 и Windows-драйвера.
+- G6 остаётся открытым до S10-23 и подтверждения входных условий S10-30…34. Для реализации ступеней 3–5 требуются приёмка обычного дисплея, этап 8 Windows и G6. Поддержка Direct3D и ускорение не заявляются.
