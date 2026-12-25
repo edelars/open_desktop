@@ -43,6 +43,44 @@
 - `python3 tests/system/display_failure_smoke.py [--repeat N] [--only 1a,3a,...] [VIEWER [VMHOST]]` (S10-24) — сценарии отказов транспорта и процесса, раздел 6. Код выхода 0 — все прошли; 1 — проверка не прошла; 2 — нет бинарников; 3 — `BLOCKED`: просмотрщик сообщил `no Metal device`, сценарии с состоянием UI через просмотрщик **не проверены** (это не успех). Нужна **debug**-сборка VMHost (хук отказов, раздел 6.1). Узкие XCTest: `(cd apps && swift test --filter DisplayFailureXCTests)` (`apps/vmhost/Tests/DisplayFailureTests.swift`; сначала `cargo build -p od-host --offline`).
 - `python3 -m unittest tools/build/test_display_pattern.py` — тесты генератора и сравнения (повторная генерация, зафиксированные хеши эталонов, детекция сдвига одного байта, допуск, ошибка размера).
 
+### S10-18: GOP и сохранение framebuffer после ExitBootServices
+
+Из корня checkout команда ниже собирает release runner и ROM с тестовыми EFI-приложениями, затем пять раз запускает только `ebs` и `gop` по бюджетам из [манифеста эталонов прошивки](../../tests/fixtures/firmware/manifest.json). Она использует проверку одного прогона из [`firmware_boot_smoke.py`](../../tests/system/firmware_boot_smoke.py): сверяет COM1 с эталоном (маскируются только адресозависимые `BS=` и `RT=` CRC), JSON-результат runner, метаданные framebuffer и дамп GOP с `bars` при допуске 0. Windows и benchmark не запускаются.
+
+```sh
+set -eu
+work="$(mktemp -d)"
+export CARGO_TARGET_DIR="$work/target"
+cargo build --release -p od-runner --offline
+python3 tools/build/build_firmware.py --with-test-apps \
+  --out "$work/firmware.bin" --target-dir "$work/firmware-target"
+python3 - "$work" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+root = Path.cwd()
+work = Path(sys.argv[1])
+runner = Path(os.environ["CARGO_TARGET_DIR"]) / "release/od-runner"
+rom = work / "firmware.bin"
+manifest = json.loads((root / "tests/fixtures/firmware/manifest.json").read_text())
+run_case = runpy.run_path("tests/system/firmware_boot_smoke.py")["run_case"]
+digest = hashlib.sha256(rom.read_bytes()).hexdigest()
+with tempfile.TemporaryDirectory(dir=work) as scratch:
+    scratch = Path(scratch)
+    for name in ("ebs", "gop"):
+        case = next(item for item in manifest["cases"] if item["fv_app"] == name)
+        for repetition in range(1, 6):
+            run_case(runner, rom, digest, scratch, case, repetition)
+PY
+```
+
+`ebs` должен завершиться `Halted` после проверки физического адреса framebuffer. Для `gop` приложение возвращает `EFI_SUCCESS`; runner фиксирует это firmware stop `code=0x21, detail=0` (поле отчёта `status` — `firmware_stop`, это не код завершения процесса). Метаданные последнего режима должны быть 640×480, `FORMAT = 1`, `STRIDE = 2560`, `generation = 15` и `mode_change_count = 4`; размер кадра — 1 228 800 байт. `QueryMode` при этом проверяет информацию о запрошенных номерах режимов. Эталон `bars` и дамп должны иметь одинаковый SHA-256, а `display_compare.py` — сообщить 0 отличий из 307 200 пикселей.
+
 <a id="s10-26-reproduction"></a>
 ### S10-26: единая команда проверки G1–G3
 
