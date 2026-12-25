@@ -547,32 +547,34 @@ A — база `a2f7630`, B — итоговая сборка; в обоих п�
 
 ## Полный прогон Debian Geekbench 6.3.0 на 4 vCPU
 
-24 декабря 2026 года на сборке `a4b09f...` (предыдущий финал, до шага 1;
-постоянный контекст vCPU не меняет гостевого поведения) выполнен полный
-прогон Geekbench 6.3.0 в Debian:
+25 декабря 2026 года на итоговой сборке `7837827a...` (все улучшения, включая
+шаг 1 — постоянный контекст vCPU между квантами) выполнен полный прогон
+Geekbench 6.3.0 в Debian:
 `debian_bench.py --mode geekbench --path firmware --vcpus 4 --ram-mib 4096
 --budget 12000000000000 --com1-live`, образ
 `work/debian-bench/out-geekbench-pc-snapshot`,
 `OD_WINDOWS_2P_QUANTUM=65536`, UID 501, `nice -5`.
 Все 16 секций Single-Core и 16 секций Multi-Core выполнены в штатном
-порядке, гость штатно выключился. Время хоста — 4963,462 с (82 мин 43 с),
-исполнено 5 806 874 649 901 гостевых инструкций (бюджет 12 трлн не
+порядке, гость штатно выключился. Время хоста — 4998,546 с (83 мин 18 с),
+исполнено 5 808 905 697 484 гостевых инструкций (бюджет 12 трлн не
 исчерпан).
 Geekbench 6.3.0 в бесплатном режиме требует интернет для загрузки
 результата: `unable to resolve host browser.geekbench.com`,
-`ODBENCH-END mode=geekbench seconds=6014 status=255`; численная оценка
+`ODBENCH-END mode=geekbench seconds=6017 status=255`; численная оценка
 не получена. Поэтому `debian_bench.py` вернул 1 и
-`benchmark_completed=false` — то же завершение, что и у предыдущего полного
-прогона 23 декабря (`20261223-114812-bg221-firmware-geekbench-4vcpu`,
-runner `dfd0a2e0...`, 5448,141 с, 5 809 091 687 956 инструкций, также
-`status=255`). Сокращение времени хоста относительно того прогона на 8,90%
-— наблюдение, а не контролируемое A/B.
+`benchmark_completed=false`. Предыдущий полный прогон на сборке `a4b09f...`
+(24 декабря, до шага 1) дал 4963,462 с и 5 806 874 649 901 инструкций при том
+же `status=255`; разница времени хоста +0,71% — наблюдение в пределах
+разброса, а не контролируемое A/B. Относительно прогона 23 декабря
+(`20261223-114812-bg221-firmware-geekbench-4vcpu`, runner `dfd0a2e0...`,
+5448,141 с, 5 809 091 687 956 инструкций) время хоста на 8,25% меньше — тоже
+наблюдение.
 Сохранённые данные:
 [summary](data/four_vcpu_irq_smp_2026-12-24-geekbench-summary.json) и
 [console](data/four_vcpu_irq_smp_2026-12-24-geekbench-console.txt);
 полный каталог запуска —
-`work/debian-bench/runs/20261224-202356-firmware-geekbench-4vcpu/`,
-лог — `work/tmp/core4-main/geekbench-final4-20261224-202356.log`.
+`work/debian-bench/runs/20261225-093636-firmware-geekbench-4vcpu/`,
+лог — `work/tmp/core4-main/geekbench-final4-20261225-093636.log`.
 
 ## Воспроизведение
 

@@ -2035,22 +2035,22 @@
     ]
   },
   "debian_geekbench": {
-    "run_dir": "work/debian-bench/runs/20261224-202356-firmware-geekbench-4vcpu",
-    "runner_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+    "run_dir": "work/debian-bench/runs/20261225-093636-firmware-geekbench-4vcpu",
+    "runner_sha256": "7837827aa251c4e3bcf1c4c6b14ccee5840db3d5efdada8a2fdaf05bf11db374",
     "artifacts_dir": "work/debian-bench/out-geekbench-pc-snapshot",
     "vcpus": 4,
     "ram_mib": 4096,
     "quantum": 65536,
     "budget": 12000000000000,
-    "host_wall_seconds": 4963.462,
-    "retired": 5806874649901,
+    "host_wall_seconds": 4998.546,
+    "retired": 5808905697484,
     "exit": 0,
     "completed": false,
     "benchmark_completed": false,
     "stop_exit_kind": "shutdown",
     "stop_exit_detail": "Shutdown",
     "odbench_begin": "ODBENCH-BEGIN mode=geekbench cpus=4 kernel=6.12.117+deb13-amd64 date=2024-01-01T00:00:06Z",
-    "odbench_end": "ODBENCH-END mode=geekbench seconds=6014 status=255",
+    "odbench_end": "ODBENCH-END mode=geekbench seconds=6017 status=255",
     "single_core_sections": [
       "File Compression",
       "Navigation",
@@ -2097,7 +2097,7 @@
       "Enter your Geekbench 6 Pro license using the following command line:",
       "Uploading results to the Geekbench Browser. This could take a minute or two "
     ],
-    "console_sha256": "ce0973744fd0f0f61c027b52d9e15043e2f25804edee56bbaf0d1404da97f387",
+    "console_sha256": "60fe2fc4bc1c347f85a106caf983a7f303e32c1e004e7f429f56a1f05251dd44",
     "evidence_files": [
       "docs/reports/data/four_vcpu_irq_smp_2026-12-24-geekbench-summary.json",
       "docs/reports/data/four_vcpu_irq_smp_2026-12-24-geekbench-console.txt"

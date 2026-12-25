@@ -28,7 +28,7 @@
   "vcpus": 4,
   "runner": {
     "path": "/Users/senya/projects/open_desktop/target/release/od-runner",
-    "sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+    "sha256": "7837827aa251c4e3bcf1c4c6b14ccee5840db3d5efdada8a2fdaf05bf11db374",
     "profile": "release"
   },
   "host": {
@@ -52,9 +52,9 @@
   "benchmark_completed": false,
   "stop_exit_kind": "shutdown",
   "stop_exit_detail": "Shutdown",
-  "host_wall_seconds": 4963.462,
-  "retired": 5806874649901,
-  "console_sha256": "ce0973744fd0f0f61c027b52d9e15043e2f25804edee56bbaf0d1404da97f387",
+  "host_wall_seconds": 4998.546,
+  "retired": 5808905697484,
+  "console_sha256": "60fe2fc4bc1c347f85a106caf983a7f303e32c1e004e7f429f56a1f05251dd44",
   "geekbench_lines": [
     "Geekbench 6.3.0 : https://www.geekbench.com/",
     "Geekbench 6 requires an active internet connection and automatically uploads ",
