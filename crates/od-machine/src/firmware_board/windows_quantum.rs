@@ -11,7 +11,7 @@ use crate::smp_scheduler::{
     BoardSmpHost, Executed, Finished, QuantumPolicy, RunFailure, SmpScheduler, StopRequest,
     VcpuCounters,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -54,6 +54,30 @@ fn windows_parallel_quantum(
 pub(crate) struct WindowsParallelObservation {
     pub(crate) cpl3_retired: u64,
     pub(crate) smp: WindowsSmpObservations,
+}
+
+/// Per-worker state of one parallel Windows run: the observation of this vCPU and the vCPU
+/// quantum context that persists across its quanta.
+struct WindowsVcpuParallelState {
+    observation: WindowsParallelObservation,
+    context: WindowsVcpuContext,
+}
+
+fn parallel_observation(page_fault_signature: Option<&[u8]>) -> WindowsParallelObservation {
+    WindowsParallelObservation {
+        smp: WindowsSmpObservations {
+            page_fault_signature: page_fault_signature.map(<[u8]>::to_vec),
+            ..WindowsSmpObservations::default()
+        },
+        ..WindowsParallelObservation::default()
+    }
+}
+
+thread_local! {
+    /// State of the current worker thread of a parallel Windows run. `run_threads` gives each
+    /// vCPU its own scoped thread, and `on_thread_exit` takes the observation out before that
+    /// thread ends, so the hot quantum path needs no shared lock and no per-quantum allocation.
+    static WINDOWS_PARALLEL_STATE: RefCell<Option<WindowsVcpuParallelState>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_windows_parallel(
@@ -104,21 +128,31 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
         board.vcpu_count(),
         msr_windows_unknown_as_stop,
     );
-    let observed: Vec<_> = (0..board.vcpu_count())
-        .map(|_| {
-            Mutex::new(WindowsParallelObservation {
-                smp: WindowsSmpObservations {
-                    page_fault_signature: page_fault_signature.map(<[u8]>::to_vec),
-                    ..WindowsSmpObservations::default()
-                },
-                ..WindowsParallelObservation::default()
-            })
-        })
-        .collect();
+    let observed: Vec<Mutex<Option<WindowsParallelObservation>>> =
+        (0..board.vcpu_count()).map(|_| Mutex::new(None)).collect();
     let quantum = |call: QuantumCall<'_, '_>| {
-        let mut local = observed[call.cpu].lock().expect("Windows vCPU observation");
-        let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-        run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        WINDOWS_PARALLEL_STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let state = slot.get_or_insert_with(|| WindowsVcpuParallelState {
+                observation: parallel_observation(page_fault_signature),
+                context: WindowsVcpuContext::new(),
+            });
+            run_windows_vcpu_quantum_with_context(
+                call,
+                &shared,
+                &mut state.context,
+                &mut state.observation.cpl3_retired,
+                None,
+                &mut state.observation.smp,
+            )
+        })
+    };
+    let on_thread_exit = |cpu: usize| {
+        WINDOWS_PARALLEL_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().take() {
+                *observed[cpu].lock().expect("Windows vCPU observation") = Some(state.observation);
+            }
+        });
     };
     let (report, finished) = run_threads_rooted(
         board,
@@ -129,7 +163,7 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
             ..ParallelConfig::default()
         },
         &quantum,
-        None,
+        Some(&on_thread_exit),
         ThreadRunOptions {
             source_free: true,
             windows: true,
@@ -147,7 +181,11 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
     }
     let observed = observed
         .into_iter()
-        .map(|slot| slot.into_inner().expect("Windows vCPU observation"))
+        .map(|slot| {
+            slot.into_inner()
+                .expect("Windows vCPU observation")
+                .unwrap_or_else(|| parallel_observation(page_fault_signature))
+        })
         .collect();
     Ok((report, observed))
 }
@@ -219,12 +257,65 @@ impl WindowsShared {
     }
 }
 
+/// State of one vCPU kept across the quanta of a parallel Windows run: the ISA profile cells
+/// (MSR/FP state) and the CR8 cell. The cells are reloaded from the vCPU only when an external
+/// change (INIT, a host write while the machine is stopped) is observed, and are written back
+/// after every quantum so the vCPU remains the observable copy.
+pub(crate) struct WindowsVcpuContext {
+    cells: Option<LinuxVcpuCells>,
+    cr8: Cell<u8>,
+}
+
+impl WindowsVcpuContext {
+    pub(crate) fn new() -> Self {
+        Self {
+            cells: None,
+            cr8: Cell::new(0),
+        }
+    }
+
+    fn prepare(&mut self, vcpu: &crate::vcpu::Vcpu) {
+        match &self.cells {
+            Some(cells) => cells.sync_from_vcpu(vcpu),
+            None => self.cells = Some(LinuxVcpuCells::from_vcpu(vcpu)),
+        }
+    }
+
+    fn cells(&self) -> &LinuxVcpuCells {
+        self.cells.as_ref().expect("Windows vCPU context prepared")
+    }
+
+    fn write_back(&self, vcpu: &mut crate::vcpu::Vcpu) {
+        self.cells().write_back(vcpu);
+    }
+}
+
 /// Run one Windows CPL0 quantum for the addressed vCPU, using its own APIC, CR8 link, CPUID
 /// topology, and turbo engine. Clock/device services remain the shared-board implementation used
 /// by Linux threads, so each report carries only this quantum's retired and device time.
 pub(crate) fn run_windows_vcpu_quantum(
     call: QuantumCall<'_, '_>,
     shared: &WindowsShared,
+    cpl3_retired: &mut u64,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    observations: &mut WindowsSmpObservations,
+) -> Result<Executed, RunFailure<FirmwareBoardError>> {
+    let mut context = WindowsVcpuContext::new();
+    run_windows_vcpu_quantum_with_context(
+        call,
+        shared,
+        &mut context,
+        cpl3_retired,
+        cr0_journal,
+        observations,
+    )
+}
+
+/// [`run_windows_vcpu_quantum`] with the caller-owned context that persists between quanta.
+pub(crate) fn run_windows_vcpu_quantum_with_context(
+    call: QuantumCall<'_, '_>,
+    shared: &WindowsShared,
+    context: &mut WindowsVcpuContext,
     cpl3_retired: &mut u64,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     observations: &mut WindowsSmpObservations,
@@ -248,19 +339,19 @@ pub(crate) fn run_windows_vcpu_quantum(
         irq_epoch,
         ..
     } = call;
-    let cells = LinuxVcpuCells::from_vcpu(vcpu);
-    let pci_config = Cell::new(0);
-    let cr8 = Cell::new(0);
-    let cr8_link = Cr8TprLink::new(&cr8, lapic.clone());
+    context.prepare(vcpu);
+    let cells = context.cells();
+    let cr8_link = Cr8TprLink::new(&context.cr8, lapic.clone());
     let cr8_link = if env.bus.execution_mode() == crate::ExecutionMode::Interleaved {
         cr8_link.with_uncached_tpr()
     } else {
         cr8_link
     };
+    let pci_config = Cell::new(0);
     let set = shared
         .profile
-        .bind(&cells, &pci_config, |_| {})
-        .with_cr8_tpr(&cr8);
+        .bind(cells, &pci_config, |_| {})
+        .with_cr8_tpr(&context.cr8);
     let mut stop_at_tsc_write = || stop() || cells.tsc_write_pending();
     let exact_irq_poll = cpu == 0
         && env.bus.physical_memory().execution_mode() == crate::ExecutionMode::Parallel
@@ -336,7 +427,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         };
     }
     cr8_link.flush();
-    cells.commit(vcpu);
+    context.write_back(vcpu);
     outcome
 }
 
@@ -572,6 +663,24 @@ mod tests {
         opted_in.record_page_fault_signature_snapshot(Some(signature_snapshot(2, 0x5678)));
         assert_eq!(opted_in.page_fault_signature_snapshot, Some(first));
         assert!(opted_in.page_fault_signature_snapshot.is_some());
+    }
+
+    #[test]
+    fn persistent_windows_context_reloads_after_an_external_vcpu_change() {
+        let mut board = board(2);
+        let vcpu = board.vcpu_mut(1).unwrap();
+        let mut context = WindowsVcpuContext::new();
+        context.prepare(vcpu);
+        assert!(context.cells().matches_vcpu(vcpu));
+
+        vcpu.guest_star = 0x0023_0010_0000_0000;
+        vcpu.guest_fp.sse.xmm[3][0] = 0x33;
+        assert!(!context.cells().matches_vcpu(vcpu));
+
+        context.prepare(vcpu);
+        context.write_back(vcpu);
+        assert_eq!(vcpu.guest_star, 0x0023_0010_0000_0000);
+        assert_eq!(vcpu.guest_fp.sse.xmm[3][0], 0x33);
     }
 
     struct TestGate;

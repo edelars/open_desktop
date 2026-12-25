@@ -187,12 +187,14 @@ fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 }
 
 /// What the quantum of one vCPU needs besides the vCPU and the machine it runs on (S6-34).
+/// The device handles are borrowed from the caller (the persistent [`ThreadQuantumEnv`] in the
+/// parallel path), so building a `QuantumEnv` neither clones nor drops their shared handles.
 struct QuantumEnv<'a> {
-    lapic: LocalApicHandle,
-    uart: Uart16550Handle,
-    acpi_pm: Option<AcpiPmHandle>,
-    pit: Option<Pit8254Handle>,
-    pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
+    lapic: &'a LocalApicHandle,
+    uart: &'a Uart16550Handle,
+    acpi_pm: Option<&'a AcpiPmHandle>,
+    pit: Option<&'a Pit8254Handle>,
+    pit_ioapic_source: Option<&'a crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     /// The interrupt source of the board, offered to the boot processor only.
     board_source: &'a mut dyn BoardIrqSource,
     /// The gate of the split `LOCK` of a vCPU thread of the parallel mode.
@@ -274,16 +276,16 @@ fn quantum_loop(
     let set = set.with_cpuid_topology(vcpu.cpuid.apic_id, vcpu.cpuid.cpu_count);
 
     let timer_writes = lapic.timer_register_writes();
-    let mut own = LapicIrqSource::new(lapic.clone()).with_pit_write_boundary(stop_on_pit_write);
+    let mut own = LapicIrqSource::new((*lapic).clone()).with_pit_write_boundary(stop_on_pit_write);
     if let Some(epoch) = irq_epoch {
         own = own.with_epoch(epoch.clone());
     }
     let mut boot_source;
     let mut ap_source;
     let source: &mut dyn BoardIrqSource = if cpu == BOOT_VCPU_INDEX {
-        boot_source = BootProcessorSource::new(board_source, own.clone());
+        boot_source = BootProcessorSource::new(board_source, own);
         &mut boot_source
-    } else if let Some(pit) = pit_ioapic_source.as_ref() {
+    } else if let Some(pit) = pit_ioapic_source {
         ap_source = ApplicationProcessorSource {
             lapic: &mut own,
             pit: Some(pit),
@@ -574,16 +576,13 @@ impl LoadedFirmwareBoard {
             .ok_or(FirmwareBoardError::Config("vcpu quantum: no such vCPU"))?;
         let inputs = quantum_inputs(vcpu)?;
 
-        let uart = self.uart.clone();
-        let acpi_pm = self.acpi_pm.clone();
-        let pit = self.pit.clone();
         // Ticks queued before the call came from the host, not from this guest (as in the Linux
         // loop); a THR byte left by another vCPU is moved to the log first, so that the call does
         // not end at once on a state it did not make.
-        if let Some(pm) = &acpi_pm {
+        if let Some(pm) = &self.acpi_pm {
             pm.take_timer_tick_ns();
         }
-        if let Some(pit) = &pit {
+        if let Some(pit) = &self.pit {
             pit.take_port_tick_ns();
         }
         self.pump_uart_transmit(0);
@@ -596,16 +595,17 @@ impl LoadedFirmwareBoard {
             *set
         };
         let mut turbo = None;
+        let pit_ioapic_source = self.pit_ioapic_source.as_ref();
         let (mut report, rdtsc_ns, irq, time_error) = quantum_loop(
             &mut self.vcpus[cpu],
             cpu,
             LoopBus::Exclusive(&mut self.bus),
             QuantumEnv {
-                lapic,
-                uart,
-                acpi_pm,
-                pit,
-                pit_ioapic_source: self.pit_ioapic_source.clone(),
+                lapic: &lapic,
+                uart: &self.uart,
+                acpi_pm: self.acpi_pm.as_ref(),
+                pit: self.pit.as_ref(),
+                pit_ioapic_source,
                 board_source: &mut *self.irq_source,
                 gate: None,
                 rdtsc_clock: linux.then_some(&self.clock),
@@ -965,11 +965,11 @@ pub(crate) fn run_shared_set_quantum(
         cpu,
         LoopBus::Shared(env.bus),
         QuantumEnv {
-            lapic: lapic.clone(),
-            uart: env.uart.clone(),
-            acpi_pm: env.acpi_pm.clone(),
-            pit: env.pit.clone(),
-            pit_ioapic_source: env.pit_ioapic_source.clone(),
+            lapic,
+            uart: &env.uart,
+            acpi_pm: env.acpi_pm.as_ref(),
+            pit: env.pit.as_ref(),
+            pit_ioapic_source: env.pit_ioapic_source.as_ref(),
             board_source,
             gate,
             rdtsc_clock: env.rdtsc_clock,

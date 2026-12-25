@@ -11,7 +11,7 @@ use std::fmt::Arguments;
 /// Backs the ISA profile for one vCPU. The caller commits these cells when execution stops,
 /// including on an error after a retired prefix.
 pub(crate) struct LinuxVcpuCells {
-    is_bsp: bool,
+    is_bsp: Cell<bool>,
     efer: Cell<u64>,
     star: Cell<u64>,
     lstar: Cell<u64>,
@@ -33,7 +33,7 @@ pub(crate) struct LinuxVcpuCells {
 impl LinuxVcpuCells {
     pub(crate) fn from_vcpu(vcpu: &Vcpu) -> Self {
         Self {
-            is_bsp: vcpu.index == BOOT_VCPU_INDEX,
+            is_bsp: Cell::new(vcpu.index == BOOT_VCPU_INDEX),
             efer: Cell::new(vcpu.guest_efer),
             star: Cell::new(vcpu.guest_star),
             lstar: Cell::new(vcpu.guest_lstar),
@@ -57,8 +57,42 @@ impl LinuxVcpuCells {
         self.tsc_write.get().is_some()
     }
 
+    /// Whether the cells hold exactly what `vcpu` holds. A persistent context uses this to
+    /// notice an external change (for example an INIT that cleared EFER, or a host write to
+    /// the vCPU while the machine was stopped) without copying FP state at every quantum.
+    pub(crate) fn matches_vcpu(&self, vcpu: &Vcpu) -> bool {
+        self.is_bsp.get() == (vcpu.index == BOOT_VCPU_INDEX)
+            && self.efer.get() == vcpu.guest_efer
+            && self.star.get() == vcpu.guest_star
+            && self.lstar.get() == vcpu.guest_lstar
+            && self.cstar.get() == vcpu.guest_cstar
+            && self.sysenter_cs.get() == vcpu.guest_sysenter_cs
+            && self.sysenter_esp.get() == vcpu.guest_sysenter_esp
+            && self.sysenter_eip.get() == vcpu.guest_sysenter_eip
+            && self.syscall_mask.get() == vcpu.guest_syscall_mask
+            && self.kernel_gs_base.get() == vcpu.guest_kernel_gs_base
+            && self.pat.get() == vcpu.guest_pat
+            && self.misc_enable.get() == vcpu.guest_misc_enable
+            && self.bios_sign_id.get() == vcpu.guest_bios_sign_id
+            && self.mtrr.get() == vcpu.guest_mtrr
+            && self.mca.get() == vcpu.guest_mca
+            && self.tsc_write.get() == vcpu.pending_tsc_write
+            && *self.fp.borrow() == vcpu.guest_fp
+    }
+
+    /// Reload the cells from `vcpu` when they differ from it. A persistent context calls this
+    /// before a quantum; in the steady state the previous [`Self::write_back`] left the two equal.
+    pub(crate) fn sync_from_vcpu(&self, vcpu: &Vcpu) {
+        if self.matches_vcpu(vcpu) {
+            return;
+        }
+        self.is_bsp.set(vcpu.index == BOOT_VCPU_INDEX);
+        self.assign(&Self::from_vcpu(vcpu));
+    }
+
     /// Give every cell the value of the same cell of `other` (S7-32 slice S: the static coverage of
-    /// the set resets the cells before each sandbox step). `is_bsp` is not a cell and stays.
+    /// the set resets the cells before each sandbox step). `assign` leaves `is_bsp` unchanged;
+    /// [`Self::sync_from_vcpu`] updates it explicitly when the context is reloaded.
     pub(super) fn assign(&self, other: &Self) {
         self.efer.set(other.efer.get());
         self.star.set(other.star.get());
@@ -97,7 +131,7 @@ impl LinuxVcpuCells {
         self.syscall_mask.set(syscall_mask);
     }
 
-    pub(super) fn write_back(&self, vcpu: &mut Vcpu) {
+    pub(crate) fn write_back(&self, vcpu: &mut Vcpu) {
         vcpu.guest_efer = self.efer.get();
         vcpu.guest_star = self.star.get();
         vcpu.guest_lstar = self.lstar.get();
@@ -220,7 +254,7 @@ impl LinuxCpl0Profile {
             record_member(format_args!("msr:tdx_keyid_partitioning_read"));
         }
         if members.msr_apic_base {
-            set = set.with_msr_apic_base_for_vcpu(cpu.is_bsp);
+            set = set.with_msr_apic_base_for_vcpu(cpu.is_bsp.get());
             record_member(format_args!("msr:apic_base"));
         }
         // S7-32 slice F: the Windows MSR file (IA32_PAT, IA32_MISC_ENABLE, IA32_TSC and read access
@@ -324,6 +358,34 @@ mod tests {
         cells.write_back(board.vcpu_mut(0).unwrap());
 
         assert_eq!(board.vcpu(0).unwrap().pending_tsc_write, Some(0x1234_5678));
+    }
+
+    #[test]
+    fn persistent_cells_reload_only_when_the_vcpu_changed() {
+        let mut board = board(1);
+        let vcpu = board.vcpu_mut(0).unwrap();
+        let cells = LinuxVcpuCells::from_vcpu(vcpu);
+        assert!(cells.matches_vcpu(vcpu));
+
+        vcpu.guest_star = 0x0023_0010_0000_0000;
+        vcpu.guest_fp.sse.xmm[7] = [0x5a; 16];
+        assert!(!cells.matches_vcpu(vcpu));
+
+        cells.sync_from_vcpu(vcpu);
+        assert!(cells.matches_vcpu(vcpu));
+        assert_eq!(cells.star.get(), 0x0023_0010_0000_0000);
+        assert_eq!(cells.fp.borrow().sse.xmm[7], [0x5a; 16]);
+    }
+
+    #[test]
+    fn persistent_cells_reload_the_boot_processor_flag_too() {
+        let mut board = board(2);
+        let cells = LinuxVcpuCells::from_vcpu(board.vcpu(0).unwrap());
+        let ap = board.vcpu(1).unwrap();
+        assert!(!cells.matches_vcpu(ap));
+        cells.sync_from_vcpu(ap);
+        assert!(cells.matches_vcpu(ap));
+        assert!(!cells.is_bsp.get());
     }
 
     fn run_profile_quantum(

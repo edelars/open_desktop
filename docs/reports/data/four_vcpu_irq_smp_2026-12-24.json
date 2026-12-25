@@ -3,7 +3,8 @@
   "baseline_commit": "a2f7630",
   "runners": {
     "baseline_sha256": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
-    "final_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437"
+    "previous_final_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+    "final_sha256": "7837827aa251c4e3bcf1c4c6b14ccee5840db3d5efdada8a2fdaf05bf11db374"
   },
   "harness": {
     "order_pattern": [
@@ -83,358 +84,358 @@
         {
           "label": "A",
           "mode": "S",
-          "point": "S6000",
-          "warm_to_D_us": 290050.0,
-          "wall_s": 8.48,
-          "cpu_user_s": 9.235,
-          "cpu_system_s": 0.269,
-          "cpu_total_s": 9.504
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6001",
-          "warm_to_D_us": 607430.0,
-          "wall_s": 8.99,
-          "cpu_user_s": 11.036,
-          "cpu_system_s": 0.795,
-          "cpu_total_s": 11.831
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6002",
-          "warm_to_D_us": 304400.0,
-          "wall_s": 7.06,
-          "cpu_user_s": 8.927,
-          "cpu_system_s": 0.192,
-          "cpu_total_s": 9.119
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6003",
-          "warm_to_D_us": 241080.0,
-          "wall_s": 6.86,
-          "cpu_user_s": 7.478,
-          "cpu_system_s": 0.172,
-          "cpu_total_s": 7.65
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6004",
-          "warm_to_D_us": 239670.0,
-          "wall_s": 6.82,
-          "cpu_user_s": 7.39,
-          "cpu_system_s": 0.175,
-          "cpu_total_s": 7.564
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6005",
-          "warm_to_D_us": 308960.0,
-          "wall_s": 6.91,
-          "cpu_user_s": 8.892,
-          "cpu_system_s": 0.183,
-          "cpu_total_s": 9.075
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6006",
-          "warm_to_D_us": 563460.0,
-          "wall_s": 8.94,
-          "cpu_user_s": 11.048,
-          "cpu_system_s": 0.796,
-          "cpu_total_s": 11.844
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6007",
-          "warm_to_D_us": 288530.0,
-          "wall_s": 8.29,
-          "cpu_user_s": 9.084,
-          "cpu_system_s": 0.262,
-          "cpu_total_s": 9.346
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6008",
-          "warm_to_D_us": 301260.0,
-          "wall_s": 7.0,
-          "cpu_user_s": 8.925,
-          "cpu_system_s": 0.188,
-          "cpu_total_s": 9.113
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6009",
-          "warm_to_D_us": 238640.0,
-          "wall_s": 6.75,
-          "cpu_user_s": 7.453,
-          "cpu_system_s": 0.166,
-          "cpu_total_s": 7.619
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6010",
-          "warm_to_D_us": 285290.0,
-          "wall_s": 8.24,
-          "cpu_user_s": 9.025,
-          "cpu_system_s": 0.26,
-          "cpu_total_s": 9.285
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6011",
-          "warm_to_D_us": 548890.0,
-          "wall_s": 8.96,
-          "cpu_user_s": 11.106,
-          "cpu_system_s": 0.782,
-          "cpu_total_s": 11.888
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6012",
-          "warm_to_D_us": 631400.0,
-          "wall_s": 9.06,
-          "cpu_user_s": 11.174,
-          "cpu_system_s": 0.874,
-          "cpu_total_s": 12.048
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6013",
-          "warm_to_D_us": 293760.0,
-          "wall_s": 8.47,
-          "cpu_user_s": 9.218,
-          "cpu_system_s": 0.275,
-          "cpu_total_s": 9.493
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6014",
-          "warm_to_D_us": 238530.0,
-          "wall_s": 6.87,
-          "cpu_user_s": 7.515,
-          "cpu_system_s": 0.194,
-          "cpu_total_s": 7.709
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6015",
-          "warm_to_D_us": 312270.0,
-          "wall_s": 7.04,
-          "cpu_user_s": 9.004,
-          "cpu_system_s": 0.201,
-          "cpu_total_s": 9.205
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6016",
-          "warm_to_D_us": 290670.0,
-          "wall_s": 8.4,
-          "cpu_user_s": 9.145,
-          "cpu_system_s": 0.274,
-          "cpu_total_s": 9.419
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6017",
-          "warm_to_D_us": 546750.0,
-          "wall_s": 8.94,
-          "cpu_user_s": 10.978,
-          "cpu_system_s": 0.791,
-          "cpu_total_s": 11.769
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6018",
-          "warm_to_D_us": 309500.0,
-          "wall_s": 6.96,
-          "cpu_user_s": 8.964,
-          "cpu_system_s": 0.19,
-          "cpu_total_s": 9.154
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6019",
-          "warm_to_D_us": 238040.0,
-          "wall_s": 6.73,
-          "cpu_user_s": 7.372,
-          "cpu_system_s": 0.183,
-          "cpu_total_s": 7.555
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6020",
-          "warm_to_D_us": 239550.0,
-          "wall_s": 6.76,
-          "cpu_user_s": 7.453,
-          "cpu_system_s": 0.174,
-          "cpu_total_s": 7.626
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6021",
-          "warm_to_D_us": 318170.0,
-          "wall_s": 7.08,
-          "cpu_user_s": 9.095,
-          "cpu_system_s": 0.217,
-          "cpu_total_s": 9.312
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6022",
-          "warm_to_D_us": 562630.0,
-          "wall_s": 9.02,
-          "cpu_user_s": 11.064,
-          "cpu_system_s": 0.795,
-          "cpu_total_s": 11.859
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6023",
-          "warm_to_D_us": 286550.0,
-          "wall_s": 8.26,
-          "cpu_user_s": 9.061,
-          "cpu_system_s": 0.269,
-          "cpu_total_s": 9.33
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6024",
-          "warm_to_D_us": 303830.0,
-          "wall_s": 6.95,
-          "cpu_user_s": 8.941,
-          "cpu_system_s": 0.198,
-          "cpu_total_s": 9.139
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6025",
-          "warm_to_D_us": 239690.0,
-          "wall_s": 6.74,
-          "cpu_user_s": 7.432,
-          "cpu_system_s": 0.18,
-          "cpu_total_s": 7.612
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6026",
-          "warm_to_D_us": 292170.0,
+          "point": "S8300",
+          "warm_to_D_us": 289060.0,
           "wall_s": 8.39,
-          "cpu_user_s": 9.19,
-          "cpu_system_s": 0.291,
-          "cpu_total_s": 9.481
+          "cpu_user_s": 9.12,
+          "cpu_system_s": 0.281,
+          "cpu_total_s": 9.402
         },
         {
           "label": "A",
           "mode": "P",
-          "point": "P6027",
-          "warm_to_D_us": 659430.0,
-          "wall_s": 9.04,
-          "cpu_user_s": 11.115,
-          "cpu_system_s": 0.965,
-          "cpu_total_s": 12.08
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6028",
-          "warm_to_D_us": 557420.0,
-          "wall_s": 8.79,
-          "cpu_user_s": 10.822,
-          "cpu_system_s": 0.765,
-          "cpu_total_s": 11.587
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6029",
-          "warm_to_D_us": 284170.0,
-          "wall_s": 8.15,
-          "cpu_user_s": 8.889,
-          "cpu_system_s": 0.243,
-          "cpu_total_s": 9.132
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6030",
-          "warm_to_D_us": 237690.0,
-          "wall_s": 6.85,
-          "cpu_user_s": 7.513,
-          "cpu_system_s": 0.174,
-          "cpu_total_s": 7.687
+          "point": "P8301",
+          "warm_to_D_us": 620760.0,
+          "wall_s": 8.96,
+          "cpu_user_s": 11.044,
+          "cpu_system_s": 0.879,
+          "cpu_total_s": 11.923
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6031",
-          "warm_to_D_us": 301320.0,
-          "wall_s": 6.8,
-          "cpu_user_s": 8.644,
-          "cpu_system_s": 0.176,
-          "cpu_total_s": 8.82
+          "point": "P8302",
+          "warm_to_D_us": 293710.0,
+          "wall_s": 6.91,
+          "cpu_user_s": 8.711,
+          "cpu_system_s": 0.218,
+          "cpu_total_s": 8.928
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8303",
+          "warm_to_D_us": 238310.0,
+          "wall_s": 6.64,
+          "cpu_user_s": 7.207,
+          "cpu_system_s": 0.203,
+          "cpu_total_s": 7.41
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8304",
+          "warm_to_D_us": 233560.0,
+          "wall_s": 6.65,
+          "cpu_user_s": 7.262,
+          "cpu_system_s": 0.203,
+          "cpu_total_s": 7.466
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8305",
+          "warm_to_D_us": 293740.0,
+          "wall_s": 6.81,
+          "cpu_user_s": 8.663,
+          "cpu_system_s": 0.231,
+          "cpu_total_s": 8.894
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8306",
+          "warm_to_D_us": 592970.0,
+          "wall_s": 8.85,
+          "cpu_user_s": 10.764,
+          "cpu_system_s": 0.917,
+          "cpu_total_s": 11.681
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8307",
+          "warm_to_D_us": 281760.0,
+          "wall_s": 8.1,
+          "cpu_user_s": 8.759,
+          "cpu_system_s": 0.319,
+          "cpu_total_s": 9.078
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8308",
+          "warm_to_D_us": 290290.0,
+          "wall_s": 6.75,
+          "cpu_user_s": 8.573,
+          "cpu_system_s": 0.235,
+          "cpu_total_s": 8.808
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8309",
+          "warm_to_D_us": 233080.0,
+          "wall_s": 6.61,
+          "cpu_user_s": 7.237,
+          "cpu_system_s": 0.219,
+          "cpu_total_s": 7.456
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8310",
+          "warm_to_D_us": 275230.0,
+          "wall_s": 8.08,
+          "cpu_user_s": 8.708,
+          "cpu_system_s": 0.329,
+          "cpu_total_s": 9.037
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8311",
+          "warm_to_D_us": 538390.0,
+          "wall_s": 8.73,
+          "cpu_user_s": 10.641,
+          "cpu_system_s": 0.829,
+          "cpu_total_s": 11.471
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8312",
+          "warm_to_D_us": 572720.0,
+          "wall_s": 8.85,
+          "cpu_user_s": 10.89,
+          "cpu_system_s": 0.853,
+          "cpu_total_s": 11.743
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8313",
+          "warm_to_D_us": 276240.0,
+          "wall_s": 8.05,
+          "cpu_user_s": 8.717,
+          "cpu_system_s": 0.308,
+          "cpu_total_s": 9.026
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8314",
+          "warm_to_D_us": 230570.0,
+          "wall_s": 6.62,
+          "cpu_user_s": 7.234,
+          "cpu_system_s": 0.212,
+          "cpu_total_s": 7.446
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8315",
+          "warm_to_D_us": 289160.0,
+          "wall_s": 6.86,
+          "cpu_user_s": 8.67,
+          "cpu_system_s": 0.205,
+          "cpu_total_s": 8.875
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8316",
+          "warm_to_D_us": 293970.0,
+          "wall_s": 8.19,
+          "cpu_user_s": 8.989,
+          "cpu_system_s": 0.319,
+          "cpu_total_s": 9.308
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8317",
+          "warm_to_D_us": 520380.0,
+          "wall_s": 8.68,
+          "cpu_user_s": 10.613,
+          "cpu_system_s": 0.752,
+          "cpu_total_s": 11.365
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8318",
+          "warm_to_D_us": 299870.0,
+          "wall_s": 6.75,
+          "cpu_user_s": 8.62,
+          "cpu_system_s": 0.171,
+          "cpu_total_s": 8.792
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8319",
+          "warm_to_D_us": 228000.0,
+          "wall_s": 6.59,
+          "cpu_user_s": 7.261,
+          "cpu_system_s": 0.16,
+          "cpu_total_s": 7.421
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8320",
+          "warm_to_D_us": 231400.0,
+          "wall_s": 6.59,
+          "cpu_user_s": 7.234,
+          "cpu_system_s": 0.158,
+          "cpu_total_s": 7.393
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8321",
+          "warm_to_D_us": 293660.0,
+          "wall_s": 6.68,
+          "cpu_user_s": 8.522,
+          "cpu_system_s": 0.169,
+          "cpu_total_s": 8.692
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8322",
+          "warm_to_D_us": 530730.0,
+          "wall_s": 8.66,
+          "cpu_user_s": 10.629,
+          "cpu_system_s": 0.761,
+          "cpu_total_s": 11.39
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8323",
+          "warm_to_D_us": 271400.0,
+          "wall_s": 8.04,
+          "cpu_user_s": 8.703,
+          "cpu_system_s": 0.242,
+          "cpu_total_s": 8.945
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8324",
+          "warm_to_D_us": 296010.0,
+          "wall_s": 6.67,
+          "cpu_user_s": 8.465,
+          "cpu_system_s": 0.17,
+          "cpu_total_s": 8.635
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8325",
+          "warm_to_D_us": 229020.0,
+          "wall_s": 6.56,
+          "cpu_user_s": 7.125,
+          "cpu_system_s": 0.163,
+          "cpu_total_s": 7.288
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8326",
+          "warm_to_D_us": 271610.0,
+          "wall_s": 8.04,
+          "cpu_user_s": 8.747,
+          "cpu_system_s": 0.257,
+          "cpu_total_s": 9.004
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8327",
+          "warm_to_D_us": 543420.0,
+          "wall_s": 8.72,
+          "cpu_user_s": 10.781,
+          "cpu_system_s": 0.782,
+          "cpu_total_s": 11.563
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8328",
+          "warm_to_D_us": 651500.0,
+          "wall_s": 8.83,
+          "cpu_user_s": 10.783,
+          "cpu_system_s": 0.962,
+          "cpu_total_s": 11.745
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8329",
+          "warm_to_D_us": 273320.0,
+          "wall_s": 8.0,
+          "cpu_user_s": 8.673,
+          "cpu_system_s": 0.239,
+          "cpu_total_s": 8.912
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8330",
+          "warm_to_D_us": 226190.0,
+          "wall_s": 6.57,
+          "cpu_user_s": 7.284,
+          "cpu_system_s": 0.162,
+          "cpu_total_s": 7.445
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8331",
+          "warm_to_D_us": 291090.0,
+          "wall_s": 6.71,
+          "cpu_user_s": 8.563,
+          "cpu_system_s": 0.172,
+          "cpu_total_s": 8.736
         }
       ],
       "summary": {
         "A": {
-          "S_median_us": 289290.0,
-          "P_median_us": 563045.0,
-          "efficiency_pct": 51.38,
+          "S_median_us": 275735.0,
+          "P_median_us": 558070.0,
+          "efficiency_pct": 49.41,
           "S_range_us": [
-            284170.0,
-            293760.0
+            271400.0,
+            293970.0
           ],
           "P_range_us": [
-            546750.0,
-            659430.0
+            520380.0,
+            651500.0
           ],
-          "cpu_total_median_s": 10.546
+          "cpu_total_median_s": 10.383
         },
         "X": {
-          "S_median_us": 239095.0,
-          "P_median_us": 306680.0,
-          "efficiency_pct": 77.96,
+          "S_median_us": 230985.0,
+          "P_median_us": 293685.0,
+          "efficiency_pct": 78.65,
           "S_range_us": [
-            237690.0,
-            241080.0
+            226190.0,
+            238310.0
           ],
           "P_range_us": [
-            301260.0,
-            318170.0
+            289160.0,
+            299870.0
           ],
-          "cpu_total_median_s": 8.264
+          "cpu_total_median_s": 8.05
         }
       },
       "delta": {
-        "S_pct": -17.35,
-        "P_pct": -45.53,
-        "efficiency_pp": 26.58
+        "S_pct": -16.23,
+        "P_pct": -47.37,
+        "efficiency_pp": 29.24
       },
       "inputs": {
         "runner": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
@@ -454,358 +455,358 @@
         {
           "label": "A",
           "mode": "S",
-          "point": "S6000",
-          "warm_to_D_us": 767230.0,
-          "wall_s": 8.68,
-          "cpu_user_s": 9.375,
-          "cpu_system_s": 0.252,
-          "cpu_total_s": 9.627
+          "point": "S8400",
+          "warm_to_D_us": 778390.0,
+          "wall_s": 8.8,
+          "cpu_user_s": 9.431,
+          "cpu_system_s": 0.232,
+          "cpu_total_s": 9.663
         },
         {
           "label": "A",
           "mode": "P",
-          "point": "P6001",
-          "warm_to_D_us": 896610.0,
-          "wall_s": 9.17,
-          "cpu_user_s": 12.76,
-          "cpu_system_s": 0.611,
-          "cpu_total_s": 13.371
+          "point": "P8401",
+          "warm_to_D_us": 905940.0,
+          "wall_s": 9.26,
+          "cpu_user_s": 12.743,
+          "cpu_system_s": 0.639,
+          "cpu_total_s": 13.382
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6002",
-          "warm_to_D_us": 828940.0,
-          "wall_s": 7.52,
-          "cpu_user_s": 11.097,
-          "cpu_system_s": 0.181,
-          "cpu_total_s": 11.278
+          "point": "P8402",
+          "warm_to_D_us": 790610.0,
+          "wall_s": 7.33,
+          "cpu_user_s": 10.706,
+          "cpu_system_s": 0.171,
+          "cpu_total_s": 10.877
         },
         {
           "label": "X",
           "mode": "S",
-          "point": "S6003",
-          "warm_to_D_us": 791440.0,
-          "wall_s": 7.23,
-          "cpu_user_s": 7.855,
-          "cpu_system_s": 0.166,
-          "cpu_total_s": 8.021
+          "point": "S8403",
+          "warm_to_D_us": 735950.0,
+          "wall_s": 7.08,
+          "cpu_user_s": 7.645,
+          "cpu_system_s": 0.158,
+          "cpu_total_s": 7.803
         },
         {
           "label": "X",
           "mode": "S",
-          "point": "S6004",
-          "warm_to_D_us": 752630.0,
-          "wall_s": 7.26,
-          "cpu_user_s": 7.817,
-          "cpu_system_s": 0.157,
-          "cpu_total_s": 7.975
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6005",
-          "warm_to_D_us": 799900.0,
-          "wall_s": 7.3,
-          "cpu_user_s": 10.782,
-          "cpu_system_s": 0.169,
-          "cpu_total_s": 10.951
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6006",
-          "warm_to_D_us": 909620.0,
-          "wall_s": 9.23,
-          "cpu_user_s": 12.732,
-          "cpu_system_s": 0.661,
-          "cpu_total_s": 13.394
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6007",
-          "warm_to_D_us": 770280.0,
-          "wall_s": 8.73,
-          "cpu_user_s": 9.467,
-          "cpu_system_s": 0.249,
-          "cpu_total_s": 9.716
+          "point": "S8404",
+          "warm_to_D_us": 735120.0,
+          "wall_s": 7.06,
+          "cpu_user_s": 7.664,
+          "cpu_system_s": 0.153,
+          "cpu_total_s": 7.817
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6008",
-          "warm_to_D_us": 809430.0,
-          "wall_s": 7.28,
-          "cpu_user_s": 10.637,
-          "cpu_system_s": 0.168,
-          "cpu_total_s": 10.805
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6009",
-          "warm_to_D_us": 733380.0,
-          "wall_s": 7.09,
-          "cpu_user_s": 7.693,
-          "cpu_system_s": 0.15,
-          "cpu_total_s": 7.843
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6010",
-          "warm_to_D_us": 763650.0,
-          "wall_s": 8.57,
-          "cpu_user_s": 9.272,
-          "cpu_system_s": 0.236,
-          "cpu_total_s": 9.508
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6011",
-          "warm_to_D_us": 924620.0,
-          "wall_s": 9.09,
-          "cpu_user_s": 12.591,
-          "cpu_system_s": 0.683,
-          "cpu_total_s": 13.274
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6012",
-          "warm_to_D_us": 904490.0,
-          "wall_s": 9.06,
-          "cpu_user_s": 12.615,
-          "cpu_system_s": 0.601,
-          "cpu_total_s": 13.215
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6013",
-          "warm_to_D_us": 781670.0,
-          "wall_s": 8.58,
-          "cpu_user_s": 9.291,
-          "cpu_system_s": 0.241,
-          "cpu_total_s": 9.532
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6014",
-          "warm_to_D_us": 738120.0,
-          "wall_s": 7.1,
-          "cpu_user_s": 7.751,
-          "cpu_system_s": 0.154,
-          "cpu_total_s": 7.905
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6015",
-          "warm_to_D_us": 815940.0,
+          "point": "P8405",
+          "warm_to_D_us": 812270.0,
           "wall_s": 7.27,
-          "cpu_user_s": 10.78,
-          "cpu_system_s": 0.169,
-          "cpu_total_s": 10.95
+          "cpu_user_s": 10.652,
+          "cpu_system_s": 0.17,
+          "cpu_total_s": 10.822
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8406",
+          "warm_to_D_us": 931770.0,
+          "wall_s": 9.13,
+          "cpu_user_s": 12.693,
+          "cpu_system_s": 0.713,
+          "cpu_total_s": 13.407
         },
         {
           "label": "A",
           "mode": "S",
-          "point": "S6016",
-          "warm_to_D_us": 783230.0,
-          "wall_s": 8.62,
-          "cpu_user_s": 9.322,
+          "point": "S8407",
+          "warm_to_D_us": 774820.0,
+          "wall_s": 8.57,
+          "cpu_user_s": 9.261,
+          "cpu_system_s": 0.238,
+          "cpu_total_s": 9.499
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8408",
+          "warm_to_D_us": 1637820.0,
+          "wall_s": 8.19,
+          "cpu_user_s": 11.544,
+          "cpu_system_s": 0.187,
+          "cpu_total_s": 11.731
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8409",
+          "warm_to_D_us": 734600.0,
+          "wall_s": 7.11,
+          "cpu_user_s": 7.656,
+          "cpu_system_s": 0.161,
+          "cpu_total_s": 7.817
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8410",
+          "warm_to_D_us": 778320.0,
+          "wall_s": 8.52,
+          "cpu_user_s": 9.176,
           "cpu_system_s": 0.24,
+          "cpu_total_s": 9.416
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8411",
+          "warm_to_D_us": 905130.0,
+          "wall_s": 9.08,
+          "cpu_user_s": 12.58,
+          "cpu_system_s": 0.643,
+          "cpu_total_s": 13.223
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8412",
+          "warm_to_D_us": 936490.0,
+          "wall_s": 9.12,
+          "cpu_user_s": 12.637,
+          "cpu_system_s": 0.642,
+          "cpu_total_s": 13.279
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8413",
+          "warm_to_D_us": 760050.0,
+          "wall_s": 8.53,
+          "cpu_user_s": 9.124,
+          "cpu_system_s": 0.23,
+          "cpu_total_s": 9.354
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8414",
+          "warm_to_D_us": 736950.0,
+          "wall_s": 7.12,
+          "cpu_user_s": 7.635,
+          "cpu_system_s": 0.154,
+          "cpu_total_s": 7.789
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8415",
+          "warm_to_D_us": 805610.0,
+          "wall_s": 7.29,
+          "cpu_user_s": 10.622,
+          "cpu_system_s": 0.172,
+          "cpu_total_s": 10.794
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8416",
+          "warm_to_D_us": 759460.0,
+          "wall_s": 8.56,
+          "cpu_user_s": 9.209,
+          "cpu_system_s": 0.238,
+          "cpu_total_s": 9.448
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8417",
+          "warm_to_D_us": 897360.0,
+          "wall_s": 9.03,
+          "cpu_user_s": 12.552,
+          "cpu_system_s": 0.624,
+          "cpu_total_s": 13.176
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8418",
+          "warm_to_D_us": 791510.0,
+          "wall_s": 7.25,
+          "cpu_user_s": 10.61,
+          "cpu_system_s": 0.167,
+          "cpu_total_s": 10.777
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8419",
+          "warm_to_D_us": 733880.0,
+          "wall_s": 7.08,
+          "cpu_user_s": 7.641,
+          "cpu_system_s": 0.158,
+          "cpu_total_s": 7.799
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8420",
+          "warm_to_D_us": 735620.0,
+          "wall_s": 7.15,
+          "cpu_user_s": 7.733,
+          "cpu_system_s": 0.157,
+          "cpu_total_s": 7.89
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8421",
+          "warm_to_D_us": 1876140.0,
+          "wall_s": 8.42,
+          "cpu_user_s": 11.902,
+          "cpu_system_s": 0.179,
+          "cpu_total_s": 12.08
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8422",
+          "warm_to_D_us": 907610.0,
+          "wall_s": 9.04,
+          "cpu_user_s": 12.521,
+          "cpu_system_s": 0.649,
+          "cpu_total_s": 13.17
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8423",
+          "warm_to_D_us": 761870.0,
+          "wall_s": 8.57,
+          "cpu_user_s": 9.186,
+          "cpu_system_s": 0.231,
+          "cpu_total_s": 9.417
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8424",
+          "warm_to_D_us": 804850.0,
+          "wall_s": 7.24,
+          "cpu_user_s": 10.646,
+          "cpu_system_s": 0.172,
+          "cpu_total_s": 10.818
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8425",
+          "warm_to_D_us": 733060.0,
+          "wall_s": 7.13,
+          "cpu_user_s": 7.695,
+          "cpu_system_s": 0.159,
+          "cpu_total_s": 7.854
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8426",
+          "warm_to_D_us": 783470.0,
+          "wall_s": 8.58,
+          "cpu_user_s": 9.243,
+          "cpu_system_s": 0.241,
+          "cpu_total_s": 9.484
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8427",
+          "warm_to_D_us": 911320.0,
+          "wall_s": 9.03,
+          "cpu_user_s": 12.566,
+          "cpu_system_s": 0.635,
+          "cpu_total_s": 13.2
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8428",
+          "warm_to_D_us": 917800.0,
+          "wall_s": 9.08,
+          "cpu_user_s": 12.573,
+          "cpu_system_s": 0.624,
+          "cpu_total_s": 13.197
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8429",
+          "warm_to_D_us": 777560.0,
+          "wall_s": 8.61,
+          "cpu_user_s": 9.319,
+          "cpu_system_s": 0.242,
           "cpu_total_s": 9.562
         },
         {
-          "label": "A",
-          "mode": "P",
-          "point": "P6017",
-          "warm_to_D_us": 894280.0,
-          "wall_s": 9.13,
-          "cpu_user_s": 12.597,
-          "cpu_system_s": 0.61,
-          "cpu_total_s": 13.207
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6018",
-          "warm_to_D_us": 800680.0,
-          "wall_s": 7.3,
-          "cpu_user_s": 10.716,
-          "cpu_system_s": 0.169,
-          "cpu_total_s": 10.885
-        },
-        {
           "label": "X",
           "mode": "S",
-          "point": "S6019",
-          "warm_to_D_us": 734640.0,
-          "wall_s": 7.06,
-          "cpu_user_s": 7.571,
-          "cpu_system_s": 0.152,
-          "cpu_total_s": 7.723
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6020",
-          "warm_to_D_us": 733920.0,
-          "wall_s": 7.07,
-          "cpu_user_s": 7.655,
-          "cpu_system_s": 0.149,
-          "cpu_total_s": 7.804
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6021",
-          "warm_to_D_us": 812120.0,
-          "wall_s": 7.28,
-          "cpu_user_s": 10.665,
-          "cpu_system_s": 0.169,
-          "cpu_total_s": 10.834
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6022",
-          "warm_to_D_us": 933680.0,
-          "wall_s": 9.13,
-          "cpu_user_s": 12.711,
-          "cpu_system_s": 0.657,
-          "cpu_total_s": 13.368
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6023",
-          "warm_to_D_us": 761870.0,
-          "wall_s": 8.69,
-          "cpu_user_s": 9.314,
-          "cpu_system_s": 0.227,
-          "cpu_total_s": 9.541
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6024",
-          "warm_to_D_us": 793940.0,
-          "wall_s": 7.25,
-          "cpu_user_s": 10.61,
-          "cpu_system_s": 0.164,
-          "cpu_total_s": 10.775
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6025",
-          "warm_to_D_us": 734580.0,
-          "wall_s": 7.1,
-          "cpu_user_s": 7.688,
-          "cpu_system_s": 0.155,
-          "cpu_total_s": 7.843
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6026",
-          "warm_to_D_us": 765020.0,
-          "wall_s": 8.61,
-          "cpu_user_s": 9.307,
-          "cpu_system_s": 0.242,
-          "cpu_total_s": 9.549
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6027",
-          "warm_to_D_us": 895620.0,
-          "wall_s": 9.14,
-          "cpu_user_s": 12.64,
-          "cpu_system_s": 0.623,
-          "cpu_total_s": 13.262
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6028",
-          "warm_to_D_us": 894820.0,
-          "wall_s": 9.07,
-          "cpu_user_s": 12.533,
-          "cpu_system_s": 0.603,
-          "cpu_total_s": 13.136
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6029",
-          "warm_to_D_us": 759820.0,
-          "wall_s": 8.56,
-          "cpu_user_s": 9.182,
-          "cpu_system_s": 0.228,
-          "cpu_total_s": 9.41
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6030",
-          "warm_to_D_us": 732880.0,
+          "point": "S8430",
+          "warm_to_D_us": 733750.0,
           "wall_s": 7.09,
-          "cpu_user_s": 7.752,
+          "cpu_user_s": 7.607,
           "cpu_system_s": 0.152,
-          "cpu_total_s": 7.904
+          "cpu_total_s": 7.76
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6031",
-          "warm_to_D_us": 819500.0,
-          "wall_s": 7.23,
-          "cpu_user_s": 10.619,
-          "cpu_system_s": 0.169,
-          "cpu_total_s": 10.788
+          "point": "P8431",
+          "warm_to_D_us": 809400.0,
+          "wall_s": 7.24,
+          "cpu_user_s": 10.544,
+          "cpu_system_s": 0.164,
+          "cpu_total_s": 10.708
         }
       ],
       "summary": {
         "A": {
-          "S_median_us": 766125.0,
-          "P_median_us": 900550.0,
-          "efficiency_pct": 85.07,
+          "S_median_us": 776190.0,
+          "P_median_us": 909465.0,
+          "efficiency_pct": 85.35,
           "S_range_us": [
-            759820.0,
-            783230.0
+            759460.0,
+            783470.0
           ],
           "P_range_us": [
-            894280.0,
-            933680.0
+            897360.0,
+            936490.0
           ],
-          "cpu_total_median_s": 11.426
+          "cpu_total_median_s": 11.416
         },
         "X": {
-          "S_median_us": 734610.0,
-          "P_median_us": 810775.0,
-          "efficiency_pct": 90.61,
+          "S_median_us": 734860.0,
+          "P_median_us": 807505.0,
+          "efficiency_pct": 91.0,
           "S_range_us": [
-            732880.0,
-            791440.0
+            733060.0,
+            736950.0
           ],
           "P_range_us": [
-            793940.0,
-            828940.0
+            790610.0,
+            1876140.0
           ],
-          "cpu_total_median_s": 9.398
+          "cpu_total_median_s": 9.299
         }
       },
       "delta": {
-        "S_pct": -4.11,
-        "P_pct": -9.97,
-        "efficiency_pp": 5.54
+        "S_pct": -5.32,
+        "P_pct": -11.21,
+        "efficiency_pp": 5.66
       },
       "inputs": {
         "runner": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
@@ -825,358 +826,358 @@
         {
           "label": "A",
           "mode": "S",
-          "point": "S6000",
-          "warm_to_D_us": 653790.0,
-          "wall_s": 8.61,
-          "cpu_user_s": 9.16,
-          "cpu_system_s": 0.217,
-          "cpu_total_s": 9.377
+          "point": "S8300",
+          "warm_to_D_us": 665770.0,
+          "wall_s": 8.43,
+          "cpu_user_s": 9.037,
+          "cpu_system_s": 0.232,
+          "cpu_total_s": 9.269
         },
         {
           "label": "A",
           "mode": "P",
-          "point": "P6001",
-          "warm_to_D_us": 796540.0,
-          "wall_s": 9.19,
-          "cpu_user_s": 12.472,
-          "cpu_system_s": 0.611,
-          "cpu_total_s": 13.082
+          "point": "P8301",
+          "warm_to_D_us": 794920.0,
+          "wall_s": 8.91,
+          "cpu_user_s": 12.059,
+          "cpu_system_s": 0.61,
+          "cpu_total_s": 12.669
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6002",
-          "warm_to_D_us": 713900.0,
-          "wall_s": 7.28,
-          "cpu_user_s": 10.431,
-          "cpu_system_s": 0.161,
-          "cpu_total_s": 10.592
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6003",
-          "warm_to_D_us": 675900.0,
-          "wall_s": 7.29,
-          "cpu_user_s": 7.784,
-          "cpu_system_s": 0.152,
-          "cpu_total_s": 7.936
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6004",
-          "warm_to_D_us": 679060.0,
-          "wall_s": 7.32,
-          "cpu_user_s": 7.987,
-          "cpu_system_s": 0.162,
-          "cpu_total_s": 8.149
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6005",
-          "warm_to_D_us": 716910.0,
-          "wall_s": 7.46,
-          "cpu_user_s": 10.647,
-          "cpu_system_s": 0.173,
-          "cpu_total_s": 10.82
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6006",
-          "warm_to_D_us": 813460.0,
-          "wall_s": 9.45,
-          "cpu_user_s": 12.773,
-          "cpu_system_s": 0.699,
-          "cpu_total_s": 13.472
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6007",
-          "warm_to_D_us": 680490.0,
-          "wall_s": 8.76,
-          "cpu_user_s": 9.441,
-          "cpu_system_s": 0.255,
-          "cpu_total_s": 9.696
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6008",
-          "warm_to_D_us": 724870.0,
-          "wall_s": 7.41,
-          "cpu_user_s": 10.744,
-          "cpu_system_s": 0.172,
-          "cpu_total_s": 10.916
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6009",
-          "warm_to_D_us": 665120.0,
-          "wall_s": 7.18,
-          "cpu_user_s": 7.823,
-          "cpu_system_s": 0.16,
-          "cpu_total_s": 7.983
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6010",
-          "warm_to_D_us": 683660.0,
-          "wall_s": 8.83,
-          "cpu_user_s": 9.485,
-          "cpu_system_s": 0.248,
-          "cpu_total_s": 9.733
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6011",
-          "warm_to_D_us": 840390.0,
-          "wall_s": 9.29,
-          "cpu_user_s": 12.565,
-          "cpu_system_s": 0.639,
-          "cpu_total_s": 13.205
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6012",
-          "warm_to_D_us": 790650.0,
-          "wall_s": 9.27,
-          "cpu_user_s": 12.612,
-          "cpu_system_s": 0.622,
-          "cpu_total_s": 13.234
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6013",
-          "warm_to_D_us": 682180.0,
-          "wall_s": 8.68,
-          "cpu_user_s": 9.367,
-          "cpu_system_s": 0.244,
-          "cpu_total_s": 9.611
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6014",
-          "warm_to_D_us": 666730.0,
-          "wall_s": 7.26,
-          "cpu_user_s": 7.863,
-          "cpu_system_s": 0.157,
-          "cpu_total_s": 8.02
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6015",
-          "warm_to_D_us": 752460.0,
-          "wall_s": 7.59,
-          "cpu_user_s": 11.034,
-          "cpu_system_s": 0.185,
-          "cpu_total_s": 11.219
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6016",
-          "warm_to_D_us": 702880.0,
-          "wall_s": 8.69,
-          "cpu_user_s": 9.409,
-          "cpu_system_s": 0.239,
-          "cpu_total_s": 9.648
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6017",
-          "warm_to_D_us": 832530.0,
-          "wall_s": 9.31,
-          "cpu_user_s": 12.629,
-          "cpu_system_s": 0.607,
-          "cpu_total_s": 13.236
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6018",
-          "warm_to_D_us": 718540.0,
-          "wall_s": 7.47,
-          "cpu_user_s": 10.606,
-          "cpu_system_s": 0.173,
-          "cpu_total_s": 10.778
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6019",
-          "warm_to_D_us": 662800.0,
-          "wall_s": 7.16,
-          "cpu_user_s": 7.763,
-          "cpu_system_s": 0.162,
-          "cpu_total_s": 7.925
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6020",
-          "warm_to_D_us": 663640.0,
-          "wall_s": 7.15,
-          "cpu_user_s": 7.752,
-          "cpu_system_s": 0.153,
-          "cpu_total_s": 7.905
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6021",
-          "warm_to_D_us": 715170.0,
-          "wall_s": 7.26,
-          "cpu_user_s": 10.412,
-          "cpu_system_s": 0.161,
-          "cpu_total_s": 10.573
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6022",
-          "warm_to_D_us": 781460.0,
-          "wall_s": 9.1,
-          "cpu_user_s": 12.351,
-          "cpu_system_s": 0.59,
-          "cpu_total_s": 12.942
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6023",
-          "warm_to_D_us": 693070.0,
-          "wall_s": 8.77,
-          "cpu_user_s": 9.462,
-          "cpu_system_s": 0.241,
-          "cpu_total_s": 9.703
-        },
-        {
-          "label": "X",
-          "mode": "P",
-          "point": "P6024",
-          "warm_to_D_us": 715140.0,
-          "wall_s": 7.28,
-          "cpu_user_s": 10.406,
-          "cpu_system_s": 0.172,
-          "cpu_total_s": 10.577
-        },
-        {
-          "label": "X",
-          "mode": "S",
-          "point": "S6025",
-          "warm_to_D_us": 669080.0,
+          "point": "P8302",
+          "warm_to_D_us": 703520.0,
           "wall_s": 7.11,
-          "cpu_user_s": 7.721,
-          "cpu_system_s": 0.156,
-          "cpu_total_s": 7.876
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6026",
-          "warm_to_D_us": 692220.0,
-          "wall_s": 8.64,
-          "cpu_user_s": 9.244,
-          "cpu_system_s": 0.225,
-          "cpu_total_s": 9.469
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6027",
-          "warm_to_D_us": 804550.0,
-          "wall_s": 9.24,
-          "cpu_user_s": 12.616,
-          "cpu_system_s": 0.675,
-          "cpu_total_s": 13.29
-        },
-        {
-          "label": "A",
-          "mode": "P",
-          "point": "P6028",
-          "warm_to_D_us": 798780.0,
-          "wall_s": 9.25,
-          "cpu_user_s": 12.606,
-          "cpu_system_s": 0.678,
-          "cpu_total_s": 13.283
-        },
-        {
-          "label": "A",
-          "mode": "S",
-          "point": "S6029",
-          "warm_to_D_us": 685310.0,
-          "wall_s": 8.72,
-          "cpu_user_s": 9.417,
-          "cpu_system_s": 0.24,
-          "cpu_total_s": 9.657
+          "cpu_user_s": 10.241,
+          "cpu_system_s": 0.17,
+          "cpu_total_s": 10.411
         },
         {
           "label": "X",
           "mode": "S",
-          "point": "S6030",
-          "warm_to_D_us": 664820.0,
-          "wall_s": 7.19,
-          "cpu_user_s": 7.872,
-          "cpu_system_s": 0.158,
-          "cpu_total_s": 8.031
+          "point": "S8303",
+          "warm_to_D_us": 662380.0,
+          "wall_s": 7.01,
+          "cpu_user_s": 7.529,
+          "cpu_system_s": 0.155,
+          "cpu_total_s": 7.684
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8304",
+          "warm_to_D_us": 657220.0,
+          "wall_s": 6.99,
+          "cpu_user_s": 7.545,
+          "cpu_system_s": 0.159,
+          "cpu_total_s": 7.703
         },
         {
           "label": "X",
           "mode": "P",
-          "point": "P6031",
-          "warm_to_D_us": 714640.0,
-          "wall_s": 7.33,
-          "cpu_user_s": 10.59,
+          "point": "P8305",
+          "warm_to_D_us": 715090.0,
+          "wall_s": 7.18,
+          "cpu_user_s": 10.36,
+          "cpu_system_s": 0.168,
+          "cpu_total_s": 10.528
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8306",
+          "warm_to_D_us": 790360.0,
+          "wall_s": 8.95,
+          "cpu_user_s": 12.15,
+          "cpu_system_s": 0.621,
+          "cpu_total_s": 12.771
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8307",
+          "warm_to_D_us": 664480.0,
+          "wall_s": 8.46,
+          "cpu_user_s": 9.198,
+          "cpu_system_s": 0.248,
+          "cpu_total_s": 9.445
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8308",
+          "warm_to_D_us": 710190.0,
+          "wall_s": 7.14,
+          "cpu_user_s": 10.264,
+          "cpu_system_s": 0.162,
+          "cpu_total_s": 10.426
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8309",
+          "warm_to_D_us": 654860.0,
+          "wall_s": 7.01,
+          "cpu_user_s": 7.671,
+          "cpu_system_s": 0.157,
+          "cpu_total_s": 7.828
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8310",
+          "warm_to_D_us": 667500.0,
+          "wall_s": 8.45,
+          "cpu_user_s": 9.101,
+          "cpu_system_s": 0.244,
+          "cpu_total_s": 9.345
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8311",
+          "warm_to_D_us": 800090.0,
+          "wall_s": 8.97,
+          "cpu_user_s": 12.11,
+          "cpu_system_s": 0.65,
+          "cpu_total_s": 12.76
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8312",
+          "warm_to_D_us": 778830.0,
+          "wall_s": 8.89,
+          "cpu_user_s": 12.022,
+          "cpu_system_s": 0.592,
+          "cpu_total_s": 12.615
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8313",
+          "warm_to_D_us": 660750.0,
+          "wall_s": 8.47,
+          "cpu_user_s": 9.125,
+          "cpu_system_s": 0.252,
+          "cpu_total_s": 9.376
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8314",
+          "warm_to_D_us": 660500.0,
+          "wall_s": 6.95,
+          "cpu_user_s": 7.478,
+          "cpu_system_s": 0.154,
+          "cpu_total_s": 7.632
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8315",
+          "warm_to_D_us": 716670.0,
+          "wall_s": 7.16,
+          "cpu_user_s": 10.283,
           "cpu_system_s": 0.172,
-          "cpu_total_s": 10.761
+          "cpu_total_s": 10.456
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8316",
+          "warm_to_D_us": 684620.0,
+          "wall_s": 8.62,
+          "cpu_user_s": 9.313,
+          "cpu_system_s": 0.24,
+          "cpu_total_s": 9.553
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8317",
+          "warm_to_D_us": 782950.0,
+          "wall_s": 9.15,
+          "cpu_user_s": 12.437,
+          "cpu_system_s": 0.614,
+          "cpu_total_s": 13.051
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8318",
+          "warm_to_D_us": 703530.0,
+          "wall_s": 7.37,
+          "cpu_user_s": 10.402,
+          "cpu_system_s": 0.163,
+          "cpu_total_s": 10.565
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8319",
+          "warm_to_D_us": 656790.0,
+          "wall_s": 7.03,
+          "cpu_user_s": 7.636,
+          "cpu_system_s": 0.158,
+          "cpu_total_s": 7.795
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8320",
+          "warm_to_D_us": 659210.0,
+          "wall_s": 6.99,
+          "cpu_user_s": 7.539,
+          "cpu_system_s": 0.159,
+          "cpu_total_s": 7.698
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8321",
+          "warm_to_D_us": 713610.0,
+          "wall_s": 7.15,
+          "cpu_user_s": 10.24,
+          "cpu_system_s": 0.169,
+          "cpu_total_s": 10.409
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8322",
+          "warm_to_D_us": 787410.0,
+          "wall_s": 9.0,
+          "cpu_user_s": 12.221,
+          "cpu_system_s": 0.625,
+          "cpu_total_s": 12.846
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8323",
+          "warm_to_D_us": 664850.0,
+          "wall_s": 8.5,
+          "cpu_user_s": 9.207,
+          "cpu_system_s": 0.252,
+          "cpu_total_s": 9.459
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8324",
+          "warm_to_D_us": 713230.0,
+          "wall_s": 7.15,
+          "cpu_user_s": 10.22,
+          "cpu_system_s": 0.17,
+          "cpu_total_s": 10.39
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8325",
+          "warm_to_D_us": 656740.0,
+          "wall_s": 7.01,
+          "cpu_user_s": 7.507,
+          "cpu_system_s": 0.155,
+          "cpu_total_s": 7.662
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8326",
+          "warm_to_D_us": 663430.0,
+          "wall_s": 8.4,
+          "cpu_user_s": 8.956,
+          "cpu_system_s": 0.217,
+          "cpu_total_s": 9.173
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8327",
+          "warm_to_D_us": 794260.0,
+          "wall_s": 8.93,
+          "cpu_user_s": 12.127,
+          "cpu_system_s": 0.611,
+          "cpu_total_s": 12.737
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8328",
+          "warm_to_D_us": 781050.0,
+          "wall_s": 8.9,
+          "cpu_user_s": 12.12,
+          "cpu_system_s": 0.614,
+          "cpu_total_s": 12.734
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8329",
+          "warm_to_D_us": 661550.0,
+          "wall_s": 8.4,
+          "cpu_user_s": 8.989,
+          "cpu_system_s": 0.237,
+          "cpu_total_s": 9.226
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8330",
+          "warm_to_D_us": 656420.0,
+          "wall_s": 6.98,
+          "cpu_user_s": 7.537,
+          "cpu_system_s": 0.159,
+          "cpu_total_s": 7.695
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8331",
+          "warm_to_D_us": 2062330.0,
+          "wall_s": 8.51,
+          "cpu_user_s": 11.66,
+          "cpu_system_s": 0.174,
+          "cpu_total_s": 11.834
         }
       ],
       "summary": {
         "A": {
-          "S_median_us": 684485.0,
-          "P_median_us": 801665.0,
-          "efficiency_pct": 85.38,
+          "S_median_us": 664665.0,
+          "P_median_us": 788885.0,
+          "efficiency_pct": 84.25,
           "S_range_us": [
-            653790.0,
-            702880.0
+            660750.0,
+            684620.0
           ],
           "P_range_us": [
-            781460.0,
-            840390.0
+            778830.0,
+            800090.0
           ],
-          "cpu_total_median_s": 11.338
+          "cpu_total_median_s": 11.084
         },
         "X": {
-          "S_median_us": 665925.0,
-          "P_median_us": 716040.0,
-          "efficiency_pct": 93.0,
+          "S_median_us": 657005.0,
+          "P_median_us": 713420.0,
+          "efficiency_pct": 92.09,
           "S_range_us": [
-            662800.0,
-            679060.0
+            654860.0,
+            662380.0
           ],
           "P_range_us": [
-            713900.0,
-            752460.0
+            703520.0,
+            2062330.0
           ],
-          "cpu_total_median_s": 9.361
+          "cpu_total_median_s": 9.109
         }
       },
       "delta": {
-        "S_pct": -2.71,
-        "P_pct": -10.68,
-        "efficiency_pp": 7.62
+        "S_pct": -1.15,
+        "P_pct": -9.57,
+        "efficiency_pp": 7.84
       },
       "inputs": {
         "runner": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
@@ -1311,6 +1312,620 @@
       "note": "screening run(s)"
     }
   ],
+  "step1_direct": {
+    "INT": {
+      "source_log": "work/tmp/core4-main/step1t-INT.log",
+      "valid_rows": 31,
+      "runner_A_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+      "runner_X_sha256": "8d846e7f0b1e7bc670dae0996a816d1591da808fb27aa611b2d00097f7538ffd",
+      "old": {
+        "S_ms": 234.84,
+        "P_ms": 301.28,
+        "efficiency_pct": 77.95
+      },
+      "new": {
+        "S_ms": 235.31,
+        "P_ms": 296.62,
+        "efficiency_pct": 79.33
+      },
+      "delta_P_pct": -1.55,
+      "delta_efficiency_pp": 1.38,
+      "rows": [
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8100",
+          "ms": 233.86
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8101",
+          "ms": 298.32
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8102",
+          "ms": 296.41
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8103",
+          "ms": 235.32
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8104",
+          "ms": 235.29
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8105",
+          "ms": 298.67
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8106",
+          "ms": 301.28
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8107",
+          "ms": 234.69
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8108",
+          "ms": 302.32
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8109",
+          "ms": 232.8
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8110",
+          "ms": 234.73
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8112",
+          "ms": 303.74
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8113",
+          "ms": 234.83
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8114",
+          "ms": 235.41
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8115",
+          "ms": 296.82
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8116",
+          "ms": 234.84
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8117",
+          "ms": 293.14
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8118",
+          "ms": 303.5
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8119",
+          "ms": 238.16
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8120",
+          "ms": 233.48
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8121",
+          "ms": 292.14
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8122",
+          "ms": 301.7
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8123",
+          "ms": 235.43
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8124",
+          "ms": 296.29
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8125",
+          "ms": 233.41
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8126",
+          "ms": 235.15
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8127",
+          "ms": 302.61
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8128",
+          "ms": 297.35
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8129",
+          "ms": 236.28
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8130",
+          "ms": 235.73
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8131",
+          "ms": 293.36
+        }
+      ]
+    },
+    "FP": {
+      "source_log": "work/tmp/core4-main/step1t-FP.log",
+      "valid_rows": 29,
+      "runner_A_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+      "runner_X_sha256": "8d846e7f0b1e7bc670dae0996a816d1591da808fb27aa611b2d00097f7538ffd",
+      "old": {
+        "S_ms": 736.43,
+        "P_ms": 812.87,
+        "efficiency_pct": 90.6
+      },
+      "new": {
+        "S_ms": 734.82,
+        "P_ms": 812.74,
+        "efficiency_pct": 90.41
+      },
+      "delta_P_pct": -0.02,
+      "delta_efficiency_pp": -0.18,
+      "rows": [
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8500",
+          "ms": 737.64
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8501",
+          "ms": 819.72
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8502",
+          "ms": 813.38
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8503",
+          "ms": 734.34
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8504",
+          "ms": 735.53
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8506",
+          "ms": 792.48
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8507",
+          "ms": 738.59
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8508",
+          "ms": 820.12
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8509",
+          "ms": 734.31
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8510",
+          "ms": 735.22
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8512",
+          "ms": 808.91
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8513",
+          "ms": 734.5
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8514",
+          "ms": 735.3
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8515",
+          "ms": 814.03
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8516",
+          "ms": 738.3
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8517",
+          "ms": 813.69
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8518",
+          "ms": 812.1
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8519",
+          "ms": 733.9
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8520",
+          "ms": 733.46
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8521",
+          "ms": 807.16
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8522",
+          "ms": 795.42
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8523",
+          "ms": 734.01
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8524",
+          "ms": 795.0
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8525",
+          "ms": 751.93
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8526",
+          "ms": 734.45
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8527",
+          "ms": 813.29
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8528",
+          "ms": 812.87
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8529",
+          "ms": 751.38
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8530",
+          "ms": 738.58
+        }
+      ]
+    },
+    "REG": {
+      "source_log": "work/tmp/core4-main/step1t-REG.log",
+      "valid_rows": 32,
+      "runner_A_sha256": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437",
+      "runner_X_sha256": "8d846e7f0b1e7bc670dae0996a816d1591da808fb27aa611b2d00097f7538ffd",
+      "old": {
+        "S_ms": 659.66,
+        "P_ms": 713.0,
+        "efficiency_pct": 92.52
+      },
+      "new": {
+        "S_ms": 661.61,
+        "P_ms": 719.63,
+        "efficiency_pct": 91.94
+      },
+      "delta_P_pct": 0.93,
+      "delta_efficiency_pp": -0.58,
+      "rows": [
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8500",
+          "ms": 657.25
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8501",
+          "ms": 716.27
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8502",
+          "ms": 721.58
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8503",
+          "ms": 657.05
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8504",
+          "ms": 655.4
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8505",
+          "ms": 717.69
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8506",
+          "ms": 737.34
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8507",
+          "ms": 677.28
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8508",
+          "ms": 732.44
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8509",
+          "ms": 665.26
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8510",
+          "ms": 655.31
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8511",
+          "ms": 700.97
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8512",
+          "ms": 709.72
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8513",
+          "ms": 659.2
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8514",
+          "ms": 662.1
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8515",
+          "ms": 731.32
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8516",
+          "ms": 660.11
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8517",
+          "ms": 701.32
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8518",
+          "ms": 735.81
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8519",
+          "ms": 703.09
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8520",
+          "ms": 676.02
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8521",
+          "ms": 700.59
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8522",
+          "ms": 718.94
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8523",
+          "ms": 659.21
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8524",
+          "ms": 712.34
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8525",
+          "ms": 661.12
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8526",
+          "ms": 664.79
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8527",
+          "ms": 707.86
+        },
+        {
+          "label": "A",
+          "mode": "P",
+          "point": "P8528",
+          "ms": 737.91
+        },
+        {
+          "label": "A",
+          "mode": "S",
+          "point": "S8529",
+          "ms": 660.74
+        },
+        {
+          "label": "X",
+          "mode": "S",
+          "point": "S8530",
+          "ms": 660.82
+        },
+        {
+          "label": "X",
+          "mode": "P",
+          "point": "P8531",
+          "ms": 709.91
+        }
+      ]
+    }
+  },
   "file_compression": {
     "status": "completed",
     "method": "BG158 (four vCPU, 4096 MiB, fresh rootfs per run, Single-Core to Navigation)",
@@ -1323,37 +1938,37 @@
       ],
       "runner_sha256": {
         "A": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
-        "B": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437"
+        "B": "7837827aa251c4e3bcf1c4c6b14ccee5840db3d5efdada8a2fdaf05bf11db374"
       },
       "A_ns": [
-        120245741167,
-        110999015834
+        105302427625,
+        100506251208
       ],
       "B_ns": [
-        100850843291,
-        105211687792
+        97860033208,
+        98510157209
       ],
-      "A_median_ns": 115622378500.5,
-      "B_median_ns": 103031265541.5,
+      "A_median_ns": 102904339416.5,
+      "B_median_ns": 98185095208.5,
       "A_range_ns": [
-        110999015834,
-        120245741167
+        100506251208,
+        105302427625
       ],
       "B_range_ns": [
-        100850843291,
-        105211687792
+        97860033208,
+        98510157209
       ],
       "pairs": [
         {
-          "A_ns": 120245741167,
-          "B_ns": 100850843291
+          "A_ns": 105302427625,
+          "B_ns": 97860033208
         },
         {
-          "A_ns": 110999015834,
-          "B_ns": 105211687792
+          "A_ns": 100506251208,
+          "B_ns": 98510157209
         }
       ],
-      "median_change_percent": -10.889858107308825,
+      "median_change_percent": -4.586049757240174,
       "non_regression_5_percent": true,
       "limitation": "completed-LF host observations; intentional endpoint stop, not a completed benchmark"
     },
@@ -1366,52 +1981,52 @@
       ],
       "runner_sha256": {
         "A": "a7f21143d094a7184f91236867741747bfee1b40149ffd3069cd668d7064db77",
-        "B": "a4b09f025e84e2e00b76eaa8b7492566c6bf2ecddbaa5a928052fdeb1313c437"
+        "B": "7837827aa251c4e3bcf1c4c6b14ccee5840db3d5efdada8a2fdaf05bf11db374"
       },
       "A_ns": [
-        114980972042,
-        111670536583
+        100552022625,
+        100688249458
       ],
       "B_ns": [
-        109996009375,
-        105178302375
+        98362955208,
+        97975240083
       ],
-      "A_median_ns": 113325754312.5,
-      "B_median_ns": 107587155875.0,
+      "A_median_ns": 100620136041.5,
+      "B_median_ns": 98169097645.5,
       "A_range_ns": [
-        111670536583,
-        114980972042
+        100552022625,
+        100688249458
       ],
       "B_range_ns": [
-        105178302375,
-        109996009375
+        97975240083,
+        98362955208
       ],
       "pairs": [
         {
-          "A_ns": 114980972042,
-          "B_ns": 109996009375
+          "A_ns": 100552022625,
+          "B_ns": 98362955208
         },
         {
-          "A_ns": 111670536583,
-          "B_ns": 105178302375
+          "A_ns": 100688249458,
+          "B_ns": 97975240083
         }
       ],
-      "median_change_percent": -5.063807845192536,
+      "median_change_percent": -2.435932301849686,
       "non_regression_5_percent": true,
       "limitation": "completed-LF host observations; intentional endpoint stop, not a completed benchmark"
     },
     "combined": {
       "A_range_ns": [
-        110999015834,
-        120245741167
+        100506251208,
+        105302427625
       ],
       "B_range_ns": [
-        100850843291,
-        109996009375
+        97860033208,
+        98510157209
       ],
-      "A_median_ns": 113325754312.5,
-      "B_median_ns": 105194995083.5,
-      "median_change_percent": -7.17,
+      "A_median_ns": 100620136041.5,
+      "B_median_ns": 98169097645.5,
+      "median_change_percent": -2.44,
       "non_regression_5_percent": true
     },
     "source_files": [
