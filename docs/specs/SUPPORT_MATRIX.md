@@ -67,6 +67,16 @@ macOS 26.7.1/build 25G241 и сведения об основном Mac снят
 | Node.js 24.22.1 | `node-v24.22.1-x64.msi` | `3bda4baf1ee709b33cf920dd633106ddb23951e322bff9c03ec9f64ab8981b01` из [официального SHASUMS256.txt](https://nodejs.org/dist/v24.22.1/SHASUMS256.txt) |
 | Blender 5.2.2 | `blender-5.2.2-windows-x64.msi` | `8dac2751ebe8e3867327eec52f1ef9b344c0a27499bb6221a301b4b35f2828d1` из [официального SHA-256 manifest](https://download.blender.org/release/Blender5.2/blender-5.2.2.sha256) |
 
+<a id="s10-30"></a>
+## Приложения для проверки ускорения S10-30
+
+Дополнение от 25 декабря 2026 года. Это кандидаты для отдельной проверки графики. Основной набор S0-02 сохранён. Редакция приложений, источники требований, геометрия, эталоны и условия отказа заданы в [профиле ускорения](GRAPHICS_ACCELERATION_SCOPE.md).
+
+| Приложение x64 | Проверка | API и минимальный запрашиваемый уровень | Статус |
+|---|---|---|---|
+| Direct3D11Tutorials / Tutorial01 | Заливка и показ окна | Direct3D 11.0, FL 10_0 | По документации, запуск не выполнен |
+| Direct3D11Tutorials / Tutorial02 | Один треугольник на фоне | Direct3D 11.0, FL 10_0, VS/PS 4.0 | По документации, запуск не выполнен |
+
 ## Первичные источники
 
 - Apple, [security releases](https://support.apple.com/en-us/100100): macOS Golden Gate 27 и обновления Tahoe; опубликованы версии 27.0.1 и 26.7.1 на дату документа.
