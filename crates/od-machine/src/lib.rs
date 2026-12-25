@@ -22,6 +22,8 @@ mod fetch_cache_report;
 mod fetch_cache_sweep;
 mod fetch_translation_cache;
 mod firmware_board;
+#[cfg(any(test, feature = "graphics-lab"))]
+pub mod graphics_lab;
 
 #[cfg(feature = "s8-20-nvme-fixture")]
 pub use firmware_board::load_firmware_image_multi_candidate;

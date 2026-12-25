@@ -1,0 +1,1323 @@
+//! Opt-in model of the isolated S10B graphics queue. This module is not part of the default board.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::bus::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+
+pub const LAB_BASE: u64 = 0xFC40_0000;
+pub const LAB_SIZE: u64 = 0x0040_0000;
+pub const VERSION: u32 = 0x0001_0000;
+const MAGIC: u32 = 0x5847_444f;
+const COMMAND_TIMEOUT_MS: u64 = 5_000;
+const RESET_TIMEOUT_MS: u64 = 2_000;
+const IMAGE_BASE: u64 = 0x20_0000;
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum GraphicsStatus {
+    Ok = 0,
+    BadVersion = 1,
+    BadState = 2,
+    StaleEpoch = 3,
+    Busy = 4,
+    BadId = 5,
+    BadCommand = 6,
+    BadArgument = 7,
+    BadAddress = 8,
+    BadObject = 9,
+    Limit = 10,
+    Unsupported = 11,
+    Malformed = 12,
+    Compile = 13,
+    NoMemory = 14,
+    Timeout = 15,
+    DeviceLost = 16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum GraphicsState {
+    Off = 0,
+    Ready = 1,
+    Lost = 2,
+    Resetting = 3,
+    Disabled = 4,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum GraphicsSlotState {
+    Empty = 0,
+    Pending = 1,
+    Done = 2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsWorkKey {
+    /// Distinguishes independent device instances with equal epoch/fence values.
+    pub instance_id: u64,
+    pub epoch: u32,
+    pub fence: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GraphicsOperation {
+    Target {
+        object: u32,
+        width: u32,
+        height: u32,
+    },
+    Clear {
+        object: u32,
+        rgba: u32,
+    },
+    Present {
+        object: u32,
+        width: u32,
+        height: u32,
+    },
+    Destroy {
+        object: u32,
+    },
+    Reset,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphicsWork {
+    pub key: GraphicsWorkKey,
+    pub operation: GraphicsOperation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphicsImage {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed, top-to-bottom B, G, R, X bytes (X is discarded by the v1 queue).
+    pub bgrx: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphicsCompletion {
+    pub status: GraphicsStatus,
+    pub image: Option<GraphicsImage>,
+}
+
+impl GraphicsCompletion {
+    pub const fn ok() -> Self {
+        Self {
+            status: GraphicsStatus::Ok,
+            image: None,
+        }
+    }
+
+    pub const fn failed(status: GraphicsStatus) -> Self {
+        Self {
+            status,
+            image: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GraphicsHandleError {
+    TimeWentBackwards { current_ms: u64, requested_ms: u64 },
+}
+
+#[derive(Clone)]
+pub struct GraphicsHandle {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl GraphicsHandle {
+    /// Stable for this device instance; useful when a host owns multiple lab buses.
+    pub fn instance_id(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("graphics lab mutex poisoned")
+            .instance_id
+    }
+
+    /// Extracts pending backend work once. The key is required for every later completion.
+    pub fn take_work(&self) -> Option<GraphicsWork> {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if let Some(slot) = inner.reset_work.as_mut() {
+            if !slot.taken {
+                slot.taken = true;
+                return Some(slot.work.clone());
+            }
+        }
+        let slot = inner.slot.as_mut()?;
+        if slot.taken || slot.state != GraphicsSlotState::Pending {
+            return None;
+        }
+        slot.taken = true;
+        Some(slot.work.clone())
+    }
+
+    /// Completes exactly the current pending key. Returns false for a late or stale callback.
+    pub fn complete(&self, key: GraphicsWorkKey, completion: GraphicsCompletion) -> bool {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if let Some(reset) = inner.reset_work.as_ref() {
+            if reset.taken && reset.work.key == key {
+                if completion.status == GraphicsStatus::Ok {
+                    inner.state = GraphicsState::Off;
+                    inner.fault = GraphicsStatus::Ok;
+                    inner.last = 0;
+                    inner.reset_work = None;
+                } else {
+                    inner.state = GraphicsState::Disabled;
+                    inner.fault = GraphicsStatus::DeviceLost;
+                    inner.backend_ready = false;
+                    inner.backend_status = GraphicsStatus::DeviceLost;
+                    inner.reset_work = None;
+                }
+                return true;
+            }
+        }
+        let Some(slot) = inner.slot.as_ref() else {
+            return false;
+        };
+        if !slot.taken || slot.state != GraphicsSlotState::Pending || slot.work.key != key {
+            return false;
+        }
+        let operation = slot.work.operation.clone();
+        if completion.status == GraphicsStatus::Ok {
+            match operation {
+                GraphicsOperation::Target {
+                    object,
+                    width,
+                    height,
+                } => {
+                    inner.target = Some(Target {
+                        object,
+                        width,
+                        height,
+                    });
+                }
+                GraphicsOperation::Clear { .. } => {}
+                GraphicsOperation::Present { width, height, .. } => {
+                    let expected = (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|n| n.checked_mul(4));
+                    match (completion.image, expected) {
+                        (Some(mut image), Some(bytes))
+                            if image.width == width
+                                && image.height == height
+                                && image.bgrx.len() == bytes =>
+                        {
+                            for pixel in image.bgrx.chunks_exact_mut(4) {
+                                pixel[3] = 0;
+                            }
+                            inner.image = image.bgrx;
+                        }
+                        _ => {
+                            inner.state = GraphicsState::Lost;
+                            inner.fault = GraphicsStatus::DeviceLost;
+                            inner.backend_ready = false;
+                            inner.target = None;
+                            inner.finish_pending(GraphicsStatus::DeviceLost);
+                            return true;
+                        }
+                    }
+                }
+                GraphicsOperation::Destroy { .. } => inner.target = None,
+                GraphicsOperation::Reset => {
+                    unreachable!("reset work is separate from the command slot")
+                }
+            }
+        } else if matches!(
+            completion.status,
+            GraphicsStatus::DeviceLost | GraphicsStatus::Timeout
+        ) {
+            inner.state = GraphicsState::Lost;
+            inner.fault = completion.status;
+            inner.backend_ready = false;
+            inner.backend_status = completion.status;
+            inner.target = None;
+        }
+        inner.finish_pending(completion.status);
+        true
+    }
+
+    /// Advances caller-owned absolute monotonic milliseconds and fires command/reset deadlines.
+    pub fn tick_to(&self, now_ms: u64) -> Result<(), GraphicsHandleError> {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if now_ms < inner.now_ms {
+            return Err(GraphicsHandleError::TimeWentBackwards {
+                current_ms: inner.now_ms,
+                requested_ms: now_ms,
+            });
+        }
+        inner.now_ms = now_ms;
+        if inner
+            .reset_work
+            .as_ref()
+            .and_then(|slot| slot.deadline_ms)
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            inner.state = GraphicsState::Disabled;
+            inner.fault = GraphicsStatus::DeviceLost;
+            inner.backend_ready = false;
+            inner.backend_status = GraphicsStatus::DeviceLost;
+            inner.reset_work = None;
+        }
+        if let Some(slot) = inner.slot.as_ref() {
+            if let Some(deadline) = slot.deadline_ms {
+                if now_ms >= deadline {
+                    inner.state = GraphicsState::Lost;
+                    inner.fault = GraphicsStatus::Timeout;
+                    inner.backend_ready = false;
+                    inner.backend_status = GraphicsStatus::Timeout;
+                    inner.target = None;
+                    inner.image.clear();
+                    inner.finish_pending(GraphicsStatus::Timeout);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the backend lost. A completed result remains readable until ACK.
+    pub fn signal_loss(&self) {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if inner.state == GraphicsState::Disabled || inner.state == GraphicsState::Lost {
+            return;
+        }
+        if inner.state == GraphicsState::Resetting {
+            inner.state = GraphicsState::Disabled;
+            inner.fault = GraphicsStatus::DeviceLost;
+            inner.backend_ready = false;
+            inner.backend_status = GraphicsStatus::DeviceLost;
+            inner.reset_work = None;
+            return;
+        }
+        inner.state = GraphicsState::Lost;
+        inner.fault = GraphicsStatus::DeviceLost;
+        inner.backend_ready = false;
+        inner.backend_status = GraphicsStatus::DeviceLost;
+        inner.target = None;
+        if inner
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.state == GraphicsSlotState::Pending)
+        {
+            inner.backend_ready = false;
+            inner.finish_pending(GraphicsStatus::DeviceLost);
+        }
+    }
+
+    /// Machine-level reset cancels the visible queue immediately, increments epoch and asks
+    /// the backend to release its resources. No OPEN is accepted until that work completes.
+    pub fn external_reset(&self) {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if matches!(
+            inner.state,
+            GraphicsState::Resetting | GraphicsState::Disabled
+        ) {
+            return;
+        }
+        inner.begin_reset();
+    }
+
+    /// Publishes whether a usable graphics backend exists for OPEN.
+    pub fn set_backend_ready(&self, ready: bool) {
+        self.set_backend_status(if ready {
+            GraphicsStatus::Ok
+        } else {
+            GraphicsStatus::Unsupported
+        });
+    }
+
+    /// Records the synchronous backend setup status returned by OPEN.
+    pub fn set_backend_status(&self, status: GraphicsStatus) {
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        if inner.state != GraphicsState::Disabled {
+            inner.backend_status = status;
+            inner.backend_ready = status == GraphicsStatus::Ok;
+        }
+    }
+}
+
+pub struct GraphicsDevice {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl GraphicsDevice {
+    pub fn new() -> (Self, GraphicsHandle) {
+        let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let inner = Arc::new(Mutex::new(Inner::new(instance_id)));
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            GraphicsHandle { inner },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    object: u32,
+    width: u32,
+    height: u32,
+}
+
+struct Slot {
+    state: GraphicsSlotState,
+    work: GraphicsWork,
+    taken: bool,
+    deadline_ms: Option<u64>,
+    status: GraphicsStatus,
+}
+
+#[derive(Default)]
+struct Registers {
+    select: u32,
+    expect: u32,
+    ack_id: u32,
+    id: u32,
+    op: u32,
+    object: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    gpa_lo: u32,
+    gpa_hi: u32,
+    bytes: u32,
+}
+
+struct Inner {
+    instance_id: u64,
+    state: GraphicsState,
+    epoch: u32,
+    last: u32,
+    result: GraphicsStatus,
+    fault: GraphicsStatus,
+    slot: Option<Slot>,
+    regs: Registers,
+    target: Option<Target>,
+    image: Vec<u8>,
+    now_ms: u64,
+    backend_ready: bool,
+    backend_status: GraphicsStatus,
+    reset_work: Option<Slot>,
+}
+
+impl Inner {
+    fn new(instance_id: u64) -> Self {
+        Self {
+            instance_id,
+            state: GraphicsState::Off,
+            epoch: 1,
+            last: 0,
+            result: GraphicsStatus::Ok,
+            fault: GraphicsStatus::Ok,
+            slot: None,
+            regs: Registers::default(),
+            target: None,
+            image: Vec::new(),
+            now_ms: 0,
+            backend_ready: false,
+            backend_status: GraphicsStatus::Unsupported,
+            reset_work: None,
+        }
+    }
+
+    fn finish_pending(&mut self, status: GraphicsStatus) {
+        if let Some(slot) = self.slot.as_mut() {
+            slot.state = GraphicsSlotState::Done;
+            slot.status = status;
+            slot.deadline_ms = None;
+        }
+    }
+
+    fn begin_reset(&mut self) {
+        self.image.clear();
+        self.target = None;
+        self.slot = None;
+        self.reset_work = None;
+        self.last = 0;
+        self.regs = Registers::default();
+        if self.epoch == u32::MAX {
+            self.state = GraphicsState::Disabled;
+            self.fault = GraphicsStatus::Limit;
+            self.result = GraphicsStatus::Limit;
+            return;
+        }
+        self.epoch += 1;
+        self.state = GraphicsState::Resetting;
+        self.fault = GraphicsStatus::Ok;
+        self.result = GraphicsStatus::Ok;
+        let key = GraphicsWorkKey {
+            instance_id: self.instance_id,
+            epoch: self.epoch,
+            fence: 0,
+        };
+        self.slot = None;
+        self.reset_work = Some(Slot {
+            state: GraphicsSlotState::Pending,
+            work: GraphicsWork {
+                key,
+                operation: GraphicsOperation::Reset,
+            },
+            taken: false,
+            deadline_ms: Some(self.now_ms.saturating_add(RESET_TIMEOUT_MS)),
+            status: GraphicsStatus::Ok,
+        });
+    }
+
+    fn read_reg(&self, offset: u64) -> u32 {
+        match offset {
+            0x00 => MAGIC,
+            0x04 => VERSION,
+            0x08 => self.state as u32,
+            0x0c => self.epoch,
+            0x1c => self.result as u32,
+            0x20 => self
+                .slot
+                .as_ref()
+                .map_or(GraphicsSlotState::Empty as u32, |s| s.state as u32),
+            0x24 => self.slot.as_ref().map_or(0, |s| s.work.key.fence),
+            0x28 => self
+                .slot
+                .as_ref()
+                .filter(|s| s.state == GraphicsSlotState::Done)
+                .map_or(0, |s| s.status as u32),
+            0x2c => self.fault as u32,
+            0x30 => self.last,
+            0x10 => self.regs.select,
+            0x14 => self.regs.expect,
+            0x18 => 0,
+            0x34 => self.regs.ack_id,
+            0x40 => self.regs.id,
+            0x44 => self.regs.op,
+            0x48 => self.regs.object,
+            0x4c => self.regs.a,
+            0x50 => self.regs.b,
+            0x54 => self.regs.c,
+            0x58 => self.regs.gpa_lo,
+            0x5c => self.regs.gpa_hi,
+            0x60 => self.regs.bytes,
+            IMAGE_BASE..=0x3f_fffc => {
+                let i = (offset - IMAGE_BASE) as usize;
+                self.image.get(i..i + 4).map_or(0, |bytes| {
+                    u32::from_le_bytes(bytes.try_into().expect("four-byte image word"))
+                })
+            }
+            _ => 0,
+        }
+    }
+
+    fn action(&mut self, action: u32) {
+        if matches!(action, 1..=4) {
+            if let Err(status) = self.check_epoch() {
+                self.result = status;
+                return;
+            }
+            if self.state == GraphicsState::Disabled {
+                self.result = self.fault;
+                return;
+            }
+        }
+        self.result = match action {
+            1 => self.open(),
+            2 => self.submit(),
+            3 => self.ack(),
+            4 => self.reset(),
+            _ => GraphicsStatus::BadCommand,
+        };
+    }
+
+    fn check_epoch(&self) -> Result<(), GraphicsStatus> {
+        if self.regs.expect != self.epoch {
+            Err(GraphicsStatus::StaleEpoch)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn open(&mut self) -> GraphicsStatus {
+        if let Err(e) = self.check_epoch() {
+            return e;
+        }
+        if self.state != GraphicsState::Off {
+            return GraphicsStatus::BadState;
+        }
+        if self.regs.select != VERSION {
+            return GraphicsStatus::BadVersion;
+        }
+        if self.backend_status != GraphicsStatus::Ok || !self.backend_ready {
+            return self.backend_status;
+        }
+        self.state = GraphicsState::Ready;
+        GraphicsStatus::Ok
+    }
+
+    fn submit(&mut self) -> GraphicsStatus {
+        if let Err(e) = self.check_epoch() {
+            return e;
+        }
+        if self.state == GraphicsState::Lost {
+            return self.fault;
+        }
+        if self.state == GraphicsState::Disabled {
+            return GraphicsStatus::DeviceLost;
+        }
+        if self.state != GraphicsState::Ready {
+            return GraphicsStatus::BadState;
+        }
+        if self.slot.is_some() {
+            return GraphicsStatus::Busy;
+        }
+        if self.last == u32::MAX {
+            return GraphicsStatus::Limit;
+        }
+        let id = self.regs.id;
+        if id == 0 || id != self.last + 1 {
+            return GraphicsStatus::BadId;
+        }
+        let operation = match self.regs.op {
+            1 => {
+                if self.regs.object != id
+                    || self.regs.c != 0
+                    || self.regs.gpa_lo != 0
+                    || self.regs.gpa_hi != 0
+                    || self.regs.bytes != 0
+                {
+                    return GraphicsStatus::BadArgument;
+                }
+                if self.regs.a == 0 || self.regs.b == 0 {
+                    return GraphicsStatus::BadArgument;
+                }
+                if self.regs.a > 800 || self.regs.b > 600 {
+                    return GraphicsStatus::Limit;
+                }
+                if self.target.is_some() {
+                    return GraphicsStatus::Limit;
+                }
+                GraphicsOperation::Target {
+                    object: id,
+                    width: self.regs.a,
+                    height: self.regs.b,
+                }
+            }
+            5 | 7 | 8 => {
+                if self.regs.op == 5 && self.regs.b != 0 {
+                    return GraphicsStatus::BadArgument;
+                }
+                if matches!(self.regs.op, 7 | 8) && (self.regs.a != 0 || self.regs.b != 0) {
+                    return GraphicsStatus::BadArgument;
+                }
+                if self.regs.c != 0
+                    || self.regs.gpa_lo != 0
+                    || self.regs.gpa_hi != 0
+                    || self.regs.bytes != 0
+                {
+                    return GraphicsStatus::BadArgument;
+                }
+                let Some(target) = self.target else {
+                    return GraphicsStatus::BadObject;
+                };
+                if self.regs.object != target.object {
+                    return GraphicsStatus::BadObject;
+                }
+                match self.regs.op {
+                    5 => GraphicsOperation::Clear {
+                        object: target.object,
+                        rgba: self.regs.a,
+                    },
+                    7 => GraphicsOperation::Present {
+                        object: target.object,
+                        width: target.width,
+                        height: target.height,
+                    },
+                    8 => GraphicsOperation::Destroy {
+                        object: target.object,
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            _ => return GraphicsStatus::Unsupported,
+        };
+        self.last = id;
+        let key = GraphicsWorkKey {
+            instance_id: self.instance_id,
+            epoch: self.epoch,
+            fence: id,
+        };
+        self.slot = Some(Slot {
+            state: GraphicsSlotState::Pending,
+            work: GraphicsWork { key, operation },
+            taken: false,
+            deadline_ms: Some(self.now_ms.saturating_add(COMMAND_TIMEOUT_MS)),
+            status: GraphicsStatus::Ok,
+        });
+        GraphicsStatus::Ok
+    }
+
+    fn ack(&mut self) -> GraphicsStatus {
+        if let Err(e) = self.check_epoch() {
+            return e;
+        }
+        if self.state != GraphicsState::Ready && self.state != GraphicsState::Lost {
+            return GraphicsStatus::BadState;
+        }
+        let Some(slot) = self.slot.as_ref() else {
+            return GraphicsStatus::BadState;
+        };
+        if slot.state != GraphicsSlotState::Done {
+            return GraphicsStatus::BadState;
+        }
+        if self.regs.ack_id != slot.work.key.fence {
+            return GraphicsStatus::BadId;
+        }
+        self.slot = None;
+        self.image.clear();
+        GraphicsStatus::Ok
+    }
+
+    fn reset(&mut self) -> GraphicsStatus {
+        if let Err(e) = self.check_epoch() {
+            return e;
+        }
+        if self.state != GraphicsState::Ready && self.state != GraphicsState::Lost {
+            return GraphicsStatus::BadState;
+        }
+        if self.slot.is_some() {
+            return GraphicsStatus::Busy;
+        }
+        self.begin_reset();
+        self.result
+    }
+}
+
+impl BusDevice for GraphicsDevice {
+    fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
+        check_access(access)?;
+        let inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        Ok(u64::from(inner.read_reg(access.offset)))
+    }
+
+    fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
+        check_access(access)?;
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        let value = value as u32;
+        match access.offset {
+            0x10 => inner.regs.select = value,
+            0x14 => inner.regs.expect = value,
+            0x18 => inner.action(value),
+            0x34 => inner.regs.ack_id = value,
+            0x40 => inner.regs.id = value,
+            0x44 => inner.regs.op = value,
+            0x48 => inner.regs.object = value,
+            0x4c => inner.regs.a = value,
+            0x50 => inner.regs.b = value,
+            0x54 => inner.regs.c = value,
+            0x58 => inner.regs.gpa_lo = value,
+            0x5c => inner.regs.gpa_hi = value,
+            0x60 => inner.regs.bytes = value,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn write_needs_board_service(&self) -> bool {
+        false
+    }
+}
+
+fn check_access(access: DeviceAccess) -> Result<(), DeviceError> {
+    if access.space != IoSpace::Mmio {
+        return Err(DeviceError::UnsupportedSpace);
+    }
+    if access.width != AccessWidth::Dword {
+        return Err(DeviceError::UnsupportedWidth);
+    }
+    if access.offset & 3 != 0 {
+        return Err(DeviceError::Misaligned);
+    }
+    if access.offset >= LAB_SIZE {
+        return Err(DeviceError::UnknownOffset);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::{BusAccessError, MachineBus, MmioBinding};
+    use crate::physical_memory::{
+        GuestPhysicalAddress, GuestPhysicalRange, MachineMemoryMap, MemoryRegionKind,
+        MemoryRegionSpec, RamLimits,
+    };
+
+    fn bus() -> (MachineBus, GraphicsHandle) {
+        let (device, handle) = GraphicsDevice::new();
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(0), 0x10_0000).unwrap(),
+                    MemoryRegionKind::Ram,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE), LAB_SIZE).unwrap(),
+                    MemoryRegionKind::Mmio,
+                ),
+            ],
+        )
+        .unwrap();
+        let bus = MachineBus::new(
+            map,
+            RamLimits::new(0x10_0000),
+            vec![Box::new(device)],
+            vec![MmioBinding {
+                region_start: GuestPhysicalAddress::new(LAB_BASE),
+                device_index: 0,
+            }],
+            vec![],
+        )
+        .unwrap();
+        (bus, handle)
+    }
+
+    fn write(bus: &mut MachineBus, offset: u64, value: u32) {
+        bus.write_physical(
+            GuestPhysicalAddress::new(LAB_BASE + offset),
+            AccessWidth::Dword,
+            u64::from(value),
+            |_| {},
+        )
+        .unwrap();
+    }
+
+    fn read(bus: &mut MachineBus, offset: u64) -> u32 {
+        bus.read_physical(
+            GuestPhysicalAddress::new(LAB_BASE + offset),
+            AccessWidth::Dword,
+        )
+        .unwrap() as u32
+    }
+
+    fn open(bus: &mut MachineBus, handle: &GraphicsHandle) {
+        handle.set_backend_ready(true);
+        write(bus, 0x10, VERSION);
+        write(bus, 0x14, 1);
+        write(bus, 0x18, 1);
+        assert_eq!(read(bus, 0x1c), GraphicsStatus::Ok as u32);
+    }
+
+    #[test]
+    fn real_bus_runs_target_present_and_ack_with_exact_image_bytes() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 2), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let work = handle.take_work().unwrap();
+        write(&mut bus, 0x40, 2);
+        write(&mut bus, 0x44, 7);
+        write(&mut bus, 0x48, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Busy as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+        assert_eq!(
+            work.operation,
+            GraphicsOperation::Target {
+                object: 1,
+                width: 2,
+                height: 1
+            }
+        );
+        assert!(handle.complete(work.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        write(&mut bus, 0x34, 2);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadId as u32);
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        for (offset, value) in [
+            (0x40, 2),
+            (0x44, 5),
+            (0x48, 1),
+            (0x4c, 0xff70_1919),
+            (0x50, 0),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let clear = handle.take_work().unwrap();
+        assert_eq!(
+            clear.operation,
+            GraphicsOperation::Clear {
+                object: 1,
+                rgba: 0xff70_1919
+            }
+        );
+        assert!(handle.complete(clear.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 2);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        for (offset, value) in [(0x40, 3), (0x44, 7), (0x48, 1), (0x4c, 0), (0x50, 0)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let work = handle.take_work().unwrap();
+        assert_eq!(
+            work.operation,
+            GraphicsOperation::Present {
+                object: 1,
+                width: 2,
+                height: 1
+            }
+        );
+        assert!(handle.complete(
+            work.key,
+            GraphicsCompletion {
+                status: GraphicsStatus::Ok,
+                image: Some(GraphicsImage {
+                    width: 2,
+                    height: 1,
+                    bgrx: vec![0x70, 0x19, 0x19, 0xff, 4, 3, 2, 0xff]
+                }),
+            },
+        ));
+        assert_eq!(read(&mut bus, IMAGE_BASE), 0x0019_1970);
+        assert_eq!(read(&mut bus, IMAGE_BASE + 4), 0x0002_0304);
+        write(&mut bus, 0x34, 3);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        assert_eq!(read(&mut bus, IMAGE_BASE), 0);
+
+        for (offset, value) in [(0x40, 4), (0x44, 8), (0x48, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let destroy = handle.take_work().unwrap();
+        assert_eq!(destroy.operation, GraphicsOperation::Destroy { object: 1 });
+        assert!(handle.complete(destroy.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 4);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+    }
+
+    #[test]
+    fn wrong_width_is_rejected_by_real_bus_before_state_changes() {
+        let (mut bus, handle) = bus();
+        assert_eq!(
+            bus.write_physical(
+                GuestPhysicalAddress::new(LAB_BASE + 0x10),
+                AccessWidth::Byte,
+                1,
+                |_| {},
+            ),
+            Err(BusAccessError::Device {
+                device_index: 0,
+                source: DeviceError::UnsupportedWidth
+            }),
+        );
+        open(&mut bus, &handle);
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Ready as u32);
+    }
+
+    #[test]
+    fn open_reports_no_memory_and_can_be_retried_after_backend_recovery() {
+        let (mut bus, handle) = bus();
+        handle.set_backend_status(GraphicsStatus::NoMemory);
+        write(&mut bus, 0x10, VERSION);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 1);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::NoMemory as u32);
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Off as u32);
+        open(&mut bus, &handle);
+    }
+
+    #[test]
+    fn rw_registers_read_back_and_unknown_action_precedes_epoch_check() {
+        let (mut bus, _) = bus();
+        for (offset, value) in [
+            (0x10, VERSION),
+            (0x14, 0x1234),
+            (0x34, 0x2345),
+            (0x40, 0x3456),
+            (0x44, 5),
+            (0x48, 0x4567),
+            (0x4c, 11),
+            (0x50, 12),
+            (0x54, 13),
+            (0x58, 14),
+            (0x5c, 15),
+            (0x60, 16),
+        ] {
+            write(&mut bus, offset, value);
+            assert_eq!(read(&mut bus, offset), value);
+        }
+        write(&mut bus, 0x14, 999);
+        write(&mut bus, 0x18, 99);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadCommand as u32);
+        write(&mut bus, 0x18, 3);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::StaleEpoch as u32);
+    }
+
+    #[test]
+    fn completion_is_rejected_until_work_was_taken_for_commands_and_reset() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let command_key = handle.inner.lock().unwrap().slot.as_ref().unwrap().work.key;
+        assert!(!handle.complete(command_key, GraphicsCompletion::ok()));
+        let command = handle.take_work().unwrap();
+        assert!(handle.complete(command.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        let reset_key = handle
+            .inner
+            .lock()
+            .unwrap()
+            .reset_work
+            .as_ref()
+            .unwrap()
+            .work
+            .key;
+        assert!(!handle.complete(reset_key, GraphicsCompletion::ok()));
+        let reset = handle.take_work().unwrap();
+        assert!(handle.complete(reset.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Off as u32);
+    }
+
+    #[test]
+    fn external_reset_at_max_epoch_clears_done_present_before_disabling() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let target = handle.take_work().unwrap();
+        assert!(handle.complete(target.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        for (offset, value) in [(0x40, 2), (0x44, 7), (0x48, 1), (0x4c, 0), (0x50, 0)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let present = handle.take_work().unwrap();
+        assert!(handle.complete(
+            present.key,
+            GraphicsCompletion {
+                status: GraphicsStatus::Ok,
+                image: Some(GraphicsImage {
+                    width: 1,
+                    height: 1,
+                    bgrx: vec![9, 8, 7, 255]
+                }),
+            },
+        ));
+        assert_eq!(read(&mut bus, IMAGE_BASE), 0x0007_0809);
+        {
+            let mut inner = handle.inner.lock().unwrap();
+            inner.epoch = u32::MAX;
+        }
+        handle.external_reset();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Disabled as u32);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Limit as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Limit as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+        assert_eq!(read(&mut bus, 0x30), 0);
+        assert_eq!(read(&mut bus, IMAGE_BASE), 0);
+        assert!(!handle.complete(present.key, GraphicsCompletion::ok()));
+    }
+
+    #[test]
+    fn last_max_requires_ack_before_reset_and_blocks_next_submit() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        {
+            let mut inner = handle.inner.lock().unwrap();
+            inner.last = u32::MAX - 1;
+        }
+        for (offset, value) in [
+            (0x40, u32::MAX),
+            (0x44, 1),
+            (0x48, u32::MAX),
+            (0x4c, 1),
+            (0x50, 1),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let target = handle.take_work().unwrap();
+        assert!(handle.complete(target.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Busy as u32);
+        write(&mut bus, 0x34, u32::MAX);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        for (offset, value) in [(0x40, u32::MAX), (0x44, 8), (0x48, u32::MAX)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Limit as u32);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Resetting as u32);
+    }
+
+    #[test]
+    fn loss_is_visible_in_empty_pending_and_done_present_states() {
+        let (mut empty_bus, empty) = bus();
+        open(&mut empty_bus, &empty);
+        empty.signal_loss();
+        assert_eq!(read(&mut empty_bus, 0x08), GraphicsState::Lost as u32);
+        assert_eq!(
+            read(&mut empty_bus, 0x2c),
+            GraphicsStatus::DeviceLost as u32
+        );
+        assert_eq!(read(&mut empty_bus, 0x20), GraphicsSlotState::Empty as u32);
+
+        let (mut pending_bus, pending) = bus();
+        open(&mut pending_bus, &pending);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut pending_bus, offset, value);
+        }
+        write(&mut pending_bus, 0x14, 1);
+        write(&mut pending_bus, 0x18, 2);
+        pending.signal_loss();
+        assert_eq!(read(&mut pending_bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(
+            read(&mut pending_bus, 0x28),
+            GraphicsStatus::DeviceLost as u32
+        );
+        assert!(pending.take_work().is_none());
+
+        let (mut done_bus, done) = bus();
+        open(&mut done_bus, &done);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut done_bus, offset, value);
+        }
+        write(&mut done_bus, 0x14, 1);
+        write(&mut done_bus, 0x18, 2);
+        let target = done.take_work().unwrap();
+        assert!(done.complete(target.key, GraphicsCompletion::ok()));
+        write(&mut done_bus, 0x34, 1);
+        write(&mut done_bus, 0x14, 1);
+        write(&mut done_bus, 0x18, 3);
+        for (offset, value) in [(0x40, 2), (0x44, 7), (0x48, 1), (0x4c, 0), (0x50, 0)] {
+            write(&mut done_bus, offset, value);
+        }
+        write(&mut done_bus, 0x14, 1);
+        write(&mut done_bus, 0x18, 2);
+        let present = done.take_work().unwrap();
+        assert!(done.complete(
+            present.key,
+            GraphicsCompletion {
+                status: GraphicsStatus::Ok,
+                image: Some(GraphicsImage {
+                    width: 1,
+                    height: 1,
+                    bgrx: vec![1, 2, 3, 255]
+                })
+            },
+        ));
+        done.signal_loss();
+        assert_eq!(read(&mut done_bus, 0x28), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut done_bus, IMAGE_BASE), 0x0003_0201);
+        write(&mut done_bus, 0x34, 2);
+        write(&mut done_bus, 0x14, 1);
+        write(&mut done_bus, 0x18, 3);
+        assert_eq!(read(&mut done_bus, IMAGE_BASE), 0);
+    }
+
+    #[test]
+    fn validation_precedence_does_not_consume_an_invalid_target_id() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let work = handle.take_work().unwrap();
+        assert!(handle.complete(work.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        for (offset, value) in [(0x40, 2), (0x44, 1), (0x48, 2), (0x4c, 0), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadArgument as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+
+        for (offset, value) in [(0x40, 2), (0x44, 1), (0x48, 2), (0x4c, 801), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Limit as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+
+        for (offset, value) in [(0x40, 2), (0x44, 7), (0x48, 99), (0x4c, 1), (0x50, 0)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadArgument as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+
+        for (offset, value) in [(0x40, 2), (0x44, 6), (0x48, 1), (0x4c, 0), (0x50, 0)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Unsupported as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+
+        for (offset, value) in [(0x40, 2), (0x44, 5), (0x48, 1), (0x4c, 7), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadArgument as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+    }
+
+    #[test]
+    fn command_timeout_is_sticky_and_late_completion_cannot_resurrect_work() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let work = handle.take_work().unwrap();
+        handle.tick_to(4_999).unwrap();
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Pending as u32);
+        handle.tick_to(5_000).unwrap();
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Timeout as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Timeout as u32);
+        assert!(handle.take_work().is_none());
+        assert!(!handle.complete(work.key, GraphicsCompletion::ok()));
+        handle.signal_loss();
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Timeout as u32);
+        write(&mut bus, 0x40, 2);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Timeout as u32);
+    }
+
+    #[test]
+    fn timeout_of_unissued_work_does_not_make_it_available_after_deadline() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        handle.tick_to(5_000).unwrap();
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Timeout as u32);
+        assert!(handle.take_work().is_none());
+    }
+
+    #[test]
+    fn reset_has_no_guest_slot_and_cannot_be_restarted_or_revived_after_timeout() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        let reset = handle.take_work().unwrap();
+        assert_eq!(reset.operation, GraphicsOperation::Reset);
+        assert_eq!(reset.key.fence, 0);
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Resetting as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+        assert_eq!(read(&mut bus, 0x24), 0);
+        handle.external_reset();
+        handle.tick_to(1_999).unwrap();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Resetting as u32);
+        handle.tick_to(2_000).unwrap();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Disabled as u32);
+        assert!(!handle.complete(reset.key, GraphicsCompletion::ok()));
+        handle.external_reset();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Disabled as u32);
+        write(&mut bus, 0x10, VERSION);
+        write(&mut bus, 0x14, 2);
+        write(&mut bus, 0x18, 1);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::DeviceLost as u32);
+    }
+
+    #[test]
+    fn separate_instances_do_not_share_queue_or_epoch() {
+        let (mut first_bus, first) = bus();
+        let (mut second_bus, second) = bus();
+        open(&mut first_bus, &first);
+        open(&mut second_bus, &second);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 1), (0x50, 1)] {
+            write(&mut first_bus, offset, value);
+            write(&mut second_bus, offset, value);
+        }
+        write(&mut first_bus, 0x14, 1);
+        write(&mut first_bus, 0x18, 2);
+        write(&mut second_bus, 0x14, 1);
+        write(&mut second_bus, 0x18, 2);
+        let first_work = first.take_work().unwrap();
+        let second_work = second.take_work().unwrap();
+        assert_eq!(first_work.key.epoch, second_work.key.epoch);
+        assert_eq!(first_work.key.fence, second_work.key.fence);
+        assert_ne!(first_work.key.instance_id, second_work.key.instance_id);
+        assert!(!second.complete(first_work.key, GraphicsCompletion::ok()));
+        assert!(second.complete(second_work.key, GraphicsCompletion::ok()));
+        assert!(first.complete(first_work.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut second_bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut first_bus, 0x30), 1);
+        assert_eq!(read(&mut second_bus, 0x0c), 1);
+    }
+
+    #[test]
+    fn isolated_window_collision_is_rejected_by_memory_map() {
+        let result = MachineMemoryMap::new(
+            36,
+            vec![
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE), LAB_SIZE).unwrap(),
+                    MemoryRegionKind::Mmio,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE + 0x1000), 0x1000)
+                        .unwrap(),
+                    MemoryRegionKind::Mmio,
+                ),
+            ],
+        );
+        assert!(result.is_err());
+    }
+}
