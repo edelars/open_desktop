@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::bus::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+use crate::physical_memory::{GuestPhysicalAddress, GuestPhysicalRange};
 
 pub const LAB_BASE: u64 = 0xFC40_0000;
 pub const LAB_SIZE: u64 = 0x0040_0000;
@@ -13,6 +14,53 @@ const COMMAND_TIMEOUT_MS: u64 = 5_000;
 const RESET_TIMEOUT_MS: u64 = 2_000;
 const IMAGE_BASE: u64 = 0x20_0000;
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Copies one S10B shader or vertex input from guest RAM for the isolated graphics lab.
+///
+/// The caller must own an isolated lab memory map while this executes: no vCPU, DMA engine,
+/// host raw alias, or other writer may mutate or remap the source range during validation and
+/// copying. This narrow diagnostic helper does not establish an SMP or concurrent-writer
+/// synchronization contract. It validates one ordinary RAM region and returns one owned copy.
+pub fn snapshot_input(
+    bus: &mut crate::bus::MachineBus,
+    opcode: u32,
+    gpa: u64,
+    bytes: u32,
+) -> Result<Vec<u8>, GraphicsStatus> {
+    match opcode {
+        2 if bytes != 36 => return Err(GraphicsStatus::BadArgument),
+        3 | 4 if bytes > 4096 => return Err(GraphicsStatus::Limit),
+        3 | 4 if bytes < 12 || bytes % 4 != 0 => return Err(GraphicsStatus::BadArgument),
+        2..=4 => {}
+        _ => return Err(GraphicsStatus::Unsupported),
+    }
+
+    if gpa & 3 != 0 {
+        return Err(GraphicsStatus::BadAddress);
+    }
+    let end = u128::from(gpa)
+        .checked_add(u128::from(bytes))
+        .ok_or(GraphicsStatus::BadAddress)?;
+    if end > (u128::from(u64::MAX) + 1) {
+        return Err(GraphicsStatus::BadAddress);
+    }
+    let range = GuestPhysicalRange::new(GuestPhysicalAddress::new(gpa), u64::from(bytes))
+        .map_err(|_| GraphicsStatus::BadAddress)?;
+    if !bus.physical_memory().range_fits_physical_width(range)
+        || !bus.tracked_physical_range_is_ram(range)
+    {
+        return Err(GraphicsStatus::BadAddress);
+    }
+
+    let mut snapshot = Vec::new();
+    snapshot
+        .try_reserve_exact(bytes as usize)
+        .map_err(|_| GraphicsStatus::NoMemory)?;
+    snapshot.resize(bytes as usize, 0);
+    bus.read_physical_bytes_readonly(GuestPhysicalAddress::new(gpa), &mut snapshot)
+        .map_err(|_| GraphicsStatus::BadAddress)?;
+    Ok(snapshot)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -809,6 +857,44 @@ mod tests {
         assert_eq!(read(bus, 0x1c), GraphicsStatus::Ok as u32);
     }
 
+    fn write_ram(bus: &mut MachineBus, gpa: u64, input: &[u8]) {
+        for (index, byte) in input.iter().copied().enumerate() {
+            bus.write_physical(
+                GuestPhysicalAddress::new(gpa + index as u64),
+                AccessWidth::Byte,
+                u64::from(byte),
+                |_| {},
+            )
+            .unwrap();
+        }
+    }
+
+    fn bus_with_regions(mut regions: Vec<MemoryRegionSpec>) -> MachineBus {
+        regions.push(MemoryRegionSpec::new(
+            GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE), LAB_SIZE).unwrap(),
+            MemoryRegionKind::Mmio,
+        ));
+        let map = MachineMemoryMap::new(36, regions).unwrap();
+        let (device, _) = GraphicsDevice::new();
+        let mmio = map
+            .regions()
+            .iter()
+            .filter(|region| region.kind == MemoryRegionKind::Mmio)
+            .map(|region| MmioBinding {
+                region_start: region.range.start(),
+                device_index: 0,
+            })
+            .collect();
+        MachineBus::new(
+            map,
+            RamLimits::new(0x10000),
+            vec![Box::new(device)],
+            mmio,
+            vec![],
+        )
+        .unwrap()
+    }
+
     #[test]
     fn real_bus_runs_target_present_and_ack_with_exact_image_bytes() {
         let (mut bus, handle) = bus();
@@ -1319,5 +1405,150 @@ mod tests {
             ],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn snapshot_input_copies_op2_op3_op4_and_survives_guest_rewrite() {
+        let (mut bus, _) = bus();
+        let vertices: Vec<u8> = (0..36).collect();
+        write_ram(&mut bus, 0x2000, &vertices);
+        let copy = snapshot_input(&mut bus, 2, 0x2000, 36).unwrap();
+        write_ram(&mut bus, 0x2000, &[0xee; 36]);
+        assert_eq!(copy, vertices);
+
+        for opcode in [3, 4] {
+            let shader: Vec<u8> = (0..16).collect();
+            write_ram(&mut bus, 0x3000, &shader);
+            assert_eq!(
+                snapshot_input(&mut bus, opcode, 0x3000, 16).unwrap(),
+                shader
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_input_checks_size_precedence_alignment_overflow_and_width() {
+        let (mut bus, _) = bus();
+        assert_eq!(
+            snapshot_input(&mut bus, 3, u64::MAX, 4097),
+            Err(GraphicsStatus::Limit)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 3, 0, 8),
+            Err(GraphicsStatus::BadArgument)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 2, 0, 35),
+            Err(GraphicsStatus::BadArgument)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 3, 3, 12),
+            Err(GraphicsStatus::BadAddress)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 3, u64::MAX - 3, 12),
+            Err(GraphicsStatus::BadAddress)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 3, 1u64 << 36, 12),
+            Err(GraphicsStatus::BadAddress)
+        );
+        assert_eq!(
+            snapshot_input(&mut bus, 9, 0, 12),
+            Err(GraphicsStatus::Unsupported)
+        );
+    }
+
+    #[test]
+    fn snapshot_input_rejects_non_ram_and_cross_region_inputs() {
+        let cases = [
+            (0x2000, 0x1000, MemoryRegionKind::Rom),
+            (0x2000, 0x1000, MemoryRegionKind::Reserved),
+            (0x2000, 0x1000, MemoryRegionKind::Mmio),
+        ];
+        for (base, len, kind) in cases {
+            let mut regions = vec![MemoryRegionSpec::new(
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(0x1000), 0x1000).unwrap(),
+                MemoryRegionKind::Ram,
+            )];
+            regions.push(MemoryRegionSpec::new(
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(base), len).unwrap(),
+                kind,
+            ));
+            let mut bus = bus_with_regions(regions);
+            assert_eq!(
+                snapshot_input(&mut bus, 3, base, 12),
+                Err(GraphicsStatus::BadAddress)
+            );
+        }
+
+        let mut adjacent = bus_with_regions(vec![
+            MemoryRegionSpec::new(
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(0x3000), 8).unwrap(),
+                MemoryRegionKind::Ram,
+            ),
+            MemoryRegionSpec::new(
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(0x3008), 8).unwrap(),
+                MemoryRegionKind::Ram,
+            ),
+        ]);
+        assert_eq!(
+            snapshot_input(&mut adjacent, 3, 0x3000, 12),
+            Err(GraphicsStatus::BadAddress)
+        );
+
+        let (display, _) = crate::DisplayDevice::new_with_handle();
+        let (graphics, _) = GraphicsDevice::new();
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(0x1000), 0x1000).unwrap(),
+                    MemoryRegionKind::Ram,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(
+                        GuestPhysicalAddress::new(crate::DISPLAY_FRAMEBUFFER_BASE),
+                        crate::DISPLAY_FRAMEBUFFER_BYTES,
+                    )
+                    .unwrap(),
+                    MemoryRegionKind::Framebuffer,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(
+                        GuestPhysicalAddress::new(crate::DISPLAY_REGISTERS_BASE),
+                        0x1000,
+                    )
+                    .unwrap(),
+                    MemoryRegionKind::Mmio,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE), LAB_SIZE).unwrap(),
+                    MemoryRegionKind::Mmio,
+                ),
+            ],
+        )
+        .unwrap();
+        let mut display_bus = MachineBus::new(
+            map,
+            RamLimits::new(0x10000),
+            vec![Box::new(display), Box::new(graphics)],
+            vec![
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(crate::DISPLAY_REGISTERS_BASE),
+                    device_index: 0,
+                },
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(LAB_BASE),
+                    device_index: 1,
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_input(&mut display_bus, 3, crate::DISPLAY_FRAMEBUFFER_BASE, 12),
+            Err(GraphicsStatus::BadAddress)
+        );
     }
 }
