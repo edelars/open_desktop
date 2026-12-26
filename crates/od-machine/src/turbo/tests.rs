@@ -30682,6 +30682,268 @@ fn movd_cross_page_and_fault_preserve_dirty_homes() {
     }
 }
 
+fn movd_register_interleaved_series_program() -> Vec<u8> {
+    vec![
+        0x66, 0x0f, 0x6e, 0x03, // movd xmm0,[rbx]
+        0x66, 0x0f, 0xef, 0xe4, // pxor xmm4,xmm4: Vector register
+        0x66, 0x0f, 0x72, 0xe5, 0x01, // psrad xmm5,1: ShiftImm Arith32
+        0x66, 0x0f, 0x6e, 0x4b, 0x04, // movd xmm1,[rbx+4]
+        0x66, 0x0f, 0xef, 0xf6, // pxor xmm6,xmm6
+        0x66, 0x0f, 0x71, 0xe7, 0x01, // psraw xmm7,1: ShiftImm Arith16
+        0x66, 0x0f, 0x6e, 0x53, 0x08, // movd xmm2,[rbx+8]
+        0xf4,
+    ]
+}
+
+#[test]
+fn movd_register_interleaved_series_reuses_one_hot_tlb_lookup() {
+    use od_jit::arm64::a64;
+
+    let code = movd_register_interleaved_series_program();
+    let hot_group_loads = |words: &[u32], order| {
+        let start = words
+            .iter()
+            .position(|&word| word == a64::ldp(11, 10, 10, 0))
+            .expect("MOVD span lookup");
+        let mut pc = start;
+        let mut loads = 0;
+        let mut span_checks = 0;
+        let tso_rcpc = order == super::MemoryOrder::Tso && !cfg!(feature = "turbo-weak-order");
+        while loads < 3 {
+            let word = *words.get(pc).expect("hot MOVD path is present");
+            assert_ne!(
+                word,
+                a64::ldp(15, 14, 14, 0),
+                "ordinary TLB check on hit path"
+            );
+            if word == a64::ldp(11, 10, 10, 0) {
+                span_checks += 1;
+            }
+            if word & 0xfc00_0000 == 0x1400_0000 {
+                let imm = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+                assert!(imm > 0, "hot path skips the inline fallback with forward B");
+                pc += imm as usize;
+                continue;
+            }
+            let is_guest_load = if tso_rcpc {
+                word & 0xffff_fc00 == 0xb8bf_c000
+            } else {
+                [0, 4, 8].contains(&(((word >> 10) & 0xfff) * 4))
+                    && word & 0xffc0_03ff == a64::ldr_imm(4, 9, 17, 0) & 0xffc0_03ff
+            };
+            if is_guest_load {
+                loads += 1;
+            }
+            pc += 1;
+        }
+        assert_eq!(span_checks, 1, "one span check on hit path");
+        loads
+    };
+
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0x2d0);
+        let mut turbo = Machine::new(0x2d0);
+        let values = [
+            [0x1020_3040u32, 0x5060_7080, 0x90a0_b0c0],
+            [0xaabb_ccddu32, 0x1122_3344, 0x7654_3210],
+            [0xdead_beefu32, 0x0bad_f00d, 0xc001_d00d],
+        ];
+        // Cold aligned, warm aligned, then warm unaligned in the same TLB page.
+        let addresses = [DATA + 0x100, DATA + 0x100, DATA + 0x301];
+        for machine in [&mut reference, &mut turbo] {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rbx as usize] = DATA + 0x100;
+            machine.fp.as_mut().unwrap().sse.xmm = [[0xa5; 16]; 16];
+            for (i, value) in values[0].into_iter().enumerate() {
+                put(
+                    &machine.bus,
+                    DATA + 0x100 + i as u64 * 4,
+                    &value.to_le_bytes(),
+                );
+            }
+        }
+        let mut engine = Engine::fresh(&turbo, order);
+        engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+        for pass in 0..3 {
+            let fills = engine.get().stats.tlb_fills;
+            let reads = engine.get().stats.helper_reads;
+            let general = engine.get().stats.general_steps;
+            if pass > 0 {
+                for machine in [&mut reference, &mut turbo] {
+                    for (i, value) in values[pass].into_iter().enumerate() {
+                        put(
+                            &machine.bus,
+                            addresses[pass] + i as u64 * 4,
+                            &value.to_le_bytes(),
+                        );
+                    }
+                    machine.state.gpr[Register::Rbx as usize] = addresses[pass];
+                }
+            }
+            let left = run_reference(&mut reference, 100);
+            let right = run_turbo(&mut turbo, engine.get(), 100);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "{order:?} pass={pass}"
+            );
+            assert_eq!(right.instructions_executed, 8);
+            assert_eq!(engine.get().stats.general_steps - general, 1, "HLT only");
+            let words = engine.get().generated_words_for_test();
+            assert_eq!(hot_group_loads(&words, order), 3);
+            let expected = values[pass];
+            for (reg, value) in expected.into_iter().enumerate() {
+                let mut xmm = [0; 16];
+                xmm[..4].copy_from_slice(&value.to_le_bytes());
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[reg], xmm);
+            }
+            if pass == 0 {
+                assert!(engine.get().stats.tlb_fills > fills, "cold lookup");
+                assert!(engine.get().stats.helper_reads > reads, "cold fill");
+            } else {
+                assert_eq!(engine.get().stats.tlb_fills, fills, "warm access");
+                assert_eq!(engine.get().stats.helper_reads, reads, "warm access");
+            }
+            carry(&mut reference, &left);
+            carry(&mut turbo, &right);
+            if pass < 2 {
+                reference.state.rip = CODE;
+                turbo.state.rip = CODE;
+                reference.state.activity = Some(CpuActivity::Running);
+                turbo.state.activity = Some(CpuActivity::Running);
+            }
+        }
+    }
+}
+
+#[test]
+fn movd_series_cross_page_faults_at_the_second_load() {
+    let code = [
+        0x66, 0x44, 0x0f, 0x6e, 0x07, // movd xmm8,[rdi] warms the last mapped dword
+        0x66, 0x0f, 0x6e, 0x03, // movd xmm0,[rbx]
+        0x66, 0x0f, 0xef, 0xe4, // pxor xmm4,xmm4
+        0x66, 0x0f, 0x72, 0xe5, 0x01, // psrad xmm5,1
+        0x66, 0x0f, 0x6e, 0x4b, 0x04, // movd xmm1,[rbx+4] faults
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.idt();
+            m.fp_sse_declared = true;
+            m.state.gpr[Register::Rbx as usize] = DATA_END - 4;
+            m.state.gpr[Register::Rdi as usize] = DATA_END - 4;
+            let fp = &mut m.fp.as_mut().unwrap().sse;
+            fp.xmm[0] = [0xaa; 16];
+            fp.xmm[1] = [0xbb; 16];
+            put(&m.bus, DATA_END - 4, &0x4433_2211u32.to_le_bytes());
+        };
+        let out = Case::new("warm MOVD span page crossing", 0x2d3, &prepare)
+            .program(&code)
+            .memory_order(order)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.report.delivered.1, 1, "{order:?}");
+        assert_eq!(out.turbo.state.cr2, Some(DATA_END), "{order:?}");
+        assert_eq!(out.stats.helper_reads, 2, "warm prefetch and faulting read");
+        let mut loaded = [0; 16];
+        loaded[..4].copy_from_slice(&0x4433_2211u32.to_le_bytes());
+        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[8], loaded);
+        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], loaded);
+        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[1], [0xbb; 16]);
+        let rsp = out.turbo.state.gpr[Register::Rsp as usize];
+        assert_eq!(get_qword(&out.turbo.bus, rsp + 8), CODE + 18);
+    }
+}
+
+#[test]
+fn movd_series_gpr_write_drops_the_warm_pointer() {
+    let code = [
+        0x66, 0x44, 0x0f, 0x6e, 0x07, // movd xmm8,[rdi] warms the page
+        0x66, 0x0f, 0x6e, 0x03, // movd xmm0,[rbx]
+        0x66, 0x0f, 0x72, 0xe5, 0x01, // psrad xmm5,1
+        0x48, 0x83, 0xc3, 0x04, // add rbx,4
+        0x66, 0x0f, 0x6e, 0x4b, 0x04, // movd xmm1,[rbx+4]
+        0x66, 0x0f, 0x6e, 0x53, 0x08, // movd xmm2,[rbx+8]
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.state.gpr[Register::Rbx as usize] = DATA + 0x600;
+            m.state.gpr[Register::Rdi as usize] = DATA + 0x600;
+            for (i, value) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+                .into_iter()
+                .enumerate()
+            {
+                put(&m.bus, DATA + 0x600 + i as u64 * 4, &value.to_le_bytes());
+            }
+        };
+        let out = Case::new("MOVD series after ADD RBX", 0x2d4, &prepare)
+            .program(&code)
+            .memory_order(order)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.helper_reads, 1, "only the RDI warmup misses");
+        for (reg, value) in [0x1111_1111u32, 0x3333_3333, 0x4444_4444]
+            .into_iter()
+            .enumerate()
+        {
+            let mut expected = [0; 16];
+            expected[..4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[reg], expected);
+        }
+    }
+}
+
+#[test]
+fn movd_span_rejects_psll_intermediate() {
+    let mut code = movd_register_interleaved_series_program();
+    code[11] = 0xf5; // PSLLD xmm5,1 is not a permitted Arith32 ShiftImm.
+    code[25] = 0xf7; // PSLLW xmm7,1 closes the second candidate series too.
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(29);
+        m.fp_sse_declared = true;
+        m.state.gpr[Register::Rbx as usize] = DATA + 0x700;
+        for (i, value) in [0x1234_5678u32, 0x89ab_cdef, 0x7654_3210]
+            .into_iter()
+            .enumerate()
+        {
+            put(&m.bus, DATA + 0x700 + i as u64 * 4, &value.to_le_bytes());
+        }
+    };
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0x2d5);
+        let mut turbo = Machine::new(0x2d5);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        let left = run_reference(&mut reference, 100);
+        let right = run_turbo(&mut turbo, engine.get(), 100);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "{order:?}"
+        );
+        assert!(
+            !engine
+                .get()
+                .generated_words_for_test()
+                .contains(&od_jit::arm64::a64::ldp(11, 10, 10, 0))
+        );
+    }
+}
+
 #[test]
 fn movd_gate_closed_at_block_entry_matches_general() {
     let code = [0x66, 0x0f, 0x6e, 0x03, 0xf4];
