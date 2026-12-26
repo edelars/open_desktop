@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include "graphics_lab_metal.h"
 #include "graphics_lab_metal_internal.h"
 
@@ -24,8 +25,35 @@
 @property(nonatomic) uint32_t width;
 @property(nonatomic) uint32_t height;
 @property(nonatomic) BOOL failNextTargetAllocationForTest;
+@property(nonatomic, strong) NSLock *lifecycleLock;
+@property(nonatomic, strong) id latestCommitRetirement;
+@property(nonatomic) BOOL suppressNextCompletionNotificationForTest;
+@property(nonatomic) BOOL suppressNextEventNotificationForTest;
+@property(nonatomic) uint32_t completionNotificationTimeoutMsForTest;
+@property(nonatomic) uint32_t eventNotificationTimeoutMsForTest;
 @end
 @implementation ODGraphicsLabMetalContext
+@end
+
+@interface ODGraphicsLabMetalCommitRetirement : NSObject
+{
+    atomic_bool _retired;
+}
+- (void)markRetired;
+- (BOOL)isRetired;
+@end
+@implementation ODGraphicsLabMetalCommitRetirement
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) atomic_init(&_retired, false);
+    return self;
+}
+- (void)markRetired {
+    atomic_store_explicit(&_retired, true, memory_order_release);
+}
+- (BOOL)isRetired {
+    return atomic_load_explicit(&_retired, memory_order_acquire);
+}
 @end
 
 @implementation ODGraphicsLabMetalShaderEntry
@@ -62,6 +90,10 @@ static dispatch_time_t ODDeadline(uint32_t timeoutMs) {
     return dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutNs);
 }
 
+static BOOL ODRetirementIsComplete(ODGraphicsLabMetalCommitRetirement *retirement) {
+    return retirement == nil || retirement.isRetired;
+}
+
 static int32_t ODSubmitAndWait(
     ODGraphicsLabMetalContext *context,
     id<MTLCommandBuffer> commandBuffer,
@@ -77,17 +109,42 @@ static int32_t ODSubmitAndWait(
 
     dispatch_semaphore_t completionSignal = dispatch_semaphore_create(0);
     dispatch_semaphore_t eventSignal = dispatch_semaphore_create(0);
+    ODGraphicsLabMetalCommitRetirement *retirement = [ODGraphicsLabMetalCommitRetirement new];
+    if (completionSignal == nil || eventSignal == nil || retirement == nil) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
+    [context.lifecycleLock lock];
+    context.latestCommitRetirement = retirement;
+    BOOL suppressCompletion = context.suppressNextCompletionNotificationForTest;
+    BOOL suppressEvent = context.suppressNextEventNotificationForTest;
+    uint32_t injectedTimeoutMs = UINT32_MAX;
+    if (suppressCompletion) {
+        injectedTimeoutMs = context.completionNotificationTimeoutMsForTest;
+        context.suppressNextCompletionNotificationForTest = NO;
+    }
+    if (suppressEvent) {
+        uint32_t eventTimeout = context.eventNotificationTimeoutMsForTest;
+        if (eventTimeout < injectedTimeoutMs) injectedTimeoutMs = eventTimeout;
+        context.suppressNextEventNotificationForTest = NO;
+    }
+    [context.lifecycleLock unlock];
+    if (injectedTimeoutMs != UINT32_MAX) {
+        dispatch_time_t injectedDeadline = ODDeadline(injectedTimeoutMs);
+        if (injectedDeadline < deadline) deadline = injectedDeadline;
+    }
     __strong ODGraphicsLabMetalContext *retainedContext = context;
     __block BOOL commandSucceeded = NO;
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         commandSucceeded = finished.status == MTLCommandBufferStatusCompleted;
-        dispatch_semaphore_signal(completionSignal);
+        [retirement markRetired];
+        if (!suppressCompletion) dispatch_semaphore_signal(completionSignal);
         (void)retainedContext;
     }];
     [context.event notifyListener:context.listener atValue:eventValue block:^(id<MTLSharedEvent> event, uint64_t value) {
         (void)event;
         (void)value;
-        dispatch_semaphore_signal(eventSignal);
+        if (!suppressEvent) dispatch_semaphore_signal(eventSignal);
     }];
     [commandBuffer commit];
 
@@ -232,6 +289,7 @@ int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
     context.queue = queue;
     context.event = event;
     context.listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    context.lifecycleLock = [NSLock new];
     *outContext = (__bridge_retained od_graphics_lab_metal *)context;
     return ODMetalOK;
 }
@@ -243,6 +301,40 @@ void od_graphics_lab_metal_destroy(od_graphics_lab_metal *handle) {
 const char *od_graphics_lab_metal_device_name(const od_graphics_lab_metal *handle) {
     ODGraphicsLabMetalContext *context = ODContext((od_graphics_lab_metal *)handle);
     return context == nil || context.device == nil ? "" : (context.device.name.UTF8String ?: "");
+}
+
+int32_t od_graphics_lab_metal_retired(const od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext((od_graphics_lab_metal *)handle);
+    if (context == nil) return 0;
+    [context.lifecycleLock lock];
+    ODGraphicsLabMetalCommitRetirement *retirement = context.latestCommitRetirement;
+    [context.lifecycleLock unlock];
+    return ODRetirementIsComplete(retirement) ? 1 : 0;
+}
+
+uint64_t od_graphics_lab_metal_event_value_for_test(const od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext((od_graphics_lab_metal *)handle);
+    return context == nil || context.event == nil ? 0 : context.event.signaledValue;
+}
+
+void od_graphics_lab_metal_suppress_next_completion_notification_for_test(
+    od_graphics_lab_metal *handle, uint32_t timeoutMs) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil) return;
+    [context.lifecycleLock lock];
+    context.suppressNextCompletionNotificationForTest = YES;
+    context.completionNotificationTimeoutMsForTest = timeoutMs == 0 ? 1 : timeoutMs;
+    [context.lifecycleLock unlock];
+}
+
+void od_graphics_lab_metal_suppress_next_event_notification_for_test(
+    od_graphics_lab_metal *handle, uint32_t timeoutMs) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil) return;
+    [context.lifecycleLock lock];
+    context.suppressNextEventNotificationForTest = YES;
+    context.eventNotificationTimeoutMsForTest = timeoutMs == 0 ? 1 : timeoutMs;
+    [context.lifecycleLock unlock];
 }
 
 int32_t od_graphics_lab_metal_target(

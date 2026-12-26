@@ -10,6 +10,13 @@ typedef struct { uint64_t event_value; int32_t completion_status; int32_t operat
 int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **out_context);
 void od_graphics_lab_metal_destroy(od_graphics_lab_metal *context);
 const char *od_graphics_lab_metal_device_name(const od_graphics_lab_metal *context);
+// Internal lifecycle probes used by the host recovery path and native tests.
+int32_t od_graphics_lab_metal_retired(const od_graphics_lab_metal *context);
+uint64_t od_graphics_lab_metal_event_value_for_test(const od_graphics_lab_metal *context);
+void od_graphics_lab_metal_suppress_next_completion_notification_for_test(
+    od_graphics_lab_metal *context, uint32_t timeout_ms);
+void od_graphics_lab_metal_suppress_next_event_notification_for_test(
+    od_graphics_lab_metal *context, uint32_t timeout_ms);
 int32_t od_graphics_lab_metal_target(od_graphics_lab_metal *, uint32_t, uint32_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
 int32_t od_graphics_lab_metal_clear(od_graphics_lab_metal *, uint32_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
 int32_t od_graphics_lab_metal_present(od_graphics_lab_metal *, uint32_t, uint32_t, uint8_t *, size_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
