@@ -150,6 +150,9 @@ SUBMIT используется тот же контроль диапазона 
 каталоге. Проверка двух процессов
 в `tests/system/graphics_lab_isolation_smoke.py` использует существующие
 средства чтения ODFT из `display_failure_smoke.py` и `display_transport_smoke.py`.
+Для согласования двух программ x86 класс `Host` из `display_transport_smoke.py`
+передаёт каждому VMHost отдельный управляющий сокет. По нему проходит
+только разрешение продолжить исполнение после TARGET.
 
 Для S10B `tools/build/build_stage10_graphics_probe.py` собирает
 [собственную программу x86](../tests/fixtures/guest/stage10/README.md)
