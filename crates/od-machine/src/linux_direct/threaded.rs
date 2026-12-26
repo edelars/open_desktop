@@ -174,6 +174,7 @@ fn run_threaded(
             Some(call.gate),
             call.budget,
             call.stop,
+            None,
             &set,
             call.consecutive_faults,
             call.machine_stop,

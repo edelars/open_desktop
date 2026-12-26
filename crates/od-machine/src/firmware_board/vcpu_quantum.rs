@@ -219,6 +219,7 @@ fn quantum_loop(
     (cr3, efer, skip_first_boundary): (u64, u64, bool),
     budget: u64,
     stop: &mut dyn FnMut() -> bool,
+    instruction_stop: Option<&mut dyn FnMut() -> bool>,
     set: &Cpl0ProfileSet<'_>,
     exception_delivery: ExceptionDeliveryMode<'_>,
     fetch_cache: Option<&crate::fetch_translation_cache::FetchTranslationCache>,
@@ -320,8 +321,12 @@ fn quantum_loop(
     // Timer register writes by this vCPU go through the bus; the first stop check
     // still reads the APIC. Later checks can skip it until a device access occurs.
     let timer_devices_seen = Cell::new(None);
+    let mut instruction_stop = instruction_stop;
     let mut stop_without_turbo = || {
         stop()
+            || instruction_stop
+                .as_deref_mut()
+                .is_some_and(|instruction_stop| instruction_stop())
             || nic.is_some_and(crate::nic_e1000::NicHandle::wakeup_pending)
             || rdtsc_read.get()
             || uart.holding_occupied()
@@ -587,6 +592,7 @@ impl LoadedFirmwareBoard {
             inputs,
             budget,
             stop,
+            None,
             &set,
             linux_faults.map_or(
                 ExceptionDeliveryMode::Quantum,
@@ -839,6 +845,7 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         gate,
         budget,
         stop,
+        None,
         set,
         consecutive_faults,
         machine_stop,
@@ -871,6 +878,7 @@ pub(crate) fn run_shared_set_quantum(
     gate: Option<&dyn SplitLockGate>,
     budget: u64,
     stop: &mut dyn FnMut() -> bool,
+    instruction_stop: Option<&mut dyn FnMut() -> bool>,
     set: &Cpl0ProfileSet<'_>,
     consecutive_faults: &mut u64,
     machine_stop: &mut Option<MachineStopReason>,
@@ -946,6 +954,7 @@ pub(crate) fn run_shared_set_quantum(
         inputs,
         budget,
         stop,
+        instruction_stop,
         &set,
         ExceptionDeliveryMode::Persistent(consecutive_faults),
         fetch_cache,

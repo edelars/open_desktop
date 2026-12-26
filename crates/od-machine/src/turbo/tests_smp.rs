@@ -1336,6 +1336,7 @@ mod turbo_litmus {
             Some(gate),
             budget,
             stop,
+            None,
             &set,
             consecutive_faults,
             machine_stop,

@@ -2327,7 +2327,7 @@ impl LoadedFirmwareBoard {
         self.bus.set_execution_mode(mode);
     }
 
-    fn apply_pending_display_pci_update(&mut self) -> Result<(), FirmwareBoardError> {
+    pub(crate) fn apply_pending_display_pci_update(&mut self) -> Result<(), FirmwareBoardError> {
         let Some(handle) = self.display_pci.as_ref() else {
             return Ok(());
         };
@@ -2363,6 +2363,20 @@ impl LoadedFirmwareBoard {
         };
         self.bus
             .update_nic_pio_binding(snapshot.io_bar2_base, snapshot.io_enabled);
+    }
+
+    pub(crate) fn has_interleaved_display_pci_candidate(&self) -> bool {
+        self.display_pci.is_some() && matches!(self.vcpus.len(), 2 | 4)
+    }
+
+    pub(crate) fn display_pci_pending_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.has_interleaved_display_pci_candidate()
+            .then(|| {
+                self.display_pci
+                    .as_ref()
+                    .map(crate::pci_ecam::DisplayPciHandle::pending_flag)
+            })
+            .flatten()
     }
 
     fn can_use_turbo_quantum(&self) -> bool {
@@ -2426,7 +2440,7 @@ impl LoadedFirmwareBoard {
                 "thread_parts: NIC is not supported by this parallel execution profile",
             ));
         }
-        self.quantum_parts(force_rdtsc_source, serve_xhci)
+        self.quantum_parts(force_rdtsc_source, serve_xhci, false)
     }
 
     /// The shared vCPU quantum in the single-stream scheduler uses the same service view as the
@@ -2437,6 +2451,16 @@ impl LoadedFirmwareBoard {
         if self.bus.execution_mode() != crate::ExecutionMode::Interleaved {
             return Err(FirmwareBoardError::Config(
                 "interleaved quantum parts: the board is not in interleaved execution mode",
+            ));
+        }
+        if self.display_pci.is_some() && !self.has_interleaved_display_pci_candidate() {
+            return Err(FirmwareBoardError::Config(
+                "interleaved quantum parts: dynamic PCI display requires the test candidate profile",
+            ));
+        }
+        if self.display_pci.is_some() && self.turbo.iter().any(Option::is_some) {
+            return Err(FirmwareBoardError::Config(
+                "interleaved quantum parts: dynamic PCI display excludes turbo execution",
             ));
         }
         if self.vcpus.len() > 1
@@ -2450,7 +2474,7 @@ impl LoadedFirmwareBoard {
                 "interleaved quantum parts: TSO turbo engines require parallel execution",
             ));
         }
-        self.quantum_parts(self.vcpus.len() > 1, true)
+        self.quantum_parts(self.vcpus.len() > 1, true, true)
     }
 
     /// `serve_xhci`: the Windows caller serves both xHCI and NIC between and inside quanta.
@@ -2459,6 +2483,7 @@ impl LoadedFirmwareBoard {
         &mut self,
         force_rdtsc_source: bool,
         serve_xhci: bool,
+        exclusive_instruction_boundaries: bool,
     ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.console_context_parser.is_some() || self.uart_output_context.is_some() {
             return Err(FirmwareBoardError::Config(
@@ -2472,7 +2497,9 @@ impl LoadedFirmwareBoard {
                 "quantum parts: the agent channel (COM2) is not pumped by shared quanta",
             ));
         }
-        if self.display_pci.is_some() {
+        if self.display_pci.is_some()
+            && (!exclusive_instruction_boundaries || !self.has_interleaved_display_pci_candidate())
+        {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: dynamic PCI display requires exclusive instruction-boundary remapping",
             ));
@@ -6724,6 +6751,40 @@ pub fn load_firmware_image(
     load_firmware_image_with_pci(image, config, PciEcam::new())
 }
 
+/// Experimental display PCI candidate for the unified Windows interleaved runner.
+/// This board is intentionally restricted to the two-NVMe, Linux-profile laboratory layout.
+#[cfg(feature = "s8-20-nvme-fixture")]
+pub fn load_firmware_image_display_pci_candidate(
+    image: &[u8],
+    config: &FirmwareBoardConfig,
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    if !is_display_pci_candidate_config(config) {
+        return Err(FirmwareBoardError::Config(
+            "display PCI candidate needs two PCI NVMe, Linux profile, ECAM, display, second screen, and 2 or 4 vCPUs",
+        ));
+    }
+    load_firmware_image_inner_with_display_profile(
+        image,
+        config,
+        PciEcam::new(),
+        None,
+        None,
+        true,
+        true,
+    )
+}
+
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+fn is_display_pci_candidate_config(config: &FirmwareBoardConfig) -> bool {
+    config.nvme.len() == 2
+        && config.nvme_pci
+        && config.linux_profile
+        && config.pci_ecam
+        && config.display_enabled
+        && config.second_screen
+        && matches!(config.vcpu_count, 2 | 4)
+}
+
 /// Experimental S8-20 candidate loader. It uses normal ROM validation and
 /// board assembly, with the multi-controller guard opened only for this call.
 #[cfg(feature = "s8-20-nvme-fixture")]
@@ -7052,11 +7113,17 @@ fn assemble_board_with_layout(
             "multiple NVMe controllers are not implemented",
         ));
     }
+    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+    let multi_display_candidate = allow_multi_for_test && is_display_pci_candidate_config(config);
+    #[cfg(not(any(test, feature = "s8-20-nvme-fixture")))]
+    let multi_display_candidate = false;
     if display_pci_test_profile
-        && (!config.pci_ecam || !config.display_enabled || config.vcpu_count != 1)
+        && (!config.pci_ecam
+            || !config.display_enabled
+            || (config.vcpu_count != 1 && !multi_display_candidate))
     {
         return Err(FirmwareBoardError::Config(
-            "test PCI display requires ECAM, display, and one vCPU",
+            "test PCI display requires ECAM, display, and a supported vCPU count",
         ));
     }
     let FirmwareLayout {
@@ -7840,9 +7907,9 @@ fn load_firmware_image_inner_with_display_profile(
         #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         {
             allow_multi_candidate
-                && cfg!(feature = "s8-20-nvme-fixture")
-                && is_multi_nvme_candidate_config(config)
-                && !display_pci_test_profile
+                && cfg!(any(test, feature = "s8-20-nvme-fixture"))
+                && (is_multi_nvme_candidate_config(config)
+                    || is_display_pci_candidate_config(config))
         },
     )?
     .load_firmware(image, entry_offset)
@@ -18454,6 +18521,74 @@ mod tests {
         }
     }
 
+    fn display_pci_candidate_config(vcpu_count: usize) -> FirmwareBoardConfig {
+        let mut second_nvme = NvmeConfig::default();
+        second_nvme.serial[19] = b'2';
+        second_nvme.subsystem_uuid[15] ^= 1;
+        second_nvme.namespace_uuid[15] ^= 1;
+        FirmwareBoardConfig {
+            nvme: vec![NvmeConfig::default(), second_nvme],
+            nvme_pci: true,
+            linux_profile: true,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            display_enabled: true,
+            second_screen: true,
+            vcpu_count,
+            ..FirmwareBoardConfig::default()
+        }
+    }
+
+    #[test]
+    fn display_pci_interleaved_candidate_accepts_only_two_or_four_vcpu_full_profile() {
+        for vcpu_count in [2, 4] {
+            let config = display_pci_candidate_config(vcpu_count);
+            assert!(is_display_pci_candidate_config(&config));
+            let image = test_image(&[0xF4], &[(0x2A, &HANDOFF_MINOR_MULTI_NVME.to_le_bytes())]);
+            let mut board = load_firmware_image_inner_with_display_profile(
+                &image,
+                &config,
+                PciEcam::new(),
+                None,
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(board.has_interleaved_display_pci_candidate());
+            assert!(!board.can_use_turbo_quantum());
+            board.enable_clock_owner().unwrap();
+            board.set_execution_mode(crate::ExecutionMode::Interleaved);
+            assert!(board.windows_interleaved_quantum_parts().is_ok());
+            board.set_execution_mode(crate::ExecutionMode::Parallel);
+            assert!(board.thread_parts().is_err());
+        }
+        for invalid in [1, 3, 5] {
+            assert!(!is_display_pci_candidate_config(
+                &display_pci_candidate_config(invalid)
+            ));
+        }
+        let mut config = display_pci_candidate_config(2);
+        config.nvme.pop();
+        assert!(!is_display_pci_candidate_config(&config));
+        let mut config = display_pci_candidate_config(2);
+        config.pci_ecam = false;
+        assert!(!is_display_pci_candidate_config(&config));
+        let mut config = display_pci_candidate_config(2);
+        config.second_screen = false;
+        assert!(!is_display_pci_candidate_config(&config));
+        let mut config = display_pci_candidate_config(2);
+        config.linux_profile = false;
+        assert!(!is_display_pci_candidate_config(&config));
+        let mut config = display_pci_candidate_config(2);
+        config.display_enabled = false;
+        assert!(!is_display_pci_candidate_config(&config));
+        let mut config = display_pci_candidate_config(2);
+        config.nvme_pci = false;
+        assert!(!is_display_pci_candidate_config(&config));
+    }
+
     fn guest_store_ecam_dword(code: &mut Vec<u8>, register: u32, value: u32) {
         code.push(0xB8); // mov eax, ECAM address
         code.extend_from_slice(
@@ -18462,6 +18597,19 @@ mod tests {
         code.push(0xB9); // mov ecx, value
         code.extend_from_slice(&value.to_le_bytes());
         code.extend([0x89, 0x08]); // mov [rax], ecx
+    }
+
+    fn guest_store_cf8_dword(code: &mut Vec<u8>, register: u32, value: u32) {
+        code.extend([0x66, 0xBA]); // mov dx, CF8
+        code.extend_from_slice(&0x0CF8u16.to_le_bytes());
+        code.push(0xB8); // mov eax, bus 0, device 3, function 0, register
+        code.extend_from_slice(&(0x8000_1800u32 | (register & 0xFC)).to_le_bytes());
+        code.push(0xEF); // out dx, eax
+        code.extend([0x66, 0xBA]); // mov dx, CFC
+        code.extend_from_slice(&0x0CFCu16.to_le_bytes());
+        code.push(0xB8); // mov eax, value
+        code.extend_from_slice(&value.to_le_bytes());
+        code.push(0xEF); // out dx, eax
     }
 
     fn guest_config_write_and_commit(board: &mut LoadedFirmwareBoard, register: u64, value: u32) {
@@ -18513,6 +18661,79 @@ mod tests {
             .unwrap();
         set_entry(board, pt + pt_index * 8, address | 0x3);
         set_entry(board, pde_at, pt | 0x3);
+    }
+
+    #[test]
+    fn display_pci_candidate_interleaved_guest_remaps_ecam_and_cf8_before_next_read() {
+        const BAR0: u32 = 0xFD00_0000;
+        const BAR1: u32 = 0xE000_0000;
+        const BAR2: u32 = 0xD000_0000;
+        for vcpu_count in [2, 4] {
+            let mut code = Vec::new();
+            guest_store_ecam_dword(&mut code, 0x10, BAR0);
+            guest_store_cf8_dword(&mut code, 0x14, BAR1);
+            guest_store_ecam_dword(&mut code, 0x18, BAR2);
+            guest_store_ecam_dword(&mut code, 0x04, 0x0000_0002);
+            code.push(0xBB); // mov ebx, BAR0 + S1_FB_BASE_LO
+            code.extend_from_slice(&(BAR0 + 0x318).to_le_bytes());
+            code.extend([0x8B, 0x13, 0xF4]); // mov edx,[rbx]; hlt
+
+            let image = test_image(&code, &[(0x2A, &HANDOFF_MINOR_MULTI_NVME.to_le_bytes())]);
+            let config = display_pci_candidate_config(vcpu_count);
+            let mut board = load_firmware_image_inner_with_display_profile(
+                &image,
+                &config,
+                PciEcam::new(),
+                None,
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            map_test_identity_page(&mut board, u64::from(BAR0));
+            board.set_execution_mode(crate::ExecutionMode::Interleaved);
+
+            let run = crate::run_firmware_unified_guest(
+                &mut board,
+                4096,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap();
+            assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+            assert_eq!(run.run.retired, 18, "{run:?}");
+            let counters = run.vcpus.as_ref().expect("Windows SMP counters");
+            assert_eq!(counters.len(), vcpu_count);
+            assert_eq!(counters[0].retired, 18, "{counters:?}");
+            assert!(
+                counters[1..].iter().all(|cpu| cpu.retired == 0),
+                "{counters:?}"
+            );
+            assert_eq!(board.state().gpr[Register::Rdx as usize], u64::from(BAR2));
+            assert_eq!(
+                board
+                    .bus_mut()
+                    .read_physical(
+                        GuestPhysicalAddress::new(u64::from(BAR0 + 0x318)),
+                        AccessWidth::Dword,
+                    )
+                    .unwrap(),
+                u64::from(BAR2),
+                "the new BAR decode reflects the guest's BAR2 value"
+            );
+            for old_alias in [0xFC00_0000, 0xF800_0000, 0xF400_0000] {
+                assert!(
+                    board
+                        .bus_mut()
+                        .read_physical(GuestPhysicalAddress::new(old_alias), AccessWidth::Dword,)
+                        .is_err(),
+                    "old display alias {old_alias:#x} remains decoded"
+                );
+            }
+        }
     }
 
     #[test]

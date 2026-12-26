@@ -1548,7 +1548,15 @@ where
             self.diagnostic_retired = self.diagnostic_retired.saturating_add(retired);
             return result;
         }
+        let display_candidate = self.board.has_interleaved_display_pci_candidate();
+        if display_candidate {
+            self.board
+                .apply_pending_display_pci_update()
+                .map_err(|error| RunFailure::after(Executed::default(), error))?;
+        }
         let legacy = crate::ap_legacy_exec::run_legacy(self.board, cpu, budget, stop)?;
+        // `run_legacy` uses BoardRam only and cannot issue PCI config/MMIO writes; the entry
+        // boundary above covers any pending snapshot before a same-turn long-mode handoff.
         let mut executed = legacy.executed;
         self.diagnostic_retired = self.diagnostic_retired.saturating_add(executed.retired);
         if legacy.entered_long_mode {
