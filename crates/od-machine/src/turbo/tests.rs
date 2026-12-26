@@ -30728,6 +30728,233 @@ fn resident_sse_loop_program(four_streams: bool, dirty_before: bool) -> Vec<u8> 
     asm.bytes
 }
 
+/// The VM2 FP loop: MOVAPS copy, register Packed32 arithmetic, and DEC/JNZ backedge.
+fn resident_packed32_loop_program() -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[
+        0x0f, 0x28, 0xc1, // movaps xmm0,xmm1
+        0x0f, 0x59, 0xc2, // mulps xmm0,xmm2
+        0x0f, 0x58, 0xd8, // addps xmm3,xmm0
+        0x0f, 0x5c, 0xdb, // subps xmm3,xmm3 (destination/source alias)
+        0x49, 0xff, 0xc9, // dec r9
+    ]);
+    let disp = -(asm.bytes.len() as i32 + 6);
+    asm.raw(&[0x0f, 0x85]); // jnz back to MOVAPS
+    asm.raw(&disp.to_le_bytes());
+    asm.hlt();
+    asm.bytes
+}
+
+fn prepare_resident_packed32_loop(m: &mut Machine, code: &[u8], iterations: u64) {
+    m.code(CODE, code);
+    m.sse(29);
+    m.fp_sse_declared = true;
+    m.state.gpr[R9 as usize] = iterations;
+    let sse = &mut m.fp.as_mut().unwrap().sse;
+    sse.mxcsr = 0x1f80;
+    sse.xmm[0] = [0xa5; 16];
+    sse.xmm[1] = [
+        0x01, 0x00, 0x80, 0x3f, 0xff, 0xff, 0x80, 0xbf, 0x01, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00,
+        0xc0,
+    ];
+    sse.xmm[2] = [
+        0xfe, 0xff, 0x7f, 0x3f, 0xfe, 0xff, 0x7f, 0x3f, 0xfe, 0xff, 0x7f, 0x3f, 0xfe, 0xff, 0x7f,
+        0x3f,
+    ];
+    sse.xmm[3] = [0x5a; 16];
+}
+
+#[test]
+fn resident_packed32_copy_arithmetic_budgets_match_reference() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = resident_packed32_loop_program();
+    let prepare = |m: &mut Machine| prepare_resident_packed32_loop(m, &code, 3);
+
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for budget in [1, 5, 6, 7, 11, 12, 17, 18, 19] {
+            packed_pair_host_state(1 << 27, true);
+            let out = Case::new("resident Packed32 loop budget", 0xb220, &prepare)
+                .program(&code)
+                .memory_order(order)
+                .budget(budget)
+                .calls(1)
+                .fresh()
+                .check();
+            if budget == 6 {
+                assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0x20);
+                assert_eq!(out.stats.general_steps, 0);
+            }
+            packed_pair_host_state(1 << 27, false);
+        }
+
+        // Verify the generated branch returns to the preloaded resident XMM homes.
+        let mut machine = Machine::new(0xb220);
+        prepare(&mut machine);
+        let mut engine = Engine::fresh(&machine, order);
+        let report = run_turbo(&mut machine, engine.get(), 18);
+        assert_eq!(report.instructions_executed, 18);
+        assert_eq!(engine.get().stats.general_steps, 0);
+        assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
+
+        let prepare_sticky = |m: &mut Machine| {
+            prepare(m);
+            m.fp.as_mut().unwrap().sse.mxcsr |= 0x20;
+        };
+        const HOST_FPCR: u64 = 1 << 22;
+        const HOST_FPSR: u64 = 1 << 27;
+        check_host_fp_state(HOST_FPCR, HOST_FPSR, true);
+        let out = Case::new("resident Packed32 loop sticky PE", 0xb221, &prepare_sticky)
+            .program(&code)
+            .memory_order(order)
+            .budget(18)
+            .calls(1)
+            .fresh()
+            .check();
+        check_host_fp_state(HOST_FPCR, HOST_FPSR, false);
+        assert_eq!(out.stats.general_steps, 0);
+        assert_ne!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0);
+    }
+}
+
+#[test]
+fn resident_packed32_fp_snapshot_is_hoisted_only_for_wide_counter() {
+    use od_jit::arm64::a64;
+
+    let code = resident_packed32_loop_program();
+    for (name, code, hoisted) in [
+        ("wide DEC", code.clone(), true),
+        (
+            "narrow DEC",
+            {
+                let mut narrow = code.clone();
+                narrow[12] = 0x41; // DEC r9 without REX.W
+                narrow[13] = 0xfe; // DEC r9b
+                narrow
+            },
+            false,
+        ),
+    ] {
+        let mut machine = Machine::new(0xb222);
+        prepare_resident_packed32_loop(&mut machine, &code, 3);
+        let mut engine = Engine::fresh(&machine, super::MemoryOrder::Tso);
+        let report = run_turbo(&mut machine, engine.get(), 18);
+        assert_eq!(report.instructions_executed, 18, "{name}");
+        let words = engine.get().generated_words_for_test();
+        let fpcr = a64::mrs_fpcr(14);
+        let fpsr = a64::mrs_fpsr(15);
+        let fpcr_positions: Vec<_> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &word)| (word == fpcr).then_some(i))
+            .collect();
+        let fpsr_positions: Vec<_> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &word)| (word == fpsr).then_some(i))
+            .collect();
+
+        assert_eq!(fpcr_positions.len(), 1, "{name}: FPCR read count");
+        assert_eq!(fpsr_positions.len(), 1, "{name}: FPSR read count");
+        assert!(fpcr_positions[0] + 1 == fpsr_positions[0]);
+        let preload = words
+            .windows(4)
+            .position(|w| {
+                w[0] == a64::ldr_q(16, 16, 0)
+                    && w[1] == a64::ldr_q(17, 16, 16)
+                    && w[2] == a64::ldr_q(18, 16, 32)
+                    && w[3] == a64::ldr_q(19, 16, 48)
+            })
+            .expect("resident XMM preload");
+        assert_resident_sse_loop_path(&words);
+        assert_eq!(
+            fpsr_positions[0] < preload,
+            hoisted,
+            "{name}: snapshot placement"
+        );
+        assert_eq!(engine.get().stats.general_steps, 0, "{name}");
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn resident_packed32_dirty_ixc_then_nonfinite_add_replays() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = resident_packed32_loop_program();
+    for initial_pe in [false, true] {
+        let prepare = |m: &mut Machine| {
+            prepare_resident_packed32_loop(m, &code, 3);
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            if initial_pe {
+                sse.mxcsr |= 0x20;
+            }
+            sse.xmm[1] = [0x01, 0x00, 0x80, 0x3f].repeat(4).try_into().unwrap();
+            sse.xmm[2] = [0x01, 0x00, 0x80, 0x3f].repeat(4).try_into().unwrap();
+            sse.xmm[3] = [0x01, 0x00, 0x80, 0x7f].repeat(4).try_into().unwrap();
+        };
+        packed_pair_host_state(1 << 27, true);
+        let (relaxed, tso) = Case::new("resident Packed32 dirty IXC replay", 0xb223, &prepare)
+            .program(&code)
+            .budget(6)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        packed_pair_host_state(1 << 27, false);
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.general_steps, 1, "only signaling ADDPS replays");
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x21, 0x21);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn resident_mul_loop_carries_dirty_ixc_across_backedge() {
+    let _restore = PackedHostFpRestore::capture();
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x0f, 0x59, 0xc1, 0x49, 0xff, 0xc9]); // MULPS xmm0,xmm1; DEC r9
+    let disp = -(asm.bytes.len() as i32 + 6);
+    asm.raw(&[0x0f, 0x85]); // JNZ to MULPS
+    asm.raw(&disp.to_le_bytes());
+    asm.hlt();
+    let code = asm.bytes;
+
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for (name, operand, budget, general_steps, flags) in [
+            ("overflowing second lap", 0x5780_0001u32, 6, 1, 0x28),
+            ("first inexact lap", 0x5780_0001u32, 3, 0, 0x20),
+            ("native two lap", 0x5380_0001u32, 6, 0, 0x20),
+        ] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                m.state.gpr[R9 as usize] = 2;
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                sse.mxcsr = 0x1f80;
+                let lanes = operand.to_le_bytes().repeat(4).try_into().unwrap();
+                sse.xmm[0] = lanes;
+                sse.xmm[1] = lanes;
+            };
+
+            packed_pair_host_state(1 << 27, true); // QC, with host FPCR disabled
+            let out = Case::new(name, 0xb224, &prepare)
+                .program(&code)
+                .memory_order(order)
+                .budget(budget)
+                .calls(1)
+                .fresh()
+                .check();
+            packed_pair_host_state(1 << 27, false);
+            assert_eq!(out.stats.general_steps, general_steps, "{name} {order:?}");
+            assert_eq!(
+                out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x28,
+                flags,
+                "{name} {order:?}"
+            );
+        }
+    }
+}
+
 fn assert_resident_sse_loop_path(words: &[u32]) {
     use od_jit::arm64::a64;
     assert!(
@@ -31088,12 +31315,43 @@ fn resident_loop_parity_branches_match_reference() {
     }
 }
 
+fn assert_resident_loop_kick_at_backedge(prepare: &dyn Fn(&mut Machine), iter_len: u64) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let mut reference = Machine::new(0xb139);
+    let mut turbo = Machine::new(0xb139);
+    prepare(&mut reference);
+    prepare(&mut turbo);
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    engine.get().test_force_resident_loop_kick = true;
+    let state = turbo.state.clone();
+    let fp = turbo.fp.clone();
+    let defined = turbo.defined;
+    let _ = run_turbo(&mut turbo, engine.get(), iter_len);
+    assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
+    turbo.state = state;
+    turbo.fp = fp;
+    turbo.defined = defined;
+    engine.get().stats = super::TurboStats::default();
+    let stop = AtomicU8::new(0);
+    let expected = run_reference(&mut reference, iter_len);
+    let actual = run_turbo_with_stop(&mut turbo, engine.get(), 100, Some(&stop));
+    assert_eq!(expected.instructions_executed, iter_len);
+    assert_eq!(actual.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
+    assert_eq!(actual.instructions_executed, iter_len);
+    assert_eq!(engine.get().stats.retired, iter_len);
+    assert_eq!(engine.get().stats.general_steps, 0);
+    assert_eq!(stop.load(Ordering::SeqCst), 0);
+    assert_eq!(turbo.state.rip, CODE);
+    assert_eq!(turbo.state, reference.state);
+    assert_eq!(turbo.fp, reference.fp);
+    assert_eq!(turbo.defined, reference.defined);
+}
+
 #[test]
 fn resident_loop_deterministic_kick_at_resident_backedge() {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    let code = resident_sse_loop_program(false, true);
-    let prepare = |m: &mut Machine| {
-        m.code(CODE, &code);
+    let old_code = resident_sse_loop_program(false, true);
+    let old_prepare = |m: &mut Machine| {
+        m.code(CODE, &old_code);
         m.sse(29);
         m.fp_sse_declared = true;
         m.state.gpr[RBX as usize] = DATA;
@@ -31104,43 +31362,19 @@ fn resident_loop_deterministic_kick_at_resident_backedge() {
             m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
         }
     };
-    let mut reference = Machine::new(0xb139);
-    let mut turbo = Machine::new(0xb139);
-    prepare(&mut reference);
-    prepare(&mut turbo);
-    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
-    engine.get().test_force_resident_loop_kick = true;
-    let state = turbo.state.clone();
-    let fp = turbo.fp.clone();
-    let defined = turbo.defined;
-    // Compile and warm translations without a native stop pointer.
-    let _ = run_turbo(&mut turbo, engine.get(), 11);
-    assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
-    turbo.state = state;
-    turbo.fp = fp;
-    turbo.defined = defined;
-    engine.get().stats = super::TurboStats::default();
-    let stop = AtomicU8::new(0);
-    let expected = run_reference(&mut reference, 11);
-    let actual = run_turbo_with_stop(&mut turbo, engine.get(), 100, Some(&stop));
-    assert_eq!(expected.instructions_executed, 11);
-    assert_eq!(actual.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
-    assert_eq!(actual.instructions_executed, 11);
-    assert_eq!(engine.get().stats.retired, 11);
-    assert_eq!(engine.get().stats.general_steps, 0);
-    assert_eq!(stop.load(Ordering::SeqCst), 0);
-    assert_eq!(turbo.state.rip, CODE);
-    assert_eq!(turbo.state, reference.state);
-    assert_eq!(turbo.fp, reference.fp);
-    assert_eq!(turbo.defined, reference.defined);
+    assert_resident_loop_kick_at_backedge(&old_prepare, 11);
+
+    let code = resident_packed32_loop_program();
+    let prepare = |m: &mut Machine| prepare_resident_packed32_loop(m, &code, 3);
+    assert_resident_loop_kick_at_backedge(&prepare, 6);
 }
 
 #[test]
 fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
     use od_jit::arm64::a64;
 
-    // Integer and floating-point bitwise spellings share the Vector
-    // emitter. A register copy still takes the ordinary block path.
+    // Full-width MOVAPS participates in the resident loop; scalar MOVSS keeps
+    // the ordinary block path because it only replaces the low lane.
     let cases: &[(&str, &[u8], bool)] = &[
         ("paddq", &[0x66, 0x0f, 0xd4], true),
         ("punpckldq", &[0x66, 0x0f, 0x62], true),
@@ -31160,7 +31394,8 @@ fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
         ("orpd", &[0x66, 0x0f, 0x56], true),
         ("xorps", &[0x0f, 0x57], true),
         ("xorpd", &[0x66, 0x0f, 0x57], true),
-        ("movaps", &[0x0f, 0x28], false),
+        ("movaps", &[0x0f, 0x28], true),
+        ("movss", &[0xf3, 0x0f, 0x10], false),
     ];
     for &(name, opcode, resident) in cases {
         for alias in [false, true] {

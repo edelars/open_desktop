@@ -1,0 +1,152 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5673,6 +5673,8 @@
+     memory_order: super::MemoryOrder,
+     mode: CodeMode,
+     packed32_chain_hint: bool,
++    /// The resident FP loop captured the host state once before any XMM home loads.
++    resident_fp_snapshot: bool,
+     gpr: u32,
+     fs_base: u32,
+     gs_base: u32,
+@@ -10940,19 +10942,24 @@
+
+     fn fp_mxcsr_gate_impl(&mut self, exit: Label, allow_both: bool) {
+         let asm = &mut self.asm;
+-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-        asm.emit(a64::ldr_imm(4, 14, 14, 0));
++        let (mxcsr, scratch) = if self.resident_fp_snapshot {
++            (10, 11)
++        } else {
++            (14, 15)
++        };
++        asm.emit(a64::ldr_imm(8, mxcsr, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, mxcsr, mxcsr, 0));
+         // Ignore sticky flags and rounding control. Require all six exception masks,
+         // zero reserved bits, and DAZ = FTZ = 0 (or matching DAZ/FTZ for scalar ops).
+         if allow_both {
+-            asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
+-            asm.tbnz_to(15, 6, exit);
++            asm.emit(a64::eor_reg_shift(false, scratch, mxcsr, mxcsr, a64::LSR, 9));
++            asm.tbnz_to(scratch, 6, exit);
+         }
+         let mask = if allow_both { 0xffff_1fff } else { 0xffff_9fff };
+-        asm.emit(a64::eor_imm(false, 15, 14, 0x1f80).unwrap());
+-        asm.emit(a64::and_imm(false, 15, 15, mask).unwrap());
+-        asm.emit(a64::lsr_imm(false, 15, 15, if allow_both { 7 } else { 6 }));
+-        asm.cbnz_to(false, 15, exit);
++        asm.emit(a64::eor_imm(false, scratch, mxcsr, 0x1f80).unwrap());
++        asm.emit(a64::and_imm(false, scratch, scratch, mask).unwrap());
++        asm.emit(a64::lsr_imm(false, scratch, scratch, if allow_both { 7 } else { 6 }));
++        asm.cbnz_to(false, scratch, exit);
+     }
+
+     /// DIV admits normal finite operands in active lanes only: four for DIVPS, one for DIVSS.
+@@ -12559,7 +12566,7 @@
+             self.fp_preserve_home(dst);
+         }
+         // Memory hits keep x14/x15. Returning helpers refresh both registers.
+-        if !reuse_admission {
++        if !reuse_admission && !self.resident_fp_snapshot {
+             emit_fp_snapshot(&mut self.asm);
+         }
+         let bounded_done = if let Some(next) = next {
+@@ -19585,7 +19592,7 @@
+     mode: CodeMode,
+     chain: bool,
+     insns: &[(u64, Instruction, Plan)],
+-) -> Option<(u16, u16)> {
++) -> Option<(u16, u16, bool)> {
+     if !chain
+         || !canonical(rip)
+         || !matches!(mode, CodeMode::User | CodeMode::Supervisor)
+@@ -19612,6 +19619,7 @@
+     let loop_body = &insns[..insns.len() - 1];
+     let (mut valid, mut dirty) = (0u16, 0u16);
+     let (mut has_movd, mut has_packed) = (false, false);
++    let mut cached_fp_snapshot = true;
+     for (_, insn, plan) in loop_body {
+         if plan.role != Role::Straight || insn.vex.is_some() {
+             return None;
+@@ -19622,6 +19630,7 @@
+                 src: Operand::Memory(mem),
+             }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
+                 has_movd = true;
++                cached_fp_snapshot = false;
+                 valid |= 1 << dst;
+                 dirty |= 1 << dst;
+             }
+@@ -19629,8 +19638,12 @@
+                 dst,
+                 src: Sse3Source::Register(src),
+                 ..
+-            })
+-            | Some(SseForm::Copy { dst, src }) => {
++            }) => {
++                cached_fp_snapshot = false;
++                valid |= (1 << dst) | (1 << src);
++                dirty |= 1 << dst;
++            }
++            Some(SseForm::Copy { dst, src }) => {
+                 valid |= (1 << dst) | (1 << src);
+                 dirty |= 1 << dst;
+             }
+@@ -19650,6 +19663,7 @@
+                 dst,
+                 ..
+             }) => {
++                cached_fp_snapshot = false;
+                 valid |= 1 << dst;
+                 dirty |= 1 << dst;
+             }
+@@ -19660,7 +19674,16 @@
+                     dst: Operand::Register(_),
+                     src: Operand::Register(_) | Operand::Immediate(_)
+                 }
+-            ) => {}
++            ) => {
++                let Operation::Arithmetic {
++                    dst: Operand::Register(view),
++                    ..
++                } = insn.operation
++                else {
++                    unreachable!("matched register arithmetic above");
++                };
++                cached_fp_snapshot &= matches!(view.size(), OperandSize::Dword | OperandSize::Qword);
++            }
+             _ => return None,
+         }
+     }
+@@ -19669,7 +19692,7 @@
+     if has_movd && has_packed {
+         return None;
+     }
+-    Some((valid, dirty))
++    Some((valid, dirty, has_packed && cached_fp_snapshot))
+ }
+
+ /// Emit one prefix without fetching or decoding guest memory again.
+@@ -19741,6 +19764,7 @@
+                 Some(form) if Ctx::bounded_sse(form) => Ctx::packed32_chain_target(form),
+                 _ => true,
+             }),
++        resident_fp_snapshot: resident_loop.is_some_and(|(_, _, cached)| cached),
+         gpr: offsets.gpr,
+         fs_base: offsets.fs_base,
+         gs_base: offsets.gs_base,
+@@ -19785,11 +19809,14 @@
+     let budget_exit = ctx.asm.label();
+     ctx.asm.emit(a64::sub_imm(true, 20, 20, len as u32, false));
+     ctx.asm.tbnz_to(20, 63, budget_exit);
+-    let resident_entry = resident_loop.map(|(valid, dirty)| {
++    let resident_entry = resident_loop.map(|(valid, dirty, cached_fp_snapshot)| {
+         // The first gate fails before any homes are live or marked dirty.
+         ctx.xmm_gate();
+         ctx.xmm_checked = true;
+         ctx.exit_here = None;
++        if cached_fp_snapshot {
++            emit_fp_snapshot(&mut ctx.asm);
++        }
+         for xmm in 0..16u8 {
+             if valid & (1 << xmm) != 0 {
+                 ctx.asm

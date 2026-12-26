@@ -1,0 +1,63 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -19609,8 +19609,10 @@
+     {
+         return None;
+     }
++    let loop_body = &insns[..insns.len() - 1];
+     let (mut valid, mut dirty) = (0u16, 0u16);
+-    for (_, insn, plan) in &insns[..insns.len() - 1] {
++    let (mut has_movd, mut has_packed) = (false, false);
++    for (_, insn, plan) in loop_body {
+         if plan.role != Role::Straight || insn.vex.is_some() {
+             return None;
+         }
+@@ -19619,6 +19621,7 @@
+                 dst,
+                 src: Operand::Memory(mem),
+             }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
++                has_movd = true;
+                 valid |= 1 << dst;
+                 dirty |= 1 << dst;
+             }
+@@ -19626,7 +19629,19 @@
+                 dst,
+                 src: Sse3Source::Register(src),
+                 ..
+-            }) => {
++            })
++            | Some(SseForm::Copy { dst, src }) => {
++                valid |= (1 << dst) | (1 << src);
++                dirty |= 1 << dst;
++            }
++            Some(
++                form @ SseForm::FpArith {
++                    dst,
++                    src: Sse3Source::Register(src),
++                    ..
++                },
++            ) if Ctx::packed32_chain_target(form) => {
++                has_packed = true;
+                 valid |= (1 << dst) | (1 << src);
+                 dirty |= 1 << dst;
+             }
+@@ -19641,7 +19656,7 @@
+             None if matches!(
+                 insn.operation,
+                 Operation::Arithmetic {
+-                    kind: ArithmeticKind::Inc | ArithmeticKind::Cmp,
++                    kind: ArithmeticKind::Inc | ArithmeticKind::Dec | ArithmeticKind::Cmp,
+                     dst: Operand::Register(_),
+                     src: Operand::Register(_) | Operand::Immediate(_)
+                 }
+@@ -19649,6 +19664,11 @@
+             _ => return None,
+         }
+     }
++    // A MOVD memory miss calls out after restoring the deferred host FPSR.
++    // Keep it out of loops that can carry packed-FP IXC across iterations.
++    if has_movd && has_packed {
++        return None;
++    }
+     Some((valid, dirty))
+ }
