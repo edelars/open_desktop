@@ -36,6 +36,7 @@ const FILES: [&[u8]; 6] = [
     b"oddisplay.cer",
     b"oddisplay.package.json",
 ];
+const OPTIONAL_CAT: &[u8] = b"oddisplay.cat";
 
 unsafe fn serial(bytes: &[u8]) {
     for &byte in bytes {
@@ -268,7 +269,11 @@ unsafe fn is_nvme_basic_data_path(path: *const u8) -> bool {
 }
 
 unsafe fn read_package(boot: &BootServices, root: *mut FileProtocol) -> Option<()> {
-    for name in FILES {
+    for (name, optional) in FILES
+        .into_iter()
+        .map(|name| (name, false))
+        .chain(core::iter::once((OPTIONAL_CAT, true)))
+    {
         let mut path = [0u16; 96];
         let prefix = b"\\OD8\\Display\\";
         let mut length = 0;
@@ -278,9 +283,11 @@ unsafe fn read_package(boot: &BootServices, root: *mut FileProtocol) -> Option<(
         }
         path[length] = 0;
         let mut file = ptr::null_mut::<FileProtocol>();
-        if unsafe { ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) } != Status::SUCCESS
-            || file.is_null()
-        {
+        let open_status = unsafe { ((*root).open)(root, &mut file, path.as_ptr(), 1, 0) };
+        if optional && open_status == Status::NOT_FOUND && file.is_null() {
+            continue;
+        }
+        if open_status != Status::SUCCESS || file.is_null() {
             unsafe {
                 report_file_failure(b"open", name);
             }

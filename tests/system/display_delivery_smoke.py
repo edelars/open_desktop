@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the signed display package through the S10-22 PCI UEFI delivery path."""
+"""Compare display package bytes reported through the S10-22 PCI UEFI path."""
 
 from __future__ import annotations
 
@@ -12,15 +12,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-FILES = (
-    "oddisplay.sys",
-    "odresize.exe",
-    "oddisplay.inf",
-    "install-display.ps1",
-    "oddisplay.cer",
-    "oddisplay.package.json",
-)
-RECORD = re.compile(rb"^OD8-DISPLAY-FILE ([a-z0-9.-]+) ([0-9]+) ([0-9a-f]{64})\r?$", re.MULTILINE)
+BUILD_TOOLS = Path(__file__).resolve().parents[2] / "tools" / "build"
+sys.path.insert(0, str(BUILD_TOOLS))
+import make_display_delivery_disk as delivery_disk
+
+RECORD = re.compile(rb"OD8-DISPLAY-FILE ([a-z0-9.-]+) ([0-9]+) ([0-9a-f]{64})\r?")
+RECORD_PREFIX = b"OD8-DISPLAY-FILE"
 COMPLETE = b"\r\nOD8-DISPLAY-DELIVERY COMPLETE\r\n"
 FAIL = b"OD8-DISPLAY-DELIVERY FAIL"
 
@@ -40,13 +37,52 @@ def file_identity(path: Path) -> tuple[int, str]:
     return stat.st_size, sha256(path)
 
 
+def source_package_identity(package: Path) -> tuple[dict[str, tuple[int, str]], bool]:
+    hashes, wdk = delivery_disk.validate_package(package)
+    source_names = set(hashes) | {delivery_disk.PACKAGE_MANIFEST}
+    measured = {name: file_identity(package / name) for name in sorted(source_names)}
+    for name, digest in hashes.items():
+        if measured[name][1] != digest:
+            raise ValueError(f"package changed while measuring source identity: {name}")
+    return measured, wdk
+
+
+def parse_records(com1: bytes) -> dict[str, tuple[int, str]]:
+    observed: dict[str, tuple[int, str]] = {}
+    for line in com1.splitlines():
+        if RECORD_PREFIX not in line:
+            continue
+        match = RECORD.fullmatch(line)
+        if match is None:
+            raise RuntimeError(f"malformed EFI package record: {line!r}")
+        name = match.group(1).decode("ascii")
+        if name in observed:
+            raise RuntimeError(f"duplicate EFI package record: {name}")
+        observed[name] = (int(match.group(2)), match.group(3).decode("ascii"))
+    return observed
+
+
+def compare_records(
+    observed: dict[str, tuple[int, str]], expected: dict[str, tuple[int, str]]
+) -> None:
+    if set(observed) != set(expected):
+        raise RuntimeError(
+            f"EFI package record names differ: expected={sorted(expected)}, observed={sorted(observed)}"
+        )
+    for name, identity in expected.items():
+        if observed[name] != identity:
+            raise RuntimeError(
+                f"EFI package record differs from source package for {name}: expected={identity}, observed={observed[name]}"
+            )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", required=True, type=Path, help="built od-runner executable")
     parser.add_argument("--firmware", required=True, type=Path, help="s8-20-nvme-fixture firmware image")
     parser.add_argument("--efi-bin", required=True, type=Path, help="compiled display-delivery.efi")
-    parser.add_argument("--package", required=True, type=Path, help="verified package directory")
-    parser.add_argument("--payload-raw", required=True, type=Path, help="verified oddisplay.raw payload image")
+    parser.add_argument("--package", required=True, type=Path, help="display package source directory")
+    parser.add_argument("--payload-raw", required=True, type=Path, help="oddisplay.raw payload image")
     parser.add_argument("--payload-sha256", required=True, help="pinned SHA-256 of --payload-raw")
     return parser.parse_args()
 
@@ -73,14 +109,7 @@ def main() -> int:
     if before != pinned:
         raise ValueError(f"payload raw SHA-256 mismatch before run: expected {pinned}, got {before}")
 
-    expected: dict[str, tuple[int, str]] = {}
-    for name in FILES:
-        source = package / name
-        expected[name] = file_identity(source)
-    entries = tuple(package.iterdir())
-    actual_names = {p.name for p in entries}
-    if actual_names != set(FILES) or any(not p.is_file() or p.is_symlink() for p in entries):
-        raise ValueError(f"package must contain exactly six regular delivery files; found {sorted(actual_names)}")
+    expected, _wdk = source_package_identity(package)
 
     repo = Path(__file__).resolve().parents[2]
     builder = repo / "tools/build/make_test_disk.py"
@@ -154,25 +183,14 @@ def main() -> int:
         com1 = com1_path.read_bytes()
         if FAIL in com1 or com1.count(COMPLETE) != 1:
             raise RuntimeError("EFI delivery completion marker missing, duplicated, or failure marker present")
-        records = RECORD.findall(com1)
-        observed: dict[str, tuple[int, str]] = {}
-        for raw_name, raw_size, raw_digest in records:
-            name = raw_name.decode("ascii")
-            if name in observed:
-                raise RuntimeError(f"duplicate EFI package record: {name}")
-            observed[name] = (int(raw_size), raw_digest.decode("ascii"))
-        if set(observed) != set(FILES):
-            raise RuntimeError(f"EFI package record names differ: expected={sorted(FILES)}, observed={sorted(observed)}")
-        for name in FILES:
-            if observed[name] != expected[name]:
-                raise RuntimeError(f"EFI package record differs from source package for {name}: expected={expected[name]}, observed={observed[name]}")
+        compare_records(parse_records(com1), expected)
         if sha256(payload) != pinned:
             raise RuntimeError("payload raw SHA-256 changed after validating guest output")
 
     print("display-delivery-smoke: PASS")
     print("status=completed exit=halted activity=Halted vcpus=2 parallel=false budget=350000000")
     print(f"payload_sha256={pinned}")
-    for name in FILES:
+    for name in sorted(expected):
         size, digest = expected[name]
         print(f"{name} {size} {digest}")
     return 0
@@ -181,6 +199,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, delivery_disk.DeliveryError, subprocess.CalledProcessError) as error:
         print(f"display-delivery-smoke: FAIL: {error}", file=sys.stderr)
         raise SystemExit(1)
