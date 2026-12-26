@@ -79,6 +79,7 @@ pub(in crate::graphics_lab) struct ClientReport {
     pub guest_draw_inputs: Option<[u32; 3]>,
     pub guest_draw_submits: u32,
     pub guest_draw_event: u64,
+    pub guest_clear_event: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -89,7 +90,7 @@ struct PresentSnapshot {
 }
 
 struct RunState {
-    started: Instant,
+    deadline: Instant,
     clock_start: Instant,
     clock_offset: Duration,
     step_limit: u64,
@@ -110,6 +111,12 @@ struct RunState {
     guest_draw_inputs: Option<[u32; 3]>,
     guest_draw_submits: u32,
     guest_draw_event: u64,
+    guest_clear_event: u64,
+    target_event: Option<u64>,
+    guest_ack_id: Option<u32>,
+    gate_required: bool,
+    gate_called: bool,
+    gate_mode_revision: Option<u64>,
 }
 
 /// Runs the checked-in guest client using the existing machine bus and Metal
@@ -135,6 +142,31 @@ pub(in crate::graphics_lab) fn run_variant(
     run_with_program(lab, scene, clear, program, variant, |work, submitted_at| {
         super::super::process_work(work, context, submitted_at).map_err(ClientError::Backend)
     })
+}
+
+pub(in crate::graphics_lab) fn run_variant_with_gate(
+    lab: &mut DisplayGraphicsLab,
+    context: *mut super::super::MetalContext,
+    scene: u32,
+    clear: u32,
+    variant: ClientVariant,
+    gate: &mut dyn FnMut(Instant) -> Result<(), ClientError>,
+) -> Result<ClientReport, ClientError> {
+    let program = include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin");
+    run_with_hooks_and_gate(
+        lab,
+        scene,
+        clear,
+        program,
+        STEP_LIMIT,
+        variant,
+        Some(gate),
+        |_| {},
+        |_, _| {},
+        |_, work, submitted_at| {
+            super::super::process_work(work, context, submitted_at).map_err(ClientError::Backend)
+        },
+    )
 }
 
 fn run_with_program<F>(
@@ -189,6 +221,40 @@ fn run_with_hooks<F, P>(
     program: &[u8],
     step_limit: u64,
     variant: ClientVariant,
+    prepare: P,
+    after_guest_write: impl FnMut(&mut MachineBus, u64),
+    process: F,
+) -> Result<ClientReport, ClientError>
+where
+    F: FnMut(
+        &mut DisplayGraphicsLab,
+        &GraphicsWork,
+        Instant,
+    ) -> Result<(GraphicsCompletion, super::super::MetalFacts), ClientError>,
+    P: FnOnce(&mut DisplayGraphicsLab),
+{
+    run_with_hooks_and_gate(
+        lab,
+        scene,
+        clear,
+        program,
+        step_limit,
+        variant,
+        None,
+        prepare,
+        after_guest_write,
+        process,
+    )
+}
+
+fn run_with_hooks_and_gate<F, P>(
+    lab: &mut DisplayGraphicsLab,
+    scene: u32,
+    clear: u32,
+    program: &[u8],
+    step_limit: u64,
+    variant: ClientVariant,
+    mut gate: Option<&mut dyn FnMut(Instant) -> Result<(), ClientError>>,
     prepare: P,
     mut after_guest_write: impl FnMut(&mut MachineBus, u64),
     mut process: F,
@@ -257,7 +323,7 @@ where
         origin: AccessOrigin::Explicit,
     };
     let mut run = RunState {
-        started: Instant::now(),
+        deadline: Instant::now() + WALL_TIMEOUT,
         clock_start: lab.clock_start,
         clock_offset: lab.clock_offset,
         step_limit,
@@ -278,11 +344,17 @@ where
         guest_draw_inputs: None,
         guest_draw_submits: 0,
         guest_draw_event: 0,
+        guest_clear_event: 0,
+        target_event: None,
+        guest_ack_id: None,
+        gate_required: gate.is_some(),
+        gate_called: false,
+        gate_mode_revision: None,
     };
     tick(&lab.graphics, run.clock_start, run.clock_offset)?;
 
     loop {
-        if run.started.elapsed() >= WALL_TIMEOUT {
+        if Instant::now() >= run.deadline {
             return Err(ClientError::WallTimeout);
         }
         if run.steps.saturating_add(run.memory_operations) >= run.step_limit {
@@ -351,6 +423,24 @@ where
             other => return Err(ClientError::X86(format!("guest stopped with {other:?}"))),
         }
 
+        if run.gate_required && run.target_event.is_some() && !run.gate_called {
+            if run.guest_ack_id.is_some() {
+                validate_target_ack(lab, &mut run)?;
+                if Instant::now() >= run.deadline {
+                    return Err(ClientError::WallTimeout);
+                }
+                let callback = gate
+                    .as_deref_mut()
+                    .ok_or_else(|| ClientError::Display("target ACK gate is missing".into()))?;
+                callback(run.deadline)?;
+                run.gate_called = true;
+                if Instant::now() >= run.deadline {
+                    return Err(ClientError::WallTimeout);
+                }
+                validate_target_ack(lab, &mut run)?;
+            }
+        }
+
         if let Some(work) = lab.graphics.take_work() {
             let (key, submitted_at) = run
                 .submitted_at
@@ -368,20 +458,34 @@ where
                 return Err(ClientError::Display("guest submitted fence zero".into()));
             }
             match work.operation {
+                GraphicsOperation::Target { .. } => {
+                    if run.gate_required && completion.status == GraphicsStatus::Ok {
+                        require_metal_completion("TARGET", &facts, work.key.fence)?;
+                        if work.key.fence != 1 {
+                            return Err(ClientError::Display(
+                                "guest TARGET fence was not 1".into(),
+                            ));
+                        }
+                        run.target_event = Some(facts.event_value);
+                    }
+                }
+                GraphicsOperation::Clear { .. } => {
+                    if run.gate_required && completion.status == GraphicsStatus::Ok {
+                        if !run.gate_called {
+                            return Err(ClientError::Display(
+                                "guest CLEAR completed before target ACK gate".into(),
+                            ));
+                        }
+                        require_metal_completion("CLEAR", &facts, work.key.fence)?;
+                        if work.key.fence != 2 {
+                            return Err(ClientError::Display("guest CLEAR fence was not 2".into()));
+                        }
+                        run.guest_clear_event = facts.event_value;
+                    }
+                }
                 GraphicsOperation::Draw { .. } => {
                     if completion.status == GraphicsStatus::Ok {
-                        if facts.operation_status != 0
-                            || facts.completion_status != 0
-                            || facts.event_value != u64::from(work.key.fence)
-                        {
-                            return Err(ClientError::Display(format!(
-                                "guest DRAW reported success without Metal completion: operation_status={} completion_status={} event={} fence={}",
-                                facts.operation_status,
-                                facts.completion_status,
-                                facts.event_value,
-                                work.key.fence,
-                            )));
-                        }
+                        require_metal_completion("DRAW", &facts, work.key.fence)?;
                         run.guest_draw_event = facts.event_value;
                     }
                     run.draw_fence = work.key.fence;
@@ -422,8 +526,13 @@ fn finish(
     hlt_status: u32,
     run: RunState,
 ) -> Result<ClientReport, ClientError> {
-    if run.started.elapsed() >= WALL_TIMEOUT {
+    if Instant::now() >= run.deadline {
         return Err(ClientError::WallTimeout);
+    }
+    if run.gate_required && (!run.gate_called || run.guest_clear_event != 2) {
+        return Err(ClientError::Display(
+            "gated guest path did not complete TARGET ACK and CLEAR".into(),
+        ));
     }
     let present_key = run.present_key.ok_or(ClientError::MissingPresent)?;
     let snapshot = run.present_snapshot.ok_or(ClientError::MissingPresent)?;
@@ -497,7 +606,45 @@ fn finish(
         guest_draw_inputs: run.guest_draw_inputs,
         guest_draw_submits: run.guest_draw_submits,
         guest_draw_event: run.guest_draw_event,
+        guest_clear_event: run.guest_clear_event,
     })
+}
+
+fn validate_target_ack(
+    lab: &mut DisplayGraphicsLab,
+    run: &mut RunState,
+) -> Result<(), ClientError> {
+    let epoch = read_reg(&mut lab.bus, LAB_BASE + 0x0c)?;
+    let expected = read_reg(&mut lab.bus, LAB_BASE + 0x14)?;
+    let state = read_reg(&mut lab.bus, LAB_BASE + 0x08)?;
+    let slot = read_reg(&mut lab.bus, LAB_BASE + 0x20)?;
+    let result = read_reg(&mut lab.bus, LAB_BASE + 0x1c)?;
+    let last = read_reg(&mut lab.bus, LAB_BASE + 0x30)?;
+    let ack_id = read_reg(&mut lab.bus, LAB_BASE + 0x34)?;
+    let revision = lab.display.mode_change_count();
+    let mode = lab.display.current_mode();
+    let generation = lab.display.frame_generation();
+    if run.target_event != Some(1)
+        || epoch != 1
+        || expected != 1
+        || state != od_machine::graphics_lab::GraphicsState::Ready as u32
+        || slot != GraphicsSlotState::Empty as u32
+        || result != GraphicsStatus::Ok as u32
+        || last != 1
+        || ack_id != 1
+        || run.guest_ack_id != Some(1)
+        || mode != DISPLAY_MODE
+        || generation != 0
+        || run
+            .gate_mode_revision
+            .is_some_and(|previous| previous != revision)
+    {
+        return Err(ClientError::Display(format!(
+            "guest TARGET ACK state mismatch: epoch={epoch} expected={expected} state={state} slot={slot} result={result} last={last} ack_id={ack_id} revision={revision} generation={generation}"
+        )));
+    }
+    run.gate_mode_revision = Some(revision);
+    Ok(())
 }
 
 struct ClientMemory<'a> {
@@ -554,6 +701,15 @@ impl GuestMemory for ClientMemory<'_> {
             let action = u32::from_le_bytes(source.try_into().unwrap());
             if action != ACTION_SUBMIT && action != ACTION_ACK {
                 return self.bus.write(address, context, source);
+            }
+            if action == ACTION_SUBMIT
+                && self.run.gate_required
+                && self.run.target_event.is_some()
+                && !self.run.gate_called
+            {
+                return Err(MemoryError::Backend(
+                    "guest submitted work before TARGET ACK gate".into(),
+                ));
             }
             let epoch = self.bus.read_width(LAB_BASE + 0x0c, AccessWidth::Dword)? as u32;
             let operation = if action == ACTION_SUBMIT {
@@ -667,6 +823,13 @@ impl GuestMemory for ClientMemory<'_> {
             }
         }
         self.bus.write(address, context, source)?;
+        if self.run.gate_required && address == LAB_BASE + ACTION && source.len() == 4 {
+            let action = u32::from_le_bytes(source.try_into().unwrap());
+            if action == ACTION_ACK {
+                self.run.guest_ack_id =
+                    Some(self.bus.read_width(LAB_BASE + 0x34, AccessWidth::Dword)? as u32);
+            }
+        }
         if address >= od_machine::DISPLAY_FRAMEBUFFER_BASE
             && address
                 < od_machine::DISPLAY_FRAMEBUFFER_BASE + od_machine::DISPLAY_FRAMEBUFFER_BYTES
@@ -699,6 +862,23 @@ fn tick(
                 .min(u128::from(u64::MAX)) as u64,
         )
         .map_err(|error| ClientError::Display(format!("graphics clock: {error:?}")))
+}
+
+fn require_metal_completion(
+    operation: &str,
+    facts: &super::super::MetalFacts,
+    fence: u32,
+) -> Result<(), ClientError> {
+    if facts.operation_status == 0
+        && facts.completion_status == 0
+        && facts.event_value == u64::from(fence)
+    {
+        return Ok(());
+    }
+    Err(ClientError::Display(format!(
+        "guest {operation} reported success without Metal completion: operation_status={} completion_status={} event={} fence={fence}",
+        facts.operation_status, facts.completion_status, facts.event_value,
+    )))
 }
 
 fn memory_error(error: ClientError) -> MemoryError {
@@ -839,6 +1019,157 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gated_guest_ack_runs_once_before_clear_and_reports_real_clear_event() {
+        let context = metal_context();
+        let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+        lab.graphics.set_backend_ready(true);
+        let mut calls = 0;
+        let report = run_variant_with_gate(
+            &mut lab,
+            context.ptr(),
+            1,
+            CLEAR_RGBA,
+            ClientVariant::Standard,
+            &mut |deadline| {
+                calls += 1;
+                assert!(deadline > Instant::now());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(report.guest_clear_event, 2);
+        assert_eq!(report.present_fence, 3);
+        assert_eq!(report.frame.generation, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gated_client_rejects_uncompleted_target_before_ack_or_publication() {
+        let context = metal_context();
+        let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+        lab.graphics.set_backend_ready(true);
+        let mut calls = 0;
+        let error = run_with_hooks_and_gate(
+            &mut lab,
+            1,
+            CLEAR_RGBA,
+            include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
+            STEP_LIMIT,
+            ClientVariant::Standard,
+            Some(&mut |_: Instant| {
+                calls += 1;
+                Ok(())
+            }),
+            |_| {},
+            |_, _| {},
+            |_, work, submitted_at| {
+                if matches!(work.operation, GraphicsOperation::Target { .. }) {
+                    Ok((
+                        GraphicsCompletion::ok(),
+                        crate::graphics_lab::MetalFacts::default(),
+                    ))
+                } else {
+                    crate::graphics_lab::process_work(work, context.ptr(), submitted_at)
+                        .map_err(ClientError::Backend)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Display(message) if message.contains("TARGET reported success without Metal completion"))
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(lab.display.frame_generation(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gated_client_rejects_wrong_guest_ack_without_calling_gate() {
+        let context = metal_context();
+        let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+        lab.graphics.set_backend_ready(true);
+        let mut calls = 0;
+        let error = run_with_hooks_and_gate(
+            &mut lab,
+            1,
+            CLEAR_RGBA,
+            include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
+            STEP_LIMIT,
+            ClientVariant::Standard,
+            Some(&mut |_: Instant| {
+                calls += 1;
+                Ok(())
+            }),
+            |_| {},
+            |bus, address| {
+                if address == LAB_BASE + 0x34 && read_reg(bus, LAB_BASE + 0x34).unwrap() == 1 {
+                    write_reg(bus, LAB_BASE + 0x34, 2);
+                }
+            },
+            |_, work, submitted_at| {
+                crate::graphics_lab::process_work(work, context.ptr(), submitted_at)
+                    .map_err(ClientError::Backend)
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Display(message) if message.contains("ACK state mismatch"))
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(lab.display.frame_generation(), 0);
+        assert_eq!(
+            read_reg(&mut lab.bus, LAB_BASE + 0x20).unwrap(),
+            GraphicsSlotState::Done as u32
+        );
+        assert_eq!(
+            read_reg(&mut lab.bus, LAB_BASE + 0x1c).unwrap(),
+            GraphicsStatus::BadId as u32
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gated_client_rejects_uncompleted_clear_before_present() {
+        let context = metal_context();
+        let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+        lab.graphics.set_backend_ready(true);
+        let mut calls = 0;
+        let error = run_with_hooks_and_gate(
+            &mut lab,
+            1,
+            CLEAR_RGBA,
+            include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
+            STEP_LIMIT,
+            ClientVariant::Standard,
+            Some(&mut |_: Instant| {
+                calls += 1;
+                Ok(())
+            }),
+            |_| {},
+            |_, _| {},
+            |_, work, submitted_at| {
+                if matches!(work.operation, GraphicsOperation::Clear { .. }) {
+                    Ok((
+                        GraphicsCompletion::ok(),
+                        crate::graphics_lab::MetalFacts::default(),
+                    ))
+                } else {
+                    crate::graphics_lab::process_work(work, context.ptr(), submitted_at)
+                        .map_err(ClientError::Backend)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Display(message) if message.contains("CLEAR reported success without Metal completion"))
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(lab.display.frame_generation(), 0);
     }
 
     #[cfg(target_os = "macos")]

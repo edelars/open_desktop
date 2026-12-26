@@ -60,6 +60,8 @@ typedef struct od_graphics_lab_trace_v1 {
 } od_graphics_lab_trace_v1;
 int32_t od_graphics_lab_display_begin_v1(uint32_t scene, od_graphics_lab_display **owner,
     od_display_mode *mode, od_graphics_lab_trace_v1 *trace);
+int32_t od_graphics_lab_display_begin_gated_v1(uint32_t scene, int32_t gate_fd,
+    od_graphics_lab_display **owner, od_display_mode *mode, od_graphics_lab_trace_v1 *trace);
 uint32_t od_graphics_lab_display_read_v1(od_graphics_lab_display *owner, uint8_t *pixels,
     size_t len, od_display_frame_info *info);
 void od_graphics_lab_display_destroy_v1(od_graphics_lab_display *owner);

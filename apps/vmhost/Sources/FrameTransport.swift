@@ -89,6 +89,9 @@ struct DisplaySmokeOptions {
 
     let socketFD: Int32
     let profile: DisplaySmokeProfile
+#if OD_GRAPHICS_LAB
+    var graphicsLabGateFD: Int32? = nil
+#endif
     /// Instructions the probe guest may execute in total before the run fails; used only with the probe profile.
     let probeBudget: UInt64
     /// How often the publish loop checks the session; 60 Hz by default (S10-06).
@@ -112,6 +115,9 @@ struct DisplaySmokeOptions {
     static func parse(_ args: [String]) throws -> DisplaySmokeOptions? {
         guard args.contains("--display-smoke") else { return nil }
         var socketFD: Int32 = -1
+#if OD_GRAPHICS_LAB
+        var graphicsLabGateFD: Int32?
+#endif
         var pollHz = 60
         var hold = false
         var inputFD: Int32?
@@ -146,6 +152,13 @@ struct DisplaySmokeOptions {
 #endif
                 default: throw FrameTransportError.usage
                 }
+#if OD_GRAPHICS_LAB
+            case "--graphics-lab-gate-fd":
+                guard graphicsLabGateFD == nil, let fd = Int32(value), fd >= 4 else {
+                    throw FrameTransportError.usage
+                }
+                graphicsLabGateFD = fd
+#endif
             case "--display-probe-budget":
                 guard let budget = UInt64(value), budget > 0 else { throw FrameTransportError.usage }
                 probeBudget = budget
@@ -181,11 +194,23 @@ struct DisplaySmokeOptions {
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
 #if OD_GRAPHICS_LAB
-        if profile.graphicsScene != nil {
-            guard args.count == 4, args[0] == "--socket-fd", args[2] == "--display-smoke",
-                  Int32(args[1]) == socketFD else {
-                throw FrameTransportError.usage
+        if let scene = profile.graphicsScene {
+            if let gateFD = graphicsLabGateFD {
+                guard scene == 3 || scene == 4, args.count == 6,
+                      args[0] == "--socket-fd", args[2] == "--display-smoke",
+                      args[4] == "--graphics-lab-gate-fd", Int32(args[1]) == socketFD,
+                      Int32(args[5]) == gateFD, gateFD != socketFD,
+                      Darwin.fcntl(gateFD, F_GETFD) >= 0 else {
+                    throw FrameTransportError.usage
+                }
+            } else {
+                guard args.count == 4, args[0] == "--socket-fd", args[2] == "--display-smoke",
+                      Int32(args[1]) == socketFD else {
+                    throw FrameTransportError.usage
+                }
             }
+        } else {
+            guard graphicsLabGateFD == nil else { throw FrameTransportError.usage }
         }
 #endif
         // The probe is the only profile with a guest to run; its bounded budget has no meaning without it.
@@ -205,9 +230,13 @@ struct DisplaySmokeOptions {
               && (screens == 1 || (screens == 2 && testFault == .windowLifecycle))) else {
             throw FrameTransportError.usage
         }
-        return DisplaySmokeOptions(
+        var options = DisplaySmokeOptions(
             socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputVersion: inputVersion, inputTrace: inputTrace,
             screens: screens, testFault: testFault, windowLifecycleTriggerFD: windowLifecycleTriggerFD)
+#if OD_GRAPHICS_LAB
+        options.graphicsLabGateFD = graphicsLabGateFD
+#endif
+        return options
     }
 }
 
@@ -1222,7 +1251,7 @@ enum DisplaySmoke {
         let fd = options.socketFD
 #if OD_GRAPHICS_LAB
         if let scene = options.profile.graphicsScene {
-            try runGraphicsLab(scene: scene, fd: fd)
+            try runGraphicsLab(scene: scene, fd: fd, gateFD: options.graphicsLabGateFD)
             return
         }
 #endif
@@ -1407,11 +1436,21 @@ enum DisplaySmoke {
     }
 
 #if OD_GRAPHICS_LAB
-    private static func runGraphicsLab(scene: UInt32, fd: Int32) throws {
+    private static func runGraphicsLab(scene: UInt32, fd: Int32, gateFD: Int32?) throws {
         var owner: OpaquePointer?
         var mode = od_display_mode()
         var trace = od_graphics_lab_trace_v1()
-        let status = od_graphics_lab_display_begin_v1(scene, &owner, &mode, &trace)
+        let status: Int32
+        if let gateFD {
+            guard scene == 3 || scene == 4 else {
+                _ = Darwin.close(gateFD)
+                throw FrameTransportError.usage
+            }
+            status = od_graphics_lab_display_begin_gated_v1(scene, gateFD, &owner, &mode, &trace)
+            _ = Darwin.close(gateFD)
+        } else {
+            status = od_graphics_lab_display_begin_v1(scene, &owner, &mode, &trace)
+        }
         guard status == 0, let owner else {
             throw FrameTransportError.hostRefusal("graphics-lab begin status \(status)")
         }

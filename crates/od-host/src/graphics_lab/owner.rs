@@ -91,6 +91,14 @@ pub struct OdGraphicsLabDisplay {
 
 impl Owner {
     fn begin(scene: u32) -> Result<Self, i32> {
+        Self::begin_inner(scene, None)
+    }
+
+    fn begin_gated(scene: u32, gate_fd: i32) -> Result<Self, i32> {
+        Self::begin_inner(scene, Some(gate_fd))
+    }
+
+    fn begin_inner(scene: u32, gate_fd: Option<i32>) -> Result<Self, i32> {
         if !(1..=7).contains(&scene) {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
@@ -132,9 +140,21 @@ impl Owner {
                 ),
                 _ => unreachable!("validated x86 selector"),
             };
-            let report =
+            let report = if let Some(gate_fd) = gate_fd {
+                let mut wait = |deadline| wait_for_gate(gate_fd, scene, deadline);
+                super::display::client::run_variant_with_gate(
+                    &mut lab,
+                    metal.0,
+                    guest_scene,
+                    clear,
+                    variant,
+                    &mut wait,
+                )
+                .map_err(|_| STATUS_INTERNAL_ERROR_I32)?
+            } else {
                 super::display::client::run_variant(&mut lab, metal.0, guest_scene, clear, variant)
-                    .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+                    .map_err(|_| STATUS_INTERNAL_ERROR_I32)?
+            };
             let expected_draw_fence = if guest_scene == 1 { 0 } else { 6 };
             let expected_present_fence = if guest_scene == 1 { 3 } else { 7 };
             let expected_input_mask = if guest_scene == 1 { 0 } else { 7 };
@@ -165,6 +185,20 @@ impl Owner {
                 || !report.ack_visible
             {
                 return Err(STATUS_INTERNAL_ERROR_I32);
+            }
+            if gate_fd.is_some() {
+                if report.guest_clear_event != 2 {
+                    return Err(STATUS_INTERNAL_ERROR_I32);
+                }
+                writeln!(
+                    std::io::stderr().lock(),
+                    "OD_GRAPHICS_CONTINUED pid={} scene={} epoch=1 clear_event=2 draw_event={} present_event={} generation=1",
+                    std::process::id(),
+                    scene,
+                    report.guest_draw_event,
+                    report.event_value,
+                )
+                .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
             }
             let draw_inputs = report.guest_draw_inputs.unwrap_or([0; 3]);
             let variant_trace = if scene >= 5 {
@@ -517,6 +551,130 @@ fn write_ram(
     Ok(())
 }
 
+fn gate_error(message: impl Into<String>) -> super::display::client::ClientError {
+    super::display::client::ClientError::Display(message.into())
+}
+
+fn wait_for_gate(
+    gate_fd: i32,
+    scene: u32,
+    deadline: Instant,
+) -> Result<(), super::display::client::ClientError> {
+    writeln!(
+        std::io::stderr().lock(),
+        "OD_GRAPHICS_GATE pid={} scene={} epoch=1 target_event=1 last=1 slot=0 generation=0",
+        std::process::id(),
+        scene,
+    )
+    .map_err(|error| gate_error(error.to_string()))?;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(gate_error("display gate deadline expired"));
+        }
+        let remaining = deadline.duration_since(now);
+        let timeout_ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
+        let mut poll_fd = libc::pollfd {
+            fd: gate_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll_fd points to one initialized pollfd for this call.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(gate_error("display gate poll failed"));
+        }
+        if ready == 0 {
+            if Instant::now() >= deadline {
+                return Err(gate_error("display gate deadline expired"));
+            }
+            continue;
+        }
+        if poll_fd.revents & libc::POLLNVAL != 0 || poll_fd.revents & libc::POLLERR != 0 {
+            return Err(gate_error("display gate socket became invalid"));
+        }
+        if poll_fd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+            return Err(gate_error(
+                "display gate socket reported an unsupported event",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(gate_error("display gate deadline expired"));
+        }
+
+        let mut byte = 0_u8;
+        // SAFETY: byte is writable for one byte and the caller retains gate_fd.
+        let received = unsafe {
+            libc::recv(
+                gate_fd,
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if received == 1 {
+            if Instant::now() >= deadline || byte != b'G' {
+                return Err(gate_error(
+                    "display gate received an invalid byte or expired",
+                ));
+            }
+            return Ok(());
+        }
+        if received == 0 {
+            return Err(gate_error("display gate peer closed"));
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code)
+                if code == libc::EINTR || code == libc::EAGAIN || code == libc::EWOULDBLOCK =>
+            {
+                continue;
+            }
+            _ => return Err(gate_error("display gate receive failed")),
+        }
+    }
+}
+
+fn valid_gate_socket(gate_fd: i32) -> bool {
+    let mut socket_type: libc::c_int = 0;
+    let mut socket_type_len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: both output pointers refer to initialized, correctly sized locals.
+    let type_result = unsafe {
+        libc::getsockopt(
+            gate_fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut libc::c_int).cast(),
+            &mut socket_type_len,
+        )
+    };
+    if type_result != 0 || socket_type != libc::SOCK_STREAM {
+        return false;
+    }
+
+    // SAFETY: an all-zero sockaddr_storage is a valid output buffer for getpeername.
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: peer and peer_len provide a writable sockaddr_storage buffer.
+    let peer_result = unsafe {
+        libc::getpeername(
+            gate_fd,
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut peer_len,
+        )
+    };
+    peer_result == 0
+        && peer_len >= size_of::<libc::sa_family_t>() as libc::socklen_t
+        && peer.ss_family as libc::c_int == libc::AF_UNIX
+}
+
 fn overlaps<T, U>(a: *const T, b: *const U) -> bool {
     let a0 = a as usize;
     let b0 = b as usize;
@@ -548,6 +706,31 @@ pub unsafe extern "C" fn od_graphics_lab_display_begin_v1(
     out_mode: *mut OdDisplayMode,
     out_trace: *mut OdGraphicsLabTraceV1,
 ) -> i32 {
+    // SAFETY: begin_entry validates the output pointers before writing; the
+    // caller must still provide live writable buffers as required by this ABI.
+    unsafe { begin_entry(scene, None, out_owner, out_mode, out_trace) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_graphics_lab_display_begin_gated_v1(
+    scene: u32,
+    gate_fd: i32,
+    out_owner: *mut *mut OdGraphicsLabDisplay,
+    out_mode: *mut OdDisplayMode,
+    out_trace: *mut OdGraphicsLabTraceV1,
+) -> i32 {
+    // SAFETY: begin_entry validates the output pointers before writing; the
+    // caller must still provide live writable buffers as required by this ABI.
+    unsafe { begin_entry(scene, Some(gate_fd), out_owner, out_mode, out_trace) }
+}
+
+unsafe fn begin_entry(
+    scene: u32,
+    gate_fd: Option<i32>,
+    out_owner: *mut *mut OdGraphicsLabDisplay,
+    out_mode: *mut OdDisplayMode,
+    out_trace: *mut OdGraphicsLabTraceV1,
+) -> i32 {
     if out_owner.is_null()
         || out_mode.is_null()
         || out_trace.is_null()
@@ -561,10 +744,16 @@ pub unsafe extern "C" fn od_graphics_lab_display_begin_v1(
         return STATUS_INVALID_ARGUMENT_I32;
     }
     unsafe { out_owner.write(ptr::null_mut()) };
-    if !(1..=7).contains(&scene) {
+    if !(1..=7).contains(&scene)
+        || gate_fd.is_some_and(|fd| !(scene == 3 || scene == 4) || fd < 4 || !valid_gate_socket(fd))
+    {
         return STATUS_INVALID_ARGUMENT_I32;
     }
-    let owner = match Owner::begin(scene) {
+    let owner = match gate_fd {
+        Some(fd) => Owner::begin_gated(scene, fd),
+        None => Owner::begin(scene),
+    };
+    let owner = match owner {
         Ok(owner) => owner,
         Err(status) => return status,
     };
@@ -656,6 +845,68 @@ pub unsafe extern "C" fn od_graphics_lab_display_destroy_v1(owner: *mut OdGraphi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gated_begin_rejects_invalid_scene_and_fd_without_panicking() {
+        use std::os::fd::AsRawFd;
+
+        let (gate, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let valid_fd = gate.as_raw_fd().max(peer.as_raw_fd());
+        assert!(valid_fd >= 4);
+        let mut owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
+        let mut mode = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
+        let mut trace = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_begin_gated_v1(
+                    2,
+                    valid_fd,
+                    &mut owner,
+                    mode.as_mut_ptr(),
+                    trace.as_mut_ptr(),
+                ),
+                STATUS_INVALID_ARGUMENT_I32,
+            );
+            assert!(owner.is_null());
+            owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
+            assert_eq!(
+                od_graphics_lab_display_begin_gated_v1(
+                    3,
+                    -1,
+                    &mut owner,
+                    mode.as_mut_ptr(),
+                    trace.as_mut_ptr(),
+                ),
+                STATUS_INVALID_ARGUMENT_I32,
+            );
+            assert!(owner.is_null());
+        }
+    }
+
+    #[test]
+    fn valid_gate_socket_accepts_unix_stream_socketpair() {
+        use std::os::fd::AsRawFd;
+
+        let (gate, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(valid_gate_socket(gate.as_raw_fd()));
+    }
+
+    #[test]
+    fn display_gate_timeout_is_bounded() {
+        use std::os::fd::AsRawFd;
+
+        let (gate, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let result = wait_for_gate(
+            gate.as_raw_fd(),
+            3,
+            started + std::time::Duration::from_millis(30),
+        );
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        assert!(elapsed >= std::time::Duration::from_millis(20));
+        assert!(elapsed < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn abi_struct_sizes_and_invalid_arguments_are_stable() {
