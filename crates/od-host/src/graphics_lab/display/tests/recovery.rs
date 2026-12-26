@@ -39,16 +39,29 @@ struct Context(*mut NativeContext, Probe);
 
 impl Context {
     fn new() -> Self {
+        match Self::try_new(0) {
+            Ok(context) => context,
+            Err((status, _probe)) => panic!("Metal context creation failed: {status}"),
+        }
+    }
+
+    fn try_new(failure_site: u32) -> Result<Self, (i32, Probe)> {
         let probe = Probe::new();
         let mut context = ptr::null_mut();
-        assert_eq!(probe.create_context(0, &mut context), 0);
-        assert!(!context.is_null());
+        let status = probe.create_context(failure_site, &mut context);
+        if status != 0 || context.is_null() {
+            assert!(
+                context.is_null(),
+                "failed context creation must clear out pointer"
+            );
+            return Err((status, probe));
+        }
         assert_eq!(unsafe { od_graphics_lab_metal_retired(context) }, 1);
         assert_eq!(
             unsafe { od_graphics_lab_metal_event_value_for_test(context) },
             0
         );
-        Self(context, probe)
+        Ok(Self(context, probe))
     }
 
     fn retired(&self) -> bool {
@@ -150,6 +163,15 @@ impl RecoveryOwner {
         reset: &GraphicsWork,
         now_ms: impl Fn(&DisplayGraphicsLab) -> u64,
     ) -> bool {
+        self.finish_reset_at_with_failure(reset, now_ms, 0)
+    }
+
+    fn finish_reset_at_with_failure(
+        &mut self,
+        reset: &GraphicsWork,
+        now_ms: impl Fn(&DisplayGraphicsLab) -> u64,
+        failure_site: u32,
+    ) -> bool {
         self.lab.graphics.tick_to(now_ms(&self.lab)).unwrap();
         if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08) != GraphicsState::Resetting as u32
             || !self.context().retired()
@@ -158,7 +180,27 @@ impl RecoveryOwner {
         }
         self.retired_probes.push(self.context().1.clone());
         drop(self.context.take());
-        let context = Context::new();
+        let context = match Context::try_new(failure_site) {
+            Ok(context) => context,
+            Err((status, probe)) => {
+                self.retired_probes.push(probe);
+                self.lab.graphics.tick_to(now_ms(&self.lab)).unwrap();
+                if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08)
+                    != GraphicsState::Resetting as u32
+                {
+                    return false;
+                }
+                assert_eq!(
+                    status, 3,
+                    "failed context allocation returns ODMetalAllocation"
+                );
+                assert!(self.lab.graphics.complete(
+                    reset.key,
+                    GraphicsCompletion::failed(GraphicsStatus::NoMemory),
+                ));
+                return false;
+            }
+        };
         self.created_contexts += 1;
         self.lab.graphics.tick_to(now_ms(&self.lab)).unwrap();
         if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08) != GraphicsState::Resetting as u32 {
@@ -1106,4 +1148,61 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
 #[test]
 fn ordinary_display_remains_available_while_acceleration_is_disabled() {
     event_suppression_and_reset_deadline_scenario(true);
+}
+
+#[test]
+fn reset_context_recreation_allocation_failure_disables_only_acceleration() {
+    const FIRST_CLEAR: u32 = 0xff70_1919;
+    const DISPLAY_RAW_BGRX: u32 = 0x00d4_7832;
+    const DISPLAY_RGBA: u32 = 0xff32_78d4;
+
+    let mut owner = RecoveryOwner::new();
+    publish_a(&mut owner.lab, owner.context.as_ref().unwrap(), 1);
+    assert_frame_color(&mut owner.lab, 1, FIRST_CLEAR);
+    wait_context_retired(owner.context());
+    let revision = owner.lab.display.mode_change_count();
+    let (reset, start_ms) = begin_reset(&mut owner.lab);
+
+    assert!(!owner.finish_reset_at_with_failure(&reset, |_| start_ms + 1, 5));
+    assert!(owner.context.is_none());
+    assert_eq!(owner.created_contexts, 1);
+    assert_eq!(owner.retired_probes.len(), 2);
+    assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::Ok);
+    let partial_probe = owner.retired_probes.last().unwrap().clone();
+    let partial = partial_probe.snapshot();
+    assert_eq!(partial.created[0], 1);
+    assert_eq!(partial.created[4], 0, "partial context issued no ticket");
+    assert_eq!(partial.commits, 0, "partial context sent no Metal work");
+    assert_eq!(partial.callbacks, 0);
+    assert_frame_color(&mut owner.lab, 1, FIRST_CLEAR);
+
+    owner.assert_retired_probes("reset context allocation failure");
+
+    assert!(
+        !owner
+            .lab
+            .graphics
+            .complete(reset.key, GraphicsCompletion::ok())
+    );
+    owner.lab.graphics.external_reset();
+    assert!(owner.lab.graphics.take_work().is_none());
+    assert!(owner.context.is_none());
+    assert_eq!(owner.created_contexts, 1);
+    assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::Ok);
+
+    super::write_queue(&mut owner.lab, 0x10, od_machine::graphics_lab::VERSION);
+    super::write_queue(&mut owner.lab, 0x14, 2);
+    super::write_queue(&mut owner.lab, 0x18, 1);
+    assert!(owner.lab.graphics.take_work().is_none());
+    assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::DeviceLost);
+
+    assert_frame_color(&mut owner.lab, 1, FIRST_CLEAR);
+    publish_ordinary_display_frame(&mut owner.lab, DISPLAY_RAW_BGRX, DISPLAY_RGBA, revision, 2);
+    assert_eq!(owner.created_contexts, 1);
+    assert!(owner.context.is_none());
+    assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::DeviceLost);
+    eprintln!(
+        "reset recreate allocation failure: status=3 epoch=2 state=Disabled generation=2 rgba={DISPLAY_RGBA:#010x} contexts={}",
+        owner.created_contexts,
+    );
 }
