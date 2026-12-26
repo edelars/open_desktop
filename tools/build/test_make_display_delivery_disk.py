@@ -88,6 +88,30 @@ class DisplayDeliveryTests(unittest.TestCase):
             verify_mock.assert_called_once()
             self.assertEqual(len(verified_paths), 1)
 
+    def test_bad_pe_signature_returns_failure_without_running_image_tool(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = self.make_pe_package(root)
+            (package / "oddisplay.sys").write_bytes(b"tampered but rehashed")
+            manifest_path = package / delivery.PACKAGE_MANIFEST
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"]["oddisplay.sys"]["sha256"] = hashlib.sha256(
+                (package / "oddisplay.sys").read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            image_tool = root / "od-image-tool"
+            image_tool.write_bytes(b"stub")
+            output = root / "disk.raw"
+
+            with patch.object(delivery.package_builder, "verify",
+                              side_effect=delivery.package_builder.PackageError("signature rejected")), \
+                    patch.object(delivery.subprocess, "run") as run_image_tool:
+                result = delivery.main(["--package-dir", str(package),
+                                        "--image-tool", str(image_tool),
+                                        "--disk", str(output)])
+            self.assertEqual(result, 1)
+            run_image_tool.assert_not_called()
+            self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

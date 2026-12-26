@@ -185,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         make_disk(args.package_dir, args.image_tool, args.disk)
-    except (OSError, ValueError, TypeError, KeyError, DeliveryError) as error:
+    except (OSError, ValueError, TypeError, KeyError, DeliveryError,
+            package_builder.PackageError) as error:
         print(f"make_display_delivery_disk: {error}", file=sys.stderr)
         return 1
     return 0

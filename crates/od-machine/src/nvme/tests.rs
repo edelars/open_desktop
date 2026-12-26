@@ -3100,6 +3100,84 @@ fn a_protected_namespace_still_reads_and_flush_succeeds_without_touching_the_dis
     );
 }
 
+#[ignore = "requires an explicit small raw image in OD_NVME_PAYLOAD_IMAGE"]
+#[test]
+fn read_only_payload_image_round_trips_through_guest_queues() {
+    let image_path = std::env::var("OD_NVME_PAYLOAD_IMAGE")
+        .expect("set OD_NVME_PAYLOAD_IMAGE to an existing raw image");
+    let image_path = std::path::Path::new(&image_path);
+    assert!(
+        image_path.is_absolute(),
+        "payload image path must be absolute"
+    );
+
+    const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    let metadata = std::fs::metadata(image_path).expect("inspect payload image");
+    assert!(
+        metadata.is_file(),
+        "payload image path must name a regular file"
+    );
+    assert!(
+        (512..=MAX_IMAGE_BYTES).contains(&metadata.len()),
+        "payload image must be between 512 bytes and 64 MiB"
+    );
+
+    let file = std::fs::File::open(image_path).expect("open payload image");
+    let mut limited = std::io::Read::take(file, MAX_IMAGE_BYTES + 1);
+    let mut image = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut image).expect("read payload image");
+    assert!(
+        (512..=MAX_IMAGE_BYTES as usize).contains(&image.len()),
+        "payload image must be between 512 bytes and 64 MiB"
+    );
+    assert_eq!(
+        image.len() % 512,
+        0,
+        "payload image must contain whole sectors"
+    );
+
+    let mut rig = rig();
+    rig.nvme
+        .attach_backend_read_only(Box::new(
+            InMemoryBackend::from_bytes(image.clone()).unwrap(),
+        ))
+        .unwrap();
+    rig.enable();
+    rig.create_io_queues();
+
+    let (identify, namespace) = rig.identify(0, 1);
+    assert_eq!(identify.status(), (0, 0));
+    assert_eq!(u64_at(&namespace, 0), (image.len() / 512) as u64);
+    assert_eq!(namespace[99] & 1, 1, "namespace is write protected");
+
+    rig.mem_write(BUF_A, &[0xA5; 512]);
+    let write = rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(0, 0));
+    assert_eq!(write.status(), (0, 0x20), "Namespace is Write Protected");
+
+    const POISON: [u8; 4096] = [0xA5; 4096];
+    let mut offset = 0usize;
+    while offset < image.len() {
+        let chunk_len = (image.len() - offset).min(4096);
+        let sector_count = chunk_len / 512;
+        rig.mem_write(BUF_A, &POISON[..chunk_len]);
+        let read = rig.io(Sqe::new(OPC_READ)
+            .nsid(1)
+            .prp(BUF_A, 0)
+            .rw((offset / 512) as u64, (sector_count - 1) as u16));
+        assert_eq!(read.status(), (0, 0), "read at byte offset {offset}");
+
+        let actual = rig.mem_read(BUF_A, chunk_len);
+        if let Some(index) = actual
+            .iter()
+            .zip(&image[offset..offset + chunk_len])
+            .position(|(actual, expected)| actual != expected)
+        {
+            panic!("payload mismatch at byte offset {}", offset + index);
+        }
+        offset += chunk_len;
+    }
+}
+
 #[test]
 fn write_protection_survives_a_controller_reset_and_a_new_attach_clears_it() {
     let (mut protected, _, _) = protected_disk();
