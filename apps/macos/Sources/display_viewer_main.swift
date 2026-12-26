@@ -15,7 +15,7 @@ import ODShared
 // the frames of FRAME_TRANSPORT_V1.md in a Metal window, or, with `--dump-frame PATH`, renders offscreen
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
-// usage: display-viewer --vmhost PATH [--profile pattern|probe|graphics-a|graphics-b|graphics-x86-a|graphics-x86-b]
+// usage: display-viewer --vmhost PATH [--profile pattern|probe|graphics-a|graphics-b|graphics-x86-a|graphics-x86-b|graphics-x86-a-alt|graphics-x86-b-red|graphics-x86-b-reversed]
 //   [--dump-frame PATH | --dump-drawable PATH] [--dump-size WxH] [--backing-scale S]
 //   [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
 // S10-15 `--window-lifecycle-smoke` (test-only): profile-4 two-screen AppKit window creation, frame, close and teardown assertions.
@@ -67,6 +67,9 @@ private struct ViewerConfig {
         "graphics-b": 2,
         "graphics-x86-a": 3,
         "graphics-x86-b": 4,
+        "graphics-x86-a-alt": 5,
+        "graphics-x86-b-red": 6,
+        "graphics-x86-b-reversed": 7,
     ]
 
     var vmhost: String
@@ -1455,7 +1458,7 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
     private var deadline: UInt64 = 0
     private var finished = false
     private var firstFrameAccepted = false
-    private var drawableStarted = false
+    private var drawableAttempts: DrawableReadbackAttempts?
     private var acceptedFrame: AcceptedFrame?
 
     init(config: ViewerConfig, path: String) {
@@ -1500,12 +1503,12 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
     private func pumpFirstFrame() {
         guard !finished, let session else { return }
         if DispatchTime.now().uptimeNanoseconds >= deadline {
-            if firstFrameAccepted, !drawableStarted, let window {
+            if firstFrameAccepted, drawableAttempts?.hasStarted != true, let window {
                 finish(error: "timed out waiting for a visible active window before drawable acquisition " +
                        "(visible=\(window.window.isVisible) occlusion_visible=\(window.window.occlusionState.contains(.visible)) " +
                        "miniaturized=\(window.window.isMiniaturized) active_space=\(window.window.isOnActiveSpace) " +
                        "app_active=\(NSApp.isActive))")
-            } else if drawableStarted {
+            } else if drawableAttempts?.hasStarted == true {
                 finish(error: "timed out waiting for drawable callbacks")
             } else {
                 finish(error: "timed out waiting for frame")
@@ -1513,12 +1516,18 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if firstFrameAccepted {
-            guard !drawableStarted, let window, let frame = acceptedFrame else { return }
-            guard window.window.isVisible, window.window.occlusionState.contains(.visible),
-                  !window.window.isMiniaturized, window.window.isOnActiveSpace else { return }
-            drawableStarted = true
+            guard let window, let frame = acceptedFrame, let drawableAttempts else { return }
+            let visible = window.window.isVisible && window.window.occlusionState.contains(.visible)
+                && !window.window.isMiniaturized && window.window.isOnActiveSpace
+            guard visible else { return }
+            let contentSize = window.window.contentView?.bounds.size ?? .zero
+            let scale = window.window.backingScaleFactor
+            let sizeMatches = contentSize.width * scale == 800 && contentSize.height * scale == 600
+            let attemptID = drawableAttempts.beginIfReady(
+                now: DispatchTime.now().uptimeNanoseconds, visible: visible, sizeMatches: sizeMatches)
+            guard let attemptID else { return }
             guard window.presentGraphicsDrawable(completion: { [weak self] pixels, presentedTime in
-                self?.drawableFinished(pixels: pixels, presentedTime: presentedTime, frame: frame)
+                self?.drawableFinished(id: attemptID, pixels: pixels, presentedTime: presentedTime, frame: frame)
             }) else {
                 finish(error: "could not acquire the 800x600 drawable after the window became visible")
                 return
@@ -1530,34 +1539,31 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
             if session.reader.isTerminal { finish(error: "VMHost connection ended before generation 1") }
             return
         }
-        firstFrameAccepted = true // the timer now only enforces the shared callback deadline
+        firstFrameAccepted = true
         acceptedFrame = frame
         guard frame.width == 800, frame.height == 600, frame.generation == 1,
               frame.modeChangeCount == 1, let window else {
             finish(error: "unexpected first frame metadata")
             return
         }
+        drawableAttempts = DrawableReadbackAttempts(deadline: deadline)
         window.markGraphicsFrameReady()
     }
 
-    private func drawableFinished(pixels: [UInt8]?, presentedTime: Double?, frame: AcceptedFrame) {
-        guard DispatchTime.now().uptimeNanoseconds < deadline else {
-            finish(error: "drawable callback arrived after the shared deadline")
+    private func drawableFinished(id: UInt64, pixels: [UInt8]?, presentedTime: Double?, frame: AcceptedFrame) {
+        switch drawableAttempts?.complete(
+            id: id, pixels: pixels, presentedTime: presentedTime,
+            now: DispatchTime.now().uptimeNanoseconds
+        ) ?? .ignored {
+        case .retryNextTick:
+            return
+        case .accepted(let acceptedPixels):
+            finish(frame: frame, pixels: acceptedPixels, presented: true)
+        case .failed(let reason):
+            finish(error: reason)
+        case .ignored:
             return
         }
-        guard let presentedTime else {
-            finish(error: "drawable presentation callback did not provide a time")
-            return
-        }
-        guard presentedTime.isFinite, presentedTime > 0 else {
-            finish(error: "drawable presentation callback reported presentedTime=\(presentedTime)")
-            return
-        }
-        guard let pixels, pixels.count == 1_920_000 else {
-            finish(error: "drawable GPU readback failed")
-            return
-        }
-        finish(frame: frame, pixels: pixels, presented: true)
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
@@ -1567,14 +1573,18 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
     private func finish(frame: AcceptedFrame? = nil, pixels: [UInt8]? = nil, presented: Bool = false, error: String? = nil) {
         guard !finished else { return }
         finished = true
+        drawableAttempts?.stop()
         timer?.invalidate()
         timer = nil
         if let error {
             fputs("OD_GRAPHICS_DRAWABLE_DEBUG stage=\(firstFrameAccepted ? "callbacks-or-shutdown" : "frame") reason=\(error)\n", stderr)
         }
         let status = session?.shutdown() ?? 255
-        guard error == nil, let frame, let pixels, presented, status == 0 else {
-            fputs("display-viewer: graphics drawable failed: \(error ?? "VMHost exit status \(status)")\n", stderr)
+        let beforeWrite = DispatchTime.now().uptimeNanoseconds
+        guard error == nil, let frame, let pixels, presented, status == 0, beforeWrite < deadline else {
+            let failure = error ?? (status == 0 && beforeWrite >= deadline
+                ? "shared deadline expired during VMHost shutdown" : "VMHost exit status \(status)")
+            fputs("display-viewer: graphics drawable failed: \(failure)\n", stderr)
             Darwin.exit(1)
         }
         guard FileManager.default.createFile(atPath: path, contents: Data(pixels)) else {

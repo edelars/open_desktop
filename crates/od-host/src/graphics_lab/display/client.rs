@@ -29,6 +29,14 @@ const DISPLAY_MODE: DisplayMode = DisplayMode {
 #[cfg(test)]
 const FRAME_GENERATION: u64 = 0x080;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::graphics_lab) enum ClientVariant {
+    Standard,
+    AlternateClearA,
+    RedPixelB,
+    ReversedVerticesB,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::graphics_lab) enum ClientError {
     InvalidScene(u32),
@@ -65,6 +73,12 @@ pub(in crate::graphics_lab) struct ClientReport {
     pub rep_continuations: u64,
     pub framebuffer_words: u64,
     pub ack_visible: bool,
+    /// Values the guest placed in the queue registers before submitting work.
+    pub guest_clear_rgba: Option<u32>,
+    pub guest_input_submit_mask: u8,
+    pub guest_draw_inputs: Option<[u32; 3]>,
+    pub guest_draw_submits: u32,
+    pub guest_draw_event: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -91,18 +105,34 @@ struct RunState {
     next_framebuffer_address: Option<u64>,
     pending_image_word: Option<u32>,
     rep_continuations: u64,
+    guest_clear_rgba: Option<u32>,
+    guest_input_submit_mask: u8,
+    guest_draw_inputs: Option<[u32; 3]>,
+    guest_draw_submits: u32,
+    guest_draw_event: u64,
 }
 
 /// Runs the checked-in guest client using the existing machine bus and Metal
 /// backend. The caller owns readiness setup and the Metal context lifetime.
+#[cfg(test)]
 pub(in crate::graphics_lab) fn run(
     lab: &mut DisplayGraphicsLab,
     context: *mut super::super::MetalContext,
     scene: u32,
     clear: u32,
 ) -> Result<ClientReport, ClientError> {
+    run_variant(lab, context, scene, clear, ClientVariant::Standard)
+}
+
+pub(in crate::graphics_lab) fn run_variant(
+    lab: &mut DisplayGraphicsLab,
+    context: *mut super::super::MetalContext,
+    scene: u32,
+    clear: u32,
+    variant: ClientVariant,
+) -> Result<ClientReport, ClientError> {
     let program = include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin");
-    run_with_program(lab, scene, clear, program, |work, submitted_at| {
+    run_with_program(lab, scene, clear, program, variant, |work, submitted_at| {
         super::super::process_work(work, context, submitted_at).map_err(ClientError::Backend)
     })
 }
@@ -112,6 +142,7 @@ fn run_with_program<F>(
     scene: u32,
     clear: u32,
     program: &[u8],
+    variant: ClientVariant,
     process: F,
 ) -> Result<ClientReport, ClientError>
 where
@@ -120,7 +151,7 @@ where
         Instant,
     ) -> Result<(GraphicsCompletion, super::super::MetalFacts), ClientError>,
 {
-    run_with_program_limit(lab, scene, clear, program, STEP_LIMIT, process)
+    run_with_program_limit(lab, scene, clear, program, STEP_LIMIT, variant, process)
 }
 
 fn run_with_program_limit<F>(
@@ -129,6 +160,7 @@ fn run_with_program_limit<F>(
     clear: u32,
     program: &[u8],
     step_limit: u64,
+    variant: ClientVariant,
     mut process: F,
 ) -> Result<ClientReport, ClientError>
 where
@@ -143,6 +175,7 @@ where
         clear,
         program,
         step_limit,
+        variant,
         |_| {},
         |_, _| {},
         |_, work, submitted_at| process(work, submitted_at),
@@ -155,6 +188,7 @@ fn run_with_hooks<F, P>(
     clear: u32,
     program: &[u8],
     step_limit: u64,
+    variant: ClientVariant,
     prepare: P,
     mut after_guest_write: impl FnMut(&mut MachineBus, u64),
     mut process: F,
@@ -170,15 +204,27 @@ where
     if !matches!(scene, 1 | 2) {
         return Err(ClientError::InvalidScene(scene));
     }
+    if !matches!(
+        (scene, variant),
+        (1, ClientVariant::Standard | ClientVariant::AlternateClearA)
+            | (
+                2,
+                ClientVariant::Standard
+                    | ClientVariant::RedPixelB
+                    | ClientVariant::ReversedVerticesB
+            )
+    ) {
+        return Err(ClientError::InvalidScene(scene));
+    }
     if scene == 2 {
+        let mut vertices = [[0.0, 0.5, 0.0], [0.5, -0.5, 0.0], [-0.5, -0.5, 0.0]];
+        if variant == ClientVariant::ReversedVerticesB {
+            vertices.swap(1, 2);
+        }
         write_ram(
             &mut lab.bus,
             INPUT_VERTICES,
-            &super::super::shader::packed_vertices([
-                [0.0, 0.5, 0.0],
-                [0.5, -0.5, 0.0],
-                [-0.5, -0.5, 0.0],
-            ]),
+            &super::super::shader::packed_vertices(vertices),
         )?;
         write_ram(
             &mut lab.bus,
@@ -188,7 +234,11 @@ where
         write_ram(
             &mut lab.bus,
             INPUT_PIXEL_SHADER,
-            &super::super::shader::fragment_program([1, 1, 0, 1]),
+            &super::super::shader::fragment_program(if variant == ClientVariant::RedPixelB {
+                [1, 0, 0, 1]
+            } else {
+                [1, 1, 0, 1]
+            }),
         )?;
     }
     write_ram(&mut lab.bus, CLIENT_RIP, program)?;
@@ -223,6 +273,11 @@ where
         next_framebuffer_address: None,
         pending_image_word: None,
         rep_continuations: 0,
+        guest_clear_rgba: None,
+        guest_input_submit_mask: 0,
+        guest_draw_inputs: None,
+        guest_draw_submits: 0,
+        guest_draw_event: 0,
     };
     tick(&lab.graphics, run.clock_start, run.clock_offset)?;
 
@@ -313,7 +368,24 @@ where
                 return Err(ClientError::Display("guest submitted fence zero".into()));
             }
             match work.operation {
-                GraphicsOperation::Draw { .. } => run.draw_fence = work.key.fence,
+                GraphicsOperation::Draw { .. } => {
+                    if completion.status == GraphicsStatus::Ok {
+                        if facts.operation_status != 0
+                            || facts.completion_status != 0
+                            || facts.event_value != u64::from(work.key.fence)
+                        {
+                            return Err(ClientError::Display(format!(
+                                "guest DRAW reported success without Metal completion: operation_status={} completion_status={} event={} fence={}",
+                                facts.operation_status,
+                                facts.completion_status,
+                                facts.event_value,
+                                work.key.fence,
+                            )));
+                        }
+                        run.guest_draw_event = facts.event_value;
+                    }
+                    run.draw_fence = work.key.fence;
+                }
                 GraphicsOperation::Present { .. } => {
                     run.present_key = Some(work.key);
                     run.event_value = facts.event_value;
@@ -420,6 +492,11 @@ fn finish(
         rep_continuations: run.rep_continuations,
         hlt_status,
         ack_visible: true,
+        guest_clear_rgba: run.guest_clear_rgba,
+        guest_input_submit_mask: run.guest_input_submit_mask,
+        guest_draw_inputs: run.guest_draw_inputs,
+        guest_draw_submits: run.guest_draw_submits,
+        guest_draw_event: run.guest_draw_event,
     })
 }
 
@@ -489,6 +566,24 @@ impl GuestMemory for ClientMemory<'_> {
             } else {
                 0
             };
+            if action == ACTION_SUBMIT {
+                let args = [
+                    self.bus.read_width(LAB_BASE + 0x4c, AccessWidth::Dword)? as u32,
+                    self.bus.read_width(LAB_BASE + 0x50, AccessWidth::Dword)? as u32,
+                    self.bus.read_width(LAB_BASE + 0x54, AccessWidth::Dword)? as u32,
+                ];
+                match operation {
+                    2 => self.run.guest_input_submit_mask |= 1,
+                    3 => self.run.guest_input_submit_mask |= 2,
+                    4 => self.run.guest_input_submit_mask |= 4,
+                    5 => self.run.guest_clear_rgba = Some(args[0]),
+                    6 => {
+                        self.run.guest_draw_inputs = Some(args);
+                        self.run.guest_draw_submits += 1;
+                    }
+                    _ => {}
+                }
+            }
             if action == ACTION_SUBMIT && operation == OP_PRESENT {
                 self.run.present_snapshot = Some(PresentSnapshot {
                     mode: self.display.current_mode(),
@@ -668,6 +763,22 @@ mod tests {
         pixels
     }
 
+    fn read_guest_ram(lab: &mut DisplayGraphicsLab, address: u64, length: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(length);
+        for offset in (0..length).step_by(4) {
+            let value = lab
+                .bus
+                .read_physical(
+                    GuestPhysicalAddress::new(address + offset as u64),
+                    AccessWidth::Dword,
+                )
+                .unwrap() as u32;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.truncate(length);
+        bytes
+    }
+
     #[test]
     fn nonzero_guest_hlt_is_an_error_from_real_x86_execution() {
         let mut lab = DisplayGraphicsLab::new(0x10_0000).unwrap();
@@ -676,6 +787,7 @@ mod tests {
             1,
             CLEAR_RGBA,
             &[0xb8, 7, 0, 0, 0, 0xf4], // mov eax,7; hlt
+            ClientVariant::Standard,
             |_, _| Err(ClientError::Backend(-1)),
         )
         .unwrap_err();
@@ -691,6 +803,7 @@ mod tests {
             CLEAR_RGBA,
             &[0xeb, 0xfe], // jmp $; every call to step counts toward the limit
             128,
+            ClientVariant::Standard,
             |_, _| Err(ClientError::Backend(-1)),
         )
         .unwrap_err();
@@ -763,6 +876,163 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn x86_variant_selectors_supply_exact_guest_inputs_and_draw_frames() {
+        let standard_vertices = [[0.0, 0.5, 0.0], [0.5, -0.5, 0.0], [-0.5, -0.5, 0.0]];
+        let reversed_vertices = [
+            standard_vertices[0],
+            standard_vertices[2],
+            standard_vertices[1],
+        ];
+        for (scene, clear, variant) in [
+            (1, 0xffd0_7a28, ClientVariant::AlternateClearA),
+            (2, CLEAR_RGBA, ClientVariant::RedPixelB),
+            (2, CLEAR_RGBA, ClientVariant::ReversedVerticesB),
+        ] {
+            let context = metal_context();
+            let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+            lab.graphics.set_backend_ready(true);
+            let expected_vertices = if variant == ClientVariant::ReversedVerticesB {
+                reversed_vertices
+            } else {
+                standard_vertices
+            };
+            let expected_vertex_bytes =
+                super::super::super::shader::packed_vertices(expected_vertices);
+            let expected_pixel_bytes = super::super::super::shader::fragment_program(
+                if variant == ClientVariant::RedPixelB {
+                    [1, 0, 0, 1]
+                } else {
+                    [1, 1, 0, 1]
+                },
+            );
+            let report = run_with_hooks(
+                &mut lab,
+                scene,
+                clear,
+                include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
+                STEP_LIMIT,
+                variant,
+                |lab| {
+                    if scene == 2 {
+                        assert_eq!(
+                            read_guest_ram(lab, INPUT_VERTICES, expected_vertex_bytes.len()),
+                            expected_vertex_bytes,
+                            "variant vertices are in guest RAM before x86 starts"
+                        );
+                        assert_eq!(
+                            read_guest_ram(
+                                lab,
+                                INPUT_VERTEX_SHADER,
+                                super::super::super::shader::vertex_program().len()
+                            ),
+                            super::super::super::shader::vertex_program(),
+                        );
+                        assert_eq!(
+                            read_guest_ram(lab, INPUT_PIXEL_SHADER, expected_pixel_bytes.len()),
+                            expected_pixel_bytes,
+                            "variant PS is in guest RAM before x86 starts"
+                        );
+                    }
+                },
+                |_, _| {},
+                |_, work, submitted_at| {
+                    super::super::super::process_work(work, context.ptr(), submitted_at)
+                        .map_err(ClientError::Backend)
+                },
+            )
+            .unwrap();
+            assert_eq!(report.scene, scene);
+            assert_eq!(report.guest_clear_rgba, Some(clear));
+            assert_eq!(report.epoch, 1);
+            assert_eq!(report.present_fence, if scene == 1 { 3 } else { 7 });
+            assert_eq!(report.draw_fence, if scene == 1 { 0 } else { 6 });
+            assert_eq!(
+                report.guest_input_submit_mask,
+                if scene == 1 { 0 } else { 7 }
+            );
+            assert_eq!(report.guest_draw_submits, u32::from(scene == 2));
+            assert_eq!(report.guest_draw_inputs, (scene == 2).then_some([3, 4, 5]));
+            assert_eq!(report.guest_draw_event, if scene == 2 { 6 } else { 0 });
+            assert_eq!(report.hlt_status, 0);
+            assert_eq!(report.frame.generation, 1);
+
+            let expected_frame = match variant {
+                ClientVariant::AlternateClearA => {
+                    super::super::super::expected_bgrx(800, 600, clear).unwrap()
+                }
+                ClientVariant::RedPixelB | ClientVariant::ReversedVerticesB => {
+                    let (frame, covered) = super::super::super::triangle::integer_oracle(
+                        if variant == ClientVariant::ReversedVerticesB {
+                            [[400, 150], [200, 450], [600, 450]]
+                        } else {
+                            [[400, 150], [600, 450], [200, 450]]
+                        },
+                        true,
+                        if variant == ClientVariant::RedPixelB {
+                            [255, 0, 0, 255]
+                        } else {
+                            [255, 255, 0, 255]
+                        },
+                        [25, 25, 112, 255],
+                    );
+                    assert_eq!(
+                        covered,
+                        if variant == ClientVariant::RedPixelB {
+                            60_000
+                        } else {
+                            0
+                        }
+                    );
+                    frame
+                }
+                ClientVariant::Standard => unreachable!(),
+            };
+            super::super::super::triangle::assert_frame(&read_display(&mut lab), &expected_frame);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reversed_guest_draw_without_metal_completion_cannot_reach_present() {
+        let context = metal_context();
+        let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+        lab.graphics.set_backend_ready(true);
+        let error = run_with_hooks(
+            &mut lab,
+            2,
+            CLEAR_RGBA,
+            include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
+            STEP_LIMIT,
+            ClientVariant::ReversedVerticesB,
+            |_| {},
+            |_, _| {},
+            |_, work, submitted_at| {
+                if matches!(work.operation, GraphicsOperation::Draw { .. }) {
+                    Ok((
+                        GraphicsCompletion::ok(),
+                        crate::graphics_lab::MetalFacts::default(),
+                    ))
+                } else {
+                    crate::graphics_lab::process_work(work, context.ptr(), submitted_at)
+                        .map_err(ClientError::Backend)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Display(message) if message.contains("guest DRAW reported success without Metal completion"))
+        );
+        assert_eq!(lab.display.frame_generation(), 0);
+        assert_eq!(
+            read_reg(&mut lab.bus, LAB_BASE + 0x20).unwrap(),
+            GraphicsSlotState::Pending as u32
+        );
+        // LAST advances when DRAW 6 is accepted, even while its slot is pending.
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30).unwrap(), 6);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn malformed_guest_shader_is_reported_by_the_real_backend() {
         let context = metal_context();
         {
@@ -774,6 +1044,7 @@ mod tests {
                 CLEAR_RGBA,
                 include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |lab| {
                     let mut malformed = super::super::super::shader::fragment_program([1, 1, 0, 1]);
                     let first_instruction =
@@ -812,6 +1083,7 @@ mod tests {
                 CLEAR_RGBA,
                 include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |_| {},
                 |_, _| {},
                 |lab, work, submitted_at| {
@@ -847,6 +1119,7 @@ mod tests {
                 CLEAR_RGBA,
                 include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |_| {},
                 {
                     let mut framebuffer_writes = 0;
@@ -901,6 +1174,7 @@ mod tests {
                 CLEAR_RGBA,
                 &program,
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |_| {},
                 |_, _| {},
                 |_, work, submitted_at| {
@@ -931,6 +1205,7 @@ mod tests {
                 CLEAR_RGBA,
                 include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |_| {},
                 |_, _| {},
                 |lab, work, submitted_at| {
@@ -964,6 +1239,7 @@ mod tests {
                 CLEAR_RGBA,
                 include_bytes!("../../../../../tests/fixtures/guest/stage10/graphics_probe.bin"),
                 STEP_LIMIT,
+                ClientVariant::Standard,
                 |_| {},
                 |_, address| {
                     if address >= od_machine::DISPLAY_FRAMEBUFFER_BASE

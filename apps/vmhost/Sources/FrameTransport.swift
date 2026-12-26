@@ -63,6 +63,9 @@ enum DisplaySmokeProfile {
     case graphicsB
     case graphicsX86A
     case graphicsX86B
+    case graphicsX86AAlt
+    case graphicsX86BRed
+    case graphicsX86BReversed
 
     var graphicsScene: UInt32? {
         switch self {
@@ -70,6 +73,9 @@ enum DisplaySmokeProfile {
         case .graphicsB: 2
         case .graphicsX86A: 3
         case .graphicsX86B: 4
+        case .graphicsX86AAlt: 5
+        case .graphicsX86BRed: 6
+        case .graphicsX86BReversed: 7
         default: nil
         }
     }
@@ -134,6 +140,9 @@ struct DisplaySmokeOptions {
                 case "graphics-b": profile = .graphicsB
                 case "graphics-x86-a": profile = .graphicsX86A
                 case "graphics-x86-b": profile = .graphicsX86B
+                case "graphics-x86-a-alt": profile = .graphicsX86AAlt
+                case "graphics-x86-b-red": profile = .graphicsX86BRed
+                case "graphics-x86-b-reversed": profile = .graphicsX86BReversed
 #endif
                 default: throw FrameTransportError.usage
                 }
@@ -1234,7 +1243,8 @@ enum DisplaySmoke {
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
 #if OD_GRAPHICS_LAB
-        case .graphicsA, .graphicsB, .graphicsX86A, .graphicsX86B:
+        case .graphicsA, .graphicsB, .graphicsX86A, .graphicsX86B,
+             .graphicsX86AAlt, .graphicsX86BRed, .graphicsX86BReversed:
             throw FrameTransportError.usage
 #endif
         }
@@ -1406,11 +1416,11 @@ enum DisplaySmoke {
             throw FrameTransportError.hostRefusal("graphics-lab begin status \(status)")
         }
         defer { od_graphics_lab_display_destroy_v1(owner) }
-        let sceneUsesA = scene == 1 || scene == 3
+        let sceneUsesA = scene == 1 || scene == 3 || scene == 5
         let expectedDrawFence: UInt32 = sceneUsesA ? 0 : 6
         let expectedPresentFence: UInt32 = sceneUsesA ? 3 : 7
         let expectedEvent: UInt64 = sceneUsesA ? 3 : 7
-        let isX86 = scene == 3 || scene == 4
+        let isX86 = scene == 3 || scene == 4 || scene == 5 || scene == 6 || scene == 7
         guard trace.scene == scene, mode.width == 800, mode.height == 600, mode.stride == 3200,
               (isX86 ? mode.mode_change_count == 1 : mode.mode_change_count > 0),
               mode.flags & vmhost_display_mode_flag_active() != 0,

@@ -91,7 +91,7 @@ pub struct OdGraphicsLabDisplay {
 
 impl Owner {
     fn begin(scene: u32) -> Result<Self, i32> {
-        if !(1..=4).contains(&scene) {
+        if !(1..=7).contains(&scene) {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
         let clock_origin = Instant::now();
@@ -104,13 +104,51 @@ impl Owner {
         let metal = NativeMetal::create()?;
         if scene >= 3 {
             lab.graphics.set_backend_ready(true);
-            let guest_scene = scene - 2;
+            let (guest_scene, clear, variant) = match scene {
+                3 => (
+                    1,
+                    CLEAR_NAVY_RGBA,
+                    super::display::client::ClientVariant::Standard,
+                ),
+                4 => (
+                    2,
+                    CLEAR_NAVY_RGBA,
+                    super::display::client::ClientVariant::Standard,
+                ),
+                5 => (
+                    1,
+                    0xffd0_7a28,
+                    super::display::client::ClientVariant::AlternateClearA,
+                ),
+                6 => (
+                    2,
+                    CLEAR_NAVY_RGBA,
+                    super::display::client::ClientVariant::RedPixelB,
+                ),
+                7 => (
+                    2,
+                    CLEAR_NAVY_RGBA,
+                    super::display::client::ClientVariant::ReversedVerticesB,
+                ),
+                _ => unreachable!("validated x86 selector"),
+            };
             let report =
-                super::display::client::run(&mut lab, metal.0, guest_scene, CLEAR_NAVY_RGBA)
+                super::display::client::run_variant(&mut lab, metal.0, guest_scene, clear, variant)
                     .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
             let expected_draw_fence = if guest_scene == 1 { 0 } else { 6 };
             let expected_present_fence = if guest_scene == 1 { 3 } else { 7 };
+            let expected_input_mask = if guest_scene == 1 { 0 } else { 7 };
+            let expected_draw_inputs = if guest_scene == 1 {
+                None
+            } else {
+                Some([3, 4, 5])
+            };
             if report.scene != guest_scene
+                || report.guest_clear_rgba != Some(clear)
+                || report.guest_input_submit_mask != expected_input_mask
+                || report.guest_draw_inputs != expected_draw_inputs
+                || report.guest_draw_submits != u32::from(guest_scene == 2)
+                || report.guest_draw_event != u64::from(expected_draw_fence)
                 || report.epoch != 1
                 || report.draw_fence != expected_draw_fence
                 || report.present_fence != expected_present_fence
@@ -128,9 +166,24 @@ impl Owner {
             {
                 return Err(STATUS_INTERNAL_ERROR_I32);
             }
+            let draw_inputs = report.guest_draw_inputs.unwrap_or([0; 3]);
+            let variant_trace = if scene >= 5 {
+                format!(
+                    " guest_clear_rgba={} guest_input_submit_mask={} guest_draw_submits={} guest_draw_input0={} guest_draw_input1={} guest_draw_input2={} guest_draw_event={}",
+                    report.guest_clear_rgba.unwrap_or(0),
+                    report.guest_input_submit_mask,
+                    report.guest_draw_submits,
+                    draw_inputs[0],
+                    draw_inputs[1],
+                    draw_inputs[2],
+                    report.guest_draw_event,
+                )
+            } else {
+                String::new()
+            };
             writeln!(
                 std::io::stderr().lock(),
-                "OD_GRAPHICS_X86 scene={scene} guest_scene={} epoch={} present_fence={} generation={} mode_change_count={} hlt_status={} steps={} rep_continuations={} framebuffer_words={}",
+                "OD_GRAPHICS_X86 scene={scene} guest_scene={} epoch={} present_fence={} generation={} mode_change_count={} hlt_status={} steps={} rep_continuations={} framebuffer_words={}{}",
                 report.scene,
                 report.epoch,
                 report.present_fence,
@@ -140,6 +193,7 @@ impl Owner {
                 report.steps,
                 report.rep_continuations,
                 report.framebuffer_words,
+                variant_trace,
             )
             .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
             return Ok(Self {
@@ -507,7 +561,7 @@ pub unsafe extern "C" fn od_graphics_lab_display_begin_v1(
         return STATUS_INVALID_ARGUMENT_I32;
     }
     unsafe { out_owner.write(ptr::null_mut()) };
-    if !(1..=4).contains(&scene) {
+    if !(1..=7).contains(&scene) {
         return STATUS_INVALID_ARGUMENT_I32;
     }
     let owner = match Owner::begin(scene) {
@@ -633,7 +687,7 @@ mod tests {
             assert!(owner.is_null());
             assert_eq!(
                 od_graphics_lab_display_begin_v1(
-                    5,
+                    8,
                     &mut owner,
                     mode.as_mut_ptr(),
                     trace.as_mut_ptr()
@@ -772,7 +826,13 @@ mod tests {
 
     #[test]
     fn real_x86_guest_scenes_return_guest_frame_and_trace() {
-        for (scene, draw_fence, present_fence, event_value) in [(3, 0, 3, 3), (4, 6, 7, 7)] {
+        for (scene, draw_fence, present_fence, event_value) in [
+            (3, 0, 3, 3),
+            (4, 6, 7, 7),
+            (5, 0, 3, 3),
+            (6, 6, 7, 7),
+            (7, 6, 7, 7),
+        ] {
             let mut raw_owner = ptr::null_mut();
             let mut mode_out = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
             let mut trace_out = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();

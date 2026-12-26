@@ -542,6 +542,67 @@ package final class DrawableReadbackGate {
         completion(pixels, presentedTime)
     }
 }
+
+package enum DrawableAttemptResult {
+    case retryNextTick
+    case accepted([UInt8])
+    case failed(String)
+    case ignored
+}
+
+/// Owns the identity and deadline rules for the opt-in visible drawable retry.
+/// Calls are serialized on the main queue, like DrawableReadbackGate callbacks.
+package final class DrawableReadbackAttempts {
+    private let deadline: UInt64
+    private var nextID: UInt64 = 1
+    private var activeID: UInt64?
+    private var retryPending = false
+    private var stopped = false
+
+    package init(deadline: UInt64) { self.deadline = deadline }
+    package var hasStarted: Bool { nextID != 1 }
+
+    package func beginIfReady(now: UInt64, visible: Bool, sizeMatches: Bool) -> UInt64? {
+        guard !stopped, activeID == nil, now < deadline, visible, sizeMatches else { return nil }
+        guard nextID == 1 || retryPending else { return nil }
+        retryPending = false
+        return begin()
+    }
+
+    package func complete(id: UInt64, pixels: [UInt8]?, presentedTime: Double?, now: UInt64) -> DrawableAttemptResult {
+        guard !stopped, activeID == id else { return .ignored }
+        guard now < deadline else { stopped = true; activeID = nil; return .failed("drawable callback arrived after the shared deadline") }
+        guard let presentedTime else { stopped = true; activeID = nil; return .failed("drawable presentation callback did not provide a time") }
+        guard presentedTime.isFinite, presentedTime >= 0 else {
+            stopped = true; activeID = nil
+            return .failed("drawable presentation callback reported presentedTime=\(presentedTime)")
+        }
+        guard let pixels, pixels.count == 1_920_000 else {
+            stopped = true; activeID = nil
+            return .failed("drawable GPU readback failed")
+        }
+        activeID = nil
+        if presentedTime == 0 {
+            retryPending = true
+            return .retryNextTick
+        }
+        stopped = true
+        return .accepted(pixels)
+    }
+
+    package func stop() {
+        stopped = true
+        activeID = nil
+        retryPending = false
+    }
+
+    private func begin() -> UInt64 {
+        let id = nextID
+        nextID &+= 1
+        activeID = id
+        return id
+    }
+}
 #endif
 
 private func s10PresenterMachTimeNs() -> UInt64 {

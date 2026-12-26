@@ -40,6 +40,15 @@ CASES = (
     (800, 600, "21a7e4"),
     (800, 600, "191970"),  # Full-size S10B reference A.
 )
+GRAPHICS_PROFILES = (
+    (1, "graphics-a", 1, 0, 3, 3),
+    (2, "graphics-b", 2, 6, 7, 7),
+    (3, "graphics-x86-a", 1, 0, 3, 3),
+    (4, "graphics-x86-b", 2, 6, 7, 7),
+    (5, "graphics-x86-a-alt", 1, 0, 3, 3),
+    (6, "graphics-x86-b-red", 2, 6, 7, 7),
+    (7, "graphics-x86-b-reversed", 2, 6, 7, 7),
+)
 FENCE_FIELDS = (
     "target_fence",
     "zero_present_fence",
@@ -224,20 +233,25 @@ def parse_fields(line: str, prefix: str, label: str) -> dict[str, int]:
 
 
 def expected_graphics_frame(scene: int, width: int = 800, height: int = 600) -> bytes:
+    check(scene in (1, 2, 3, 4, 5, 6, 7), f"unknown graphics scene {scene}")
     output = bytearray(width * height * 4)
     inside_count = 0
+    alternate_a = scene == 5
+    draws_triangle = scene in (2, 4, 6)
+    background = bytes((0xD0, 0x7A, 0x28, 0)) if alternate_a else bytes((112, 25, 25, 0))
+    foreground = bytes((0, 0, 255, 0)) if scene == 6 else bytes((0, 255, 255, 0))
     for y in range(height):
         row = y * width * 4
         for x in range(width):
-            inside = y < 450 and 3 * abs(2 * x + 1 - 800) < 2 * (2 * y + 1 - 300)
-            if inside and scene == 2:
-                output[row + x * 4:row + x * 4 + 4] = bytes((0, 255, 255, 0))
+            inside = draws_triangle and y < 450 and 3 * abs(2 * x + 1 - 800) < 2 * (2 * y + 1 - 300)
+            pixel = foreground if inside else background
+            output[row + x * 4:row + x * 4 + 4] = pixel
+            if inside:
                 inside_count += 1
-            else:
-                output[row + x * 4:row + x * 4 + 4] = bytes((112, 25, 25, 0))
-    if scene == 2:
-        check(inside_count == 60_000, f"independent B scanline oracle counted {inside_count} yellow pixels")
-        check(width * height - inside_count == 420_000, "independent B scanline oracle background count mismatch")
+    if draws_triangle:
+        check(inside_count == 60_000, f"independent B scanline oracle counted {inside_count} pixels for scene {scene}")
+        check(width * height - inside_count == 420_000,
+              f"independent B scanline oracle background count mismatch for scene {scene}")
     return bytes(output)
 
 
@@ -268,6 +282,14 @@ def check_x86_trace(lines: list[str], scene: int, guest_scene: int, present_fenc
     expected = {"scene": scene, "guest_scene": guest_scene, "epoch": 1, "present_fence": present_fence,
                 "generation": 1, "mode_change_count": mode_change_count, "hlt_status": 0,
                 "framebuffer_words": 480_000}
+    if scene == 5:
+        expected.update({"guest_clear_rgba": 0xFFD07A28, "guest_input_submit_mask": 0,
+                         "guest_draw_submits": 0, "guest_draw_input0": 0,
+                         "guest_draw_input1": 0, "guest_draw_input2": 0, "guest_draw_event": 0})
+    elif scene in (6, 7):
+        expected.update({"guest_clear_rgba": 0xFF701919, "guest_input_submit_mask": 7,
+                         "guest_draw_submits": 1, "guest_draw_input0": 3,
+                         "guest_draw_input1": 4, "guest_draw_input2": 5, "guest_draw_event": 6})
     check(set(trace) == set(expected) | {"steps", "rep_continuations"} and
           all(trace.get(key) == value for key, value in expected.items()) and
           type(trace.get("steps")) is int and trace["steps"] > 0 and
@@ -276,13 +298,8 @@ def check_x86_trace(lines: list[str], scene: int, guest_scene: int, present_fenc
 
 
 def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool = False) -> None:
-    # The x86 scenes reuse the A/B guest images as pixel oracles while retaining their own scene IDs.
-    for scene, profile, guest_scene, draw_fence, present_fence, event in (
-        (1, "graphics-a", 1, 0, 3, 3),
-        (2, "graphics-b", 2, 6, 7, 7),
-        (3, "graphics-x86-a", 1, 0, 3, 3),
-        (4, "graphics-x86-b", 2, 6, 7, 7),
-    ):
+    # Selectors 3/4 are the baseline A/B guest scenes; selectors 5–7 vary guest inputs and retain their own IDs.
+    for scene, profile, guest_scene, draw_fence, present_fence, event in GRAPHICS_PROFILES:
         output = workdir / f"{profile}.bgrx"
         result = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
                       "--dump-frame", str(output)], timeout=TIMEOUT)
@@ -307,7 +324,7 @@ def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool
                            "mode_change_count": owner["mode_change_count"], "vmhost_status": 0},
               f"{profile}: viewer trace does not match owner/revision: {observed}")
         check_x86_trace(lines, scene, guest_scene, present_fence, owner["mode_change_count"], profile)
-        actual_length = compare_graphics_dump(output, guest_scene, profile)
+        actual_length = compare_graphics_dump(output, scene, profile)
         print(f"{profile}: ODFT frame ok generation=1 mode_change_count=1 fence={present_fence} bytes={actual_length}")
         if window:
             drawable = workdir / f"{profile}.drawable.bgrx"
@@ -333,7 +350,7 @@ def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool
             check(trace == {"scene": scene, "generation": 1, "mode_change_count": 1,
                             "vmhost_status": 0, "width": 800, "height": 600, "presented": 1},
                   f"{profile}: drawable trace mismatch: {trace}")
-            drawable_length = compare_graphics_dump(drawable, guest_scene, f"{profile} drawable")
+            drawable_length = compare_graphics_dump(drawable, scene, f"{profile} drawable")
             print(f"{profile}: visible drawable ok generation=1 mode_change_count=1 presented=1 bytes={drawable_length}")
 
 
@@ -402,11 +419,11 @@ def expect_unsupported(source: Path, workdir: Path) -> None:
 def expect_graphics_profile_unsupported(source: Path, viewer: Path, workdir: Path) -> None:
     signed = workdir / "od-vmhost-profile-negative"
     copy_and_sign(source, signed)
-    for profile in ("graphics-a", "graphics-b", "graphics-x86-a", "graphics-x86-b"):
+    for _, profile, *_ in GRAPHICS_PROFILES:
         result = run([str(signed), "--socket-fd", "3", "--display-smoke", profile])
         check(result.returncode == 1 and "usage:" in result.stderr,
               f"ordinary VMHost {profile} did not fail for profile usage: exit={result.returncode}, stderr={result.stderr!r}")
-    for profile in ("graphics-a", "graphics-b", "graphics-x86-a", "graphics-x86-b"):
+    for _, profile, *_ in GRAPHICS_PROFILES:
         output = workdir / f"ordinary-viewer-{profile}.raw"
         result = run([str(viewer), "--vmhost", str(signed), "--profile", profile,
                       "--dump-frame", str(output)])
