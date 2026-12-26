@@ -39,11 +39,20 @@ typedef struct {
     uint32_t cursor_image_valid;
     uint32_t cursor_visible;
     uint32_t reset_pending;
+    uint32_t register_base;
+    uint32_t secondary;
+    uint32_t disabled;
+    uint64_t pending_seq;
+    OD_MODE pending_mode;
 } OD_DEVICE;
 
 /* All entry points return 1 on success and 0 on failure. Calls for one device
  * must be serialized by the OS adapter. Cursor pixels are premultiplied BGRA. */
 int OdStart(OD_DEVICE *device, const OD_IO *io);
+int OdStartSecondary(OD_DEVICE *second, const OD_DEVICE *primary, const OD_IO *io);
+int OdDisableSecondary(OD_DEVICE *second);
+int OdRestoreSecondary(OD_DEVICE *second);
+int OdCompleteModeRequest(OD_DEVICE *device, uint64_t seq, uint32_t reason);
 void OdStop(OD_DEVICE *device);
 int OdSetMode(OD_DEVICE *device, uint32_t width, uint32_t height);
 int OdPresent(OD_DEVICE *device, const void *pixels, uint32_t pitch);

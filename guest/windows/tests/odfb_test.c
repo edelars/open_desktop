@@ -3,6 +3,16 @@
 
 #define TEST_FB_SIZE 0x02400000u
 #define TEST_FB_BASE 0x00000000f8000000ull
+#define TEST_S1_FB_BASE 0x00000000f4000000ull
+#define TEST_SECOND_BASE 0x300u
+#define TEST_S1_MODE_COMMIT (TEST_SECOND_BASE + TEST_MODE_COMMIT)
+#define TEST_S1_STATUS (TEST_SECOND_BASE + TEST_STATUS)
+#define TEST_S1_ACTIVE_WIDTH (TEST_SECOND_BASE + TEST_ACTIVE_WIDTH)
+#define TEST_S1_ACTIVE_HEIGHT (TEST_SECOND_BASE + TEST_ACTIVE_HEIGHT)
+#define TEST_S1_ACTIVE_FORMAT (TEST_SECOND_BASE + TEST_ACTIVE_FORMAT)
+#define TEST_S1_STRIDE (TEST_SECOND_BASE + TEST_STRIDE)
+#define TEST_S1_FRAME_GENERATION (TEST_SECOND_BASE + TEST_FRAME_GENERATION)
+#define TEST_S1_DISABLED 4u
 #define TEST_REG_WORDS 1024u
 #define TEST_GUARD_WORDS 4u
 #define TEST_ID 0x000u
@@ -79,6 +89,7 @@ typedef struct {
     uint32_t queue_count;
     TEST_EVENT latch;
     uint64_t generation;
+    uint64_t second_generation;
     uint32_t last_response;
     uint64_t last_response_sequence;
     uint32_t response_count;
@@ -94,6 +105,7 @@ typedef struct {
 } TEST_DEVICE;
 
 static uint32_t frame_storage[TEST_PIXEL_COUNT + 2u * TEST_GUARD_WORDS];
+static uint32_t second_frame_storage[TEST_PIXEL_COUNT];
 static uint8_t source_frame[(640u * 4u + 8u) * 480u];
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
@@ -123,6 +135,9 @@ static uint32_t test_read(void *context, uint32_t offset)
     if (offset == TEST_FRAME_GENERATION) {
         return (uint32_t)device->generation;
     }
+    if (offset == TEST_S1_FRAME_GENERATION) {
+        return (uint32_t)device->second_generation;
+    }
     return device->regs[offset / 4u];
 }
 
@@ -138,6 +153,34 @@ static void test_write(void *context, uint32_t offset, uint32_t value)
             device->latch.sequence = 0u;
             device->latch.type = 0u;
             device->regs[TEST_EVENT_STATUS / 4u] = 0u;
+        }
+        return;
+    }
+    if (offset == TEST_S1_MODE_COMMIT) {
+        if (value == 2u) {
+            device->regs[TEST_S1_STATUS / 4u] = TEST_S1_DISABLED;
+            device->regs[TEST_S1_ACTIVE_WIDTH / 4u] = 0u;
+            device->regs[TEST_S1_ACTIVE_HEIGHT / 4u] = 0u;
+            device->regs[TEST_S1_ACTIVE_FORMAT / 4u] = 0u;
+            device->regs[TEST_S1_STRIDE / 4u] = 0u;
+        } else if (value == 1u && device->fail_commit == 0u) {
+            device->regs[TEST_S1_ACTIVE_WIDTH / 4u] = device->regs[(TEST_SECOND_BASE + TEST_WIDTH) / 4u];
+            device->regs[TEST_S1_ACTIVE_HEIGHT / 4u] = device->regs[(TEST_SECOND_BASE + TEST_HEIGHT) / 4u];
+            device->regs[TEST_S1_ACTIVE_FORMAT / 4u] = device->regs[(TEST_SECOND_BASE + TEST_FORMAT) / 4u];
+            device->regs[TEST_S1_STRIDE / 4u] = device->regs[(TEST_SECOND_BASE + TEST_WIDTH) / 4u] * 4u;
+            device->regs[TEST_S1_STATUS / 4u] = TEST_STATUS_ACTIVE;
+        } else {
+            device->regs[TEST_S1_STATUS / 4u] = 4u << 8;
+        }
+        return;
+    }
+    if (offset == TEST_S1_FRAME_GENERATION) {
+        if ((device->regs[TEST_S1_STATUS / 4u] & TEST_STATUS_ACTIVE) != 0u) {
+            ++device->second_generation;
+            device->regs[TEST_S1_STATUS / 4u] |= TEST_STATUS_FRAME_SINCE_COMMIT;
+        } else {
+            device->regs[TEST_S1_STATUS / 4u] =
+                (device->regs[TEST_S1_STATUS / 4u] & 0xff00ffffu) | (5u << 16);
         }
         return;
     }
@@ -234,7 +277,9 @@ static void test_write(void *context, uint32_t offset, uint32_t value)
         offset == TEST_RESPONSE_SEQ_HI || offset == TEST_WIDTH ||
         offset == TEST_HEIGHT || offset == TEST_FORMAT ||
         offset == TEST_CURSOR_WIDTH || offset == TEST_CURSOR_HEIGHT ||
-        offset == TEST_CURSOR_FORMAT || offset == TEST_CURSOR_HOTSPOT) {
+        offset == TEST_CURSOR_FORMAT || offset == TEST_CURSOR_HOTSPOT ||
+        (offset >= TEST_SECOND_BASE + TEST_WIDTH &&
+         offset <= TEST_SECOND_BASE + TEST_FORMAT)) {
         device->regs[offset / 4u] = value;
     }
 }
@@ -260,6 +305,14 @@ static void test_device_init(TEST_DEVICE *fake, uint32_t caps)
     fake->regs[TEST_ID / 4u] = 0x4246444fu;
     fake->regs[TEST_VERSION / 4u] = 2u;
     fake->regs[TEST_CAPS / 4u] = caps;
+    if ((caps & 8u) != 0u) {
+        fake->regs[(TEST_SECOND_BASE + TEST_MAX_WIDTH) / 4u] = 4096u;
+        fake->regs[(TEST_SECOND_BASE + TEST_MAX_HEIGHT) / 4u] = 2304u;
+        fake->regs[(TEST_SECOND_BASE + TEST_FORMATS) / 4u] = 1u << 1;
+        fake->regs[(TEST_SECOND_BASE + TEST_FB_BASE_LO) / 4u] = (uint32_t)TEST_S1_FB_BASE;
+        fake->regs[(TEST_SECOND_BASE + TEST_FB_BASE_HI) / 4u] = (uint32_t)(TEST_S1_FB_BASE >> 32);
+        fake->regs[(TEST_SECOND_BASE + TEST_FB_SIZE_REG) / 4u] = TEST_FB_SIZE;
+    }
     fake->regs[TEST_MAX_WIDTH / 4u] = 4096u;
     fake->regs[TEST_MAX_HEIGHT / 4u] = 2304u;
     fake->regs[TEST_FORMATS / 4u] = 1u << 1;
@@ -292,6 +345,14 @@ static OD_IO test_io(TEST_DEVICE *fake, uint32_t physical_ok)
     return io;
 }
 
+static OD_IO test_second_io(TEST_DEVICE *fake)
+{
+    OD_IO io = test_io(fake, 1u);
+    io.frame = second_frame_storage;
+    io.physical = TEST_S1_FB_BASE;
+    return io;
+}
+
 static int test_start_bar_and_mode_validation(void)
 {
     TEST_DEVICE fake;
@@ -304,7 +365,8 @@ static int test_start_bar_and_mode_validation(void)
     CHECK(OdStart(&device, &io) != 0);
     CHECK(device.count == 14u);
     CHECK(device.active.width == 640u && device.active.height == 480u);
-    CHECK(OdSetMode(&device, 1234u, 567u) == 0);
+    CHECK(OdSetMode(&device, 1234u, 567u) != 0);
+    CHECK(fake.regs[TEST_STRIDE / 4u] == 4936u);
     CHECK(OdSetMode(&device, 800u, 600u) != 0);
     CHECK(fake.regs[TEST_STRIDE / 4u] == 3200u);
     OdStop(&device);
@@ -395,10 +457,9 @@ static int test_poll_drains_stale_and_mode_requests(void)
     fake.stale_next_response = 1u;
     CHECK(OdPoll(&device) != 0);
     CHECK(fake.queue_head == fake.queue_count);
-    CHECK(fake.response_count == 2u);
-    CHECK(fake.response_sequences[0] == 2u);
-    CHECK(fake.responses[0] == TEST_REPLY_UNSUPPORTED);
+    CHECK(fake.response_count == 1u);
     CHECK(fake.last_response_sequence == 3u);
+    CHECK(device.pending_seq == 0u);
     CHECK(fake.last_response == TEST_REPLY_ACCEPT);
     CHECK((fake.regs[TEST_STATUS / 4u] & TEST_STATUS_ACTIVE) != 0u);
     CHECK(fake.regs[TEST_STRIDE / 4u] == 640u * 4u);
@@ -496,6 +557,74 @@ static int test_failed_reset_retry_keeps_previous_mode(void)
     return 0;
 }
 
+static int test_pending_dynamic_mode_and_completion(void)
+{
+    TEST_DEVICE fake;
+    OD_DEVICE device = {0};
+    OD_IO io;
+    test_device_init(&fake, 7u);
+    io = test_io(&fake, 1u);
+    CHECK(OdStart(&device, &io) != 0);
+    test_queue_event(&fake, 41u, 901u, 611u);
+    CHECK(OdPoll(&device) != 0);
+    CHECK(device.pending_seq == 41u);
+    CHECK(device.pending_mode.width == 901u && device.pending_mode.height == 611u);
+    CHECK(fake.response_count == 0u);
+    CHECK(OdCompleteModeRequest(&device, 41u, 0u) == 0);
+    CHECK(OdSetMode(&device, 901u, 611u) != 0);
+    CHECK(OdCompleteModeRequest(&device, 41u, 0u) != 0);
+    CHECK(fake.last_response_sequence == 41u && fake.last_response == TEST_REPLY_ACCEPT);
+    CHECK(device.pending_seq == 0u);
+    test_queue_event(&fake, 42u, 1000u, 700u);
+    test_queue_event(&fake, 43u, 1100u, 710u);
+    CHECK(OdPoll(&device) != 0);
+    CHECK(device.pending_seq == 43u);
+    CHECK(OdCompleteModeRequest(&device, 42u, 2u) == 0);
+    CHECK(OdCompleteModeRequest(&device, 43u, 3u) != 0);
+    CHECK(fake.last_response == 0x302u);
+    return 0;
+}
+
+static int test_secondary_start_mode_disable_and_restore(void)
+{
+    TEST_DEVICE fake;
+    OD_DEVICE primary = {0};
+    OD_DEVICE second = {0};
+    OD_IO primary_io;
+    OD_IO second_io;
+    test_device_init(&fake, 15u);
+    primary_io = test_io(&fake, 1u);
+    second_io = test_second_io(&fake);
+    CHECK(OdStart(&primary, &primary_io) != 0);
+    CHECK(OdStartSecondary(&second, &primary, &second_io) != 0);
+    CHECK(second.started != 0u && second.disabled != 0u);
+    CHECK(OdSetMode(&second, 640u, 480u) != 0);
+    CHECK(OdPresent(&second, source_frame, 640u * 4u) != 0);
+    CHECK(fake.second_generation == 1u);
+    CHECK(fake.generation == 0u);
+    CHECK(OdDisableSecondary(&second) != 0);
+    CHECK((fake.regs[TEST_S1_STATUS / 4u] & TEST_S1_DISABLED) != 0u);
+    fake.regs[TEST_S1_STATUS / 4u] = 0u; /* device reset while disabled */
+    CHECK(OdRestoreSecondary(&second) != 0);
+    CHECK((fake.regs[TEST_S1_STATUS / 4u] & TEST_S1_DISABLED) != 0u);
+    CHECK(fake.second_generation == 1u);
+    CHECK(OdSetMode(&second, 640u, 480u) != 0);
+    fake.regs[TEST_S1_STATUS / 4u] = 0u; /* device reset while active */
+    CHECK(OdRestoreSecondary(&second) != 0);
+    CHECK(fake.regs[TEST_S1_ACTIVE_WIDTH / 4u] == 640u);
+    CHECK(fake.second_generation == 1u);
+    second_io.physical = TEST_FB_BASE;
+    CHECK(OdStartSecondary(&second, &primary, &second_io) == 0);
+    second_io.physical = TEST_S1_FB_BASE;
+    second_io.frame = primary_io.frame + 1u;
+    CHECK(OdStartSecondary(&second, &primary, &second_io) == 0);
+    second_io.frame = second_frame_storage;
+    OdStop(&second);
+    CHECK(fake.regs[TEST_DRIVER_PROTOCOL / 4u] == 1u);
+    OdStop(&primary);
+    return 0;
+}
+
 static int test_cursor_shape_position_and_capability(void)
 {
     TEST_DEVICE fake;
@@ -569,6 +698,10 @@ int main(void)
     result = test_reset_recovery_does_not_publish_stale_frame();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
     result = test_failed_reset_retry_keeps_previous_mode();
+    if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
+    result = test_pending_dynamic_mode_and_completion();
+    if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
+    result = test_secondary_start_mode_disable_and_restore();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
     result = test_cursor_shape_position_and_capability();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }

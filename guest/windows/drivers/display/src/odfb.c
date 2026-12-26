@@ -58,6 +58,15 @@
 #define OD_CAP_MODE_LIST (1u << 0)
 #define OD_CAP_EVENTS (1u << 1)
 #define OD_CAP_CURSOR (1u << 2)
+#define OD_CAP_SECOND_SCREEN (1u << 3)
+#define OD_SECOND_BASE 0x300u
+#define OD_S1_MAX_WIDTH (OD_SECOND_BASE + OD_MAX_WIDTH)
+#define OD_S1_MAX_HEIGHT (OD_SECOND_BASE + OD_MAX_HEIGHT)
+#define OD_S1_FORMATS (OD_SECOND_BASE + OD_FORMATS)
+#define OD_S1_FB_BASE_LO (OD_SECOND_BASE + OD_FB_BASE_LO)
+#define OD_S1_FB_BASE_HI (OD_SECOND_BASE + OD_FB_BASE_HI)
+#define OD_S1_FB_SIZE (OD_SECOND_BASE + OD_FB_SIZE)
+#define OD_S1_MODE_COMMIT 2u
 #define OD_PROTOCOL_V1 1u
 #define OD_FORMAT_BGRX8888 1u
 #define OD_CURSOR_FORMAT_BGRA8888_PREMUL 2u
@@ -80,12 +89,12 @@
 
 static uint32_t od_read(OD_DEVICE *device, uint32_t offset)
 {
-    return device->io.read(device->io.context, offset);
+    return device->io.read(device->io.context, device->register_base + offset);
 }
 
 static void od_write(OD_DEVICE *device, uint32_t offset, uint32_t value)
 {
-    device->io.write(device->io.context, offset, value);
+    device->io.write(device->io.context, device->register_base + offset, value);
 }
 
 static void od_barrier(OD_DEVICE *device)
@@ -134,7 +143,9 @@ static int od_active_mode_matches(OD_DEVICE *device, uint32_t width, uint32_t he
 static int od_commit_mode(OD_DEVICE *device, uint32_t width, uint32_t height)
 {
     uint32_t status;
-    if (!od_mode_index(device, width, height, NULL)) {
+    if (!od_mode_fits(width, height, device->max_width, device->max_height,
+                      device->frame_size) ||
+        (device->formats & (1u << OD_FORMAT_BGRX8888)) == 0u) {
         return 0;
     }
     od_write(device, OD_WIDTH, width);
@@ -152,6 +163,7 @@ static int od_commit_mode(OD_DEVICE *device, uint32_t width, uint32_t height)
     device->active.width = width;
     device->active.height = height;
     device->active_valid = 1u;
+    device->disabled = 0u;
     return 1;
 }
 
@@ -301,17 +313,124 @@ int OdStart(OD_DEVICE *device, const OD_IO *io)
     return 1;
 }
 
+int OdStartSecondary(OD_DEVICE *second, const OD_DEVICE *primary, const OD_IO *io)
+{
+    OD_DEVICE candidate = {0};
+    uint64_t base;
+    uint64_t primary_end;
+    uint64_t second_end;
+    uint64_t expected_base;
+    uintptr_t primary_frame;
+    uintptr_t second_frame;
+    if (second == NULL || second == primary || primary == NULL ||
+        primary->started == 0u || primary->secondary != 0u || io == NULL ||
+        io->read == NULL ||
+        io->write == NULL || io->barrier == NULL || io->frame == NULL ||
+        (primary->caps & OD_CAP_SECOND_SCREEN) == 0u) {
+        return 0;
+    }
+    candidate.io = *io;
+    candidate.register_base = OD_SECOND_BASE;
+    candidate.secondary = 1u;
+    candidate.caps = primary->caps & ~OD_CAP_CURSOR;
+    candidate.count = primary->count;
+    candidate.max_width = io->read(io->context, OD_S1_MAX_WIDTH);
+    candidate.max_height = io->read(io->context, OD_S1_MAX_HEIGHT);
+    candidate.formats = io->read(io->context, OD_S1_FORMATS);
+    base = ((uint64_t)io->read(io->context, OD_S1_FB_BASE_HI) << 32) |
+           io->read(io->context, OD_S1_FB_BASE_LO);
+    candidate.frame_size = io->read(io->context, OD_S1_FB_SIZE);
+    expected_base = ((uint64_t)primary->io.read(primary->io.context, OD_S1_FB_BASE_HI) << 32) |
+                    primary->io.read(primary->io.context, OD_S1_FB_BASE_LO);
+    if (candidate.max_width != primary->max_width ||
+        candidate.max_height != primary->max_height ||
+        candidate.formats != primary->formats ||
+        candidate.frame_size != primary->frame_size ||
+        candidate.frame_size != OD_FB_EXPECTED_SIZE || base != expected_base ||
+        io->physical != base || io->size < candidate.frame_size ||
+        ((uintptr_t)io->frame & (sizeof(uint32_t) - 1u)) != 0u ||
+        ((uintptr_t)primary->io.frame & (sizeof(uint32_t) - 1u)) != 0u ||
+        io->frame == primary->io.frame ||
+        base > UINT64_MAX - candidate.frame_size ||
+        primary->io.physical > UINT64_MAX - primary->frame_size) {
+        return 0;
+    }
+    primary_end = primary->io.physical + primary->frame_size;
+    second_end = io->physical + candidate.frame_size;
+    if (io->physical < primary_end && primary->io.physical < second_end) {
+        return 0;
+    }
+    primary_frame = (uintptr_t)primary->io.frame;
+    second_frame = (uintptr_t)io->frame;
+    if (primary_frame > UINTPTR_MAX - primary->frame_size ||
+        second_frame > UINTPTR_MAX - candidate.frame_size ||
+        (second_frame < primary_frame + primary->frame_size &&
+         primary_frame < second_frame + candidate.frame_size)) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < candidate.count; ++i) {
+        candidate.modes[i] = primary->modes[i];
+    }
+    candidate.started = 1u;
+    *second = candidate;
+    if (!OdDisableSecondary(second)) {
+        *second = (OD_DEVICE){0};
+        return 0;
+    }
+    return 1;
+}
+
+int OdDisableSecondary(OD_DEVICE *second)
+{
+    uint32_t status;
+    if (second == NULL || second->started == 0u || second->secondary == 0u) {
+        return 0;
+    }
+    od_write(second, OD_MODE_COMMIT, OD_S1_MODE_COMMIT);
+    od_barrier(second);
+    status = od_read(second, OD_STATUS);
+    if ((status & OD_COMMIT_ERROR_MASK) != 0u || (status & 1u) != 0u ||
+        (status & 4u) == 0u) {
+        return 0;
+    }
+    second->active_valid = 0u;
+    second->disabled = 1u;
+    second->pending_seq = 0u;
+    second->pending_mode = (OD_MODE){0};
+    return 1;
+}
+
+int OdRestoreSecondary(OD_DEVICE *second)
+{
+    if (second == NULL || second->started == 0u || second->secondary == 0u) {
+        return 0;
+    }
+    if (second->disabled != 0u) {
+        return OdDisableSecondary(second);
+    }
+    if (second->active_valid == 0u) {
+        return 0;
+    }
+    return od_commit_mode(second, second->active.width, second->active.height);
+}
+
 void OdStop(OD_DEVICE *device)
 {
     if (device == NULL || device->started == 0u) {
         return;
     }
-    if ((device->caps & OD_CAP_CURSOR) != 0u) {
+    if (device->secondary == 0u && (device->caps & OD_CAP_CURSOR) != 0u) {
         od_write(device, OD_CURSOR_ENABLE, 0u);
         od_barrier(device);
     }
-    od_write(device, OD_DRIVER_PROTOCOL, 0u);
-    od_barrier(device);
+    if (device->secondary == 0u) {
+        od_write(device, OD_DRIVER_PROTOCOL, 0u);
+        od_barrier(device);
+    } else if (device->disabled == 0u) {
+        (void)OdDisableSecondary(device);
+    }
+    device->pending_seq = 0u;
+    device->pending_mode = (OD_MODE){0};
     device->started = 0u;
     device->cursor_visible = 0u;
 }
@@ -374,13 +493,16 @@ static int od_restore_after_reset(OD_DEVICE *device)
 {
     uint32_t width;
     uint32_t height;
+    device->pending_seq = 0u;
+    device->pending_mode = (OD_MODE){0};
     device->cursor_image_valid = 0u;
     device->cursor_visible = 0u;
     if (!od_enable_protocol(device)) {
         device->active_valid = 0u;
         return 0;
     }
-    if (od_mode_index(device, device->active.width, device->active.height, NULL)) {
+    if (od_mode_fits(device->active.width, device->active.height,
+                     device->max_width, device->max_height, device->frame_size)) {
         width = device->active.width;
         height = device->active.height;
     } else {
@@ -418,7 +540,7 @@ int OdPoll(OD_DEVICE *device)
     uint32_t protocol;
     uint32_t processed;
     uint32_t capacity;
-    if (device == NULL || device->started == 0u) {
+    if (device == NULL || device->started == 0u || device->secondary != 0u) {
         return 0;
     }
     protocol = od_read(device, OD_DRIVER_PROTOCOL);
@@ -461,26 +583,65 @@ int OdPoll(OD_DEVICE *device)
             uint32_t height = od_read(device, OD_EVENT_ARG1);
             uint32_t format = od_read(device, OD_EVENT_ARG2);
             uint32_t screen = od_read(device, OD_EVENT_ARG3);
-            uint32_t response = OD_RESPONSE_REJECT_UNSUPPORTED;
             if (sequence == 0u) {
                 return 0;
             }
-            if (screen == 0u && format == OD_FORMAT_BGRX8888 &&
-                device->active_valid != 0u && device->active.width == width &&
+            /* A newly observed request supersedes the previously deferred one. */
+            device->pending_seq = 0u;
+            device->pending_mode = (OD_MODE){0};
+            if (screen != 0u || format != OD_FORMAT_BGRX8888 ||
+                !od_mode_fits(width, height, device->max_width,
+                              device->max_height, device->frame_size) ||
+                (device->formats & (1u << format)) == 0u) {
+                int reply = od_respond(device, sequence, OD_RESPONSE_REJECT_UNSUPPORTED);
+                if (reply == 0) return 0;
+                continue;
+            }
+            if (device->active_valid != 0u && device->active.width == width &&
                 device->active.height == height &&
                 od_active_mode_matches(device, width, height)) {
-                response = OD_RESPONSE_ACCEPT;
-            }
-            {
-                int reply = od_respond(device, sequence, response);
-                if (reply == 0) {
-                    return 0;
+                int reply = od_respond(device, sequence, OD_RESPONSE_ACCEPT);
+                if (reply == 0) return 0;
+                if (device->pending_seq == sequence) {
+                    device->pending_seq = 0u;
+                    device->pending_mode = (OD_MODE){0};
                 }
-                if (reply == 2) {
-                    continue;
-                }
+                continue;
             }
+            device->pending_seq = sequence;
+            device->pending_mode.width = width;
+            device->pending_mode.height = height;
         }
+    }
+    return 1;
+}
+
+int OdCompleteModeRequest(OD_DEVICE *device, uint64_t sequence, uint32_t reason)
+{
+    uint32_t response;
+    int reply;
+    if (device == NULL || device->started == 0u || device->secondary != 0u ||
+        sequence == 0u || sequence != device->pending_seq ||
+        (reason != 0u && reason != 2u && reason != 3u)) {
+        return 0;
+    }
+    if (reason == 0u &&
+        (device->active_valid == 0u ||
+         device->active.width != device->pending_mode.width ||
+         device->active.height != device->pending_mode.height ||
+         !od_active_mode_matches(device, device->pending_mode.width,
+                                 device->pending_mode.height))) {
+        return 0;
+    }
+    response = reason == 0u ? OD_RESPONSE_ACCEPT :
+               (2u | (reason << 8));
+    reply = od_respond(device, sequence, response);
+    if (reply == 0) {
+        return 0;
+    }
+    if (device->pending_seq == sequence) {
+        device->pending_seq = 0u;
+        device->pending_mode = (OD_MODE){0};
     }
     return 1;
 }
@@ -493,7 +654,7 @@ int OdCursorShape(OD_DEVICE *device, const void *pixels, uint32_t width,
     uint32_t row_bytes;
     uint32_t y;
     uint32_t status;
-    if (device == NULL || device->started == 0u ||
+    if (device == NULL || device->started == 0u || device->secondary != 0u ||
         (device->caps & OD_CAP_CURSOR) == 0u || pixels == NULL ||
         width == 0u || height == 0u || width > device->cursor_max_width ||
         height > device->cursor_max_height || hot_x >= width || hot_y >= height ||
@@ -540,7 +701,7 @@ int OdCursorShape(OD_DEVICE *device, const void *pixels, uint32_t width,
 int OdCursorPosition(OD_DEVICE *device, int32_t x, int32_t y, int visible)
 {
     uint32_t status;
-    if (device == NULL || device->started == 0u ||
+    if (device == NULL || device->started == 0u || device->secondary != 0u ||
         (device->caps & OD_CAP_CURSOR) == 0u) {
         return 0;
     }
