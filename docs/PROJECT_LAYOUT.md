@@ -113,6 +113,28 @@ raw `execution_kind=unknown`, отдельная physical acceptance остаё�
 
 [План этапа 10B](plans/STAGE_10B.md) описывает будущие ступени 3–5. [Сценарии](specs/GRAPHICS_ACCELERATION_SCOPE.md), [перевод шейдеров](specs/SHADER_TRANSLATION.md) и [восстановление](specs/GRAPHICS_SYNC_AND_RECOVERY.md) находятся в спецификациях. Байты определяет [графический протокол v1](../protocols/guest/GRAPHICS_PROTOCOL_V1.md). По [предложению §8 архитектуры](ARCHITECTURE.md#8-гостевые-компоненты-и-графика) гостевые UMD и KMD принадлежат `guest/windows/drivers/display/src/`, регистры и снимок входа — `crates/od-machine/src/`, собственный транслятор и системный backend одной VM — `crates/od-host/src/` под управлением VMHost. Показ остаётся в UI. Новых зависимостей нижнего слоя от host нет.
 
+[Лабораторная проверка S10B](testing/DISPLAY.md#s10b-lab) использует
+`crates/od-machine/src/graphics_lab.rs` для отдельного устройства
+с однокомандной очередью. Флаг `graphics-lab` не включает устройство
+в штатную карту. Контроль адресов и жизненный цикл очереди остаются
+в модели машины. Функция `snapshot_input` копирует вход B из одной
+области RAM в лаборатории с единственным владельцем шины. Вызов пока
+отделён от SUBMIT. Задания для GPU не содержат ссылок на регистры и RAM.
+
+В лабораторной сборке `crates/od-host/src/graphics_lab.rs` связывает
+инициатор на шине с Metal через локальный мост `graphics_lab_metal.h` и
+`graphics_lab_metal.m` в том же каталоге. Мост собирает `crates/od-host/build.rs`
+только для macOS при включённом флаге. Точка входа CLI —
+`apps/vmhost/Sources/GraphicsLabCLI.swift`, закрытые объявления —
+`apps/vmhost/Sources/ODHostABI/include/VMHostABI.h`. Управление сборкой
+остаётся в `apps/Package.swift`. Подпись и проверку результатов выполняет
+`tests/system/graphics_lab_smoke.py`. Тест переноса IMAGE через x86 на
+обычный дисплей находится в `crates/od-host/src/graphics_lab/display.rs`.
+В том же каталоге `shader.rs` проверяет токены, строит IR и MSL,
+а `triangle.rs` сопоставляет вывод с независимым эталоном. Выделенная для
+этой проверки сессия Metal реализована в `crates/od-host/src/graphics_lab_triangle.m`
+с локальным заголовком `graphics_lab_triangle.h`.
+
 Документы и fixture этапа 5 ([план](plans/STAGE_5.md)): отчёт `reports/STAGE_5_REPORT.md`, Linux stand `testing/LINUX_STAND.md` (S5-01), детерминированная сборка rootfs/kernel/initramfs `tools/build/build_stage5_rootfs.py` и `tools/build/build_stage5_initramfs.py`, отдельные парные tests `tools/build/test_build_stage5_rootfs.py` и `tools/build/test_build_stage5_initramfs.py`, guest fixture provenance `../tests/fixtures/guest/stage5/README.md`, pinned package locks `tools/build/stage5_*_packages.json` и saved diagnostics/evidence в `reports/data/stage5/`. Артефакты сборки остаются в ignored `work/stage5/`; наличие fixture не означает загрузку Linux-гостя или принятие сценариев.
 
 Документы этапа 6 ([план](plans/STAGE_6.md)): отчёт `reports/STAGE_6_REPORT.md`, методика `testing/SMP.md`, контракты `specs/SMP_CONTRACT.md` и `specs/MEMORY_MODEL.md`, разделы о старте AP, LAPIC и `LOCK` в `specs/CPU_CONTRACT.md` и `specs/MACHINE_CONTRACT.md`, раздел о кеше кода в `specs/JIT_CONTRACT.md`, результаты и данные `reports/data/stage6/`. Файлы, которых ещё нет, создаёт соответствующая задача S6-NN; пока файла нет, его описание в плане не означает реализацию SMP или модели памяти.
