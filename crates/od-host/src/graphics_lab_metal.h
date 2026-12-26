@@ -12,6 +12,8 @@ void od_graphics_lab_metal_destroy(od_graphics_lab_metal *context);
 const char *od_graphics_lab_metal_device_name(const od_graphics_lab_metal *context);
 // Internal lifecycle probes used by the host recovery path and native tests.
 int32_t od_graphics_lab_metal_retired(const od_graphics_lab_metal *context);
+// Test-only visibility hold; it does not delay or modify GPU completion.
+void od_graphics_lab_metal_hold_retirement_for_test(od_graphics_lab_metal *context, uint32_t hold);
 uint64_t od_graphics_lab_metal_event_value_for_test(const od_graphics_lab_metal *context);
 void od_graphics_lab_metal_suppress_next_completion_notification_for_test(
     od_graphics_lab_metal *context, uint32_t timeout_ms);

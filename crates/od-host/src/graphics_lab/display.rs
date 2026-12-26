@@ -491,8 +491,9 @@ mod tests {
 
     fn open(lab: &mut DisplayGraphicsLab) {
         lab.graphics.set_backend_ready(true);
+        let epoch = read_reg(&mut lab.bus, LAB_BASE + 0x0c);
         write_queue(lab, 0x10, VERSION);
-        write_queue(lab, 0x14, 1);
+        write_queue(lab, 0x14, epoch);
         write_queue(lab, 0x18, 1);
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1C), 0);
     }
@@ -615,7 +616,8 @@ mod tests {
         write_submit_full(lab, fence, operation, object, args, gpa, bytes.len() as u32);
         tick_lab_clock(lab);
         let submitted_at = Instant::now();
-        write_queue(lab, 0x14, 1);
+        let epoch = read_reg(&mut lab.bus, LAB_BASE + 0x0c);
+        write_queue(lab, 0x14, epoch);
         write_queue(lab, 0x18, 2);
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
         write_ram(&mut lab.bus, gpa, &vec![0; bytes.len()]);
@@ -625,7 +627,8 @@ mod tests {
     }
 
     fn ack(lab: &mut DisplayGraphicsLab, fence: u32) {
-        write_queue(lab, 0x14, 1);
+        let epoch = read_reg(&mut lab.bus, LAB_BASE + 0x0c);
+        write_queue(lab, 0x14, epoch);
         write_queue(lab, 0x34, fence);
         write_queue(lab, 0x18, 3);
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1C), 0);
@@ -634,7 +637,8 @@ mod tests {
     fn submit_prepared_work(lab: &mut DisplayGraphicsLab) -> GraphicsWork {
         tick_lab_clock(lab);
         let submitted_at = Instant::now();
-        write_queue(lab, 0x14, 1);
+        let epoch = read_reg(&mut lab.bus, LAB_BASE + 0x0c);
+        write_queue(lab, 0x14, epoch);
         write_queue(lab, 0x18, 2);
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
         let work = lab.graphics.take_work().expect("accepted command has work");
@@ -1164,4 +1168,6 @@ mod tests {
         unsafe { super::super::od_graphics_lab_metal_destroy(context) };
         result
     }
+
+    mod recovery;
 }

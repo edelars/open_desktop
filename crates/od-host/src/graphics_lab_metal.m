@@ -27,6 +27,9 @@
 @property(nonatomic) BOOL failNextTargetAllocationForTest;
 @property(nonatomic, strong) NSLock *lifecycleLock;
 @property(nonatomic, strong) id latestCommitRetirement;
+// Test-only: mask retirement visibility without affecting the command buffer,
+// completion callback, event signal, or GPU work itself.
+@property(nonatomic) BOOL holdRetirementVisibilityForTest;
 @property(nonatomic) BOOL suppressNextCompletionNotificationForTest;
 @property(nonatomic) BOOL suppressNextEventNotificationForTest;
 @property(nonatomic) uint32_t completionNotificationTimeoutMsForTest;
@@ -290,6 +293,7 @@ int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
     context.event = event;
     context.listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
     context.lifecycleLock = [NSLock new];
+    context.holdRetirementVisibilityForTest = NO;
     *outContext = (__bridge_retained od_graphics_lab_metal *)context;
     return ODMetalOK;
 }
@@ -308,8 +312,18 @@ int32_t od_graphics_lab_metal_retired(const od_graphics_lab_metal *handle) {
     if (context == nil) return 0;
     [context.lifecycleLock lock];
     ODGraphicsLabMetalCommitRetirement *retirement = context.latestCommitRetirement;
+    BOOL held = context.holdRetirementVisibilityForTest;
     [context.lifecycleLock unlock];
-    return ODRetirementIsComplete(retirement) ? 1 : 0;
+    return !held && ODRetirementIsComplete(retirement) ? 1 : 0;
+}
+
+void od_graphics_lab_metal_hold_retirement_for_test(
+    od_graphics_lab_metal *handle, uint32_t hold) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil) return;
+    [context.lifecycleLock lock];
+    context.holdRetirementVisibilityForTest = hold != 0;
+    [context.lifecycleLock unlock];
 }
 
 uint64_t od_graphics_lab_metal_event_value_for_test(const od_graphics_lab_metal *handle) {
