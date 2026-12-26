@@ -88,18 +88,25 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
             BUILDER.build("bars", 64, 48, 0, second_screen=True, screen1_lifecycle=True, reset_reinit=True)
 
     def test_opt_in_handoff_minor_fixture_declares_com2_minor_and_matches_generator(self) -> None:
-        stem = f"{STEM}_handoff_minor_17"
-        image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)
+        # The committed opt-in artifact is minor 19. Keep minor 17 covered as an
+        # in-memory generator case without adding or rewriting an old fixture.
+        stem = f"{STEM}_handoff_minor_19"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=19)
         self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
         self.assertEqual(
             json.loads((FIXTURES / f"{stem}.json").read_text(encoding="utf-8")), manifest
         )
-        self.assertEqual(struct.unpack_from("<H", image, 0x2A)[0], 17)
+        self.assertEqual(struct.unpack_from("<H", image, 0x2A)[0], 19)
         self.assertTrue(BUILDER.image_crc_is_valid(image))
         self.assertEqual(manifest["expected_frame_sha256"],
                          json.loads((FIXTURES / f"{STEM}.json").read_text(encoding="utf-8"))[
                              "expected_frame_sha256"
                          ])
+
+        generated_17, manifest_17 = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)
+        self.assertEqual(struct.unpack_from("<H", generated_17, 0x2A)[0], 17)
+        self.assertTrue(BUILDER.image_crc_is_valid(generated_17))
+        self.assertEqual(manifest_17["expected_frame_sha256"], manifest["expected_frame_sha256"])
 
     def test_opt_in_benchmark_loop_keeps_pixels_guest_owned_and_generation_loop_bounded(self) -> None:
         for width, height in [(1920, 1080), (2560, 1600)]:
