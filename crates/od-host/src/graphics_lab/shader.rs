@@ -124,6 +124,9 @@ pub fn translate(bytes: &[u8], expected: Stage) -> Result<TranslatedShader, Shad
 
     while cursor < words.len() {
         let at = cursor;
+        if saw_ret {
+            return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
+        }
         let token = words[cursor];
         let opcode = token & 0x7ff;
         if opcode == OP_CUSTOMDATA {
@@ -155,10 +158,6 @@ pub fn translate(bytes: &[u8], expected: Stage) -> Result<TranslatedShader, Shad
         if controls & !allowed_controls != 0 {
             return Err(ShaderError::new(GraphicsStatus::Unsupported, expected, at));
         }
-        if saw_ret {
-            return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
-        }
-
         match opcode {
             OP_DCL_INPUT => {
                 if saw_instruction || expected != Stage::Vertex || input_declared {
@@ -253,11 +252,14 @@ pub fn translate(bytes: &[u8], expected: Stage) -> Result<TranslatedShader, Shad
                 if mov.is_some() || length < 5 {
                     return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
                 }
-                let (dst, src_at) = parse_register_operand(&words, at + 1, end, expected)?;
-                let (src, value, next) = parse_source(&words, src_at, end, expected)?;
-                if next != end {
-                    return Err(ShaderError::new(GraphicsStatus::Malformed, expected, next));
+                let declarations_missing = match expected {
+                    Stage::Vertex => !input_declared || !output_declared,
+                    Stage::Fragment => !output_declared,
+                };
+                if declarations_missing {
+                    return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
                 }
+                let (dst, src_at) = parse_register_operand(&words, at + 1, end, expected)?;
                 if dst.kind != TYPE_OUTPUT || dst.register != 0 {
                     return Err(ShaderError::new(
                         GraphicsStatus::Malformed,
@@ -265,25 +267,27 @@ pub fn translate(bytes: &[u8], expected: Stage) -> Result<TranslatedShader, Shad
                         at + 1,
                     ));
                 }
+                let (src, value, next) = parse_source(&words, src_at, end, expected)?;
+                if next != end {
+                    return Err(ShaderError::new(GraphicsStatus::Malformed, expected, next));
+                }
                 match expected {
                     Stage::Vertex if src.kind == TYPE_INPUT && src.register == 0 => {
-                        if !input_declared || !output_declared || value.is_some() {
+                        if value.is_some() {
                             return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
                         }
                     }
                     Stage::Fragment if src.kind == TYPE_IMMEDIATE32 => {
-                        if !output_declared {
-                            return Err(ShaderError::new(GraphicsStatus::Malformed, expected, at));
-                        }
                         let rgba = value.ok_or_else(|| {
                             ShaderError::new(GraphicsStatus::Malformed, expected, at)
                         })?;
-                        for component in rgba {
-                            if component.to_bits() != 0 && component.to_bits() != 1.0f32.to_bits() {
+                        for (index, component) in rgba.into_iter().enumerate() {
+                            let bits = component.to_bits();
+                            if bits != 0 && bits != 1.0f32.to_bits() {
                                 return Err(ShaderError::new(
                                     GraphicsStatus::Unsupported,
                                     expected,
-                                    src_at,
+                                    src_at + 1 + index,
                                 ));
                             }
                         }
@@ -451,12 +455,16 @@ fn parse_source(
         for (i, component) in value.iter_mut().enumerate() {
             let bits = words[start + 1 + i];
             *component = f32::from_bits(bits);
-            if !component.is_finite() || (bits & 0x7f80_0000 == 0 && bits & 0x007f_ffff != 0) {
-                return Err(ShaderError::new(
-                    GraphicsStatus::Unsupported,
-                    stage,
-                    start + 1 + i,
-                ));
+            if stage != Stage::Fragment {
+                let bad_encoding =
+                    !component.is_finite() || (bits & 0x7f80_0000 == 0 && bits & 0x007f_ffff != 0);
+                if bad_encoding {
+                    return Err(ShaderError::new(
+                        GraphicsStatus::Unsupported,
+                        stage,
+                        start + 1 + i,
+                    ));
+                }
             }
         }
         return Ok((Operand { kind, register: 0 }, Some(value), start + 5));
@@ -771,17 +779,39 @@ mod tests {
 
     #[test]
     fn every_truncated_prefix_is_malformed() {
-        for stage_program in [vertex_program(), fragment_program([1, 1, 0, 1])] {
-            let stage = if words(&stage_program)[0] >> 16 == 1 {
-                Stage::Vertex
-            } else {
-                Stage::Fragment
-            };
+        let cases = [
+            (
+                vertex_program(),
+                Stage::Vertex,
+                [2, 2, 2, 5, 5, 5, 5, 9, 9, 9, 9, 9, 14].as_slice(),
+            ),
+            (
+                fragment_program([1, 1, 0, 1]),
+                Stage::Fragment,
+                [2, 2, 2, 5, 5, 5, 5, 5, 5, 5, 5, 13].as_slice(),
+            ),
+        ];
+        for (stage_program, stage, expected_offsets) in cases {
             for len in 0..stage_program.len() {
+                let expected_offset = if len < 8 || len % 4 != 0 { len / 4 } else { 1 };
                 assert_eq!(
-                    status(&stage_program[..len], stage).0,
-                    GraphicsStatus::Malformed,
-                    "prefix len {len}"
+                    status(&stage_program[..len], stage),
+                    (GraphicsStatus::Malformed, stage, expected_offset),
+                    "byte prefix len {len}"
+                );
+            }
+            let full = words(&stage_program);
+            for prefix_len in 2..full.len() {
+                let mut prefix = full[..prefix_len].to_vec();
+                prefix[1] = prefix_len as u32;
+                assert_eq!(
+                    status(&bytes(&prefix), stage),
+                    (
+                        GraphicsStatus::Malformed,
+                        stage,
+                        expected_offsets[prefix_len - 2]
+                    ),
+                    "word prefix len {prefix_len}"
                 );
             }
         }
@@ -806,9 +836,16 @@ mod tests {
             status(&program[..program.len() - 1], Stage::Vertex).0,
             GraphicsStatus::Malformed
         );
+        let mut at_limit = vec![0; MAX_PROGRAM_BYTES];
+        at_limit[..4].copy_from_slice(&version_word(Stage::Vertex).to_le_bytes());
+        at_limit[4..8].copy_from_slice(&((MAX_PROGRAM_BYTES / 4) as u32).to_le_bytes());
         assert_eq!(
-            status(&vec![0; MAX_PROGRAM_BYTES + 4], Stage::Vertex).0,
-            GraphicsStatus::Limit
+            status(&at_limit, Stage::Vertex),
+            (GraphicsStatus::Malformed, Stage::Vertex, 2)
+        );
+        assert_eq!(
+            status(&vec![0; MAX_PROGRAM_BYTES + 4], Stage::Vertex),
+            (GraphicsStatus::Limit, Stage::Vertex, 1)
         );
     }
 
@@ -904,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_instruction_lengths_and_record_limit_are_checked() {
+    fn malformed_instruction_lengths_and_first_duplicate_error_are_checked() {
         let mut program = words(&vertex_program());
         let mov_at = program
             .iter()
@@ -916,7 +953,7 @@ mod tests {
             GraphicsStatus::Malformed
         );
 
-        let limit_program = {
+        let duplicate_program = {
             let mut p = vec![version_word(Stage::Fragment), 0];
             for _ in 0..16 {
                 push_instruction(
@@ -927,11 +964,9 @@ mod tests {
             }
             finish_program(p)
         };
-        // The size cap fires before parsing this oversized program; repeated
-        // declarations also ensure it is never accepted as a shader.
         assert_eq!(
-            status(&limit_program, Stage::Fragment).0,
-            GraphicsStatus::Malformed
+            status(&duplicate_program, Stage::Fragment),
+            (GraphicsStatus::Malformed, Stage::Fragment, 5)
         );
     }
 
@@ -1003,6 +1038,86 @@ mod tests {
     }
 
     #[test]
+    fn fragment_bad_literal_reports_the_first_component_word() {
+        for component in 0..4 {
+            for bad in [0.5f32, -0.0f32] {
+                let mut program = words(&fragment_program([1, 0, 1, 1]));
+                program[9 + component] = bad.to_bits();
+                assert_eq!(
+                    status(&bytes(&program), Stage::Fragment),
+                    (GraphicsStatus::Unsupported, Stage::Fragment, 9 + component),
+                    "component {component}, bits {:#010x}",
+                    bad.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn any_words_after_ret_are_malformed_before_decoding_the_next_token() {
+        for trailing in [0x8100_003e, OP_CUSTOMDATA] {
+            let mut program = words(&vertex_program());
+            program.push(trailing);
+            program[1] = program.len() as u32;
+            assert_eq!(
+                status(&bytes(&program), Stage::Vertex),
+                (GraphicsStatus::Malformed, Stage::Vertex, 15),
+                "trailing token {trailing:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn mov_reports_first_error_and_checks_declarations_before_operands() {
+        let mut program = words(&fragment_program([1, 0, 1, 1]));
+        program[9] = 0.5f32.to_bits();
+        program[10] = f32::NAN.to_bits();
+        assert_eq!(
+            status(&bytes(&program), Stage::Fragment),
+            (GraphicsStatus::Unsupported, Stage::Fragment, 9)
+        );
+
+        let mut program = words(&fragment_program([1, 0, 1, 1]));
+        let mov_at = program
+            .iter()
+            .position(|word| word & 0x7ff == OP_MOV)
+            .unwrap();
+        program[mov_at + 1] = (program[mov_at + 1] & !(0xff << 12)) | (TYPE_INPUT << 12);
+        program[mov_at + 4] = 0.5f32.to_bits();
+        assert_eq!(
+            status(&bytes(&program), Stage::Fragment),
+            (GraphicsStatus::Malformed, Stage::Fragment, mov_at + 1)
+        );
+
+        let mut program = words(&fragment_program([1, 0, 1, 1]));
+        program.drain(2..5); // Remove the required DCL_OUTPUT.
+        program[1] = program.len() as u32;
+        program[6] = f32::NAN.to_bits();
+        assert_eq!(
+            status(&bytes(&program), Stage::Fragment),
+            (GraphicsStatus::Malformed, Stage::Fragment, 2)
+        );
+
+        let mut program = words(&fragment_program([1, 0, 1, 1]));
+        program.drain(2..5); // Remove the required DCL_OUTPUT.
+        program[1] = program.len() as u32;
+        program[5] |= 1 << 31; // Unsupported extended immediate operand.
+        assert_eq!(
+            status(&bytes(&program), Stage::Fragment),
+            (GraphicsStatus::Malformed, Stage::Fragment, 2)
+        );
+
+        let mut program = words(&vertex_program());
+        program.drain(2..5); // Remove the required DCL_INPUT.
+        program[1] = program.len() as u32;
+        program[9] |= 1 << 31; // Unsupported extended register source.
+        assert_eq!(
+            status(&bytes(&program), Stage::Vertex),
+            (GraphicsStatus::Malformed, Stage::Vertex, 6)
+        );
+    }
+
+    #[test]
     fn fragment_color_changes_are_preserved_and_other_values_are_unsupported() {
         let first = translate(&fragment_program([1, 0, 0, 1]), Stage::Fragment).unwrap();
         let second = translate(&fragment_program([0, 1, 0, 1]), Stage::Fragment).unwrap();
@@ -1015,9 +1130,11 @@ mod tests {
             evaluate_ir(&second.ir, [0.0; 3]),
             Some(reference_color([0, 1, 0, 1]))
         );
+        let mut unsupported = words(&fragment_program([1, 0, 0, 1]));
+        unsupported[9] = 2.0f32.to_bits();
         assert_eq!(
-            status(&fragment_program([2, 0, 0, 1]), Stage::Fragment).0,
-            GraphicsStatus::Unsupported
+            status(&bytes(&unsupported), Stage::Fragment),
+            (GraphicsStatus::Unsupported, Stage::Fragment, 9)
         );
     }
 

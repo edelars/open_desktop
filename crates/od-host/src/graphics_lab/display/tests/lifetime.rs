@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-type NativeContext = super::super::super::MetalContext;
+pub(super) type NativeContext = super::super::super::MetalContext;
 
 unsafe extern "C" {
     fn od_graphics_lab_metal_probe_new_for_test() -> *mut c_void;
@@ -18,7 +18,7 @@ unsafe extern "C" {
         probe: *mut c_void,
     ) -> i32;
     fn od_graphics_lab_metal_probe_read_for_test(probe: *mut c_void, field: u32) -> u32;
-    fn od_graphics_lab_metal_bindings_for_test(context: *mut NativeContext) -> u32;
+    pub(super) fn od_graphics_lab_metal_bindings_for_test(context: *mut NativeContext) -> u32;
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]

@@ -519,7 +519,20 @@ fn process_shader_create(
 ) -> Result<i32, GraphicsStatus> {
     let translated = match shader::translate(tokens, stage) {
         Ok(translated) => translated,
-        Err(error) => return Err(error.code),
+        Err(error) => {
+            let stage_name = match error.stage {
+                shader::Stage::Vertex => "Vertex",
+                shader::Stage::Fragment => "Fragment",
+            };
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "OD_GRAPHICS_SHADER_REJECT object={object} stage={stage_name} word={} status={}",
+                error.word_offset,
+                error.code as u32,
+            );
+            return Err(error.code);
+        }
     };
     Ok(unsafe {
         od_graphics_lab_metal_create_shader(

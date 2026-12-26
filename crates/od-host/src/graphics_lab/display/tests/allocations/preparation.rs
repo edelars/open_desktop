@@ -8,6 +8,21 @@ fn event(context: &Context) -> u64 {
     unsafe { super::od_graphics_lab_metal_event_value_for_test(context.0) }
 }
 
+fn bindings(context: &Context) -> u32 {
+    unsafe { super::super::lifetime::od_graphics_lab_metal_bindings_for_test(context.0) }
+}
+
+fn program_words(program: &[u8]) -> Vec<u32> {
+    program
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect()
+}
+
+fn program_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
 fn assert_failed(
     lab: &mut DisplayGraphicsLab,
     context: &Context,
@@ -281,6 +296,203 @@ fn shader_entry_failure_survives_cache_hit_and_invalid_msl_until_new_key() {
     lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
     assert_eq!(pixels, previous);
     assert_released(context, [1, 1, 2, 0, 3]);
+}
+
+#[test]
+fn accepted_invalid_shader_programs_are_rejected_before_metal_and_retry_after_ack() {
+    struct InvalidProgram {
+        name: &'static str,
+        stage: shader::Stage,
+        opcode: u32,
+        bytes: Vec<u8>,
+        status: GraphicsStatus,
+        word_offset: usize,
+    }
+
+    use GraphicsStatus::{Malformed, Unsupported};
+    use shader::Stage::{Fragment, Vertex};
+    let mutations = [
+        ("truncated MOV", Vertex, 9, 0x7f << 24, 7 << 24, Malformed),
+        (
+            "truncated MOV",
+            Fragment,
+            5,
+            0x7f << 24,
+            10 << 24,
+            Malformed,
+        ),
+        (
+            "wrong destination type",
+            Vertex,
+            10,
+            0xf << 12,
+            1 << 12,
+            Malformed,
+        ),
+        (
+            "wrong destination type",
+            Fragment,
+            6,
+            0xf << 12,
+            1 << 12,
+            Malformed,
+        ),
+        ("extended operand", Vertex, 12, 0, 1 << 31, Unsupported),
+        ("extended operand", Fragment, 8, 0, 1 << 31, Unsupported),
+        ("unknown opcode", Vertex, 14, 0x7ff, 7, Unsupported),
+        ("unknown opcode", Fragment, 13, 0x7ff, 7, Unsupported),
+        (
+            "unsupported literal",
+            Fragment,
+            9,
+            u32::MAX,
+            2.0f32.to_bits(),
+            Unsupported,
+        ),
+    ];
+    let cases: Vec<_> = mutations
+        .into_iter()
+        .map(|(name, stage, word, mask, value, status)| {
+            let program = if stage == Vertex {
+                shader::vertex_program()
+            } else {
+                shader::fragment_program([1, 1, 0, 1])
+            };
+            let mut words = program_words(&program);
+            words[word] = (words[word] & !mask) | value;
+            InvalidProgram {
+                name,
+                stage,
+                opcode: if stage == Vertex { 3 } else { 4 },
+                bytes: program_bytes(&words),
+                status,
+                word_offset: word,
+            }
+        })
+        .collect();
+
+    let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+    let context = Context::new();
+    let probe = context.1.clone();
+    let previous = super::publish_first_frame(&mut lab, &context);
+    let published_baseline = probe.snapshot();
+    assert_eq!(published_baseline.commits, published_baseline.callbacks);
+    create_vertices(&mut lab, &context, 4);
+    let old_event = event(&context);
+    let mut fence = 5;
+    for warm in [false, true] {
+        if warm {
+            prepare_other_shader(&mut lab, &context, fence, 3);
+            prepare_other_shader(&mut lab, &context, fence + 1, 4);
+            destroy_input(&mut lab, &context, fence + 2, fence);
+            destroy_input(&mut lab, &context, fence + 3, fence + 1);
+            fence += 4;
+        }
+        let baseline = probe.snapshot();
+        assert_eq!(baseline.commits, baseline.callbacks);
+        let baseline_bindings = bindings(&context);
+        let attempts = if warm { 2 } else { 1 };
+
+        for case in &cases {
+            let diagnostic = shader::translate(&case.bytes, case.stage).unwrap_err();
+            assert_eq!(diagnostic.code, case.status, "{}: code", case.name);
+            assert_eq!(diagnostic.stage, case.stage, "{}: stage", case.name);
+            assert_eq!(
+                diagnostic.word_offset, case.word_offset,
+                "{}: word",
+                case.name
+            );
+
+            for _ in 0..attempts {
+                input(
+                    &mut lab,
+                    &context,
+                    fence,
+                    case.opcode,
+                    0x23_000,
+                    &case.bytes,
+                );
+                assert_failed(&mut lab, &context, fence, case.status, old_event);
+                assert_eq!(
+                    bindings(&context),
+                    baseline_bindings,
+                    "{}: bindings",
+                    case.name
+                );
+                assert_eq!(
+                    lab.display.frame_generation(),
+                    1,
+                    "{}: generation",
+                    case.name
+                );
+                let mut pixels = vec![0; MODE.frame_bytes() as usize];
+                lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+                assert_eq!(pixels, previous, "{}: published frame", case.name);
+                let observed = probe.snapshot();
+                assert_eq!(
+                    observed.created, baseline.created,
+                    "{}: Metal objects",
+                    case.name
+                );
+                assert_eq!(
+                    observed.sdk, baseline.sdk,
+                    "{}: SDK registrations",
+                    case.name
+                );
+                assert_eq!(observed.commits, baseline.commits, "{}: commit", case.name);
+                assert_eq!(
+                    observed.callbacks, baseline.callbacks,
+                    "{}: callback",
+                    case.name
+                );
+                super::ack(&mut lab, fence);
+                fence += 1;
+            }
+
+            if warm {
+                let valid = if case.stage == shader::Stage::Vertex {
+                    shader::vertex_program()
+                } else {
+                    shader::fragment_program([1, 1, 0, 1])
+                };
+                input(&mut lab, &context, fence, case.opcode, 0x23_000, &valid);
+                super::assert_completed(&mut lab, fence, GraphicsStatus::Ok);
+                super::ack(&mut lab, fence);
+                destroy_input(&mut lab, &context, fence + 1, fence);
+                fence += 2;
+                assert_eq!(
+                    bindings(&context),
+                    baseline_bindings,
+                    "{}: destroyed binding",
+                    case.name
+                );
+            }
+        }
+    }
+
+    input(
+        &mut lab,
+        &context,
+        fence,
+        3,
+        0x21_000,
+        &shader::vertex_program(),
+    );
+    super::assert_completed(&mut lab, fence, GraphicsStatus::Ok);
+    super::ack(&mut lab, fence);
+    input(
+        &mut lab,
+        &context,
+        fence + 1,
+        4,
+        0x22_000,
+        &shader::fragment_program([1, 1, 0, 1]),
+    );
+    super::assert_completed(&mut lab, fence + 1, GraphicsStatus::Ok);
+    super::ack(&mut lab, fence + 1);
+    draw_and_publish(&mut lab, &context, fence + 2, [4, fence, fence + 1]);
+
+    assert_released(context, [1, 1, 1, 1, 5]);
 }
 
 #[test]
