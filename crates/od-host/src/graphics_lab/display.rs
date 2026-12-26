@@ -18,6 +18,8 @@ use od_machine::{
     FrameInfo, GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap,
     MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
 };
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 const IMAGE_BASE: u64 = 0x0020_0000;
 const DISPLAY_BASE: u64 = od_machine::DISPLAY_REGISTERS_BASE;
@@ -82,14 +84,33 @@ pub struct DisplayGraphicsLab {
     pub bus: MachineBus,
     pub display: DisplayHandle,
     pub graphics: GraphicsHandle,
+    #[cfg(test)]
+    clock_start: Instant,
+    #[cfg(test)]
+    clock_offset: Duration,
+    #[cfg(test)]
+    submitted_at: Option<(od_machine::graphics_lab::GraphicsWorkKey, Instant)>,
 }
 
 impl DisplayGraphicsLab {
     /// Creates one machine bus containing RAM, one regular display, and one
     /// isolated graphics queue. `ram_bytes` must leave room for the lab tables.
     pub fn new(ram_bytes: u64) -> Result<Self, BusBuildError> {
+        Self::build(ram_bytes, false)
+    }
+
+    /// Creates the same isolated map with the programmable S10B operation set.
+    pub fn new_programmable(ram_bytes: u64) -> Result<Self, BusBuildError> {
+        Self::build(ram_bytes, true)
+    }
+
+    fn build(ram_bytes: u64, programmable: bool) -> Result<Self, BusBuildError> {
         let (display_device, display) = DisplayDevice::new_with_handle();
-        let (graphics_device, graphics) = GraphicsDevice::new();
+        let (graphics_device, graphics) = if programmable {
+            GraphicsDevice::new_programmable()
+        } else {
+            GraphicsDevice::new()
+        };
         let framebuffer = GuestPhysicalRange::new(
             GuestPhysicalAddress::new(od_machine::DISPLAY_FRAMEBUFFER_BASE),
             od_machine::DISPLAY_FRAMEBUFFER_BYTES,
@@ -134,6 +155,12 @@ impl DisplayGraphicsLab {
             bus,
             display,
             graphics,
+            #[cfg(test)]
+            clock_start: Instant::now(),
+            #[cfg(test)]
+            clock_offset: Duration::ZERO,
+            #[cfg(test)]
+            submitted_at: None,
         })
     }
 
@@ -523,9 +550,7 @@ mod tests {
         b: u32,
     ) -> GraphicsWork {
         write_submit_fields(lab, fence, operation, object, a, b);
-        write_queue(lab, 0x14, 1);
-        write_queue(lab, 0x18, 2);
-        lab.graphics.take_work().unwrap()
+        submit_prepared_work(lab)
     }
 
     fn write_submit_fields(
@@ -536,19 +561,65 @@ mod tests {
         a: u32,
         b: u32,
     ) {
+        write_submit_full(lab, fence, operation, object, [a, b, 0], 0, 0);
+    }
+
+    fn write_submit_full(
+        lab: &mut DisplayGraphicsLab,
+        fence: u32,
+        operation: u32,
+        object: u32,
+        args: [u32; 3],
+        gpa: u64,
+        bytes: u32,
+    ) {
         for (offset, value) in [
             (0x40, fence),
             (0x44, operation),
             (0x48, object),
-            (0x4C, a),
-            (0x50, b),
-            (0x54, 0),
-            (0x58, 0),
-            (0x5C, 0),
-            (0x60, 0),
+            (0x4C, args[0]),
+            (0x50, args[1]),
+            (0x54, args[2]),
+            (0x58, gpa as u32),
+            (0x5C, (gpa >> 32) as u32),
+            (0x60, bytes),
         ] {
             write_queue(lab, offset, value);
         }
+    }
+
+    fn write_ram(bus: &mut MachineBus, gpa: u64, bytes: &[u8]) {
+        assert_eq!(bytes.len() % 4, 0);
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            bus.write_physical(
+                GuestPhysicalAddress::new(gpa + (index * 4) as u64),
+                AccessWidth::Dword,
+                u64::from(u32::from_le_bytes(word.try_into().unwrap())),
+                |_| {},
+            )
+            .expect("input bytes fit in lab RAM");
+        }
+    }
+
+    fn submit_input_work(
+        lab: &mut DisplayGraphicsLab,
+        fence: u32,
+        operation: u32,
+        object: u32,
+        gpa: u64,
+        bytes: &[u8],
+        args: [u32; 3],
+    ) -> GraphicsWork {
+        write_submit_full(lab, fence, operation, object, args, gpa, bytes.len() as u32);
+        tick_lab_clock(lab);
+        let submitted_at = Instant::now();
+        write_queue(lab, 0x14, 1);
+        write_queue(lab, 0x18, 2);
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
+        write_ram(&mut lab.bus, gpa, &vec![0; bytes.len()]);
+        let work = lab.graphics.take_work().expect("accepted command has work");
+        lab.submitted_at = Some((work.key, submitted_at));
+        work
     }
 
     fn ack(lab: &mut DisplayGraphicsLab, fence: u32) {
@@ -558,16 +629,68 @@ mod tests {
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1C), 0);
     }
 
+    fn submit_prepared_work(lab: &mut DisplayGraphicsLab) -> GraphicsWork {
+        tick_lab_clock(lab);
+        let submitted_at = Instant::now();
+        write_queue(lab, 0x14, 1);
+        write_queue(lab, 0x18, 2);
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
+        let work = lab.graphics.take_work().expect("accepted command has work");
+        lab.submitted_at = Some((work.key, submitted_at));
+        work
+    }
+
+    fn tick_lab_clock(lab: &mut DisplayGraphicsLab) {
+        let elapsed = lab.clock_start.elapsed().saturating_add(lab.clock_offset);
+        lab.graphics
+            .tick_to(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+            .expect("synthetic lab clock is monotonic");
+    }
+
+    fn advance_lab_clock(lab: &mut DisplayGraphicsLab, duration: Duration) {
+        lab.clock_offset = lab.clock_offset.saturating_add(duration);
+        tick_lab_clock(lab);
+    }
+
     #[cfg(target_os = "macos")]
     fn finish_on_metal(
         lab: &mut DisplayGraphicsLab,
         work: &GraphicsWork,
         context: *mut super::super::MetalContext,
     ) -> super::super::MetalFacts {
-        let (completion, facts) =
-            super::super::process_work(work, context, std::time::Instant::now()).unwrap();
-        assert!(lab.graphics.complete(work.key, completion));
+        let (key, submitted_at) = lab
+            .submitted_at
+            .take()
+            .expect("SUBMIT recorded its original deadline");
+        assert_eq!(key, work.key);
+        tick_lab_clock(lab);
+        if read_reg(&mut lab.bus, LAB_BASE + 0x20) == GraphicsSlotState::Done as u32 {
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x28),
+                GraphicsStatus::Timeout as u32
+            );
+            return super::super::MetalFacts::default();
+        }
+        let (completion, facts) = super::super::process_work(work, context, submitted_at).unwrap();
+        tick_lab_clock(lab);
+        if read_reg(&mut lab.bus, LAB_BASE + 0x20) == GraphicsSlotState::Pending as u32 {
+            assert!(lab.graphics.complete(work.key, completion));
+        } else {
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x28),
+                GraphicsStatus::Timeout as u32,
+                "late backend completion is discarded after the owner timeout"
+            );
+        }
         facts
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_completed(lab: &mut DisplayGraphicsLab, fence: u32, status: GraphicsStatus) {
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 2);
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x24), fence);
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x28), status as u32);
+        assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), fence);
     }
 
     #[test]
@@ -653,8 +776,17 @@ mod tests {
         ));
         assert_eq!(second.display.frame_generation(), 0);
 
-        let mut stale = present.clone();
-        stale.key.fence += 1;
+        let stale = GraphicsWork {
+            key: od_machine::graphics_lab::GraphicsWorkKey {
+                fence: present.key.fence + 1,
+                ..present.key
+            },
+            operation: GraphicsOperation::Present {
+                object: 1,
+                width: MODE.width,
+                height: MODE.height,
+            },
+        };
         assert_eq!(
             first.publish_present(&stale, MODE, revision),
             Err(DisplayPublishError::FenceMismatch {
@@ -757,6 +889,275 @@ mod tests {
             let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
             assert_eq!(readback.generation, 3);
             assert_eq!(pixels, expected_second);
+        })();
+        unsafe { super::super::od_graphics_lab_metal_destroy(context) };
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_present_copies_programmable_draw_from_mmio_snapshots_to_display() {
+        use std::ptr;
+
+        let mut context = ptr::null_mut();
+        assert_eq!(
+            unsafe { super::super::od_graphics_lab_metal_create(&mut context) },
+            0
+        );
+        let result = (|| {
+            let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+            let mode = DisplayMode {
+                width: 800,
+                height: 600,
+                stride: 3200,
+                format: od_machine::DISPLAY_FORMAT_BGRX8888,
+            };
+            let revision = lab.set_mode(mode).unwrap();
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE), 0x5847_444f);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 4), VERSION);
+            lab.graphics.set_backend_ready(true);
+            write_queue(&mut lab, 0x10, VERSION);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 1);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 0);
+
+            let target = submit_work(&mut lab, 1, 1, 1, 800, 600);
+            finish_on_metal(&mut lab, &target, context);
+            assert_completed(&mut lab, 1, GraphicsStatus::Ok);
+            ack(&mut lab, 1);
+            let clear = submit_work(&mut lab, 2, 5, 1, 0xff70_1919, 0);
+            finish_on_metal(&mut lab, &clear, context);
+            assert_completed(&mut lab, 2, GraphicsStatus::Ok);
+            ack(&mut lab, 2);
+
+            let points = [[0.0, 0.5, 0.0], [0.5, -0.5, 0.0], [-0.5, -0.5, 0.0]];
+            let vertices = super::super::triangle::packed_vertices(points);
+            let vertex_tokens = super::super::shader::vertex_program();
+            let pixel_tokens = super::super::shader::fragment_program([1, 1, 0, 1]);
+            // A bad physical input range is rejected before it consumes the
+            // monotonically increasing ID or changes LAST.
+            write_submit_full(&mut lab, 3, 2, 3, [0; 3], 0x100_000, 36);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 2);
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+                GraphicsStatus::BadAddress as u32
+            );
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 2);
+
+            for (fence, op, id, gpa, bytes) in [
+                (3, 2, 3, 0x20_000, vertices.as_slice()),
+                (4, 3, 4, 0x21_000, vertex_tokens.as_slice()),
+                (5, 4, 5, 0x22_000, pixel_tokens.as_slice()),
+            ] {
+                write_ram(&mut lab.bus, gpa, bytes);
+                let work = submit_input_work(&mut lab, fence, op, id, gpa, bytes, [0; 3]);
+                finish_on_metal(&mut lab, &work, context);
+                assert_completed(&mut lab, fence, GraphicsStatus::Ok);
+                ack(&mut lab, fence);
+            }
+
+            write_submit_full(&mut lab, 6, 6, 1, [3, 4, 5], 0, 0);
+            let draw = submit_prepared_work(&mut lab);
+            let facts = finish_on_metal(&mut lab, &draw, context);
+            assert_eq!(facts.event_value, 6);
+            assert_completed(&mut lab, 6, GraphicsStatus::Ok);
+            ack(&mut lab, 6);
+
+            let destroy_vertices = submit_work(&mut lab, 7, 8, 3, 0, 0);
+            finish_on_metal(&mut lab, &destroy_vertices, context);
+            assert_completed(&mut lab, 7, GraphicsStatus::Ok);
+            ack(&mut lab, 7);
+
+            write_submit_full(&mut lab, 8, 6, 1, [3, 4, 5], 0, 0);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 2);
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+                GraphicsStatus::BadObject as u32
+            );
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 7);
+
+            let reverse_vertices = super::super::triangle::packed_vertices([
+                [0.0, 0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+                [0.5, -0.5, 0.0],
+            ]);
+            write_ram(&mut lab.bus, 0x23_000, &reverse_vertices);
+            let reverse_input =
+                submit_input_work(&mut lab, 8, 2, 8, 0x23_000, &reverse_vertices, [0; 3]);
+            finish_on_metal(&mut lab, &reverse_input, context);
+            assert_completed(&mut lab, 8, GraphicsStatus::Ok);
+            ack(&mut lab, 8);
+
+            // This opposite-winding draw has no CLEAR between draws. Its
+            // culled fragments must leave every prior framebuffer byte intact.
+            write_submit_full(&mut lab, 9, 6, 1, [8, 4, 5], 0, 0);
+            let reverse_draw = submit_prepared_work(&mut lab);
+            let facts = finish_on_metal(&mut lab, &reverse_draw, context);
+            assert_eq!(facts.event_value, 9);
+            assert_completed(&mut lab, 9, GraphicsStatus::Ok);
+            ack(&mut lab, 9);
+
+            let present = submit_work(&mut lab, 10, 7, 1, 0, 0);
+            let facts = finish_on_metal(&mut lab, &present, context);
+            assert_eq!(facts.event_value, 10);
+            let frame = lab.publish_present(&present, mode, revision).unwrap();
+            let (expected, covered) = super::super::triangle::integer_oracle(
+                [[400, 150], [600, 450], [200, 450]],
+                true,
+                [255, 255, 0, 255],
+                [25, 25, 112, 255],
+            );
+            assert_eq!(covered, 60_000);
+            assert_eq!(frame.generation, 1);
+            let mut pixels = vec![0; mode.frame_bytes() as usize];
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 1);
+            super::super::triangle::assert_frame(&pixels, &expected);
+
+            ack(&mut lab, 10);
+            for (fence, object) in [(11, 8), (12, 4), (13, 5)] {
+                let destroy = submit_work(&mut lab, fence, 8, object, 0, 0);
+                finish_on_metal(&mut lab, &destroy, context);
+                assert_completed(&mut lab, fence, GraphicsStatus::Ok);
+                ack(&mut lab, fence);
+            }
+
+            let repeat = submit_work(&mut lab, 14, 7, 1, 0, 0);
+            let facts = finish_on_metal(&mut lab, &repeat, context);
+            assert_eq!(facts.event_value, 14);
+            let frame = lab.publish_present(&repeat, mode, revision).unwrap();
+            assert_eq!(frame.generation, 2);
+            pixels.fill(0);
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 2);
+            super::super::triangle::assert_frame(&pixels, &expected);
+
+            ack(&mut lab, 14);
+            write_submit_full(&mut lab, 15, 7, 1, [1, 0, 0], 0, 0);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 2);
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+                GraphicsStatus::BadArgument as u32
+            );
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 14);
+            assert_eq!(lab.display.frame_generation(), 2);
+            pixels.fill(0);
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 2);
+            super::super::triangle::assert_frame(&pixels, &expected);
+        })();
+        unsafe { super::super::od_graphics_lab_metal_destroy(context) };
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn programmable_bad_inputs_consume_ids_and_allow_retry() {
+        use std::ptr;
+
+        let mut context = ptr::null_mut();
+        assert_eq!(
+            unsafe { super::super::od_graphics_lab_metal_create(&mut context) },
+            0
+        );
+        let result = (|| {
+            let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+            lab.graphics.set_backend_ready(true);
+            write_queue(&mut lab, 0x10, VERSION);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 1);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1c), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 0);
+
+            let bad_vertices = super::super::triangle::packed_vertices([
+                [f32::NAN, 0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+            ]);
+            write_ram(&mut lab.bus, 0x20_000, &bad_vertices);
+            let bad = submit_input_work(&mut lab, 1, 2, 1, 0x20_000, &bad_vertices, [0; 3]);
+            let (completion, _) =
+                super::super::process_work(&bad, context, std::time::Instant::now()).unwrap();
+            assert_eq!(completion.status, GraphicsStatus::BadArgument);
+            assert!(lab.graphics.complete(bad.key, completion));
+            assert_completed(&mut lab, 1, GraphicsStatus::BadArgument);
+            ack(&mut lab, 1);
+
+            let vertices = super::super::triangle::packed_vertices([
+                [0.0, 0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+            ]);
+            write_ram(&mut lab.bus, 0x21_000, &vertices);
+            let retry = submit_input_work(&mut lab, 2, 2, 2, 0x21_000, &vertices, [0; 3]);
+            finish_on_metal(&mut lab, &retry, context);
+            assert_completed(&mut lab, 2, GraphicsStatus::Ok);
+            ack(&mut lab, 2);
+
+            let mut bad_vertex_tokens = super::super::shader::vertex_program();
+            bad_vertex_tokens[4..8].copy_from_slice(&0u32.to_le_bytes());
+            write_ram(&mut lab.bus, 0x22_000, &bad_vertex_tokens);
+            let bad = submit_input_work(&mut lab, 3, 3, 3, 0x22_000, &bad_vertex_tokens, [0; 3]);
+            let (completion, _) =
+                super::super::process_work(&bad, context, std::time::Instant::now()).unwrap();
+            assert_eq!(completion.status, GraphicsStatus::Malformed);
+            assert!(lab.graphics.complete(bad.key, completion));
+            assert_completed(&mut lab, 3, GraphicsStatus::Malformed);
+            ack(&mut lab, 3);
+
+            let vertex_tokens = super::super::shader::vertex_program();
+            write_ram(&mut lab.bus, 0x23_000, &vertex_tokens);
+            let retry = submit_input_work(&mut lab, 4, 3, 4, 0x23_000, &vertex_tokens, [0; 3]);
+            finish_on_metal(&mut lab, &retry, context);
+            assert_completed(&mut lab, 4, GraphicsStatus::Ok);
+            ack(&mut lab, 4);
+
+            let pixel_tokens = super::super::shader::fragment_program([1, 1, 0, 1]);
+            let invalid_msl = b"not a Metal shader";
+            assert_eq!(
+                unsafe {
+                    super::super::od_graphics_lab_metal_create_shader(
+                        context,
+                        0xffff,
+                        4,
+                        pixel_tokens.as_ptr(),
+                        pixel_tokens.len(),
+                        invalid_msl.as_ptr(),
+                        invalid_msl.len(),
+                    )
+                },
+                8
+            );
+
+            write_ram(&mut lab.bus, 0x24_000, &pixel_tokens);
+            let retry = submit_input_work(&mut lab, 5, 4, 5, 0x24_000, &pixel_tokens, [0; 3]);
+            finish_on_metal(&mut lab, &retry, context);
+            assert_completed(&mut lab, 5, GraphicsStatus::Ok);
+            ack(&mut lab, 5);
+
+            for (fence, object) in [(6, 2), (7, 4), (8, 5)] {
+                let destroy = submit_work(&mut lab, fence, 8, object, 0, 0);
+                finish_on_metal(&mut lab, &destroy, context);
+                assert_completed(&mut lab, fence, GraphicsStatus::Ok);
+                ack(&mut lab, fence);
+            }
+
+            // Exercise the host's end-to-end deadline deterministically: this
+            // accepted command is processed as if six seconds had elapsed.
+            let overdue = submit_work(&mut lab, 9, 1, 9, 16, 16);
+            advance_lab_clock(&mut lab, Duration::from_secs(6));
+            let facts = finish_on_metal(&mut lab, &overdue, context);
+            assert_eq!(facts.event_value, 0);
+            assert_completed(&mut lab, 9, GraphicsStatus::Timeout);
         })();
         unsafe { super::super::od_graphics_lab_metal_destroy(context) };
         result

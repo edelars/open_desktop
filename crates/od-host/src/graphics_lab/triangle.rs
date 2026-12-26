@@ -173,7 +173,7 @@ fn check_vertex_values(vertices: &[shader::Vertex; 3]) -> Result<(), i32> {
     Ok(())
 }
 
-fn packed_vertices(points: [[f32; 3]; 3]) -> [u8; 36] {
+pub(super) fn packed_vertices(points: [[f32; 3]; 3]) -> [u8; 36] {
     let mut bytes = [0; 36];
     for (index, point) in points.into_iter().flatten().enumerate() {
         bytes[index * 4..index * 4 + 4].copy_from_slice(&point.to_le_bytes());
@@ -212,7 +212,7 @@ fn edge(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
 
-fn integer_oracle(
+pub(super) fn integer_oracle(
     points: [[i32; 2]; 3],
     clockwise_front: bool,
     fill: [u8; 4],
@@ -247,7 +247,7 @@ fn integer_oracle(
     (result, inside_count)
 }
 
-fn assert_frame(actual: &[u8], expected: &[u8]) {
+pub(super) fn assert_frame(actual: &[u8], expected: &[u8]) {
     assert_eq!(actual.len(), OUTPUT_BYTES);
     assert_eq!(expected.len(), OUTPUT_BYTES);
     if actual != expected {

@@ -3,8 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::bus::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
-use crate::physical_memory::{GuestPhysicalAddress, GuestPhysicalRange};
+use crate::bus::{AccessWidth, BusDevice, DeviceAccess, DeviceError, InputRamSnapshot, IoSpace};
+use crate::physical_memory::{
+    GuestPhysicalAddress, GuestPhysicalRange, MemoryRegionKind, PhysicalMemory,
+};
 
 pub const LAB_BASE: u64 = 0xFC40_0000;
 pub const LAB_SIZE: u64 = 0x0040_0000;
@@ -27,13 +29,16 @@ pub fn snapshot_input(
     gpa: u64,
     bytes: u32,
 ) -> Result<Vec<u8>, GraphicsStatus> {
-    match opcode {
-        2 if bytes != 36 => return Err(GraphicsStatus::BadArgument),
-        3 | 4 if bytes > 4096 => return Err(GraphicsStatus::Limit),
-        3 | 4 if bytes < 12 || bytes % 4 != 0 => return Err(GraphicsStatus::BadArgument),
-        2..=4 => {}
-        _ => return Err(GraphicsStatus::Unsupported),
-    }
+    snapshot_input_from_memory(bus.physical_memory(), opcode, gpa, bytes)
+}
+
+pub(crate) fn snapshot_input_from_memory(
+    memory: &PhysicalMemory,
+    opcode: u32,
+    gpa: u64,
+    bytes: u32,
+) -> Result<Vec<u8>, GraphicsStatus> {
+    validate_input_size(opcode, bytes)?;
 
     if gpa & 3 != 0 {
         return Err(GraphicsStatus::BadAddress);
@@ -46,8 +51,10 @@ pub fn snapshot_input(
     }
     let range = GuestPhysicalRange::new(GuestPhysicalAddress::new(gpa), u64::from(bytes))
         .map_err(|_| GraphicsStatus::BadAddress)?;
-    if !bus.physical_memory().range_fits_physical_width(range)
-        || !bus.tracked_physical_range_is_ram(range)
+    if !memory.range_fits_physical_width(range)
+        || !memory
+            .locate_region_kind(range.start(), range.len())
+            .is_ok_and(|kind| kind == MemoryRegionKind::Ram)
     {
         return Err(GraphicsStatus::BadAddress);
     }
@@ -57,9 +64,21 @@ pub fn snapshot_input(
         .try_reserve_exact(bytes as usize)
         .map_err(|_| GraphicsStatus::NoMemory)?;
     snapshot.resize(bytes as usize, 0);
-    bus.read_physical_bytes_readonly(GuestPhysicalAddress::new(gpa), &mut snapshot)
+    memory
+        .load_bytes(GuestPhysicalAddress::new(gpa), &mut snapshot)
         .map_err(|_| GraphicsStatus::BadAddress)?;
     Ok(snapshot)
+}
+
+fn validate_input_size(opcode: u32, bytes: u32) -> Result<(), GraphicsStatus> {
+    match opcode {
+        2 if bytes == 36 => Ok(()),
+        2 => Err(GraphicsStatus::BadArgument),
+        3 | 4 if bytes > 4096 => Err(GraphicsStatus::Limit),
+        3 | 4 if bytes < 12 || bytes % 4 != 0 => Err(GraphicsStatus::BadArgument),
+        3 | 4 => Ok(()),
+        _ => Err(GraphicsStatus::Unsupported),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,7 +129,7 @@ pub struct GraphicsWorkKey {
     pub fence: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum GraphicsOperation {
     Target {
         object: u32,
@@ -129,13 +148,66 @@ pub enum GraphicsOperation {
     Destroy {
         object: u32,
     },
+    Vertices {
+        object: u32,
+        input: OwnedGraphicsInput,
+    },
+    VertexShader {
+        object: u32,
+        input: OwnedGraphicsInput,
+    },
+    PixelShader {
+        object: u32,
+        input: OwnedGraphicsInput,
+    },
+    Draw {
+        object: u32,
+        vertices: u32,
+        vertex_shader: u32,
+        pixel_shader: u32,
+    },
+    DestroyInput {
+        object: u32,
+        kind: GraphicsInputKind,
+    },
     Reset,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct GraphicsWork {
     pub key: GraphicsWorkKey,
     pub operation: GraphicsOperation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum GraphicsInputKind {
+    Vertices = 2,
+    VertexShader = 3,
+    PixelShader = 4,
+}
+
+impl GraphicsInputKind {
+    const fn index(self) -> usize {
+        match self {
+            Self::Vertices => 0,
+            Self::VertexShader => 1,
+            Self::PixelShader => 2,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct OwnedGraphicsInput(Vec<u8>);
+
+impl OwnedGraphicsInput {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn from_snapshot(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,7 +265,7 @@ impl GraphicsHandle {
         if let Some(slot) = inner.reset_work.as_mut() {
             if !slot.taken {
                 slot.taken = true;
-                return Some(slot.work.clone());
+                return slot.work.take();
             }
         }
         let slot = inner.slot.as_mut()?;
@@ -201,14 +273,15 @@ impl GraphicsHandle {
             return None;
         }
         slot.taken = true;
-        Some(slot.work.clone())
+        slot.work.take()
     }
 
     /// Completes exactly the current pending key. Returns false for a late or stale callback.
     pub fn complete(&self, key: GraphicsWorkKey, completion: GraphicsCompletion) -> bool {
         let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
         if let Some(reset) = inner.reset_work.as_ref() {
-            if reset.taken && reset.work.key == key {
+            if reset.taken && reset.key == key && matches!(reset.accepted, AcceptedOperation::Reset)
+            {
                 if completion.status == GraphicsStatus::Ok {
                     inner.state = GraphicsState::Off;
                     inner.fault = GraphicsStatus::Ok;
@@ -227,13 +300,13 @@ impl GraphicsHandle {
         let Some(slot) = inner.slot.as_ref() else {
             return false;
         };
-        if !slot.taken || slot.state != GraphicsSlotState::Pending || slot.work.key != key {
+        if !slot.taken || slot.state != GraphicsSlotState::Pending || slot.key != key {
             return false;
         }
-        let operation = slot.work.operation.clone();
+        let accepted = slot.accepted;
         if completion.status == GraphicsStatus::Ok {
-            match operation {
-                GraphicsOperation::Target {
+            match accepted {
+                AcceptedOperation::Target {
                     object,
                     width,
                     height,
@@ -244,8 +317,11 @@ impl GraphicsHandle {
                         height,
                     });
                 }
-                GraphicsOperation::Clear { .. } => {}
-                GraphicsOperation::Present { width, height, .. } => {
+                AcceptedOperation::Clear | AcceptedOperation::Draw => {}
+                AcceptedOperation::CreateInput { object, kind } => {
+                    inner.inputs[kind.index()] = Some(object);
+                }
+                AcceptedOperation::Present { width, height } => {
                     let expected = (width as usize)
                         .checked_mul(height as usize)
                         .and_then(|n| n.checked_mul(4));
@@ -261,17 +337,16 @@ impl GraphicsHandle {
                             inner.image = image.bgrx;
                         }
                         _ => {
-                            inner.state = GraphicsState::Lost;
-                            inner.fault = GraphicsStatus::DeviceLost;
-                            inner.backend_ready = false;
-                            inner.target = None;
+                            inner.mark_lost(GraphicsStatus::DeviceLost);
+                            inner.image.clear();
                             inner.finish_pending(GraphicsStatus::DeviceLost);
                             return true;
                         }
                     }
                 }
-                GraphicsOperation::Destroy { .. } => inner.target = None,
-                GraphicsOperation::Reset => {
+                AcceptedOperation::DestroyTarget => inner.target = None,
+                AcceptedOperation::DestroyInput { kind } => inner.inputs[kind.index()] = None,
+                AcceptedOperation::Reset => {
                     unreachable!("reset work is separate from the command slot")
                 }
             }
@@ -279,11 +354,7 @@ impl GraphicsHandle {
             completion.status,
             GraphicsStatus::DeviceLost | GraphicsStatus::Timeout
         ) {
-            inner.state = GraphicsState::Lost;
-            inner.fault = completion.status;
-            inner.backend_ready = false;
-            inner.backend_status = completion.status;
-            inner.target = None;
+            inner.mark_lost(completion.status);
         }
         inner.finish_pending(completion.status);
         true
@@ -314,11 +385,7 @@ impl GraphicsHandle {
         if let Some(slot) = inner.slot.as_ref() {
             if let Some(deadline) = slot.deadline_ms {
                 if now_ms >= deadline {
-                    inner.state = GraphicsState::Lost;
-                    inner.fault = GraphicsStatus::Timeout;
-                    inner.backend_ready = false;
-                    inner.backend_status = GraphicsStatus::Timeout;
-                    inner.target = None;
+                    inner.mark_lost(GraphicsStatus::Timeout);
                     inner.image.clear();
                     inner.finish_pending(GraphicsStatus::Timeout);
                 }
@@ -341,11 +408,8 @@ impl GraphicsHandle {
             inner.reset_work = None;
             return;
         }
-        inner.state = GraphicsState::Lost;
-        inner.fault = GraphicsStatus::DeviceLost;
-        inner.backend_ready = false;
-        inner.backend_status = GraphicsStatus::DeviceLost;
-        inner.target = None;
+        inner.mark_lost(GraphicsStatus::DeviceLost);
+        inner.inputs = [None; 3];
         if inner
             .slot
             .as_ref()
@@ -394,8 +458,16 @@ pub struct GraphicsDevice {
 
 impl GraphicsDevice {
     pub fn new() -> (Self, GraphicsHandle) {
+        Self::new_with_programmable(false)
+    }
+
+    pub fn new_programmable() -> (Self, GraphicsHandle) {
+        Self::new_with_programmable(true)
+    }
+
+    fn new_with_programmable(programmable: bool) -> (Self, GraphicsHandle) {
         let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let inner = Arc::new(Mutex::new(Inner::new(instance_id)));
+        let inner = Arc::new(Mutex::new(Inner::new(instance_id, programmable)));
         (
             Self {
                 inner: Arc::clone(&inner),
@@ -414,10 +486,36 @@ struct Target {
 
 struct Slot {
     state: GraphicsSlotState,
-    work: GraphicsWork,
+    key: GraphicsWorkKey,
+    work: Option<GraphicsWork>,
+    accepted: AcceptedOperation,
     taken: bool,
     deadline_ms: Option<u64>,
     status: GraphicsStatus,
+}
+
+#[derive(Clone, Copy)]
+enum AcceptedOperation {
+    Target {
+        object: u32,
+        width: u32,
+        height: u32,
+    },
+    Clear,
+    Present {
+        width: u32,
+        height: u32,
+    },
+    DestroyTarget,
+    CreateInput {
+        object: u32,
+        kind: GraphicsInputKind,
+    },
+    Draw,
+    DestroyInput {
+        kind: GraphicsInputKind,
+    },
+    Reset,
 }
 
 #[derive(Default)]
@@ -438,6 +536,7 @@ struct Registers {
 
 struct Inner {
     instance_id: u64,
+    programmable: bool,
     state: GraphicsState,
     epoch: u32,
     last: u32,
@@ -446,6 +545,7 @@ struct Inner {
     slot: Option<Slot>,
     regs: Registers,
     target: Option<Target>,
+    inputs: [Option<u32>; 3],
     image: Vec<u8>,
     now_ms: u64,
     backend_ready: bool,
@@ -454,9 +554,10 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(instance_id: u64) -> Self {
+    fn new(instance_id: u64, programmable: bool) -> Self {
         Self {
             instance_id,
+            programmable,
             state: GraphicsState::Off,
             epoch: 1,
             last: 0,
@@ -465,6 +566,7 @@ impl Inner {
             slot: None,
             regs: Registers::default(),
             target: None,
+            inputs: [None; 3],
             image: Vec::new(),
             now_ms: 0,
             backend_ready: false,
@@ -481,9 +583,19 @@ impl Inner {
         }
     }
 
+    fn mark_lost(&mut self, status: GraphicsStatus) {
+        self.state = GraphicsState::Lost;
+        self.fault = status;
+        self.backend_ready = false;
+        self.backend_status = status;
+        self.target = None;
+        self.inputs = [None; 3];
+    }
+
     fn begin_reset(&mut self) {
         self.image.clear();
         self.target = None;
+        self.inputs = [None; 3];
         self.slot = None;
         self.reset_work = None;
         self.last = 0;
@@ -506,10 +618,12 @@ impl Inner {
         self.slot = None;
         self.reset_work = Some(Slot {
             state: GraphicsSlotState::Pending,
-            work: GraphicsWork {
+            key,
+            work: Some(GraphicsWork {
                 key,
                 operation: GraphicsOperation::Reset,
-            },
+            }),
+            accepted: AcceptedOperation::Reset,
             taken: false,
             deadline_ms: Some(self.now_ms.saturating_add(RESET_TIMEOUT_MS)),
             status: GraphicsStatus::Ok,
@@ -527,7 +641,7 @@ impl Inner {
                 .slot
                 .as_ref()
                 .map_or(GraphicsSlotState::Empty as u32, |s| s.state as u32),
-            0x24 => self.slot.as_ref().map_or(0, |s| s.work.key.fence),
+            0x24 => self.slot.as_ref().map_or(0, |s| s.key.fence),
             0x28 => self
                 .slot
                 .as_ref()
@@ -558,7 +672,7 @@ impl Inner {
         }
     }
 
-    fn action(&mut self, action: u32) {
+    fn action(&mut self, action: u32, snapshotter: Option<&InputRamSnapshot<'_>>) {
         if matches!(action, 1..=4) {
             if let Err(status) = self.check_epoch() {
                 self.result = status;
@@ -571,7 +685,7 @@ impl Inner {
         }
         self.result = match action {
             1 => self.open(),
-            2 => self.submit(),
+            2 => self.submit(snapshotter),
             3 => self.ack(),
             4 => self.reset(),
             _ => GraphicsStatus::BadCommand,
@@ -603,7 +717,7 @@ impl Inner {
         GraphicsStatus::Ok
     }
 
-    fn submit(&mut self) -> GraphicsStatus {
+    fn submit(&mut self, snapshotter: Option<&InputRamSnapshot<'_>>) -> GraphicsStatus {
         if let Err(e) = self.check_epoch() {
             return e;
         }
@@ -626,7 +740,7 @@ impl Inner {
         if id == 0 || id != self.last + 1 {
             return GraphicsStatus::BadId;
         }
-        let operation = match self.regs.op {
+        let (operation, accepted) = match self.regs.op {
             1 => {
                 if self.regs.object != id
                     || self.regs.c != 0
@@ -645,45 +759,169 @@ impl Inner {
                 if self.target.is_some() {
                     return GraphicsStatus::Limit;
                 }
-                GraphicsOperation::Target {
-                    object: id,
-                    width: self.regs.a,
-                    height: self.regs.b,
-                }
+                let (width, height) = (self.regs.a, self.regs.b);
+                (
+                    GraphicsOperation::Target {
+                        object: id,
+                        width,
+                        height,
+                    },
+                    AcceptedOperation::Target {
+                        object: id,
+                        width,
+                        height,
+                    },
+                )
             }
-            5 | 7 | 8 => {
+            2..=4 => {
+                if !self.programmable {
+                    return GraphicsStatus::Unsupported;
+                }
+                if self.regs.object != id {
+                    return GraphicsStatus::BadArgument;
+                }
+                if self.regs.a != 0 || self.regs.b != 0 || self.regs.c != 0 {
+                    return GraphicsStatus::BadArgument;
+                }
+                if let Err(status) = validate_input_size(self.regs.op, self.regs.bytes) {
+                    return status;
+                }
+                let kind = match self.regs.op {
+                    2 => GraphicsInputKind::Vertices,
+                    3 => GraphicsInputKind::VertexShader,
+                    4 => GraphicsInputKind::PixelShader,
+                    _ => unreachable!(),
+                };
+                if self.inputs[kind.index()].is_some() {
+                    return GraphicsStatus::Limit;
+                }
+                let Some(snapshotter) = snapshotter else {
+                    return GraphicsStatus::Unsupported;
+                };
+                let gpa = u64::from(self.regs.gpa_lo) | (u64::from(self.regs.gpa_hi) << 32);
+                let input = match snapshotter.snapshot(self.regs.op, gpa, self.regs.bytes) {
+                    Ok(input) => OwnedGraphicsInput::from_snapshot(input),
+                    Err(status) => return status,
+                };
+                let operation = match kind {
+                    GraphicsInputKind::Vertices => {
+                        GraphicsOperation::Vertices { object: id, input }
+                    }
+                    GraphicsInputKind::VertexShader => {
+                        GraphicsOperation::VertexShader { object: id, input }
+                    }
+                    GraphicsInputKind::PixelShader => {
+                        GraphicsOperation::PixelShader { object: id, input }
+                    }
+                };
+                (
+                    operation,
+                    AcceptedOperation::CreateInput { object: id, kind },
+                )
+            }
+            5 | 6 | 7 | 8 => {
+                if self.regs.op == 6 && !self.programmable {
+                    return GraphicsStatus::Unsupported;
+                }
                 if self.regs.op == 5 && self.regs.b != 0 {
                     return GraphicsStatus::BadArgument;
                 }
                 if matches!(self.regs.op, 7 | 8) && (self.regs.a != 0 || self.regs.b != 0) {
                     return GraphicsStatus::BadArgument;
                 }
-                if self.regs.c != 0
+                if (self.regs.op != 6 && self.regs.c != 0)
                     || self.regs.gpa_lo != 0
                     || self.regs.gpa_hi != 0
                     || self.regs.bytes != 0
                 {
                     return GraphicsStatus::BadArgument;
                 }
-                let Some(target) = self.target else {
-                    return GraphicsStatus::BadObject;
-                };
-                if self.regs.object != target.object {
-                    return GraphicsStatus::BadObject;
-                }
                 match self.regs.op {
-                    5 => GraphicsOperation::Clear {
-                        object: target.object,
-                        rgba: self.regs.a,
-                    },
-                    7 => GraphicsOperation::Present {
-                        object: target.object,
-                        width: target.width,
-                        height: target.height,
-                    },
-                    8 => GraphicsOperation::Destroy {
-                        object: target.object,
-                    },
+                    5 | 7 => {
+                        let Some(target) = self.target else {
+                            return GraphicsStatus::BadObject;
+                        };
+                        if self.regs.object != target.object {
+                            return GraphicsStatus::BadObject;
+                        }
+                        if self.regs.op == 5 {
+                            (
+                                GraphicsOperation::Clear {
+                                    object: target.object,
+                                    rgba: self.regs.a,
+                                },
+                                AcceptedOperation::Clear,
+                            )
+                        } else {
+                            (
+                                GraphicsOperation::Present {
+                                    object: target.object,
+                                    width: target.width,
+                                    height: target.height,
+                                },
+                                AcceptedOperation::Present {
+                                    width: target.width,
+                                    height: target.height,
+                                },
+                            )
+                        }
+                    }
+                    6 => {
+                        let Some(target) = self.target else {
+                            return GraphicsStatus::BadObject;
+                        };
+                        if self.regs.object != target.object {
+                            return GraphicsStatus::BadObject;
+                        }
+                        if self.inputs[0] != Some(self.regs.a) || self.regs.a == 0 {
+                            return GraphicsStatus::BadObject;
+                        }
+                        if self.inputs[1] != Some(self.regs.b) || self.regs.b == 0 {
+                            return GraphicsStatus::BadObject;
+                        }
+                        if self.inputs[2] != Some(self.regs.c) || self.regs.c == 0 {
+                            return GraphicsStatus::BadObject;
+                        }
+                        (
+                            GraphicsOperation::Draw {
+                                object: target.object,
+                                vertices: self.regs.a,
+                                vertex_shader: self.regs.b,
+                                pixel_shader: self.regs.c,
+                            },
+                            AcceptedOperation::Draw,
+                        )
+                    }
+                    8 => {
+                        if let Some(target) = self
+                            .target
+                            .filter(|target| target.object == self.regs.object)
+                        {
+                            (
+                                GraphicsOperation::Destroy {
+                                    object: target.object,
+                                },
+                                AcceptedOperation::DestroyTarget,
+                            )
+                        } else if let Some(kind) = [
+                            GraphicsInputKind::Vertices,
+                            GraphicsInputKind::VertexShader,
+                            GraphicsInputKind::PixelShader,
+                        ]
+                        .into_iter()
+                        .find(|kind| self.inputs[kind.index()] == Some(self.regs.object))
+                        {
+                            (
+                                GraphicsOperation::DestroyInput {
+                                    object: self.regs.object,
+                                    kind,
+                                },
+                                AcceptedOperation::DestroyInput { kind },
+                            )
+                        } else {
+                            return GraphicsStatus::BadObject;
+                        }
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -697,7 +935,9 @@ impl Inner {
         };
         self.slot = Some(Slot {
             state: GraphicsSlotState::Pending,
-            work: GraphicsWork { key, operation },
+            key,
+            work: Some(GraphicsWork { key, operation }),
+            accepted,
             taken: false,
             deadline_ms: Some(self.now_ms.saturating_add(COMMAND_TIMEOUT_MS)),
             status: GraphicsStatus::Ok,
@@ -718,7 +958,7 @@ impl Inner {
         if slot.state != GraphicsSlotState::Done {
             return GraphicsStatus::BadState;
         }
-        if self.regs.ack_id != slot.work.key.fence {
+        if self.regs.ack_id != slot.key.fence {
             return GraphicsStatus::BadId;
         }
         self.slot = None;
@@ -755,7 +995,7 @@ impl BusDevice for GraphicsDevice {
         match access.offset {
             0x10 => inner.regs.select = value,
             0x14 => inner.regs.expect = value,
-            0x18 => inner.action(value),
+            0x18 => inner.action(value, None),
             0x34 => inner.regs.ack_id = value,
             0x40 => inner.regs.id = value,
             0x44 => inner.regs.op = value,
@@ -768,6 +1008,21 @@ impl BusDevice for GraphicsDevice {
             0x60 => inner.regs.bytes = value,
             _ => {}
         }
+        Ok(())
+    }
+
+    fn write_with_input_snapshot(
+        &mut self,
+        access: DeviceAccess,
+        value: u64,
+        snapshot: &InputRamSnapshot<'_>,
+    ) -> Result<(), DeviceError> {
+        check_access(access)?;
+        if access.offset != 0x18 {
+            return self.write(access, value);
+        }
+        let mut inner = self.inner.lock().expect("graphics lab mutex poisoned");
+        inner.action(value as u32, Some(snapshot));
         Ok(())
     }
 
@@ -802,7 +1057,16 @@ mod tests {
     };
 
     fn bus() -> (MachineBus, GraphicsHandle) {
-        let (device, handle) = GraphicsDevice::new();
+        bus_for_device(GraphicsDevice::new())
+    }
+
+    fn programmable_bus() -> (MachineBus, GraphicsHandle) {
+        bus_for_device(GraphicsDevice::new_programmable())
+    }
+
+    fn bus_for_device(
+        (device, handle): (GraphicsDevice, GraphicsHandle),
+    ) -> (MachineBus, GraphicsHandle) {
         let map = MachineMemoryMap::new(
             36,
             vec![
@@ -1066,7 +1330,7 @@ mod tests {
         }
         write(&mut bus, 0x14, 1);
         write(&mut bus, 0x18, 2);
-        let command_key = handle.inner.lock().unwrap().slot.as_ref().unwrap().work.key;
+        let command_key = handle.inner.lock().unwrap().slot.as_ref().unwrap().key;
         assert!(!handle.complete(command_key, GraphicsCompletion::ok()));
         let command = handle.take_work().unwrap();
         assert!(handle.complete(command.key, GraphicsCompletion::ok()));
@@ -1082,7 +1346,6 @@ mod tests {
             .reset_work
             .as_ref()
             .unwrap()
-            .work
             .key;
         assert!(!handle.complete(reset_key, GraphicsCompletion::ok()));
         let reset = handle.take_work().unwrap();
@@ -1550,5 +1813,259 @@ mod tests {
             snapshot_input(&mut display_bus, 3, crate::DISPLAY_FRAMEBUFFER_BASE, 12),
             Err(GraphicsStatus::BadAddress)
         );
+    }
+
+    #[test]
+    fn programmable_bus_accepts_immutable_inputs_draw_and_typed_destroy() {
+        let (mut bus, handle) = programmable_bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4c, 2), (0x50, 1)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let target = handle.take_work().unwrap();
+        assert!(handle.complete(target.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        for (id, op, gpa, bytes, pattern) in [
+            (2, 2, 0x2000, 36, vec![0x22; 36]),
+            (3, 3, 0x3000, 12, vec![0x33; 12]),
+            (4, 4, 0x4000, 16, vec![0x44; 16]),
+        ] {
+            write_ram(&mut bus, gpa, &pattern);
+            for (offset, value) in [
+                (0x40, id),
+                (0x44, op),
+                (0x48, id),
+                (0x4c, 0),
+                (0x50, 0),
+                (0x54, 0),
+                (0x58, gpa as u32),
+                (0x5c, 0),
+                (0x60, bytes),
+            ] {
+                write(&mut bus, offset, value);
+            }
+            write(&mut bus, 0x14, 1);
+            write(&mut bus, 0x18, 2);
+            write_ram(&mut bus, gpa, &[0xee; 36][..bytes as usize]);
+            let work = handle.take_work().unwrap();
+            let input = match &work.operation {
+                GraphicsOperation::Vertices { input, .. }
+                | GraphicsOperation::VertexShader { input, .. }
+                | GraphicsOperation::PixelShader { input, .. } => input.as_bytes(),
+                _ => panic!("programmable create operation expected"),
+            };
+            assert_eq!(input, pattern);
+            assert!(handle.complete(work.key, GraphicsCompletion::ok()));
+            write(&mut bus, 0x34, id);
+            write(&mut bus, 0x14, 1);
+            write(&mut bus, 0x18, 3);
+        }
+
+        for (offset, value) in [
+            (0x40, 5),
+            (0x44, 6),
+            (0x48, 1),
+            (0x4c, 2),
+            (0x50, 3),
+            (0x54, 4),
+            (0x58, 0),
+            (0x5c, 0),
+            (0x60, 0),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let draw = handle.take_work().unwrap();
+        assert_eq!(
+            draw.operation,
+            GraphicsOperation::Draw {
+                object: 1,
+                vertices: 2,
+                vertex_shader: 3,
+                pixel_shader: 4
+            }
+        );
+        assert!(handle.complete(draw.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 5);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        for (offset, value) in [
+            (0x40, 6),
+            (0x44, 8),
+            (0x48, 2),
+            (0x4c, 0),
+            (0x50, 0),
+            (0x54, 0),
+            (0x58, 0),
+            (0x5c, 0),
+            (0x60, 0),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let destroy = handle.take_work().unwrap();
+        assert_eq!(
+            destroy.operation,
+            GraphicsOperation::DestroyInput {
+                object: 2,
+                kind: GraphicsInputKind::Vertices
+            }
+        );
+        assert!(handle.complete(destroy.key, GraphicsCompletion::ok()));
+    }
+
+    #[test]
+    fn programmable_snapshot_preflight_and_type_capacity_precede_acceptance() {
+        let (mut bus, handle) = programmable_bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 2),
+            (0x48, 1),
+            (0x4c, 0),
+            (0x50, 0),
+            (0x54, 0),
+            (0x58, 0xffff_ffff),
+            (0x5c, 0),
+            (0x60, 35),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadArgument as u32);
+        assert_eq!(read(&mut bus, 0x30), 0);
+        write_ram(&mut bus, 0x2000, &[1; 36]);
+        for (offset, value) in [(0x40, 1), (0x44, 2), (0x48, 1), (0x58, 0x2000), (0x60, 36)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let first = handle.take_work().unwrap();
+        assert!(handle.complete(first.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+        for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 2), (0x58, u32::MAX), (0x60, 8)] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadArgument as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+        for (offset, value) in [
+            (0x40, 2),
+            (0x44, 2),
+            (0x48, 2),
+            (0x58, u32::MAX),
+            (0x60, 36),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Limit as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+    }
+
+    #[test]
+    fn programmable_reset_clears_live_inputs_and_reuses_ids_only_in_new_epoch() {
+        let (mut bus, handle) = programmable_bus();
+        open(&mut bus, &handle);
+        write_ram(&mut bus, 0x2000, &[0x5a; 36]);
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 2),
+            (0x48, 1),
+            (0x4c, 0),
+            (0x50, 0),
+            (0x54, 0),
+            (0x58, 0x2000),
+            (0x5c, 0),
+            (0x60, 36),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 2);
+        let old = handle.take_work().unwrap();
+        assert!(handle.complete(old.key, GraphicsCompletion::ok()));
+        write(&mut bus, 0x34, 1);
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 3);
+
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        let reset = handle.take_work().unwrap();
+        assert!(handle.complete(reset.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x0c), 2);
+        handle.set_backend_ready(true);
+        write(&mut bus, 0x10, VERSION);
+        write(&mut bus, 0x14, 2);
+        write(&mut bus, 0x18, 1);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Ok as u32);
+
+        write_ram(&mut bus, 0x2000, &[0xa5; 36]);
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 2),
+            (0x48, 1),
+            (0x4c, 0),
+            (0x50, 0),
+            (0x54, 0),
+            (0x58, 0x2000),
+            (0x5c, 0),
+            (0x60, 36),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        write(&mut bus, 0x14, 2);
+        write(&mut bus, 0x18, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Ok as u32);
+        let new = handle.take_work().unwrap();
+        match new.operation {
+            GraphicsOperation::Vertices {
+                object: 1,
+                ref input,
+            } => assert_eq!(input.as_bytes(), &[0xa5; 36]),
+            _ => panic!("reset must allow a fresh object ID in the new epoch"),
+        }
+    }
+
+    #[test]
+    fn programmable_input_cannot_be_loaded_through_shared_mmio_path() {
+        let (mut bus, handle) = programmable_bus();
+        open(&mut bus, &handle);
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 2),
+            (0x48, 1),
+            (0x4c, 0),
+            (0x50, 0),
+            (0x54, 0),
+            (0x58, u32::MAX),
+            (0x5c, 0),
+            (0x60, 36),
+        ] {
+            write(&mut bus, offset, value);
+        }
+        bus.write_mmio_shared(
+            0,
+            GuestPhysicalAddress::new(LAB_BASE + 0x18),
+            AccessWidth::Dword,
+            2,
+        )
+        .unwrap();
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Unsupported as u32);
+        assert_eq!(read(&mut bus, 0x30), 0);
+        assert!(handle.take_work().is_none());
     }
 }

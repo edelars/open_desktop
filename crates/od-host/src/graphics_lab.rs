@@ -11,6 +11,8 @@ use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, target_os = "macos"))]
+use od_machine::graphics_lab::GraphicsInputKind;
 use od_machine::graphics_lab::{
     GraphicsCompletion, GraphicsDevice, GraphicsHandle, GraphicsImage, GraphicsOperation,
     GraphicsStatus, GraphicsWork, LAB_BASE, LAB_SIZE, VERSION,
@@ -116,6 +118,40 @@ unsafe extern "C" {
     ) -> i32;
     fn od_graphics_lab_metal_destroy_target(
         context: *mut MetalContext,
+        out_facts: *mut MetalFacts,
+    ) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn od_graphics_lab_metal_create_vertices(
+        context: *mut MetalContext,
+        id: u32,
+        bytes: *const u8,
+        len: usize,
+    ) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn od_graphics_lab_metal_create_shader(
+        context: *mut MetalContext,
+        id: u32,
+        stage: u32,
+        tokens: *const u8,
+        token_len: usize,
+        msl: *const u8,
+        msl_len: usize,
+    ) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn od_graphics_lab_metal_destroy_resource(
+        context: *mut MetalContext,
+        id: u32,
+        kind: u32,
+    ) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn od_graphics_lab_metal_draw(
+        context: *mut MetalContext,
+        vertices_id: u32,
+        vertex_shader_id: u32,
+        pixel_shader_id: u32,
+        clockwise_front: u32,
+        event_value: u64,
+        timeout_ms: u32,
         out_facts: *mut MetalFacts,
     ) -> i32;
     #[cfg(test)]
@@ -302,6 +338,7 @@ fn native_status(code: i32) -> GraphicsStatus {
         3 => GraphicsStatus::NoMemory,
         5 => GraphicsStatus::Timeout,
         2 => GraphicsStatus::Unsupported,
+        8 => GraphicsStatus::Compile,
         _ => GraphicsStatus::DeviceLost,
     }
 }
@@ -376,6 +413,19 @@ fn process_work(
             GraphicsOperation::Destroy { .. } => {
                 od_graphics_lab_metal_destroy_target(context, &mut facts)
             }
+            GraphicsOperation::Vertices { .. }
+            | GraphicsOperation::VertexShader { .. }
+            | GraphicsOperation::PixelShader { .. }
+            | GraphicsOperation::Draw { .. }
+            | GraphicsOperation::DestroyInput { .. } => {
+                #[cfg(all(test, target_os = "macos"))]
+                return process_programmable_work(work, context, timeout_ms);
+                #[cfg(not(all(test, target_os = "macos")))]
+                return Ok((
+                    GraphicsCompletion::failed(GraphicsStatus::Unsupported),
+                    facts,
+                ));
+            }
             GraphicsOperation::Reset => return Err(70),
         }
     };
@@ -384,6 +434,103 @@ fn process_work(
     } else {
         Ok((GraphicsCompletion::failed(native_status(status)), facts))
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn process_programmable_work(
+    work: &GraphicsWork,
+    context: *mut MetalContext,
+    timeout_ms: u32,
+) -> Result<(GraphicsCompletion, MetalFacts), i32> {
+    let mut facts = MetalFacts::default();
+    let status = unsafe {
+        match &work.operation {
+            GraphicsOperation::Vertices { object, input } => {
+                if let Err(error) = shader::validate_vertices(input.as_bytes()) {
+                    return Ok((GraphicsCompletion::failed(error.code), facts));
+                }
+                od_graphics_lab_metal_create_vertices(
+                    context,
+                    *object,
+                    input.as_bytes().as_ptr(),
+                    input.as_bytes().len(),
+                )
+            }
+            GraphicsOperation::VertexShader { object, input } => {
+                match process_shader_create(
+                    context,
+                    *object,
+                    GraphicsInputKind::VertexShader,
+                    shader::Stage::Vertex,
+                    input.as_bytes(),
+                ) {
+                    Ok(status) => status,
+                    Err(status) => return Ok((GraphicsCompletion::failed(status), facts)),
+                }
+            }
+            GraphicsOperation::PixelShader { object, input } => {
+                match process_shader_create(
+                    context,
+                    *object,
+                    GraphicsInputKind::PixelShader,
+                    shader::Stage::Fragment,
+                    input.as_bytes(),
+                ) {
+                    Ok(status) => status,
+                    Err(status) => return Ok((GraphicsCompletion::failed(status), facts)),
+                }
+            }
+            GraphicsOperation::Draw {
+                vertices,
+                vertex_shader,
+                pixel_shader,
+                ..
+            } => od_graphics_lab_metal_draw(
+                context,
+                *vertices,
+                *vertex_shader,
+                *pixel_shader,
+                1,
+                u64::from(work.key.fence),
+                timeout_ms,
+                &mut facts,
+            ),
+            GraphicsOperation::DestroyInput { object, kind } => {
+                od_graphics_lab_metal_destroy_resource(context, *object, *kind as u32)
+            }
+            _ => return Err(70),
+        }
+    };
+    if status == 0 {
+        Ok((GraphicsCompletion::ok(), facts))
+    } else {
+        Ok((GraphicsCompletion::failed(native_status(status)), facts))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn process_shader_create(
+    context: *mut MetalContext,
+    object: u32,
+    kind: GraphicsInputKind,
+    stage: shader::Stage,
+    tokens: &[u8],
+) -> Result<i32, GraphicsStatus> {
+    let translated = match shader::translate(tokens, stage) {
+        Ok(translated) => translated,
+        Err(error) => return Err(error.code),
+    };
+    Ok(unsafe {
+        od_graphics_lab_metal_create_shader(
+            context,
+            object,
+            kind as u32,
+            tokens.as_ptr(),
+            tokens.len(),
+            translated.msl.as_bytes().as_ptr(),
+            translated.msl.len(),
+        )
+    })
 }
 
 fn expected_bgrx(width: u32, height: u32, rgba: u32) -> Result<Vec<u8>, i32> {
@@ -767,15 +914,16 @@ mod tests {
         let (target, _) = bus
             .submit(clock, epoch, 1, OP_TARGET, 1, 1, 1)
             .expect("TARGET is accepted");
+        let key = target.key;
         bus.handle.signal_loss();
         assert_eq!(
-            bus.finish(clock, target.clone(), GraphicsCompletion::ok())
+            bus.finish(clock, target, GraphicsCompletion::ok())
                 .expect("loss publishes a terminal device result"),
             GraphicsStatus::DeviceLost
         );
         bus.ack_and_verify_hidden(epoch, 1)
             .expect("terminal loss can be acknowledged");
-        assert!(!bus.handle.complete(target.key, GraphicsCompletion::ok()));
+        assert!(!bus.handle.complete(key, GraphicsCompletion::ok()));
         assert_eq!(bus.read(REG_SLOT).expect("slot read"), 0);
     }
 }

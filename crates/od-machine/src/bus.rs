@@ -14,6 +14,26 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 
+/// Narrow, temporary view used only by the exclusive S10B graphics-lab MMIO write.
+/// Its constructor is private to this module; devices can request a validated owned input copy
+/// but cannot inspect or alias machine RAM.
+#[cfg(any(test, feature = "graphics-lab"))]
+pub struct InputRamSnapshot<'a> {
+    memory: &'a PhysicalMemory,
+}
+
+#[cfg(any(test, feature = "graphics-lab"))]
+impl InputRamSnapshot<'_> {
+    pub fn snapshot(
+        &self,
+        opcode: u32,
+        gpa: u64,
+        bytes: u32,
+    ) -> Result<Vec<u8>, crate::graphics_lab::GraphicsStatus> {
+        crate::graphics_lab::snapshot_input_from_memory(self.memory, opcode, gpa, bytes)
+    }
+}
+
 fn overlaps(first: GuestPhysicalRange, second: GuestPhysicalRange) -> bool {
     u128::from(first.start().get()) < second.end_exclusive()
         && u128::from(second.start().get()) < first.end_exclusive()
@@ -146,6 +166,18 @@ pub trait BusDevice: Send {
     /// effect is committed. Implementations validate the complete operation
     /// before applying its synchronous effect.
     fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError>;
+
+    /// Exclusive physical-write path for the graphics lab's synchronous guest-RAM snapshot.
+    /// Other devices keep the ordinary write behavior by default.
+    #[cfg(any(test, feature = "graphics-lab"))]
+    fn write_with_input_snapshot(
+        &mut self,
+        access: DeviceAccess,
+        value: u64,
+        _snapshot: &InputRamSnapshot<'_>,
+    ) -> Result<(), DeviceError> {
+        self.write(access, value)
+    }
 
     /// Sample the currently executing instruction's board time on demand.
     /// Devices with no time-dependent I/O use their ordinary access method.
@@ -2476,6 +2508,19 @@ impl MachineBus {
             }
             MemoryRegionKind::Mmio => {
                 let (device_index, access) = self.mmio_target(address, width)?;
+                #[cfg(any(test, feature = "graphics-lab"))]
+                {
+                    let snapshot = InputRamSnapshot {
+                        memory: &self.memory,
+                    };
+                    return exclusive_devices(&mut self.devices)[device_index]
+                        .write_with_input_snapshot(access, value & width.mask(), &snapshot)
+                        .map_err(|source| BusAccessError::Device {
+                            device_index,
+                            source,
+                        });
+                }
+                #[cfg(not(any(test, feature = "graphics-lab")))]
                 exclusive_devices(&mut self.devices)[device_index]
                     .write(access, value & width.mask())
                     .map_err(|source| BusAccessError::Device {
