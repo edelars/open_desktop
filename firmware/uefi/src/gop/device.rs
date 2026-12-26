@@ -5,6 +5,8 @@ use core::{
     sync::atomic::{Ordering, compiler_fence},
 };
 
+#[cfg(feature = "s8-20-nvme-fixture")]
+use crate::pci::{self, ConfigSpace};
 use crate::{
     acpi::manifest::device_type,
     handoff::{Handoff, region_kind},
@@ -15,6 +17,14 @@ pub(super) const REGISTERS_BASE: u64 = 0xfc00_0000;
 pub(super) const REGISTERS_BYTES: u64 = 0x1000;
 const FRAMEBUFFER_BASE: u64 = 0xf800_0000;
 const FRAMEBUFFER_BYTES: u64 = 0x0240_0000;
+#[cfg(feature = "s8-20-nvme-fixture")]
+const PCI_DISPLAY_DEVICE: u8 = 3;
+#[cfg(feature = "s8-20-nvme-fixture")]
+const PCI_ID: u16 = 0x00;
+#[cfg(feature = "s8-20-nvme-fixture")]
+const PCI_VENDOR_DEVICE: u32 = 0x0001_4f44;
+#[cfg(feature = "s8-20-nvme-fixture")]
+const PCI_DISPLAY_CLASS: u32 = 0x038000;
 const SIGNATURE: u32 = 0x4246_444f;
 const BGRX8888: u32 = 1;
 pub(super) const PIXEL_BYTES: usize = 4;
@@ -113,6 +123,19 @@ impl Display {
         }
         // SAFETY: the exact register window and its framebuffer are mapped by the board.
         unsafe {
+            #[cfg(feature = "s8-20-nvme-fixture")]
+            if let Some(ecam_base) = pci::ecam_window(handoff).map_err(|_| Status::DEVICE_ERROR)? {
+                // SAFETY: ecam_window validated a present bus-0 ECAM window in the handoff.
+                let ecam = pci::Ecam::new(ecam_base);
+                let second_framebuffer = handoff.regions().any(|region| {
+                    region.kind == region_kind::FRAMEBUFFER
+                        && region.owner == owner
+                        && region.attrs == 1
+                        && region.base == 0xf400_0000
+                        && region.length == FRAMEBUFFER_BYTES
+                });
+                enable_fixture_pci_display(&ecam, second_framebuffer)?;
+            }
             if Self::read(ID) != SIGNATURE
                 || Self::read(VERSION) != 2
                 || Self::read(CAPS) & CAPS_MODE_LIST == 0
@@ -199,4 +222,160 @@ impl Display {
         // SAFETY: every caller validated this fixed MMIO window and uses aligned dword registers.
         unsafe { ptr::write_volatile(ptr::with_exposed_provenance_mut(address), value) };
     }
+}
+
+#[cfg(all(test, feature = "s8-20-nvme-fixture"))]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct MockConfig {
+        registers: [Cell<u32>; 16],
+        writes: [Cell<u32>; 2],
+        write_count: Cell<usize>,
+        ignore_command_write: bool,
+    }
+
+    impl MockConfig {
+        fn display(command: u32) -> Self {
+            let mut registers = [0; 16];
+            registers[(PCI_ID / 4) as usize] = PCI_VENDOR_DEVICE;
+            registers[(pci::CLASS_REGISTER / 4) as usize] = PCI_DISPLAY_CLASS << 8;
+            registers[(pci::COMMAND_REGISTER / 4) as usize] = command;
+            registers[(pci::BAR0_LOW / 4) as usize] = 0xfc00_0000;
+            registers[((pci::BAR0_LOW + 4) / 4) as usize] = 0xf800_0000;
+            registers[((pci::BAR0_LOW + 8) / 4) as usize] = 0xf400_0000;
+            Self {
+                registers: registers.map(Cell::new),
+                writes: [Cell::new(0), Cell::new(0)],
+                write_count: Cell::new(0),
+                ignore_command_write: false,
+            }
+        }
+    }
+
+    impl ConfigSpace for MockConfig {
+        fn read(&self, device: u8, function: u8, register: u16) -> u32 {
+            assert_eq!((device, function), (PCI_DISPLAY_DEVICE, 0));
+            self.registers[(register / 4) as usize].get()
+        }
+
+        fn write(&self, device: u8, function: u8, register: u16, value: u32) {
+            assert_eq!((device, function), (PCI_DISPLAY_DEVICE, 0));
+            assert_eq!(register, pci::COMMAND_REGISTER);
+            let index = (register / 4) as usize;
+            if !self.ignore_command_write {
+                let status = self.registers[index].get() & 0xffff_0000;
+                self.registers[index].set(status | (value & 0xffff));
+            }
+            let count = self.write_count.get();
+            self.writes[count].set(value);
+            self.write_count.set(count + 1);
+        }
+    }
+
+    #[test]
+    fn pci_fixture_display_enables_mse_without_bus_master_or_status_w1c() {
+        let source = MockConfig::display(0x00a0_0000);
+
+        assert_eq!(enable_fixture_pci_display(&source, true), Ok(true));
+        assert_eq!(source.read(3, 0, pci::COMMAND_REGISTER), 0x00a0_0002);
+        assert_eq!(source.write_count.get(), 1);
+        assert_eq!(source.writes[0].get(), 0x0000_0002);
+    }
+
+    #[test]
+    fn pci_foreign_function_is_untouched() {
+        let source = MockConfig::display(0);
+        source.registers[(PCI_ID / 4) as usize].set(0x1234_5678);
+
+        assert_eq!(enable_fixture_pci_display(&source, true), Ok(false));
+        assert_eq!(source.write_count.get(), 0);
+    }
+
+    #[test]
+    fn pci_invalid_handoff_bars_and_command_are_rejected_before_write() {
+        let missing_second_framebuffer = MockConfig::display(0);
+        assert_eq!(
+            enable_fixture_pci_display(&missing_second_framebuffer, false),
+            Err(Status::DEVICE_ERROR)
+        );
+
+        let bad_bar = MockConfig::display(0);
+        bad_bar.registers[(pci::BAR0_LOW / 4) as usize].set(0xfc00_0004);
+        assert_eq!(
+            enable_fixture_pci_display(&bad_bar, true),
+            Err(Status::DEVICE_ERROR)
+        );
+
+        for command in [pci::COMMAND_MEMORY_SPACE, pci::COMMAND_BUS_MASTER] {
+            let config = MockConfig::display(command);
+            assert_eq!(
+                enable_fixture_pci_display(&config, true),
+                Err(Status::DEVICE_ERROR)
+            );
+            assert_eq!(config.write_count.get(), 0);
+        }
+    }
+
+    #[test]
+    fn pci_mse_readback_failure_is_reported() {
+        let mut config = MockConfig::display(0);
+        config.ignore_command_write = true;
+
+        assert_eq!(
+            enable_fixture_pci_display(&config, true),
+            Err(Status::DEVICE_ERROR)
+        );
+        assert_eq!(config.write_count.get(), 1);
+    }
+}
+
+/// Enables only the exact test-fixture display function. A nonmatching function is left alone so
+/// the fixed-address GOP path remains available on ordinary firmware and boards.
+#[cfg(feature = "s8-20-nvme-fixture")]
+fn enable_fixture_pci_display(
+    config: &impl ConfigSpace,
+    second_framebuffer: bool,
+) -> Result<bool, Status> {
+    let identity = config.read(PCI_DISPLAY_DEVICE, 0, PCI_ID);
+    if identity != PCI_VENDOR_DEVICE
+        || config.read(PCI_DISPLAY_DEVICE, 0, pci::CLASS_REGISTER) >> 8 != PCI_DISPLAY_CLASS
+    {
+        return Ok(false);
+    }
+    if !second_framebuffer {
+        return Err(Status::DEVICE_ERROR);
+    }
+
+    // The fixture contract uses 32-bit, non-prefetchable BARs. Checking the complete low dword
+    // also rejects I/O, 64-bit, and prefetchable BAR encodings before Command is touched.
+    for (register, expected) in [
+        (pci::BAR0_LOW, 0xfc00_0000),
+        (pci::BAR0_LOW + 4, 0xf800_0000),
+        (pci::BAR0_LOW + 8, 0xf400_0000),
+    ] {
+        if config.read(PCI_DISPLAY_DEVICE, 0, register) != expected {
+            return Err(Status::DEVICE_ERROR);
+        }
+    }
+
+    let command = config.read(PCI_DISPLAY_DEVICE, 0, pci::COMMAND_REGISTER);
+    let command_bits = command & 0xffff;
+    if command_bits & pci::COMMAND_MEMORY_SPACE != 0 || command_bits & pci::COMMAND_BUS_MASTER != 0
+    {
+        return Err(Status::DEVICE_ERROR);
+    }
+    // The upper half is PCI Status and contains W1C bits. Write zeros there, preserving only
+    // the low command bits while setting MSE; this cannot acknowledge a pending status bit.
+    config.write(
+        PCI_DISPLAY_DEVICE,
+        0,
+        pci::COMMAND_REGISTER,
+        command_bits | pci::COMMAND_MEMORY_SPACE,
+    );
+    if config.read(PCI_DISPLAY_DEVICE, 0, pci::COMMAND_REGISTER) & pci::COMMAND_MEMORY_SPACE == 0 {
+        return Err(Status::DEVICE_ERROR);
+    }
+    Ok(true)
 }
