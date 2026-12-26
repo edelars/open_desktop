@@ -180,3 +180,11 @@ codegen-units = 1
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[[bin]]
+name = "display-delivery"
+path = "display-delivery/main.rs"
+required-features = ["s8-20-nvme-fixture"]
+test = false
+bench = false
+doc = false
