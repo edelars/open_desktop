@@ -23,6 +23,7 @@ use od_machine::graphics_lab::{
     GraphicsSlotState, GraphicsStatus, GraphicsWork, GraphicsWorkKey, LAB_BASE, VERSION,
 };
 use od_machine::{AccessWidth, DISPLAY_FORMAT_BGRX8888, DisplayMode, GuestPhysicalAddress};
+use std::io::Write;
 use std::mem::size_of;
 use std::ptr;
 use std::time::Instant;
@@ -90,7 +91,7 @@ pub struct OdGraphicsLabDisplay {
 
 impl Owner {
     fn begin(scene: u32) -> Result<Self, i32> {
-        if scene != 1 && scene != 2 {
+        if !(1..=4).contains(&scene) {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
         let clock_origin = Instant::now();
@@ -101,6 +102,61 @@ impl Owner {
         }
         .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
         let metal = NativeMetal::create()?;
+        if scene >= 3 {
+            lab.graphics.set_backend_ready(true);
+            let guest_scene = scene - 2;
+            let report =
+                super::display::client::run(&mut lab, metal.0, guest_scene, CLEAR_NAVY_RGBA)
+                    .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+            let expected_draw_fence = if guest_scene == 1 { 0 } else { 6 };
+            let expected_present_fence = if guest_scene == 1 { 3 } else { 7 };
+            if report.scene != guest_scene
+                || report.epoch != 1
+                || report.draw_fence != expected_draw_fence
+                || report.present_fence != expected_present_fence
+                || report.event_value != u64::from(expected_present_fence)
+                || report.frame.generation != 1
+                || report.mode != report.frame.mode
+                || report.mode_revision != 1
+                || report.frame.mode_change_count != 1
+                || report.hlt_status != 0
+                || report.steps == 0
+                || report.rep_continuations == 0
+                || report.memory_operations / 2 < report.framebuffer_words
+                || report.framebuffer_words != 480_000
+                || !report.ack_visible
+            {
+                return Err(STATUS_INTERNAL_ERROR_I32);
+            }
+            writeln!(
+                std::io::stderr().lock(),
+                "OD_GRAPHICS_X86 scene={scene} guest_scene={} epoch={} present_fence={} generation={} mode_change_count={} hlt_status={} steps={} rep_continuations={} framebuffer_words={}",
+                report.scene,
+                report.epoch,
+                report.present_fence,
+                report.frame.generation,
+                report.mode_revision,
+                report.hlt_status,
+                report.steps,
+                report.rep_continuations,
+                report.framebuffer_words,
+            )
+            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+            return Ok(Self {
+                lab,
+                mode: report.mode,
+                mode_revision: report.mode_revision,
+                trace: OdGraphicsLabTraceV1 {
+                    scene,
+                    epoch: report.epoch,
+                    draw_fence: report.draw_fence,
+                    present_fence: report.present_fence,
+                    event_value: report.event_value,
+                },
+                frame: report.frame,
+                read_done: false,
+            });
+        }
         let mode = DisplayMode {
             width: 800,
             height: 600,
@@ -451,7 +507,7 @@ pub unsafe extern "C" fn od_graphics_lab_display_begin_v1(
         return STATUS_INVALID_ARGUMENT_I32;
     }
     unsafe { out_owner.write(ptr::null_mut()) };
-    if scene != 1 && scene != 2 {
+    if !(1..=4).contains(&scene) {
         return STATUS_INVALID_ARGUMENT_I32;
     }
     let owner = match Owner::begin(scene) {
@@ -568,6 +624,16 @@ mod tests {
             assert_eq!(
                 od_graphics_lab_display_begin_v1(
                     0,
+                    &mut owner,
+                    mode.as_mut_ptr(),
+                    trace.as_mut_ptr()
+                ),
+                STATUS_INVALID_ARGUMENT as i32
+            );
+            assert!(owner.is_null());
+            assert_eq!(
+                od_graphics_lab_display_begin_v1(
+                    5,
                     &mut owner,
                     mode.as_mut_ptr(),
                     trace.as_mut_ptr()
@@ -701,6 +767,61 @@ mod tests {
                 STATUS_INVALID_ARGUMENT
             );
             od_graphics_lab_display_destroy_v1(raw_owner);
+        }
+    }
+
+    #[test]
+    fn real_x86_guest_scenes_return_guest_frame_and_trace() {
+        for (scene, draw_fence, present_fence, event_value) in [(3, 0, 3, 3), (4, 6, 7, 7)] {
+            let mut raw_owner = ptr::null_mut();
+            let mut mode_out = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
+            let mut trace_out = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+            let status = unsafe {
+                od_graphics_lab_display_begin_v1(
+                    scene,
+                    &mut raw_owner,
+                    mode_out.as_mut_ptr(),
+                    trace_out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(status, 0, "scene {scene}");
+            assert!(!raw_owner.is_null());
+            let mode = unsafe { mode_out.assume_init() };
+            let trace = unsafe { trace_out.assume_init() };
+            assert_eq!(trace.scene, scene);
+            assert_eq!(trace.epoch, 1);
+            assert_eq!(trace.draw_fence, draw_fence);
+            assert_eq!(trace.present_fence, present_fence);
+            assert_eq!(trace.event_value, event_value);
+            assert_eq!(mode.generation, 1);
+            assert_eq!(mode.mode_change_count, 1);
+
+            let frame_len = mode.stride as usize * mode.height as usize;
+            let mut pixels = vec![0u8; frame_len];
+            let mut info = OdDisplayFrameInfo {
+                abi_version: ABI_VERSION,
+                struct_size: size_of::<OdDisplayFrameInfo>() as u32,
+                width: 0,
+                height: 0,
+                stride: 0,
+                format: 0,
+                reserved0: 0,
+                reserved1: 0,
+                generation: 0,
+                mode_change_count: 0,
+            };
+            let read_status = unsafe {
+                od_graphics_lab_display_read_v1(
+                    raw_owner,
+                    pixels.as_mut_ptr(),
+                    pixels.len(),
+                    &mut info,
+                )
+            };
+            assert_eq!(read_status, 0, "scene {scene}");
+            assert_eq!(info.generation, 1);
+            assert_eq!(info.mode_change_count, 1);
+            unsafe { od_graphics_lab_display_destroy_v1(raw_owner) };
         }
     }
 }

@@ -15,7 +15,9 @@ import ODShared
 // the frames of FRAME_TRANSPORT_V1.md in a Metal window, or, with `--dump-frame PATH`, renders offscreen
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
-// usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
+// usage: display-viewer --vmhost PATH [--profile pattern|probe|graphics-a|graphics-b|graphics-x86-a|graphics-x86-b]
+//   [--dump-frame PATH | --dump-drawable PATH] [--dump-size WxH] [--backing-scale S]
+//   [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
 // S10-15 `--window-lifecycle-smoke` (test-only): profile-4 two-screen AppKit window creation, frame, close and teardown assertions.
 //
 // S10-24 `--watch-ms N` (test-only, offscreen, no window, no dump): prints one `viewer-state: ...` line for every change of the
@@ -60,6 +62,13 @@ private enum ViewerError: Error, CustomStringConvertible {
 }
 
 private struct ViewerConfig {
+    private static let graphicsProfileScenes = [
+        "graphics-a": 1,
+        "graphics-b": 2,
+        "graphics-x86-a": 3,
+        "graphics-x86-b": 4,
+    ]
+
     var vmhost: String
     var profile = "pattern"
     var benchmarkImage: String?
@@ -89,13 +98,7 @@ private struct ViewerConfig {
     var cursorTest: (x: Int, y: Int, hotX: Int, hotY: Int, enabled: Bool, translucent: Bool)?
 
     var mode: PresentMode { pixelExact ? .pixelExact : .fit }
-    var graphicsScene: Int? {
-        switch profile {
-        case "graphics-a": return 1
-        case "graphics-b": return 2
-        default: return nil
-        }
-    }
+    var graphicsScene: Int? { Self.graphicsProfileScenes[profile] }
 
     static func parse(_ args: [String]) throws -> ViewerConfig {
         var values: [String: String] = [:]
@@ -160,7 +163,7 @@ private struct ViewerConfig {
         if let profile = values["profile"] {
             var supported = profile == "pattern" || profile == "probe" || profile == "benchmark"
 #if OD_GRAPHICS_LAB
-            supported = supported || profile == "graphics-a" || profile == "graphics-b"
+            supported = supported || Self.graphicsProfileScenes[profile] != nil
 #endif
             guard supported else {
                 throw ViewerError.usage("unsupported --profile \(profile) (`pattern`, `probe`, or `benchmark`)")
@@ -231,7 +234,7 @@ private struct ViewerConfig {
             }
         }
         if config.dumpDrawablePath != nil && config.graphicsScene == nil {
-            throw ViewerError.usage("--dump-drawable needs --profile graphics-a or graphics-b")
+            throw ViewerError.usage("--dump-drawable needs a graphics-lab profile")
         }
 #else
         if config.dumpDrawablePath != nil {
@@ -703,16 +706,15 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
     }
     guard let rendered, let frameSize else { throw ViewerError.metal("offscreen render failed") }
 #if OD_GRAPHICS_LAB
-    if config.profile == "graphics-a" || config.profile == "graphics-b" {
+    if let scene = config.graphicsScene {
         guard frameSize.width == 800, frameSize.height == 600, rendered.width == 800,
               rendered.height == 600, generation == 1, let accepted,
-              accepted.modeChangeCount > 0, status == 0 else {
+              accepted.modeChangeCount > 0, (scene < 3 || accepted.modeChangeCount == 1), status == 0 else {
             throw ViewerError.state("graphics-lab frame or VMHost status mismatch (VMHost exit status \(status))")
         }
         guard FileManager.default.createFile(atPath: dumpPath, contents: Data(rendered.pixels)) else {
             throw ViewerError.io("cannot write \(dumpPath)")
         }
-        let scene = config.profile == "graphics-a" ? 1 : 2
         fputs("OD_GRAPHICS_VIEWER scene=\(scene) generation=\(generation) mode_change_count=\(accepted.modeChangeCount) vmhost_status=\(status)\n", stderr)
         return
     }

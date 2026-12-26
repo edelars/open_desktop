@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Signed VMHost Metal/readback smoke for the S10B graphics lab (host path only).
+"""Signed VMHost Metal/readback smoke for host graphics and guest x86 lab profiles.
 
 Usage:
   python3 tests/system/graphics_lab_smoke.py [--vmhost PATH]
@@ -257,10 +257,31 @@ def compare_graphics_dump(output: Path, scene: int, profile: str) -> int:
     return len(actual)
 
 
+def check_x86_trace(lines: list[str], scene: int, guest_scene: int, present_fence: int, mode_change_count: int,
+                    profile: str) -> None:
+    traces = [line for line in lines if line.startswith("OD_GRAPHICS_X86 ")]
+    if scene < 3:
+        check(not traces, f"{profile}: unexpected x86 trace: {traces!r}")
+        return
+    check(len(traces) == 1, f"{profile}: expected one x86 trace line, got {traces!r}")
+    trace = parse_fields(traces[0], "OD_GRAPHICS_X86", profile)
+    expected = {"scene": scene, "guest_scene": guest_scene, "epoch": 1, "present_fence": present_fence,
+                "generation": 1, "mode_change_count": mode_change_count, "hlt_status": 0,
+                "framebuffer_words": 480_000}
+    check(set(trace) == set(expected) | {"steps", "rep_continuations"} and
+          all(trace.get(key) == value for key, value in expected.items()) and
+          type(trace.get("steps")) is int and trace["steps"] > 0 and
+          type(trace.get("rep_continuations")) is int and trace["rep_continuations"] > 0,
+          f"{profile}: x86 trace mismatch: {trace}")
+
+
 def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool = False) -> None:
-    for scene, profile, draw_fence, present_fence, event in (
-        (1, "graphics-a", 0, 3, 3),
-        (2, "graphics-b", 6, 7, 7),
+    # The x86 scenes reuse the A/B guest images as pixel oracles while retaining their own scene IDs.
+    for scene, profile, guest_scene, draw_fence, present_fence, event in (
+        (1, "graphics-a", 1, 0, 3, 3),
+        (2, "graphics-b", 2, 6, 7, 7),
+        (3, "graphics-x86-a", 1, 0, 3, 3),
+        (4, "graphics-x86-b", 2, 6, 7, 7),
     ):
         output = workdir / f"{profile}.bgrx"
         result = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
@@ -285,7 +306,8 @@ def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool
         check(observed == {"scene": scene, "generation": 1,
                            "mode_change_count": owner["mode_change_count"], "vmhost_status": 0},
               f"{profile}: viewer trace does not match owner/revision: {observed}")
-        actual_length = compare_graphics_dump(output, scene, profile)
+        check_x86_trace(lines, scene, guest_scene, present_fence, owner["mode_change_count"], profile)
+        actual_length = compare_graphics_dump(output, guest_scene, profile)
         print(f"{profile}: ODFT frame ok generation=1 mode_change_count=1 fence={present_fence} bytes={actual_length}")
         if window:
             drawable = workdir / f"{profile}.drawable.bgrx"
@@ -305,11 +327,13 @@ def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool
             drawable_owner = parse_fields(drawable_owner_lines[0], "OD_GRAPHICS_LAB", profile)
             check(drawable_owner == owner,
                   f"{profile}: drawable owner trace differs from headless run: {drawable_owner}")
+            check_x86_trace(visible.stderr.splitlines(), scene, guest_scene, present_fence,
+                            owner["mode_change_count"], profile)
             trace = parse_fields(drawable_lines[0], "OD_GRAPHICS_DRAWABLE", profile)
             check(trace == {"scene": scene, "generation": 1, "mode_change_count": 1,
                             "vmhost_status": 0, "width": 800, "height": 600, "presented": 1},
                   f"{profile}: drawable trace mismatch: {trace}")
-            drawable_length = compare_graphics_dump(drawable, scene, f"{profile} drawable")
+            drawable_length = compare_graphics_dump(drawable, guest_scene, f"{profile} drawable")
             print(f"{profile}: visible drawable ok generation=1 mode_change_count=1 presented=1 bytes={drawable_length}")
 
 
@@ -378,11 +402,11 @@ def expect_unsupported(source: Path, workdir: Path) -> None:
 def expect_graphics_profile_unsupported(source: Path, viewer: Path, workdir: Path) -> None:
     signed = workdir / "od-vmhost-profile-negative"
     copy_and_sign(source, signed)
-    for profile in ("graphics-a", "graphics-b"):
+    for profile in ("graphics-a", "graphics-b", "graphics-x86-a", "graphics-x86-b"):
         result = run([str(signed), "--socket-fd", "3", "--display-smoke", profile])
         check(result.returncode == 1 and "usage:" in result.stderr,
               f"ordinary VMHost {profile} did not fail for profile usage: exit={result.returncode}, stderr={result.stderr!r}")
-    for profile in ("graphics-a", "graphics-b"):
+    for profile in ("graphics-a", "graphics-b", "graphics-x86-a", "graphics-x86-b"):
         output = workdir / f"ordinary-viewer-{profile}.raw"
         result = run([str(viewer), "--vmhost", str(signed), "--profile", profile,
                       "--dump-frame", str(output)])

@@ -51,17 +51,22 @@ def close_one(host: transport.Host, link: failure_smoke.Link, scene: int) -> Non
     link.close()
 
 
-def run_order(binary: Path, first_scene: int, second_scene: int) -> None:
+def profile_for(group: str, guest_scene: int) -> str:
+    letter = "a" if guest_scene == 1 else "b"
+    return f"graphics-{group}-{letter}" if group == "x86" else f"graphics-{letter}"
+
+
+def run_order(binary: Path, first_scene: int, second_scene: int, *, group: str = "") -> None:
     hosts: list[transport.Host] = []
     links: list[failure_smoke.Link] = []
     try:
-        first = transport.Host(binary, [], profile=f"graphics-{'a' if first_scene == 1 else 'b'}")
+        first = transport.Host(binary, [], profile=profile_for(group, first_scene))
         hosts.append(first)
         first_link = failure_smoke.Link(first)
         links.append(first_link)
         receive_initial_frame(first_link, first_scene)
 
-        second = transport.Host(binary, [], profile=f"graphics-{'a' if second_scene == 1 else 'b'}")
+        second = transport.Host(binary, [], profile=profile_for(group, second_scene))
         hosts.append(second)
         second_link = failure_smoke.Link(second)
         links.append(second_link)
@@ -81,7 +86,7 @@ def run_order(binary: Path, first_scene: int, second_scene: int) -> None:
         check(second_frame["generation"] == 1 and second_mode["count"] > 0,
               f"scene {second_scene}: retained generation/mode revision changed")
         close_one(second, second_link, second_scene)
-        print(f"graphics-{ 'a' if first_scene == 1 else 'b' } then graphics-{ 'a' if second_scene == 1 else 'b' }: isolated slots retained")
+        print(f"{profile_for(group, first_scene)} then {profile_for(group, second_scene)}: isolated slots retained")
     finally:
         for link in links:
             try:
@@ -110,6 +115,8 @@ def main(argv: list[str]) -> int:
             copy_and_sign(vmhost, signed)
             run_order(signed, 1, 2)
             run_order(signed, 2, 1)
+            run_order(signed, 1, 2, group="x86")
+            run_order(signed, 2, 1, group="x86")
     except (Failure, OSError, ValueError, TypeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

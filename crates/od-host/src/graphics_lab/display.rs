@@ -5,6 +5,8 @@
 //! This exercises the machine bus and framebuffer path; it is not a product
 //! display or WDDM path.
 
+pub(super) mod client;
+
 use od_isa::{
     AccessContext, AccessOrigin, GuestMemory, InstructionMode, LongModeState, MemoryError,
     PrivilegeLevel,
@@ -447,9 +449,11 @@ impl GuestMemory for BusMemory<'_> {
     }
 
     fn mfence(&mut self, _context: AccessContext) -> Result<(), MemoryError> {
-        Err(MemoryError::Backend(
-            "MFENCE is outside the lab profile".into(),
-        ))
+        // The lab executes one x86 owner synchronously. Every RAM/MMIO write
+        // has completed before step returns, and no asynchronous worker can
+        // observe a partially published command. There is no deferred write
+        // buffer for MFENCE to drain in this profile.
+        Ok(())
     }
 }
 

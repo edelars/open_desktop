@@ -61,6 +61,18 @@ enum DisplaySmokeProfile {
 #if OD_GRAPHICS_LAB
     case graphicsA
     case graphicsB
+    case graphicsX86A
+    case graphicsX86B
+
+    var graphicsScene: UInt32? {
+        switch self {
+        case .graphicsA: 1
+        case .graphicsB: 2
+        case .graphicsX86A: 3
+        case .graphicsX86B: 4
+        default: nil
+        }
+    }
 #endif
 }
 
@@ -120,6 +132,8 @@ struct DisplaySmokeOptions {
 #if OD_GRAPHICS_LAB
                 case "graphics-a": profile = .graphicsA
                 case "graphics-b": profile = .graphicsB
+                case "graphics-x86-a": profile = .graphicsX86A
+                case "graphics-x86-b": profile = .graphicsX86B
 #endif
                 default: throw FrameTransportError.usage
                 }
@@ -158,10 +172,9 @@ struct DisplaySmokeOptions {
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
 #if OD_GRAPHICS_LAB
-        if profile == .graphicsA || profile == .graphicsB {
+        if profile.graphicsScene != nil {
             guard args.count == 4, args[0] == "--socket-fd", args[2] == "--display-smoke",
-                  Int32(args[1]) == socketFD, (args[3] == "graphics-a" && profile == .graphicsA) ||
-                    (args[3] == "graphics-b" && profile == .graphicsB) else {
+                  Int32(args[1]) == socketFD else {
                 throw FrameTransportError.usage
             }
         }
@@ -1199,8 +1212,8 @@ enum DisplaySmoke {
     static func run(_ options: DisplaySmokeOptions) throws {
         let fd = options.socketFD
 #if OD_GRAPHICS_LAB
-        if options.profile == .graphicsA || options.profile == .graphicsB {
-            try runGraphicsLab(profile: options.profile, fd: fd)
+        if let scene = options.profile.graphicsScene {
+            try runGraphicsLab(scene: scene, fd: fd)
             return
         }
 #endif
@@ -1221,7 +1234,7 @@ enum DisplaySmoke {
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
 #if OD_GRAPHICS_LAB
-        case .graphicsA, .graphicsB:
+        case .graphicsA, .graphicsB, .graphicsX86A, .graphicsX86B:
             throw FrameTransportError.usage
 #endif
         }
@@ -1384,8 +1397,7 @@ enum DisplaySmoke {
     }
 
 #if OD_GRAPHICS_LAB
-    private static func runGraphicsLab(profile: DisplaySmokeProfile, fd: Int32) throws {
-        let scene: UInt32 = profile == .graphicsA ? 1 : 2
+    private static func runGraphicsLab(scene: UInt32, fd: Int32) throws {
         var owner: OpaquePointer?
         var mode = od_display_mode()
         var trace = od_graphics_lab_trace_v1()
@@ -1394,11 +1406,14 @@ enum DisplaySmoke {
             throw FrameTransportError.hostRefusal("graphics-lab begin status \(status)")
         }
         defer { od_graphics_lab_display_destroy_v1(owner) }
-        let expectedDrawFence: UInt32 = scene == 1 ? 0 : 6
-        let expectedPresentFence: UInt32 = scene == 1 ? 3 : 7
-        let expectedEvent: UInt64 = scene == 1 ? 3 : 7
+        let sceneUsesA = scene == 1 || scene == 3
+        let expectedDrawFence: UInt32 = sceneUsesA ? 0 : 6
+        let expectedPresentFence: UInt32 = sceneUsesA ? 3 : 7
+        let expectedEvent: UInt64 = sceneUsesA ? 3 : 7
+        let isX86 = scene == 3 || scene == 4
         guard trace.scene == scene, mode.width == 800, mode.height == 600, mode.stride == 3200,
-              mode.mode_change_count > 0, mode.flags & vmhost_display_mode_flag_active() != 0,
+              (isX86 ? mode.mode_change_count == 1 : mode.mode_change_count > 0),
+              mode.flags & vmhost_display_mode_flag_active() != 0,
               mode.flags & vmhost_display_mode_flag_has_frame() != 0,
               trace.epoch == 1, trace.draw_fence == expectedDrawFence,
               trace.present_fence == expectedPresentFence, trace.event_value == expectedEvent else {
