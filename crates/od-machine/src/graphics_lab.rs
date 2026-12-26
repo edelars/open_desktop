@@ -2361,6 +2361,45 @@ mod tests {
                 GraphicsStatus::BadObject as u32
             );
             assert_eq!(read(&mut failed_bus, 0x30), 2);
+
+            // Recreate the same resource kind with a fresh ID in the same epoch.
+            configure(&mut failed_bus, bytes, 0x2000);
+            write(&mut failed_bus, 0x40, 3);
+            write(&mut failed_bus, 0x48, 3);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(read(&mut failed_bus, 0x1c), GraphicsStatus::Ok as u32);
+            assert_eq!(read(&mut failed_bus, 0x30), 3);
+            assert_eq!(read(&mut failed_bus, 0x24), 3);
+            assert_eq!(
+                read(&mut failed_bus, 0x20),
+                GraphicsSlotState::Pending as u32
+            );
+            let recreated = failed_handle.take_work().unwrap();
+            assert_eq!(recreated.key.epoch, 1);
+            assert_eq!(recreated.key.fence, 3);
+            match &recreated.operation {
+                GraphicsOperation::Vertices { object: 3, input }
+                    if kind == GraphicsInputKind::Vertices =>
+                {
+                    assert_eq!(input.as_bytes(), pattern);
+                }
+                GraphicsOperation::VertexShader { object: 3, input }
+                    if kind == GraphicsInputKind::VertexShader =>
+                {
+                    assert_eq!(input.as_bytes(), pattern);
+                }
+                GraphicsOperation::PixelShader { object: 3, input }
+                    if kind == GraphicsInputKind::PixelShader =>
+                {
+                    assert_eq!(input.as_bytes(), pattern);
+                }
+                _ => panic!("recreated input must retain its kind, object, and snapshot"),
+            }
+            assert!(failed_handle.complete(recreated.key, GraphicsCompletion::ok()));
+            write(&mut failed_bus, 0x34, 3);
+            write(&mut failed_bus, 0x18, 3);
+            assert_eq!(read(&mut failed_bus, 0x1c), GraphicsStatus::Ok as u32);
+            assert_eq!(read(&mut failed_bus, 0x20), GraphicsSlotState::Empty as u32);
         }
     }
 
