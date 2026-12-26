@@ -31,6 +31,7 @@ unsafe extern "C" {
         timeout_ms: u32,
     );
     fn od_graphics_lab_metal_hold_retirement_for_test(context: *mut NativeContext, hold: u32);
+    fn od_graphics_lab_metal_fail_next_command_for_test(context: *mut NativeContext);
 }
 
 struct Context(*mut NativeContext);
@@ -73,6 +74,10 @@ impl Context {
 
     fn hold_retirement(&self, hold: bool) {
         unsafe { od_graphics_lab_metal_hold_retirement_for_test(self.0, u32::from(hold)) }
+    }
+
+    fn fail_next_command(&self) {
+        unsafe { od_graphics_lab_metal_fail_next_command_for_test(self.0) }
     }
 }
 
@@ -404,6 +409,8 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
         (1, 1, 1)
     );
     assert_eq!(first.scene, scene);
+    assert_eq!(first.event_value, u64::from(first.present_fence));
+    assert_eq!(owner.context().event_value(), first.event_value);
     assert_eq!(
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
         GraphicsState::Ready as u32
@@ -530,8 +537,9 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
         GraphicsStatus::DeviceLost,
         last_before_reset,
     );
-    let (reset, _) = begin_reset(&mut owner.lab);
+    let (reset, reset_started_ms) = begin_reset(&mut owner.lab);
     assert!(owner.wait_and_finish_reset(&reset));
+    assert!(elapsed_ms(&owner.lab) >= reset_started_ms);
     assert_eq!(owner.created_contexts, 2);
     assert_eq!(owner.context().event_value(), 0);
     assert_eq!(
@@ -575,6 +583,7 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
     assert_eq!(second.draw_fence, first.draw_fence);
     assert_eq!(second.present_fence, first.present_fence);
     assert_eq!(second.event_value, u64::from(second.present_fence));
+    assert!(elapsed_ms(&owner.lab) >= reset_started_ms);
     assert_guest_frame(&mut owner.lab, scene, 2, REPEAT_CLEAR);
 }
 
@@ -689,6 +698,99 @@ fn lost_commit_retires_before_recreate_and_keeps_other_machine_live() {
     super::ack(&mut second.lab, 9);
     publish_b(&mut second.lab, second.context.as_ref().unwrap(), 10);
     assert_eq!(second.created_contexts, 1);
+}
+
+#[test]
+fn committed_command_failure_retires_and_recovers_guest_frame_without_publication() {
+    const FIRST_CLEAR: u32 = 0xff70_1919;
+    const INTERMEDIATE_CLEAR: u32 = 0xffa7_21e4;
+    const RECOVERED_CLEAR: u32 = 0xffd0_7a28;
+
+    let lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+    let mut owner = RecoveryOwner::from_guest_open_lab(lab);
+    let first = guest_run(&mut owner, 1, FIRST_CLEAR);
+    assert_eq!((first.epoch, first.frame.generation), (1, 1));
+    assert_guest_frame(&mut owner.lab, 1, 1, FIRST_CLEAR);
+
+    let first_fence = super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x30) + 1;
+    assert_eq!(first_fence, 5);
+    prepare_target_and_clear(
+        &mut owner.lab,
+        owner.context.as_ref().unwrap(),
+        first_fence,
+        INTERMEDIATE_CLEAR,
+    );
+    let present_fence = first_fence + 2;
+    let failed_present = super::submit_work(&mut owner.lab, present_fence, 7, first_fence, 0, 0);
+    owner.context().fail_next_command();
+    let facts = super::finish_on_metal(
+        &mut owner.lab,
+        &failed_present,
+        owner.context.as_ref().unwrap().0,
+    );
+    assert_eq!(facts.operation_status, 6); // ODMetalCommandFailed after a real commit
+    assert_eq!(facts.completion_status, -1);
+    assert!(facts.event_value >= u64::from(present_fence));
+    wait_event_value(owner.context.as_ref().unwrap(), u64::from(present_fence));
+    wait_context_retired(owner.context.as_ref().unwrap());
+    super::assert_completed(&mut owner.lab, present_fence, GraphicsStatus::DeviceLost);
+    assert_queue(
+        &mut owner.lab,
+        GraphicsStatus::Ok,
+        GraphicsState::Lost,
+        2,
+        present_fence,
+        GraphicsStatus::DeviceLost,
+        GraphicsStatus::DeviceLost,
+        present_fence,
+    );
+    assert_eq!(owner.lab.display.frame_generation(), 1);
+    assert_guest_frame(&mut owner.lab, 1, 1, FIRST_CLEAR);
+    assert!(
+        read_image(&mut owner.lab, B_MODE.frame_bytes() as usize)
+            .into_iter()
+            .all(|byte| byte == 0)
+    );
+    assert!(
+        !owner
+            .lab
+            .graphics
+            .complete(failed_present.key, GraphicsCompletion::ok())
+    );
+
+    super::ack(&mut owner.lab, present_fence);
+    assert_queue(
+        &mut owner.lab,
+        GraphicsStatus::Ok,
+        GraphicsState::Lost,
+        0,
+        0,
+        GraphicsStatus::Ok,
+        GraphicsStatus::DeviceLost,
+        present_fence,
+    );
+    assert!(
+        !owner
+            .lab
+            .graphics
+            .complete(failed_present.key, GraphicsCompletion::ok())
+    );
+    let (reset, _) = begin_reset(&mut owner.lab);
+    assert!(owner.wait_and_finish_reset(&reset));
+    assert_eq!(owner.created_contexts, 2);
+    assert_eq!(owner.context().event_value(), 0);
+    assert!(
+        !owner
+            .lab
+            .graphics
+            .complete(failed_present.key, GraphicsCompletion::ok())
+    );
+
+    let recovered = guest_run(&mut owner, 1, RECOVERED_CLEAR);
+    assert_eq!((recovered.epoch, recovered.frame.generation), (2, 2));
+    assert_eq!(recovered.present_fence, first.present_fence);
+    assert_eq!(recovered.event_value, u64::from(recovered.present_fence));
+    assert_guest_frame(&mut owner.lab, 1, 2, RECOVERED_CLEAR);
 }
 
 #[test]

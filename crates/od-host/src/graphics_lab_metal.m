@@ -34,6 +34,7 @@
 @property(nonatomic) BOOL holdRetirementVisibilityForTest;
 @property(nonatomic) BOOL suppressNextCompletionNotificationForTest;
 @property(nonatomic) BOOL suppressNextEventNotificationForTest;
+@property(nonatomic) BOOL failNextCommandForTest;
 @property(nonatomic) uint32_t completionNotificationTimeoutMsForTest;
 @property(nonatomic) uint32_t eventNotificationTimeoutMsForTest;
 @end
@@ -123,6 +124,8 @@ static int32_t ODSubmitAndWait(
     context.latestCommitRetirement = retirement;
     BOOL suppressCompletion = context.suppressNextCompletionNotificationForTest;
     BOOL suppressEvent = context.suppressNextEventNotificationForTest;
+    BOOL failCommand = context.failNextCommandForTest;
+    context.failNextCommandForTest = NO;
     uint32_t injectedTimeoutMs = UINT32_MAX;
     if (suppressCompletion) {
         injectedTimeoutMs = context.completionNotificationTimeoutMsForTest;
@@ -141,7 +144,7 @@ static int32_t ODSubmitAndWait(
     __strong ODGraphicsLabMetalContext *retainedContext = context;
     __block BOOL commandSucceeded = NO;
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        commandSucceeded = finished.status == MTLCommandBufferStatusCompleted;
+        commandSucceeded = !failCommand && finished.status == MTLCommandBufferStatusCompleted;
         [retirement markRetired];
         if (!suppressCompletion) dispatch_semaphore_signal(completionSignal);
         (void)retainedContext;
@@ -350,6 +353,14 @@ void od_graphics_lab_metal_suppress_next_event_notification_for_test(
     [context.lifecycleLock lock];
     context.suppressNextEventNotificationForTest = YES;
     context.eventNotificationTimeoutMsForTest = timeoutMs == 0 ? 1 : timeoutMs;
+    [context.lifecycleLock unlock];
+}
+
+void od_graphics_lab_metal_fail_next_command_for_test(od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil) return;
+    [context.lifecycleLock lock];
+    context.failNextCommandForTest = YES;
     [context.lifecycleLock unlock];
 }
 
