@@ -5296,11 +5296,19 @@ struct Cross128 {
 }
 
 #[derive(Clone, Copy)]
-struct MovdSpan {
+struct ScalarLoadSpan {
     start: usize,
     end: usize,
     first_displacement: i64,
     bytes: u32,
+    width: u32,
+    kind: ScalarSpanKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarSpanKind {
+    Sse,
+    Gpr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5738,9 +5746,11 @@ struct Ctx<'e> {
     /// After a direct partial XMM write, x16 still addresses the array and
     /// T0 holds the written bytes. Next index, XMM, byte offset and width.
     partial_xmm_next: Option<(usize, u8, u32, u32)>,
-    /// Current MOVD series. x17 is live only from its span guard through
+    /// Current scalar load series. x17 is live only from its span guard through
     /// register-only Vector/ShiftImm forms and the remaining loads in this series.
-    movd_span: Option<MovdSpan>,
+    scalar_load_span: Option<ScalarLoadSpan>,
+    /// The resident self-loop is proven to keep every XMM home coherent across misses.
+    resident_xmm_loop: bool,
     /// The XMM gate is fixed for a run, even across helpers and XMM spills.
     xmm_checked: bool,
     /// The first VEX gate dominates subsequent VEX instructions in this block.
@@ -8875,50 +8885,100 @@ impl<'e> Ctx<'e> {
         self.asm.emit(a64::movz(true, 27, 0, 0));
     }
 
-    fn movd_span_prefixes_ok(insn: &Instruction, plan: &Plan) -> bool {
+    fn scalar_span_prefixes_ok(insn: &Instruction, plan: &Plan) -> bool {
         plan.role == Role::Straight
             && insn.vex.is_none()
-            && insn.prefixes.group1.is_none()
             && insn.prefixes.segment.is_none()
             && !insn.prefixes.address_override
     }
 
-    fn movd_span_mem(insn: &Instruction, plan: &Plan) -> Option<MemoryOperand> {
-        if !insn.prefixes.operand_override {
+    fn scalar_span_mem(
+        insn: &Instruction,
+        plan: &Plan,
+    ) -> Option<(MemoryOperand, u32, ScalarSpanKind)> {
+        let (mem, width, kind) = match (insn.operation, plan.sse) {
+            (
+                Operation::Mov {
+                    dst: Operand::Register(dst),
+                    src: Operand::Memory(mem),
+                },
+                _,
+            ) if matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
+                && mem.size == dst.size()
+                && insn.prefixes.group1.is_none()
+                && !insn.prefixes.operand_override =>
+            {
+                if mem.base == AddressBase::Register(dst.register()) {
+                    return None;
+                }
+                (mem, size_bytes(mem.size), ScalarSpanKind::Gpr)
+            }
+            (
+                _,
+                Some(SseForm::FromInteger {
+                    src: Operand::Memory(mem),
+                    ..
+                }),
+            ) if matches!(
+                (
+                    mem.size,
+                    insn.prefixes.operand_override,
+                    insn.prefixes.group1
+                ),
+                (OperandSize::Dword | OperandSize::Qword, true, None)
+                    | (OperandSize::Qword, false, Some(0xf3))
+            ) =>
+            {
+                // 66 0F 6E handles MOVD/MOVQ; F3 0F 7E is the legacy MOVQ load.
+                (mem, size_bytes(mem.size), ScalarSpanKind::Sse)
+            }
+            (
+                _,
+                Some(SseForm::LoadPart {
+                    mem,
+                    bytes,
+                    high: false,
+                    zero_rest: true,
+                    ..
+                }),
+            ) if matches!(bytes, 4 | 8)
+                && !insn.prefixes.operand_override
+                && matches!(
+                    (bytes, insn.prefixes.group1),
+                    (4, Some(0xf3)) | (8, Some(0xf2 | 0xf3))
+                ) =>
+            {
+                // The 4-byte F3 form is MOVSS; F3/F2 8-byte forms are MOVQ/MOVSD.
+                (mem, bytes, ScalarSpanKind::Sse)
+            }
+            _ => return None,
+        };
+        if !Self::scalar_span_prefixes_ok(insn, plan) {
             return None;
         }
-        let Some(SseForm::FromInteger {
-            src: Operand::Memory(mem),
-            ..
-        }) = plan.sse
-        else {
-            return None;
-        };
         (matches!(mem.base, AddressBase::Register(_))
             && mem.index.is_none()
             && mem.scale == 1
             && mem.address_size == OperandSize::Qword
-            && mem.size == OperandSize::Dword
+            && size_bytes(mem.size) == width
             && mem.segment == od_isa::long_decode::MemorySegment::Flat)
-            .then_some(mem)
+            .then_some((mem, width, kind))
     }
 
-    fn find_movd_span(insns: &[(u64, Instruction, Plan)], start: usize) -> Option<MovdSpan> {
+    fn find_scalar_load_span(
+        insns: &[(u64, Instruction, Plan)],
+        start: usize,
+    ) -> Option<ScalarLoadSpan> {
         let (_, first_insn, first_plan) = insns.get(start)?;
-        if !Self::movd_span_prefixes_ok(first_insn, first_plan) {
-            return None;
-        }
-        let first = Self::movd_span_mem(first_insn, first_plan)?;
-        let mut expected = first.displacement.checked_add(4)?;
+        let (first, width, kind) = Self::scalar_span_mem(first_insn, first_plan)?;
+        let mut expected = first.displacement.checked_add(i64::from(width))?;
         let mut count = 1usize;
         let mut end = start + 1;
-        // Only register-only Vector and ShiftImm templates may keep x17 live:
-        // they neither change the address base nor call a helper.
         for (index, (_, insn, plan)) in insns.iter().enumerate().skip(start + 1) {
-            if !Self::movd_span_prefixes_ok(insn, plan) {
-                break;
-            }
-            if let Some(mem) = Self::movd_span_mem(insn, plan) {
+            if let Some((mem, next_width, next_kind)) = Self::scalar_span_mem(insn, plan) {
+                if next_width != width || next_kind != kind {
+                    break;
+                }
                 if mem
                     != (MemoryOperand {
                         displacement: expected,
@@ -8929,12 +8989,19 @@ impl<'e> Ctx<'e> {
                 }
                 count += 1;
                 end = index + 1;
-                let Some(next) = expected.checked_add(4) else {
+                let Some(next) = expected.checked_add(i64::from(width)) else {
                     break;
                 };
                 expected = next;
                 continue;
             }
+            if kind == ScalarSpanKind::Gpr
+                || !Self::scalar_span_prefixes_ok(insn, plan)
+                || insn.prefixes.group1.is_some()
+            {
+                break;
+            }
+            // These register-only legacy forms preserve x17 and the span's address base.
             if matches!(
                 plan.sse,
                 Some(SseForm::Vector {
@@ -8949,50 +9016,75 @@ impl<'e> Ctx<'e> {
             }
             break;
         }
-        let bytes = u32::try_from(count).ok()?.checked_mul(4)?;
-        (count >= 2 && count <= MAX_BLOCK && bytes <= 4096).then_some(MovdSpan {
+        let bytes = u32::try_from(count).ok()?.checked_mul(width)?;
+        (count >= 2 && count <= MAX_BLOCK && bytes <= 4096).then_some(ScalarLoadSpan {
             start,
             end,
             first_displacement: first.displacement,
             bytes,
+            width,
+            kind,
         })
     }
 
-    fn movd_span_for_current(&mut self, mem: MemoryOperand) -> Option<(MovdSpan, u32)> {
-        let span = if let Some(span) = self
-            .movd_span
-            .filter(|span| self.k >= span.start && self.k < span.end)
-        {
+    fn scalar_load_span_for_current(
+        &mut self,
+        mem: MemoryOperand,
+        width: u32,
+        kind: ScalarSpanKind,
+    ) -> Option<(ScalarLoadSpan, u32)> {
+        let span = if let Some(span) = self.scalar_load_span.filter(|span| {
+            self.k >= span.start && self.k < span.end && span.width == width && span.kind == kind
+        }) {
             span
         } else {
-            let span = Self::find_movd_span(self.insns, self.k)?;
-            self.movd_span = Some(span);
+            let span = Self::find_scalar_load_span(self.insns, self.k)?;
+            self.scalar_load_span = Some(span);
             span
         };
-        // The scan proved this compile-time displacement is first + 4*n; never
+        // The scan proved this compile-time displacement is first + width*n; never
         // derive the host load offset from a runtime or unchecked guest address.
-        let offset = u32::try_from(mem.displacement.checked_sub(span.first_displacement)?).ok()?;
+        let delta = mem.displacement.checked_sub(span.first_displacement)?;
+        if delta < 0 {
+            return None;
+        }
+        let offset = u32::try_from(delta).ok()?;
         Some((span, offset))
     }
 
-    fn movd_span_hit(&mut self, offset: u32) {
+    fn scalar_load_span_hit(&mut self, width: u32, offset: u32, dst: u32) {
         #[cfg(not(feature = "turbo-weak-order"))]
         if self.memory_order == super::MemoryOrder::Tso {
             self.asm.emit(a64::add_imm(true, 13, 17, offset, false));
-            self.asm.emit(tso_aligned_load(4, T0));
+            self.asm.emit(tso_aligned_load(width, dst));
             return;
         }
-        self.asm.emit(a64::ldr_imm(4, T0, 17, offset));
+        self.asm.emit(a64::ldr_imm(width, dst, 17, offset));
     }
 
-    fn movd_span_load(&mut self, mem: MemoryOperand, span: MovdSpan, offset: u32) {
+    fn emit_scalar_load_hit(
+        &mut self,
+        mem: MemoryOperand,
+        gpr_dst: Option<RegisterView>,
+        preserve: LoadPreserve,
+    ) -> Option<Label> {
+        let kind = if gpr_dst.is_some() {
+            ScalarSpanKind::Gpr
+        } else {
+            ScalarSpanKind::Sse
+        };
+        let (span, offset) = self.scalar_load_span_for_current(mem, size_bytes(mem.size), kind)?;
+        if matches!(preserve, LoadPreserve::None) {
+            self.xmm_flush_invalidate();
+        }
         let fallback = self.asm.label();
         let done = self.asm.label();
         if self.k == span.start {
             self.address(&mem, false);
             #[cfg(not(feature = "turbo-weak-order"))]
             if self.memory_order == super::MemoryOrder::Tso {
-                self.asm.emit(a64::and_imm(false, T2, ADDR, 3).unwrap());
+                self.asm
+                    .emit(a64::and_imm(false, T2, ADDR, u64::from(span.width - 1)).unwrap());
                 self.asm.cbnz_to(false, T2, fallback);
             }
             // The first/last-byte tag comparison admits only a single-page span.
@@ -9002,14 +9094,38 @@ impl<'e> Ctx<'e> {
         } else {
             self.asm.cbz_to(true, 17, fallback);
         }
-        self.movd_span_hit(offset);
+        let hit_dst = gpr_dst.and_then(|view| self.full_dst(view)).unwrap_or(T0);
+        self.scalar_load_span_hit(span.width, offset, hit_dst);
+        if let Some(view) = gpr_dst
+            && hit_dst == T0
+        {
+            self.store_reg(T0, view, true);
+        }
         self.asm.b_to(done);
         self.asm.bind(fallback);
-        self.address(&mem, false);
-        self.load_mem_preserving(4, T0, &[], None, LoadPreserve::XmmHomes);
-        // A returning helper may clobber x17, so clear it after the load resumes.
-        self.mov_imm(17, 0);
-        self.asm.bind(done);
+        Some(done)
+    }
+
+    fn emit_scalar_load(
+        &mut self,
+        mem: MemoryOperand,
+        width: u32,
+        gpr_dst: Option<RegisterView>,
+        preserve: LoadPreserve,
+    ) {
+        let done = self.emit_scalar_load_hit(mem, gpr_dst, preserve);
+        if let Some(view) = gpr_dst {
+            self.segmented_address(&mem, mem.segment);
+            self.gpr_mem_load_after_address(view, width);
+        } else {
+            self.address(&mem, false);
+            self.load_mem_preserving(width, T0, &[], None, preserve);
+        }
+        if let Some(done) = done {
+            // A returning helper may clobber x17, so clear it after the load resumes.
+            self.mov_imm(17, 0);
+            self.asm.bind(done);
+        }
     }
 
     fn emit_sse(&mut self, form: SseForm) -> bool {
@@ -9675,16 +9791,20 @@ impl<'e> Ctx<'e> {
                 match src {
                     Operand::Register(view) => self.load_reg(T0, view),
                     Operand::Memory(mem) => {
-                        if mem.size == OperandSize::Dword {
-                            if let Some((span, offset)) = self.movd_span_for_current(mem) {
-                                self.movd_span_load(mem, span, offset);
+                        let width = size_bytes(mem.size);
+                        // Resident-loop miss stubs preserve every live home, including dirty
+                        // values carried into the next iteration.
+                        self.emit_scalar_load(
+                            mem,
+                            width,
+                            None,
+                            if width == 4 || self.resident_xmm_loop {
+                                LoadPreserve::XmmHomes
                             } else {
-                                self.address(&mem, false);
-                                self.load_mem_preserving(4, T0, &[], None, LoadPreserve::XmmHomes);
-                            }
-                        } else {
-                            self.address(&mem, false);
-                            self.load_mem(size_bytes(mem.size), T0, &[]);
+                                LoadPreserve::None
+                            },
+                        );
+                        if width == 8 && !self.resident_xmm_loop {
                             self.xmm_reload();
                         }
                     }
@@ -9756,12 +9876,16 @@ impl<'e> Ctx<'e> {
                 zero_rest,
             } => {
                 debug_assert!(if zero_rest { !high } else { bytes == 8 });
-                self.address(&mem, false);
-                if self.can_preserve_xmm_homes() {
-                    self.load_mem_preserving(bytes, T0, &[], None, LoadPreserve::XmmHomes);
-                } else {
-                    self.load_mem(bytes, T0, &[]);
-                }
+                self.emit_scalar_load(
+                    mem,
+                    bytes,
+                    None,
+                    if self.resident_xmm_loop || self.can_preserve_xmm_homes() {
+                        LoadPreserve::XmmHomes
+                    } else {
+                        LoadPreserve::None
+                    },
+                );
                 let home = Self::xmm_home(xmm);
                 if zero_rest {
                     // x9 holds the value zero-extended (a 4-byte load included): the low quadword
@@ -16185,6 +16309,17 @@ impl<'e> Ctx<'e> {
         self.store_mem_with(size_bytes(mem.size), src, &[], StoreMode::AllowMmio);
     }
 
+    fn gpr_mem_load_after_address(&mut self, dst: RegisterView, width: u32) {
+        match self.full_dst(dst) {
+            Some(host) => self.load_mem_with(width, host, &[], Some(MmioRest::Direct)),
+            None => {
+                let end = MmioRest::Load(dst);
+                self.load_mem_with(width, T0, &[], Some(end));
+                self.load_end(end);
+            }
+        }
+    }
+
     fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
         match insn.operation {
             Operation::Mov { dst, src } => {
@@ -16205,18 +16340,12 @@ impl<'e> Ctx<'e> {
                         }
                     },
                     (Operand::Register(d), Operand::Memory(mem)) => {
-                        self.segmented_address(&mem, mem.segment);
-                        match self.full_dst(d) {
-                            Some(host) => {
-                                let end = Some(MmioRest::Direct);
-                                self.load_mem_with(size_bytes(mem.size), host, &[], end);
-                            }
-                            None => {
-                                let end = MmioRest::Load(d);
-                                self.load_mem_with(size_bytes(mem.size), T0, &[], Some(end));
-                                self.load_end(end);
-                            }
-                        }
+                        self.emit_scalar_load(
+                            mem,
+                            size_bytes(mem.size),
+                            Some(d),
+                            LoadPreserve::None,
+                        );
                     }
                     (Operand::Memory(mem), Operand::Register(s)) => {
                         let value = self.low_in(s, T0);
@@ -19624,7 +19753,7 @@ pub(crate) fn compile_limited(
     compiled
 }
 
-/// XMM homes may survive a self-loop only when every template keeps them resident.
+/// XMM homes may survive a self-loop only when every template keeps them coherent on misses.
 fn resident_xmm_loop(
     rip: u64,
     mode: CodeMode,
@@ -19656,7 +19785,7 @@ fn resident_xmm_loop(
     }
     let loop_body = &insns[..insns.len() - 1];
     let (mut valid, mut dirty) = (0u16, 0u16);
-    let (mut has_movd, mut has_packed) = (false, false);
+    let (mut has_scalar_load, mut has_packed) = (false, false);
     let mut cached_fp_snapshot = true;
     for (_, insn, plan) in loop_body {
         if plan.role != Role::Straight || insn.vex.is_some() {
@@ -19666,11 +19795,24 @@ fn resident_xmm_loop(
             Some(SseForm::FromInteger {
                 dst,
                 src: Operand::Memory(mem),
-            }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
-                has_movd = true;
+            }) if matches!(mem.size, OperandSize::Dword | OperandSize::Qword) && mem_ok(&mem) => {
+                // A returning miss helper must preserve dirty homes for the loop back-edge.
+                has_scalar_load = true;
                 cached_fp_snapshot = false;
                 valid |= 1 << dst;
                 dirty |= 1 << dst;
+            }
+            Some(SseForm::LoadPart {
+                xmm,
+                mem,
+                bytes: 4 | 8,
+                high: false,
+                zero_rest: true,
+            }) if mem_ok(&mem) => {
+                has_scalar_load = true;
+                cached_fp_snapshot = false;
+                valid |= 1 << xmm;
+                dirty |= 1 << xmm;
             }
             Some(SseForm::Vector {
                 dst,
@@ -19720,9 +19862,9 @@ fn resident_xmm_loop(
             _ => return None,
         }
     }
-    // A MOVD memory miss calls out after restoring the deferred host FPSR.
+    // A scalar XMM load miss calls out after restoring the deferred host FPSR.
     // Keep it out of loops that can carry packed-FP IXC across iterations.
-    if has_movd && has_packed {
+    if has_scalar_load && has_packed {
         return None;
     }
     Some((valid, dirty, has_packed && cached_fp_snapshot))
@@ -19786,6 +19928,7 @@ fn emit_decoded_prefix(
         memory_order: engine.memory_order,
         mode,
         resident_fp_snapshot: resident_loop.is_some_and(|(_, _, cached)| cached),
+        resident_xmm_loop: resident_loop.is_some(),
         gpr: offsets.gpr,
         fs_base: offsets.fs_base,
         gs_base: offsets.gs_base,
@@ -19814,7 +19957,7 @@ fn emit_decoded_prefix(
         packed_env: [None; 2],
         fma_range_next: None,
         partial_xmm_next: None,
-        movd_span: None,
+        scalar_load_span: None,
         xmm_checked: false,
         vex_checked: false,
         mmx_entered_next: None,

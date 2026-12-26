@@ -30695,50 +30695,380 @@ fn movd_register_interleaved_series_program() -> Vec<u8> {
     ]
 }
 
-#[test]
-fn movd_register_interleaved_series_reuses_one_hot_tlb_lookup() {
+fn assert_scalar_span_hot_loads(
+    words: &[u32],
+    order: super::MemoryOrder,
+    width: u32,
+    offsets: &[u32],
+) {
     use od_jit::arm64::a64;
 
-    let code = movd_register_interleaved_series_program();
-    let hot_group_loads = |words: &[u32], order| {
-        let start = words
-            .iter()
-            .position(|&word| word == a64::ldp(11, 10, 10, 0))
-            .expect("MOVD span lookup");
-        let mut pc = start;
-        let mut loads = 0;
-        let mut span_checks = 0;
-        let tso_rcpc = order == super::MemoryOrder::Tso && !cfg!(feature = "turbo-weak-order");
-        while loads < 3 {
-            let word = *words.get(pc).expect("hot MOVD path is present");
-            assert_ne!(
-                word,
-                a64::ldp(15, 14, 14, 0),
-                "ordinary TLB check on hit path"
-            );
-            if word == a64::ldp(11, 10, 10, 0) {
-                span_checks += 1;
-            }
-            if word & 0xfc00_0000 == 0x1400_0000 {
-                let imm = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
-                assert!(imm > 0, "hot path skips the inline fallback with forward B");
-                pc += imm as usize;
-                continue;
-            }
-            let is_guest_load = if tso_rcpc {
-                word & 0xffff_fc00 == 0xb8bf_c000
-            } else {
-                [0, 4, 8].contains(&(((word >> 10) & 0xfff) * 4))
-                    && word & 0xffc0_03ff == a64::ldr_imm(4, 9, 17, 0) & 0xffc0_03ff
-            };
-            if is_guest_load {
-                loads += 1;
-            }
-            pc += 1;
+    let mut pc = words
+        .iter()
+        .position(|&word| word == a64::ldp(11, 10, 10, 0))
+        .expect("scalar span lookup");
+    let mut loads = 0;
+    let mut checks = 0;
+    let tso_rcpc = order == super::MemoryOrder::Tso && !cfg!(feature = "turbo-weak-order");
+    let rcpc_base = if width == 4 { 0xb8bf_c000 } else { 0xf8bf_c000 };
+    while loads < offsets.len() {
+        let word = *words.get(pc).expect("hot scalar path is present");
+        assert_ne!(
+            word,
+            a64::ldp(15, 14, 14, 0),
+            "ordinary TLB check on hit path"
+        );
+        checks += usize::from(word == a64::ldp(11, 10, 10, 0));
+        if word & 0xfc00_0000 == 0x1400_0000 {
+            let imm = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+            assert!(imm > 0, "hit path skips inline fallback with forward B");
+            pc += imm as usize;
+            continue;
         }
-        assert_eq!(span_checks, 1, "one span check on hit path");
-        loads
-    };
+        let offset = if tso_rcpc && word & 0xffff_fc00 == rcpc_base {
+            assert_eq!(
+                words[pc - 1],
+                a64::add_imm(true, 13, 17, offsets[loads], false)
+            );
+            Some(offsets[loads])
+        } else if !tso_rcpc && word & 0xffc0_03e0 == a64::ldr_imm(width, 0, 17, 0) & 0xffc0_03e0 {
+            Some(((word >> 10) & 0xfff) * width)
+        } else {
+            None
+        };
+        if let Some(offset) = offset {
+            assert_eq!(offset, offsets[loads], "direct load offset");
+            loads += 1;
+        }
+        pc += 1;
+    }
+    assert_eq!(checks, 1, "one span guard on the traversed hit path");
+}
+
+fn scalar_gpr_series_program(width: u32) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    let base = Register::Rbx as u8;
+    for (i, dst) in [Register::Rax, Register::R12, Register::Rcx, Register::R13]
+        .into_iter()
+        .enumerate()
+    {
+        asm.enc(
+            &[],
+            width == 8,
+            false,
+            &[0x8b],
+            dst as u8,
+            Rm::M(base, (i as u32 * width) as i32),
+            &[],
+        );
+    }
+    asm.hlt();
+    asm.bytes
+}
+
+fn scalar_sse_series_program(prefix: u8, opcode: u8, width: u32, from_integer: bool) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    let base = Register::Rbx as u8;
+    for reg in 3..=6 {
+        asm.enc(&[0x66], false, false, &[0x0f, 0xef], reg, Rm::R(reg), &[]);
+    }
+    for (i, dst) in [0u8, 1, 2].into_iter().enumerate() {
+        if i != 0 {
+            let vector = 8 + i as u8;
+            let shift = 9 + i as u8;
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, 0xef],
+                vector,
+                Rm::R(vector),
+                &[],
+            );
+            let (shift_opcode, shift_kind) = if i == 1 { (0x72, 4) } else { (0x71, 4) };
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, shift_opcode],
+                shift_kind,
+                Rm::R(shift),
+                &[1],
+            );
+        }
+        let prefixes = if from_integer {
+            &[0x66][..]
+        } else {
+            &[prefix][..]
+        };
+        let mov_opcode = if from_integer { 0x6e } else { opcode };
+        asm.enc(
+            prefixes,
+            from_integer && width == 8,
+            false,
+            &[0x0f, mov_opcode],
+            dst,
+            Rm::M(base, (i as u32 * width) as i32),
+            &[],
+        );
+    }
+    asm.hlt();
+    asm.bytes
+}
+
+fn check_scalar_series_passes(
+    code: &[u8],
+    width: u32,
+    offsets: &[u32],
+    dsts: &[u8],
+    sse: bool,
+    order: super::MemoryOrder,
+) {
+    let values = [
+        [
+            0x1020_3040_5060_7080u64,
+            0x1122_3344_5566_7788,
+            0x2132_4354_6576_8798,
+            0x3142_5364_7586_97a8,
+        ],
+        [
+            0xa1b2_c3d4_e5f6_0789,
+            0x89ab_cdef_0123_4567,
+            0x7654_3210_fedc_ba98,
+            0x0bad_f00d_c001_d00d,
+        ],
+    ];
+    let mut reference = Machine::new(0x2d6);
+    let mut turbo = Machine::new(0x2d6);
+    let base = DATA + 0x800;
+    for machine in [&mut reference, &mut turbo] {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rbx as usize] = base;
+        if sse {
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.fp.as_mut().unwrap().sse.xmm = [[0xa5; 16]; 16];
+        }
+    }
+    let mut engine = Engine::fresh(&turbo, order);
+    engine.get().test_clobber_xmm_homes_on_mem_helper = sse;
+    for pass in 0..3 {
+        let data_pass = pass % 2;
+        let pass_base = base
+            + if pass == 2 {
+                if width == 8 { 4 } else { 1 }
+            } else {
+                0
+            };
+        for machine in [&mut reference, &mut turbo] {
+            machine.state.gpr[Register::Rbx as usize] = pass_base;
+            for (i, &offset) in offsets.iter().enumerate() {
+                let bytes = values[data_pass][i].to_le_bytes();
+                put(
+                    &machine.bus,
+                    pass_base + u64::from(offset),
+                    &bytes[..width as usize],
+                );
+            }
+        }
+        let fills = engine.get().stats.tlb_fills;
+        let reads = engine.get().stats.helper_reads;
+        let general = engine.get().stats.general_steps;
+        let left = run_reference(&mut reference, 100);
+        let right = run_turbo(&mut turbo, engine.get(), 100);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "SSE={sse} width={width} {order:?} pass={pass}"
+        );
+        assert_eq!(engine.get().stats.general_steps - general, 1, "HLT only");
+        assert_scalar_span_hot_loads(
+            &engine.get().generated_words_for_test(),
+            order,
+            width,
+            offsets,
+        );
+        for (i, &dst) in dsts.iter().enumerate() {
+            if sse {
+                let mut expected = [0; 16];
+                expected[..width as usize]
+                    .copy_from_slice(&values[data_pass][i].to_le_bytes()[..width as usize]);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[dst as usize], expected);
+            } else {
+                let value = if width == 4 {
+                    u64::from(values[data_pass][i] as u32)
+                } else {
+                    values[data_pass][i]
+                };
+                assert_eq!(turbo.state.gpr[dst as usize], value);
+            }
+        }
+        if pass == 0 {
+            assert!(engine.get().stats.tlb_fills > fills, "cold span");
+            assert!(engine.get().stats.helper_reads > reads, "cold fill");
+        } else {
+            assert_eq!(engine.get().stats.tlb_fills, fills, "warm span");
+            assert_eq!(engine.get().stats.helper_reads, reads, "warm span");
+        }
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+        if pass < 2 {
+            reference.state.rip = CODE;
+            turbo.state.rip = CODE;
+            reference.state.activity = Some(CpuActivity::Running);
+            turbo.state.activity = Some(CpuActivity::Running);
+        }
+    }
+}
+
+#[test]
+fn scalar_load_series_widths_forms_and_orders_match_general() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for width in [4u32, 8] {
+            let code = scalar_gpr_series_program(width);
+            let offsets = [0, width, width * 2, width * 3];
+            let dsts = [
+                Register::Rax as u8,
+                Register::R12 as u8,
+                Register::Rcx as u8,
+                Register::R13 as u8,
+            ];
+            check_scalar_series_passes(&code, width, &offsets, &dsts, false, order);
+        }
+        for (prefix, opcode, width, from_integer) in [
+            (0xf3, 0x10, 4, false), // MOVSS: zero-rest LoadPart
+            (0xf2, 0x10, 8, false), // MOVSD: zero-rest LoadPart
+            (0xf3, 0x7e, 8, false), // MOVQ: FromInteger
+            (0x66, 0x6e, 4, true),  // MOVD: FromInteger
+            (0x66, 0x6e, 8, true),  // MOVQ: FromInteger
+        ] {
+            let code = scalar_sse_series_program(prefix, opcode, width, from_integer);
+            let offsets = [0, width, width * 2];
+            check_scalar_series_passes(&code, width, &offsets, &[0, 1, 2], true, order);
+        }
+    }
+}
+
+#[test]
+fn scalar_load_series_rejects_base_alias_and_faults_late() {
+    let alias = [
+        0x8b, 0x07, // mov eax,[rdi] warms the same page without changing rdi
+        0x8b, 0x1b, // mov ebx,[rbx] changes the address base
+        0x8b, 0x43, 0x04, // mov eax,[rbx+4]
+        0x44, 0x8b, 0x63, 0x08, // mov r12d,[rbx+8]
+        0xf4,
+    ];
+    let mut fault_code = vec![0x8b, 0x07]; // mov eax,[rdi] warms the faulting page
+    fault_code.extend(scalar_gpr_series_program(4));
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let base = DATA + 0x900;
+        let target = DATA + 0xa00;
+        let prepare_alias = |m: &mut Machine| {
+            m.code(CODE, &alias);
+            m.state.gpr[Register::Rbx as usize] = base;
+            m.state.gpr[Register::Rdi as usize] = base;
+            put(&m.bus, base, &(target as u32).to_le_bytes());
+            put(&m.bus, target + 4, &0x1234_5678u32.to_le_bytes());
+            put(&m.bus, target + 8, &0x89ab_cdefu32.to_le_bytes());
+        };
+        let out = Case::new("MOV base alias splits span", 0x2d7, &prepare_alias)
+            .program(&alias)
+            .memory_order(order)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.turbo.state.gpr[Register::Rbx as usize], target);
+        assert_eq!(out.turbo.state.gpr[Register::Rax as usize], 0x1234_5678);
+        assert_eq!(out.turbo.state.gpr[Register::R12 as usize], 0x89ab_cdef);
+
+        let prepare_fault = |m: &mut Machine| {
+            m.code(CODE, &fault_code);
+            m.idt();
+            m.state.gpr[Register::Rbx as usize] = DATA_END - 8;
+            m.state.gpr[Register::Rdi as usize] = DATA_END - 8;
+            m.state.gpr[Register::Rcx as usize] = 0xcccc_cccc;
+            put(&m.bus, DATA_END - 8, &0x1111_1111u32.to_le_bytes());
+            put(&m.bus, DATA_END - 4, &0x2222_2222u32.to_le_bytes());
+        };
+        let out = Case::new("late dword span fault", 0x2d8, &prepare_fault)
+            .program(&fault_code)
+            .memory_order(order)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.report.delivered.1, 1, "{order:?}");
+        assert_eq!(out.turbo.state.cr2, Some(DATA_END), "{order:?}");
+        assert_eq!(out.turbo.state.gpr[Register::Rax as usize], 0x1111_1111);
+        assert_eq!(out.turbo.state.gpr[Register::R12 as usize], 0x2222_2222);
+        assert_eq!(out.turbo.state.gpr[Register::Rcx as usize], 0xcccc_cccc);
+        let rsp = out.turbo.state.gpr[Register::Rsp as usize];
+        assert_eq!(get_qword(&out.turbo.bus, rsp + 8), CODE + 8);
+    }
+}
+
+#[test]
+fn scalar_load_series_mmio_reads_each_access_in_order() {
+    let values = [
+        0x1020_3040_5060_7080u64,
+        0x1122_3344_5566_7788,
+        0x2132_4354_6576_8798,
+        0x3142_5364_7586_97a8,
+    ];
+    for width in [4u32, 8] {
+        let code = scalar_gpr_series_program(width);
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.state.gpr[Register::Rbx as usize] = MMIO_LINEAR + 0x40;
+                let mut device = m.mmio.lock().unwrap();
+                for (i, value) in values.into_iter().enumerate() {
+                    let start = 0x40 + i * width as usize;
+                    device.bytes[start..start + width as usize]
+                        .copy_from_slice(&value.to_le_bytes()[..width as usize]);
+                }
+            };
+            let out = Case::new("scalar span MMIO fallback", 0x2d9, &prepare)
+                .program(&code)
+                .memory_order(order)
+                .budget(100)
+                .calls(1)
+                .fresh()
+                .check();
+            assert_eq!(
+                out.state.rip,
+                CODE + code.len() as u64,
+                "width={width} {order:?}"
+            );
+            assert_eq!(out.report.exit, "Run(Halted)", "width={width} {order:?}");
+            assert_eq!(out.stats.mmio_accesses, 4, "width={width} {order:?}");
+            assert_eq!(out.stats.general_steps, 1, "width={width} {order:?}");
+            let log = out.turbo.mmio.lock().unwrap().log.clone();
+            let expected: Vec<_> = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    (
+                        false,
+                        0x40 + i as u64 * u64::from(width),
+                        u64::from(width),
+                        if width == 4 {
+                            u64::from(value as u32)
+                        } else {
+                            value
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(log, expected, "width={width} {order:?}");
+        }
+    }
+}
+
+#[test]
+fn movd_register_interleaved_series_reuses_one_hot_tlb_lookup() {
+    let code = movd_register_interleaved_series_program();
 
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         let mut reference = Machine::new(0x2d0);
@@ -30792,7 +31122,7 @@ fn movd_register_interleaved_series_reuses_one_hot_tlb_lookup() {
             assert_eq!(right.instructions_executed, 8);
             assert_eq!(engine.get().stats.general_steps - general, 1, "HLT only");
             let words = engine.get().generated_words_for_test();
-            assert_eq!(hot_group_loads(&words, order), 3);
+            assert_scalar_span_hot_loads(&words, order, 4, &[0, 4, 8]);
             let expected = values[pass];
             for (reg, value) in expected.into_iter().enumerate() {
                 let mut xmm = [0; 16];
@@ -31397,53 +31727,88 @@ fn resident_four_stream_loop_matches_reference() {
 }
 
 #[test]
-fn resident_loop_second_iteration_movd_fault_preserves_prior_value_and_flags() {
-    let code = [
-        0x66, 0x41, 0x0f, 0x6e, 0x01, // movd xmm0,[r9]
-        0x49, 0xff, 0xc1, // inc r9
-        0x49, 0x39, 0xf9, // cmp r9,rdi
-        0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // jne CODE
-        0xf4,
-    ];
+fn scalar_load_series_resident_second_iteration_fault_preserves_prior_state() {
     let boundary = DATA + DATA_PAGES * 0x1000;
+    let forms = [
+        ("MOVD", &[0x66, 0x41, 0x0f, 0x6e, 0x01][..], 4usize),
+        ("MOVSS", &[0xf3, 0x41, 0x0f, 0x10, 0x01][..], 4),
+        ("MOVSD", &[0xf2, 0x41, 0x0f, 0x10, 0x01][..], 8),
+        ("MOVQ", &[0xf3, 0x41, 0x0f, 0x7e, 0x01][..], 8),
+    ];
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
-        let mut reference = Machine::new(0xb139);
-        let mut turbo = Machine::new(0xb139);
-        for m in [&mut reference, &mut turbo] {
-            m.code(CODE, &code);
-            m.sse(29);
-            m.fp_sse_declared = true;
-            m.idt();
-            m.state.gpr[R9 as usize] = boundary - 4;
-            m.state.gpr[RDI as usize] = boundary + 20;
-            m.state.rflags |= ZF;
-            m.fp.as_mut().unwrap().sse.xmm[0] = [0xaa; 16];
-            put(&m.bus, boundary - 4, &[0x12, 0x34, 0x56, 0x78]);
+        for (name, load, width) in forms {
+            let mut code = load.to_vec();
+            code.extend_from_slice(&[
+                0x66, 0x0f, 0xfe, 0xc9, // paddd xmm1,xmm1
+                0x66, 0x0f, 0xfe, 0xd2, // paddd xmm2,xmm2
+                0x66, 0x0f, 0xfe, 0xdb, // paddd xmm3,xmm3
+                0x66, 0x0f, 0xfe, 0xe4, // paddd xmm4,xmm4
+            ]);
+            code.extend_from_slice(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9, 0x0f, 0x85]);
+            code.extend_from_slice(&(-((load.len() as i32) + 28)).to_le_bytes());
+            code.push(0xf4);
+            for budget in [8, 20] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.idt();
+                    m.state.gpr[R9 as usize] = boundary - width as u64;
+                    m.state.gpr[RDI as usize] = boundary + 20;
+                    m.state.rflags |= ZF;
+                    for reg in 0..16 {
+                        m.fp.as_mut().unwrap().sse.xmm[reg] = [1; 16];
+                    }
+                    put(
+                        &m.bus,
+                        boundary - width as u64,
+                        &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0][..width],
+                    );
+                };
+                let mut reference = Machine::new(0xb139);
+                let mut turbo = Machine::new(0xb139);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine =
+                    TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
+                        .expect("engine");
+                engine.test_clobber_xmm_homes_on_mem_helper = true;
+                let left = run_reference(&mut reference, budget);
+                let right = run_turbo(&mut turbo, &mut engine, budget);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{name} order={order:?} budget={budget}"
+                );
+                assert_resident_sse_loop_path(&engine.generated_words_for_test());
+                assert!(engine.stats.helper_reads > 0, "cold load: {name} {order:?}");
+                assert_eq!(turbo.state.gpr[R9 as usize], boundary - width as u64 + 1);
+                let mut expected = [0u8; 16];
+                expected[..width]
+                    .copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0][..width]);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected, "{name}");
+                for reg in 1..=4 {
+                    assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[reg], [2; 16], "{name}");
+                }
+                if budget == 8 {
+                    assert_eq!(right.delivered_page_faults, 0, "{name} {order:?}");
+                    assert_eq!(turbo.state.rip, CODE, "budgeted backedge: {name} {order:?}");
+                } else {
+                    assert_eq!(right.delivered_page_faults, 1, "{name} {order:?}");
+                    assert!(
+                        engine.stats.helper_reads >= 2,
+                        "second-iteration slow path: {name} {order:?}"
+                    );
+                    assert_eq!(turbo.state.cr2, Some(boundary), "{name} {order:?}");
+                    let rsp = turbo.state.gpr[Register::Rsp as usize];
+                    let ref_rsp = reference.state.gpr[Register::Rsp as usize];
+                    assert_eq!(get_qword(&turbo.bus, rsp + 8), CODE, "{name} {order:?}");
+                    let flags = get_qword(&turbo.bus, rsp + 24);
+                    assert_eq!(flags, get_qword(&reference.bus, ref_rsp + 24));
+                    assert_eq!(flags & ZF, 0, "previous CMP flags survive {name}");
+                }
+            }
         }
-        let mut engine =
-            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
-                .expect("engine");
-        engine.test_clobber_xmm_homes_on_mem_helper = true;
-        let left = run_reference(&mut reference, 20);
-        let right = run_turbo(&mut turbo, &mut engine, 20);
-        assert_eq!(
-            difference(&reference, &turbo, &view(&left), &view(&right)),
-            None,
-            "order={order:?}"
-        );
-        assert_resident_sse_loop_path(&engine.generated_words_for_test());
-        assert_eq!(right.delivered_page_faults, 1);
-        assert_eq!(turbo.state.gpr[R9 as usize], boundary - 3);
-        let mut expected = [0u8; 16];
-        expected[..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
-        assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected);
-        let rsp = turbo.state.gpr[Register::Rsp as usize];
-        let ref_rsp = reference.state.gpr[Register::Rsp as usize];
-        assert_eq!(get_qword(&turbo.bus, rsp + 8), CODE);
-        let flags = get_qword(&turbo.bus, rsp + 24);
-        assert_eq!(flags, get_qword(&reference.bus, ref_rsp + 24));
-        assert_eq!(flags & ZF, 0);
-        assert!(engine.stats.helper_reads > 0);
     }
 }
 

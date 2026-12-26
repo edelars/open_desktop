@@ -1,0 +1,108 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5750,8 +5750,6 @@
+     /// Current scalar load series. x17 is live only from its span guard through
+     /// register-only Vector/ShiftImm forms and the remaining loads in this series.
+     scalar_load_span: Option<ScalarLoadSpan>,
+-    /// The resident self-loop is proven to keep every XMM home coherent across misses.
+-    resident_xmm_loop: bool,
+     /// The XMM gate is fixed for a run, even across helpers and XMM spills.
+     xmm_checked: bool,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+@@ -9840,19 +9838,17 @@
+                     Operand::Register(view) => self.load_reg(T0, view),
+                     Operand::Memory(mem) => {
+                         let width = size_bytes(mem.size);
+-                        // Resident-loop miss stubs preserve every live home, including dirty
+-                        // values carried into the next iteration.
+                         self.emit_scalar_load(
+                             mem,
+                             width,
+                             None,
+-                            if width == 4 || self.resident_xmm_loop {
++                            if width == 4 {
+                                 LoadPreserve::XmmHomes
+                             } else {
+                                 LoadPreserve::None
+                             },
+                         );
+-                        if width == 8 && !self.resident_xmm_loop {
++                        if width == 8 {
+                             self.xmm_reload();
+                         }
+                     }
+@@ -9928,7 +9924,7 @@
+                     mem,
+                     bytes,
+                     None,
+-                    if self.resident_xmm_loop || self.can_preserve_xmm_homes() {
++                    if self.can_preserve_xmm_homes() {
+                         LoadPreserve::XmmHomes
+                     } else {
+                         LoadPreserve::None
+@@ -19880,7 +19876,7 @@
+     compiled
+ }
+
+-/// XMM homes may survive a self-loop only when every template keeps them coherent on misses.
++/// XMM homes may survive a self-loop only when every template keeps them resident.
+ fn resident_xmm_loop(
+     rip: u64,
+     mode: CodeMode,
+@@ -19912,7 +19908,7 @@
+     }
+     let loop_body = &insns[..insns.len() - 1];
+     let (mut valid, mut dirty) = (0u16, 0u16);
+-    let (mut has_scalar_load, mut has_packed) = (false, false);
++    let (mut has_movd, mut has_packed) = (false, false);
+     let mut cached_fp_snapshot = true;
+     for (_, insn, plan) in loop_body {
+         if plan.role != Role::Straight || insn.vex.is_some() {
+@@ -19922,25 +19918,12 @@
+             Some(SseForm::FromInteger {
+                 dst,
+                 src: Operand::Memory(mem),
+-            }) if matches!(mem.size, OperandSize::Dword | OperandSize::Qword) && mem_ok(&mem) => {
+-                // A returning miss helper must preserve dirty homes for the loop back-edge.
+-                has_scalar_load = true;
++            }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
++                has_movd = true;
+                 cached_fp_snapshot = false;
+                 valid |= 1 << dst;
+                 dirty |= 1 << dst;
+             }
+-            Some(SseForm::LoadPart {
+-                xmm,
+-                mem,
+-                bytes: 4 | 8,
+-                high: false,
+-                zero_rest: true,
+-            }) if mem_ok(&mem) => {
+-                has_scalar_load = true;
+-                cached_fp_snapshot = false;
+-                valid |= 1 << xmm;
+-                dirty |= 1 << xmm;
+-            }
+             Some(SseForm::Vector {
+                 dst,
+                 src: Sse3Source::Register(src),
+@@ -19989,9 +19972,9 @@
+             _ => return None,
+         }
+     }
+-    // A scalar XMM load miss calls out after restoring the deferred host FPSR.
++    // A MOVD memory miss calls out after restoring the deferred host FPSR.
+     // Keep it out of loops that can carry packed-FP IXC across iterations.
+-    if has_scalar_load && has_packed {
++    if has_movd && has_packed {
+         return None;
+     }
+     Some((valid, dirty, has_packed && cached_fp_snapshot))
+@@ -20067,7 +20050,6 @@
+                 _ => true,
+             }),
+         resident_fp_snapshot: resident_loop.is_some_and(|(_, _, cached)| cached),
+-        resident_xmm_loop: resident_loop.is_some(),
+         gpr: offsets.gpr,
+         fs_base: offsets.fs_base,
+         gs_base: offsets.gs_base,

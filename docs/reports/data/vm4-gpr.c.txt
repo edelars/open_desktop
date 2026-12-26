@@ -1,0 +1,50 @@
+ /* Independent integer load streams; checks use unsigned modular arithmetic. */
+ struct __attribute__((aligned(16))) input_block {
+  u32 low[4];
+  u64 wide[4];
+ } input = {
+  {0xf1827315U,0x8ac2d749U,0xe6b59123U,0xd302817eU},
+  {0xf123456789abcde1UL,0x8ac2d74913579bdfUL,0xe6b59123fedcba97UL,0xd302817e76543211UL}
+ };
+ u64 totals[4]={0,0,0,0};
+ u32 initial_mxcsr=0x1f80, observed_initial, observed_final, bad_fp=0;
+ for (u64 repeat=0;repeat<4;repeat++) {
+  u64 count=0, limit=ITERATIONS-1+2*(repeat&1);
+  u64 a0=0,a1=0,a2=0,a3=0;
+  const void *base=&input;
+  __asm__ volatile(
+                  "ldmxcsr %[initial]\n\t"
+                  "stmxcsr %[before]\n\t"
+                  "1:\n\t"
+                  ".global vm4_loop\n\t"
+                  "vm4_loop:\n\t"
+                  "movl 0(%[base]), %%eax\n\t"
+                  "movl 4(%[base]), %%ecx\n\t"
+                  "movl 8(%[base]), %%edx\n\t"
+                  "movl 12(%[base]), %%r8d\n\t"
+                  "addq %%rax, %[a0]\n\t"
+                  "addq %%rcx, %[a1]\n\t"
+                  "addq %%rdx, %[a2]\n\t"
+                  "addq %%r8, %[a3]\n\t"
+                  "movq 16(%[base]), %%rax\n\t"
+                  "movq 24(%[base]), %%rcx\n\t"
+                  "movq 32(%[base]), %%rdx\n\t"
+                  "movq 40(%[base]), %%r8\n\t"
+                  "addq %%rax, %[a0]\n\t"
+                  "addq %%rcx, %[a1]\n\t"
+                  "addq %%rdx, %[a2]\n\t"
+                  "addq %%r8, %[a3]\n\t"
+                  "incq %[count]\n\t"
+                  "cmpq %[limit], %[count]\n\t"
+                  "jne 1b\n\t"
+                  "stmxcsr %[after]\n\t"
+                  : [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3), [count] "+&r"(count), [before] "=&m"(observed_initial), [after] "=m"(observed_final)
+                  : [initial] "m"(initial_mxcsr), [limit] "r"(limit), [base] "r"(base)
+                  : "rax", "rcx", "rdx", "r8", "cc", "memory");
+  totals[0]=a0; totals[1]=a1; totals[2]=a2; totals[3]=a3;
+  bad_fp |= (observed_initial!=0x1f80) | (observed_final!=0x1f80) | (count!=limit);
+  for (u32 g=0;g<4;g++) {
+   u64 expected=(u64)input.low[g]*(u64)limit+input.wide[g]*(u64)limit;
+   bad_fp |= totals[g]!=expected;
+  }
+ }

@@ -1,0 +1,3028 @@
+{
+ "GPRmapA": {
+  "pid": 8097,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "e160fb11e11b0ce2f5ffd3321c0d18397433f4c82ca65a55ec84d491f89352ca",
+  "sample_sha256": "a46cad7c6c9aac53217f029538c21c31292dd6ec0992902180c7f941998bcaa3",
+  "retired": 8794469305,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "e6107903e7a060a35008f271c29d19545971df2299a083b9bb3ab30c752e2376",
+    "detail_sha256": "071051ab441fef877ae431fcf514c05ff09a05bda86af4236085074abd9daa08",
+    "samples": 254,
+    "block_hits": 211,
+    "load_hits": 163,
+    "words": 413,
+    "aligned_load_words": 104,
+    "aligned_load_sha256": "1cf7b5a73c648f816de1b1712c6f4d5f8a4a2f01567eb20d1d8d7e67a1aa4c31",
+    "ldp": [
+     7,
+     22,
+     37,
+     52,
+     79,
+     94,
+     109,
+     124
+    ],
+    "ldapr": [
+     13,
+     28,
+     43,
+     58,
+     85,
+     100,
+     115,
+     130
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      17
+     ],
+     [
+      2104343,
+      17,
+      32
+     ],
+     [
+      2104346,
+      32,
+      47
+     ],
+     [
+      2104349,
+      47,
+      62
+     ],
+     [
+      2104365,
+      74,
+      89
+     ],
+     [
+      2104369,
+      89,
+      104
+     ],
+     [
+      2104373,
+      104,
+      119
+     ],
+     [
+      2104377,
+      119,
+      134
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "ebb5aa2b341a8f3e712d3e02dadd60a5ae07892f0cfbb5170979ca88b399f42f",
+    "detail_sha256": "9959718d969229863f012241a19bb4fcd1d121efc38b735ce71a9316a7880e48",
+    "samples": 254,
+    "block_hits": 208,
+    "load_hits": 153,
+    "words": 413,
+    "aligned_load_words": 104,
+    "aligned_load_sha256": "1cf7b5a73c648f816de1b1712c6f4d5f8a4a2f01567eb20d1d8d7e67a1aa4c31",
+    "ldp": [
+     7,
+     22,
+     37,
+     52,
+     79,
+     94,
+     109,
+     124
+    ],
+    "ldapr": [
+     13,
+     28,
+     43,
+     58,
+     85,
+     100,
+     115,
+     130
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      17
+     ],
+     [
+      2104343,
+      17,
+      32
+     ],
+     [
+      2104346,
+      32,
+      47
+     ],
+     [
+      2104349,
+      47,
+      62
+     ],
+     [
+      2104365,
+      74,
+      89
+     ],
+     [
+      2104369,
+      89,
+      104
+     ],
+     [
+      2104373,
+      104,
+      119
+     ],
+     [
+      2104377,
+      119,
+      134
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "35b2106609d6188412eced718d8869b27181db2642e42fe6d733b75cc78cccc4",
+    "detail_sha256": "11e3d5d40183e204115245faa6917af0d40d1dfe4ccd827f1bfc3084aaaed2d8",
+    "samples": 254,
+    "block_hits": 211,
+    "load_hits": 167,
+    "words": 413,
+    "aligned_load_words": 104,
+    "aligned_load_sha256": "1cf7b5a73c648f816de1b1712c6f4d5f8a4a2f01567eb20d1d8d7e67a1aa4c31",
+    "ldp": [
+     7,
+     22,
+     37,
+     52,
+     79,
+     94,
+     109,
+     124
+    ],
+    "ldapr": [
+     13,
+     28,
+     43,
+     58,
+     85,
+     100,
+     115,
+     130
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      17
+     ],
+     [
+      2104343,
+      17,
+      32
+     ],
+     [
+      2104346,
+      32,
+      47
+     ],
+     [
+      2104349,
+      47,
+      62
+     ],
+     [
+      2104365,
+      74,
+      89
+     ],
+     [
+      2104369,
+      89,
+      104
+     ],
+     [
+      2104373,
+      104,
+      119
+     ],
+     [
+      2104377,
+      119,
+      134
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "643f5cff3e8b2849dbb27aa03271f378b301b8f52a3e4144527cea9b18ce5534",
+    "detail_sha256": "2bc413418b6755dfcc1a250fe3e461478cfc6237529bded7dfd7347e8de9cb5b",
+    "samples": 254,
+    "block_hits": 210,
+    "load_hits": 160,
+    "words": 413,
+    "aligned_load_words": 104,
+    "aligned_load_sha256": "1cf7b5a73c648f816de1b1712c6f4d5f8a4a2f01567eb20d1d8d7e67a1aa4c31",
+    "ldp": [
+     7,
+     22,
+     37,
+     52,
+     79,
+     94,
+     109,
+     124
+    ],
+    "ldapr": [
+     13,
+     28,
+     43,
+     58,
+     85,
+     100,
+     115,
+     130
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      17
+     ],
+     [
+      2104343,
+      17,
+      32
+     ],
+     [
+      2104346,
+      32,
+      47
+     ],
+     [
+      2104349,
+      47,
+      62
+     ],
+     [
+      2104365,
+      74,
+      89
+     ],
+     [
+      2104369,
+      89,
+      104
+     ],
+     [
+      2104373,
+      104,
+      119
+     ],
+     [
+      2104377,
+      119,
+      134
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "c63bb067e50572e04c38649e6486824dd563cbbf67ad4b2bcae6264dbb33f6f2",
+  "guest_bytes": "8b45008b4d048b5508448b450c4901c14901cd4801d74c01c6488b4510488b4d18488b55204c8b45284901c14901cd4801d74c01c649ffc74d39df75c3",
+  "rip": "0x201c14",
+  "end_rip": "0x201c51"
+ },
+ "SSEmapA": {
+  "pid": 8284,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "e160fb11e11b0ce2f5ffd3321c0d18397433f4c82ca65a55ec84d491f89352ca",
+  "sample_sha256": "abfa64166ba748b997fd5bc730dad9a6992ce11ab1aa7f5a58fa99e75bec1905",
+  "retired": 8789621150,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "23c88c7c7f713a0ab4cd505bb09db80f69e72ab7727d11ce6d83923a6ba5f9a4",
+    "detail_sha256": "53ec0807b4b2447aadcc83cff2c347fc8c7ffbab48ceb037347fd33aa7276699",
+    "samples": 386,
+    "block_hits": 321,
+    "load_hits": 217,
+    "words": 409,
+    "aligned_load_words": 132,
+    "aligned_load_sha256": "a5358dcbf9ed270d3593ce01bb7d3635464833f0795539e6b26b7745e6d16796",
+    "ldp": [
+     14,
+     30,
+     46,
+     62,
+     99,
+     115,
+     134,
+     153
+    ],
+    "ldapr": [
+     20,
+     36,
+     52,
+     68,
+     105,
+     121,
+     140,
+     159
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      25
+     ],
+     [
+      2104359,
+      25,
+      41
+     ],
+     [
+      2104364,
+      41,
+      57
+     ],
+     [
+      2104369,
+      57,
+      73
+     ],
+     [
+      2104390,
+      85,
+      110
+     ],
+     [
+      2104395,
+      110,
+      126
+     ],
+     [
+      2104400,
+      126,
+      146
+     ],
+     [
+      2104405,
+      146,
+      165
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "bc1a70c24231aea6e4965f56562325c07b95e18c09fc9bba8a1c349edae4f96e",
+    "detail_sha256": "d1d1edeb081f43dbb20b5fd78d1eb78782dd3c8915b7d467230b54681efd5bd2",
+    "samples": 386,
+    "block_hits": 336,
+    "load_hits": 221,
+    "words": 409,
+    "aligned_load_words": 132,
+    "aligned_load_sha256": "a5358dcbf9ed270d3593ce01bb7d3635464833f0795539e6b26b7745e6d16796",
+    "ldp": [
+     14,
+     30,
+     46,
+     62,
+     99,
+     115,
+     134,
+     153
+    ],
+    "ldapr": [
+     20,
+     36,
+     52,
+     68,
+     105,
+     121,
+     140,
+     159
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      25
+     ],
+     [
+      2104359,
+      25,
+      41
+     ],
+     [
+      2104364,
+      41,
+      57
+     ],
+     [
+      2104369,
+      57,
+      73
+     ],
+     [
+      2104390,
+      85,
+      110
+     ],
+     [
+      2104395,
+      110,
+      126
+     ],
+     [
+      2104400,
+      126,
+      146
+     ],
+     [
+      2104405,
+      146,
+      165
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "f542b56248214553685b8e6d2f19ab7baf70c060a07fd119b8f6517bdbd053d8",
+    "detail_sha256": "9c6276f1533c0d0dbd01d356e22b157accabb9a4d6e6bd085603dc402cc0a7e5",
+    "samples": 386,
+    "block_hits": 348,
+    "load_hits": 220,
+    "words": 409,
+    "aligned_load_words": 132,
+    "aligned_load_sha256": "a5358dcbf9ed270d3593ce01bb7d3635464833f0795539e6b26b7745e6d16796",
+    "ldp": [
+     14,
+     30,
+     46,
+     62,
+     99,
+     115,
+     134,
+     153
+    ],
+    "ldapr": [
+     20,
+     36,
+     52,
+     68,
+     105,
+     121,
+     140,
+     159
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      25
+     ],
+     [
+      2104359,
+      25,
+      41
+     ],
+     [
+      2104364,
+      41,
+      57
+     ],
+     [
+      2104369,
+      57,
+      73
+     ],
+     [
+      2104390,
+      85,
+      110
+     ],
+     [
+      2104395,
+      110,
+      126
+     ],
+     [
+      2104400,
+      126,
+      146
+     ],
+     [
+      2104405,
+      146,
+      165
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "9b11428af44ed1ebf2365b9c4e242b00b9b08ac9c53bffba5b20c441f34663d7",
+    "detail_sha256": "3030a624a4551d6b4aee0d6ab89e979768751ba35904a132938e377557d2738f",
+    "samples": 386,
+    "block_hits": 333,
+    "load_hits": 212,
+    "words": 409,
+    "aligned_load_words": 132,
+    "aligned_load_sha256": "a5358dcbf9ed270d3593ce01bb7d3635464833f0795539e6b26b7745e6d16796",
+    "ldp": [
+     14,
+     30,
+     46,
+     62,
+     99,
+     115,
+     134,
+     153
+    ],
+    "ldapr": [
+     20,
+     36,
+     52,
+     68,
+     105,
+     121,
+     140,
+     159
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      25
+     ],
+     [
+      2104359,
+      25,
+      41
+     ],
+     [
+      2104364,
+      41,
+      57
+     ],
+     [
+      2104369,
+      57,
+      73
+     ],
+     [
+      2104390,
+      85,
+      110
+     ],
+     [
+      2104395,
+      110,
+      126
+     ],
+     [
+      2104400,
+      126,
+      146
+     ],
+     [
+      2104405,
+      146,
+      165
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ },
+ "SSEmapB": {
+  "pid": 26203,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "ca9c6ec86f7a0352f3e050eade01b7f986c054765f5f7043889c9a85b9bcd32a",
+  "sample_sha256": "970dea18ff7002f0347a22f310568370f0229aad61d1df7bc14ad0e4035d13f3",
+  "retired": 8763775787,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "97577d19fbd8e9e3490f6923363f502c5cabab10a6008d120e637055a16c89c0",
+    "detail_sha256": "f246d7e095e6de889a12f4a0e96e1e8598ea56deda529566f06c32ef1589ef58",
+    "samples": 339,
+    "block_hits": 293,
+    "load_hits": 186,
+    "words": 459,
+    "aligned_load_words": 98,
+    "aligned_load_sha256": "cb7e670cb81f8b77a2842d2ec197d048e6a42a327491679305bcfd21f1499ff8",
+    "ldp": [
+     16,
+     131,
+     184,
+     203
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     190,
+     209
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      196
+     ],
+     [
+      2104405,
+      196,
+      215
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "07a6ec2a60a8bc96542b15f8fc91f6ae68616dd973972ba544b0e459eb9da739",
+    "detail_sha256": "e9cad40fce8ee9f3a888886d6dc6aaabb5a7cd31fdf9a36ecacd75bcc3cdeefc",
+    "samples": 339,
+    "block_hits": 293,
+    "load_hits": 170,
+    "words": 459,
+    "aligned_load_words": 98,
+    "aligned_load_sha256": "cb7e670cb81f8b77a2842d2ec197d048e6a42a327491679305bcfd21f1499ff8",
+    "ldp": [
+     16,
+     131,
+     184,
+     203
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     190,
+     209
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      196
+     ],
+     [
+      2104405,
+      196,
+      215
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "a8e930d7a3134096d63a21fa73d759a21e4e927d840d57d3c94273e53d05a338",
+    "detail_sha256": "298c5e6ede2ae951adb90495a4f8136fe45715adfce68f857f0bfae741a5f6ad",
+    "samples": 339,
+    "block_hits": 296,
+    "load_hits": 155,
+    "words": 459,
+    "aligned_load_words": 98,
+    "aligned_load_sha256": "cb7e670cb81f8b77a2842d2ec197d048e6a42a327491679305bcfd21f1499ff8",
+    "ldp": [
+     16,
+     131,
+     184,
+     203
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     190,
+     209
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      196
+     ],
+     [
+      2104405,
+      196,
+      215
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "174348a93e7dbf779643baf46abfcf3dc854a6bbc3eb69600b0ae24073b31636",
+    "detail_sha256": "7f98d90d71064af3eb2a4ff76bf965cf8c3d31d35755dd01d110ca639caa609c",
+    "samples": 339,
+    "block_hits": 290,
+    "load_hits": 172,
+    "words": 459,
+    "aligned_load_words": 98,
+    "aligned_load_sha256": "cb7e670cb81f8b77a2842d2ec197d048e6a42a327491679305bcfd21f1499ff8",
+    "ldp": [
+     16,
+     131,
+     184,
+     203
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     190,
+     209
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      196
+     ],
+     [
+      2104405,
+      196,
+      215
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ },
+ "GPRmapC": {
+  "pid": 37162,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "e7f2328a60c18cdff2c81edf40c199179a08fefded621225c3650abde022eeb3",
+  "sample_sha256": "e1854f8f7cecd9dbe58e80d092ea79b1dfbb22cadc93eddb3eb87566556c86e1",
+  "retired": 8756053020,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "665dbb1e4e7ad1c27d40cb4b62e2f21024d405fb0aaef3f461027c0e1d8b7403",
+    "detail_sha256": "6090c779b27db58a6d4d3c323c8beac6896d10626b1d9704641e6590f157da23",
+    "samples": 201,
+    "block_hits": 155,
+    "load_hits": 112,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "44caafe7ab279862195409d229f356be59e304e1e9c12cf42a18f78d5c38b8a1",
+    "detail_sha256": "60c58b2361cfd057f80ba874056c37be4c3ba493042802b9e5255b337e066b6f",
+    "samples": 201,
+    "block_hits": 151,
+    "load_hits": 99,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "222745ce17e6c17283d67d6120b6578903c5bd57760d4ef7c916107b69e04f4a",
+    "detail_sha256": "109f8e1bfea5098bcdfeeb2a39ad746398751687a9b822fc30bcbde93bd10f00",
+    "samples": 201,
+    "block_hits": 149,
+    "load_hits": 101,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "912ce481342a274570832296e8b6e029da4327094ad8b06096919b97d3d1e1dc",
+    "detail_sha256": "d87914a229e48b63ffa651373a962703130feecd454ad9336c0eb993cc366d1c",
+    "samples": 201,
+    "block_hits": 153,
+    "load_hits": 93,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "c63bb067e50572e04c38649e6486824dd563cbbf67ad4b2bcae6264dbb33f6f2",
+  "guest_bytes": "8b45008b4d048b5508448b450c4901c14901cd4801d74c01c6488b4510488b4d18488b55204c8b45284901c14901cd4801d74c01c649ffc74d39df75c3",
+  "rip": "0x201c14",
+  "end_rip": "0x201c51"
+ },
+ "SSEmapC": {
+  "pid": 36622,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "e7f2328a60c18cdff2c81edf40c199179a08fefded621225c3650abde022eeb3",
+  "sample_sha256": "581a60ffdbb525d019a4c1b5702a8f3686c210475243116f79a6750745da7b9c",
+  "retired": 8632617860,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "e2d13aa60230ec1962f9ef92c9e9bf8e2b11872a37b47b62ee1156cda4af96d6",
+    "detail_sha256": "733d4847cd1b852386c2870f519d2aeac59c824fe1d1657e1f7dd52d57c8c93f",
+    "samples": 391,
+    "block_hits": 356,
+    "load_hits": 181,
+    "words": 469,
+    "aligned_load_words": 80,
+    "aligned_load_sha256": "ea0dbd2d290792be3dc6e516c7b11f7288934e498576646244b3ef05033d93d6",
+    "ldp": [
+     16,
+     131
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     181,
+     205
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      201
+     ],
+     [
+      2104405,
+      201,
+      225
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "45412a0b11b46ec04466a187507d05c87ec53de958f5ef5d0edb3536d8afdfe0",
+    "detail_sha256": "5b0e4599b2437836c7335fe2c8cc85aeb23de441f5b8e4017953dc932ce7f164",
+    "samples": 391,
+    "block_hits": 344,
+    "load_hits": 164,
+    "words": 469,
+    "aligned_load_words": 80,
+    "aligned_load_sha256": "ea0dbd2d290792be3dc6e516c7b11f7288934e498576646244b3ef05033d93d6",
+    "ldp": [
+     16,
+     131
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     181,
+     205
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      201
+     ],
+     [
+      2104405,
+      201,
+      225
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "09504cbbc6a6828345412a1153e30b3c8210fc87d21c796835afa409d247bdc3",
+    "detail_sha256": "e80983fd94ceabe046228865496e80bfb15230a7acaad834bec2ddfb998d6e04",
+    "samples": 391,
+    "block_hits": 348,
+    "load_hits": 186,
+    "words": 469,
+    "aligned_load_words": 80,
+    "aligned_load_sha256": "ea0dbd2d290792be3dc6e516c7b11f7288934e498576646244b3ef05033d93d6",
+    "ldp": [
+     16,
+     131
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     181,
+     205
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      201
+     ],
+     [
+      2104405,
+      201,
+      225
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "fcf118905616f7cf862d420228dea76852517c1ea8b7d4a48096fd58c659394c",
+    "detail_sha256": "b56757c425e0a1ff60ef3ce6425b8f521df06341b8c16448e395f950e5f70a20",
+    "samples": 391,
+    "block_hits": 342,
+    "load_hits": 169,
+    "words": 469,
+    "aligned_load_words": 80,
+    "aligned_load_sha256": "ea0dbd2d290792be3dc6e516c7b11f7288934e498576646244b3ef05033d93d6",
+    "ldp": [
+     16,
+     131
+    ],
+    "ldapr": [
+     21,
+     42,
+     63,
+     84,
+     136,
+     157,
+     181,
+     205
+    ],
+    "load_regions": [
+     [
+      2104355,
+      2,
+      40
+     ],
+     [
+      2104359,
+      40,
+      61
+     ],
+     [
+      2104364,
+      61,
+      82
+     ],
+     [
+      2104369,
+      82,
+      103
+     ],
+     [
+      2104390,
+      115,
+      155
+     ],
+     [
+      2104395,
+      155,
+      176
+     ],
+     [
+      2104400,
+      176,
+      201
+     ],
+     [
+      2104405,
+      201,
+      225
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ },
+ "GPRmapD": {
+  "pid": 52041,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "3f05e913787ab2fb0bd7be32a11ede3f806c703beef99a28af5b3ab624fe6cf6",
+  "sample_sha256": "b52c958f10652d064688dfdfb97065b74062ff07ddabfc53e2c740ae6edb5ddb",
+  "retired": 8721922954,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "108770018c0fc1761c424c3ddd8879e632396431453809c21ed12bfd1084f890",
+    "detail_sha256": "34ae5109b191bf97ab24a5a73bd51ac89f1077b9317368a1b3c6618d61111725",
+    "samples": 204,
+    "block_hits": 151,
+    "load_hits": 100,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "292fbfcff5881f58bf90b767fe9341c4f61a155ed2d43925b4cd8624af621a5f",
+    "detail_sha256": "e072fc6f4241446ee5e4afab6449e651a0694bdeb1366bf2537050d4ce22669d",
+    "samples": 204,
+    "block_hits": 146,
+    "load_hits": 93,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "c1b45a30fd53eb5e14b43b13b9e9b6714f40044d0ddf06d89505bfd4e5b32eda",
+    "detail_sha256": "22236358e7da8f68347de48c12836eb403cb6ce48c8ad70b53d070b3cc871687",
+    "samples": 204,
+    "block_hits": 154,
+    "load_hits": 102,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "a47f141455a77d4b06257f5cd89cb89ff6ec9e2840ee0cfb606c530abe7ec4fd",
+    "detail_sha256": "3ae398a2ad6c0fb66fa10dc2ae4576876ef0203ef61420f8fa8601b5b2dcd3c1",
+    "samples": 204,
+    "block_hits": 162,
+    "load_hits": 103,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "c63bb067e50572e04c38649e6486824dd563cbbf67ad4b2bcae6264dbb33f6f2",
+  "guest_bytes": "8b45008b4d048b5508448b450c4901c14901cd4801d74c01c6488b4510488b4d18488b55204c8b45284901c14901cd4801d74c01c649ffc74d39df75c3",
+  "rip": "0x201c14",
+  "end_rip": "0x201c51"
+ },
+ "SSEmapD": {
+  "pid": 51677,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "3f05e913787ab2fb0bd7be32a11ede3f806c703beef99a28af5b3ab624fe6cf6",
+  "sample_sha256": "6f9b561aaf2c705fe8d93781accc872be88ff02978a971d3f5b537712555bfc2",
+  "retired": 8691244493,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "68164f40ce426d7bac1b104d0b7cb8e99bdf1a21a100fc03f57ccc46fd4fd1bb",
+    "detail_sha256": "22eea15f6eb5a94a78dbb4cc11997f53991d24ec0e7e0fec72fc280b75a88f8d",
+    "samples": 191,
+    "block_hits": 153,
+    "load_hits": 115,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "478f8daa631a54576acc9237e1c8efb4759ab30927f9e83c061f7c4c25c69d45",
+    "detail_sha256": "3b2dbb259ae4a8a5e3134270e57621df42482d0199de370a7ddd68b777ac33cb",
+    "samples": 191,
+    "block_hits": 148,
+    "load_hits": 100,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "14ac1e7c9e35b7ca1916d0e3635a39a81bbbde0f053829fe4d1ce53ffb07dbfd",
+    "detail_sha256": "c32291d0cf30e00b5d4392652ccaf5477d014d9f920061e7d85aa56bd6ce8f60",
+    "samples": 191,
+    "block_hits": 141,
+    "load_hits": 101,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "314be7fbce8ae4265092ac9291e19df3e01056456cae0805ba008a7425bb3e96",
+    "detail_sha256": "639f38c1176a8bebf08c279a985fedd7f681db168373a8ac2f19eeed448e2d24",
+    "samples": 191,
+    "block_hits": 145,
+    "load_hits": 113,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ },
+ "SSEmapE": {
+  "pid": 51941,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "da7f32e201ef5b98634fc4dc9ac2ad338f672f66ec8e786007a0e08b219d624c",
+  "sample_sha256": "ac374af3b4339b9b2a4f062e2730360d9cd3e588c56fa2808c43dda41a76dddf",
+  "retired": 8727259416,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": [
+     187,
+     12
+    ],
+    "resident_loop_words": 138,
+    "map_sha256": "53c32d1ac5ff6017c4065d89900af05c063fbc6873f4f9d02bbb118d9aae8675",
+    "detail_sha256": "e50b45f730185a1f5816e62a95d1c81aac0a08674d45c435c2c1fd4f015eca36",
+    "samples": 252,
+    "block_hits": 212,
+    "load_hits": 172,
+    "words": 595,
+    "aligned_load_words": 114,
+    "aligned_load_sha256": "463b16fd1ac14a98883cdcfbd933e81a86231eeed1aa67a727410c9bc29a1e29",
+    "ldp": [
+     22,
+     38,
+     54,
+     70,
+     90,
+     106,
+     122,
+     138
+    ],
+    "ldapr": [
+     28,
+     44,
+     60,
+     76,
+     96,
+     112,
+     128,
+     144
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      33
+     ],
+     [
+      2104359,
+      33,
+      49
+     ],
+     [
+      2104364,
+      49,
+      65
+     ],
+     [
+      2104369,
+      65,
+      81
+     ],
+     [
+      2104390,
+      85,
+      101
+     ],
+     [
+      2104395,
+      101,
+      117
+     ],
+     [
+      2104400,
+      117,
+      133
+     ],
+     [
+      2104405,
+      133,
+      149
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": [
+     187,
+     12
+    ],
+    "resident_loop_words": 138,
+    "map_sha256": "78551efb3c948b2fabab6ae401c12b8e3c3dd073d98cb0e8d8435962bd23233a",
+    "detail_sha256": "9ce24fbb9458b0e5342360d1198797c8c90a8fef8dc05d521916c61d5280e165",
+    "samples": 252,
+    "block_hits": 207,
+    "load_hits": 179,
+    "words": 595,
+    "aligned_load_words": 114,
+    "aligned_load_sha256": "463b16fd1ac14a98883cdcfbd933e81a86231eeed1aa67a727410c9bc29a1e29",
+    "ldp": [
+     22,
+     38,
+     54,
+     70,
+     90,
+     106,
+     122,
+     138
+    ],
+    "ldapr": [
+     28,
+     44,
+     60,
+     76,
+     96,
+     112,
+     128,
+     144
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      33
+     ],
+     [
+      2104359,
+      33,
+      49
+     ],
+     [
+      2104364,
+      49,
+      65
+     ],
+     [
+      2104369,
+      65,
+      81
+     ],
+     [
+      2104390,
+      85,
+      101
+     ],
+     [
+      2104395,
+      101,
+      117
+     ],
+     [
+      2104400,
+      117,
+      133
+     ],
+     [
+      2104405,
+      133,
+      149
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": [
+     187,
+     12
+    ],
+    "resident_loop_words": 138,
+    "map_sha256": "c535c88aec25c750e28396f4d7cd655debac40e01a018d1aadfc4c26ac152236",
+    "detail_sha256": "35123c62c9ed671b352ba278e5a878444ad6a40a8a8248a61793185e8723aa4d",
+    "samples": 252,
+    "block_hits": 205,
+    "load_hits": 166,
+    "words": 595,
+    "aligned_load_words": 114,
+    "aligned_load_sha256": "463b16fd1ac14a98883cdcfbd933e81a86231eeed1aa67a727410c9bc29a1e29",
+    "ldp": [
+     22,
+     38,
+     54,
+     70,
+     90,
+     106,
+     122,
+     138
+    ],
+    "ldapr": [
+     28,
+     44,
+     60,
+     76,
+     96,
+     112,
+     128,
+     144
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      33
+     ],
+     [
+      2104359,
+      33,
+      49
+     ],
+     [
+      2104364,
+      49,
+      65
+     ],
+     [
+      2104369,
+      65,
+      81
+     ],
+     [
+      2104390,
+      85,
+      101
+     ],
+     [
+      2104395,
+      101,
+      117
+     ],
+     [
+      2104400,
+      117,
+      133
+     ],
+     [
+      2104405,
+      133,
+      149
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": [
+     187,
+     12
+    ],
+    "resident_loop_words": 138,
+    "map_sha256": "8a5336b7cb0fb3063864904984c49a55e1a2e23ffde34c772c4459e6e680f31d",
+    "detail_sha256": "e2c1eda338504a18ed2587ecf7eb2fdd5da706b8d548926d54e7e1226dcb1614",
+    "samples": 252,
+    "block_hits": 211,
+    "load_hits": 173,
+    "words": 595,
+    "aligned_load_words": 114,
+    "aligned_load_sha256": "463b16fd1ac14a98883cdcfbd933e81a86231eeed1aa67a727410c9bc29a1e29",
+    "ldp": [
+     22,
+     38,
+     54,
+     70,
+     90,
+     106,
+     122,
+     138
+    ],
+    "ldapr": [
+     28,
+     44,
+     60,
+     76,
+     96,
+     112,
+     128,
+     144
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      33
+     ],
+     [
+      2104359,
+      33,
+      49
+     ],
+     [
+      2104364,
+      49,
+      65
+     ],
+     [
+      2104369,
+      65,
+      81
+     ],
+     [
+      2104390,
+      85,
+      101
+     ],
+     [
+      2104395,
+      101,
+      117
+     ],
+     [
+      2104400,
+      117,
+      133
+     ],
+     [
+      2104405,
+      133,
+      149
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ },
+ "GPRmapP": {
+  "pid": 74903,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "6dbd6b6ac159b1d60520724304b9dac214b7404d68b0bf11b1c550e1f218765a",
+  "sample_sha256": "7821747251b2ca3806e64e4b58af355ade138499e5813ce8a49fa5416471da4b",
+  "retired": 8600112585,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "f03a5dd86fd20345b487cd085c1012c677a6dd26ddc57a21ea6d266afe78a82f",
+    "detail_sha256": "26055e910d07fccf2f02492dc7edfbcf4cf53c6750caf0a2bd8770b703a4cf5e",
+    "samples": 175,
+    "block_hits": 133,
+    "load_hits": 103,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "f9c3fa2dc3eea9d523afbe70c3ff1b266b2b4351e0a97748ff91005800191682",
+    "detail_sha256": "fb76adb8465b7cdb65218d88d82e9d9a0ef513856e99a52d4c78e2c8ce56d0f0",
+    "samples": 175,
+    "block_hits": 127,
+    "load_hits": 92,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "40e2c8b9321a32b7c21ad6c5eae259ea987c9795d318dcf83dda9d13e4461659",
+    "detail_sha256": "19005a75628a68614db95f7f439bcfaaa95385e1fa71e78901346b7a7a7cb75d",
+    "samples": 175,
+    "block_hits": 142,
+    "load_hits": 92,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": null,
+    "resident_loop_words": null,
+    "map_sha256": "fe08037ad36353d8bcf59dd1a26aacc02cf600a3cd00408e13590c869522e481",
+    "detail_sha256": "8ea457a0309a334f676c06378588510a381d0d3e2178d13d77c2dd4ea6df0dfb",
+    "samples": 175,
+    "block_hits": 132,
+    "load_hits": 93,
+    "words": 473,
+    "aligned_load_words": 52,
+    "aligned_load_sha256": "f6af09e2340a068598aa550aa04b479a061d4d9409d247009ceb03fd9d0157a6",
+    "ldp": [
+     9,
+     111
+    ],
+    "ldapr": [
+     14,
+     34,
+     54,
+     74,
+     116,
+     136,
+     156,
+     176
+    ],
+    "load_regions": [
+     [
+      2104340,
+      2,
+      32
+     ],
+     [
+      2104343,
+      32,
+      52
+     ],
+     [
+      2104346,
+      52,
+      72
+     ],
+     [
+      2104349,
+      72,
+      92
+     ],
+     [
+      2104365,
+      104,
+      134
+     ],
+     [
+      2104369,
+      134,
+      154
+     ],
+     [
+      2104373,
+      154,
+      174
+     ],
+     [
+      2104377,
+      174,
+      194
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "c63bb067e50572e04c38649e6486824dd563cbbf67ad4b2bcae6264dbb33f6f2",
+  "guest_bytes": "8b45008b4d048b5508448b450c4901c14901cd4801d74c01c6488b4510488b4d18488b55204c8b45284901c14901cd4801d74c01c649ffc74d39df75c3",
+  "rip": "0x201c14",
+  "end_rip": "0x201c51"
+ },
+ "SSEmapP": {
+  "pid": 75131,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "6dbd6b6ac159b1d60520724304b9dac214b7404d68b0bf11b1c550e1f218765a",
+  "sample_sha256": "f7bd06a6798109c1a59d3bf712498d4a8110ff9cfb4da2a8e29c22f0be74428b",
+  "retired": 8687758393,
+  "status": "Shutdown",
+  "workers": [
+   {
+    "cpu": 0,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "a53d187519b44635639b0ca3887e0d4217f2cf0b24b7866b61b87a376d14a6fe",
+    "detail_sha256": "2ca4c5ceb88118cdf71f849017a428c4bc156b1323513e7ebf7feb2f7571ccb2",
+    "samples": 205,
+    "block_hits": 146,
+    "load_hits": 112,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 1,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "47a5d0dae425bed8b397e5dfc312c86e700cf7d33a16f1514b868e0bb7a7460a",
+    "detail_sha256": "6ee829de974008ab92434c899a73269255c9bda81ae26a9230a22ee6d5c88053",
+    "samples": 205,
+    "block_hits": 143,
+    "load_hits": 109,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 2,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "0f342d0b699613424df323eab2731f797abd8f2c2565e8b4bfd8690228fbacae",
+    "detail_sha256": "67f6826c0a288179bbb81cc5292ca1e4e8fce635f585b0555ceb596ae9db9dbf",
+    "samples": 205,
+    "block_hits": 145,
+    "load_hits": 108,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   },
+   {
+    "cpu": 3,
+    "resident_backedge": [
+     247,
+     12
+    ],
+    "resident_loop_words": 86,
+    "map_sha256": "eb7ece795c0313d0945d259c344c279b8f523a93bef20db68dbccbe18a93371b",
+    "detail_sha256": "4cb669809b872d802ff0cff56fbd7f1d6ab76ee5d943f5bf8a7e615203bbd74d",
+    "samples": 205,
+    "block_hits": 141,
+    "load_hits": 106,
+    "words": 655,
+    "aligned_load_words": 62,
+    "aligned_load_sha256": "6aa596f910f97e1e0e4a55488947fa12ca12f54dd91dfaa459b2ae6418ad78eb",
+    "ldp": [
+     24,
+     122
+    ],
+    "ldapr": [
+     29,
+     50,
+     71,
+     92,
+     127,
+     148,
+     169,
+     190
+    ],
+    "load_regions": [
+     [
+      2104355,
+      12,
+      48
+     ],
+     [
+      2104359,
+      48,
+      69
+     ],
+     [
+      2104364,
+      69,
+      90
+     ],
+     [
+      2104369,
+      90,
+      111
+     ],
+     [
+      2104390,
+      115,
+      146
+     ],
+     [
+      2104395,
+      146,
+      167
+     ],
+     [
+      2104400,
+      167,
+      188
+     ],
+     [
+      2104405,
+      188,
+      209
+     ]
+    ]
+   }
+  ],
+  "init_sha256": "51d4f9e7e24fc6d46c4c31ac4548098a0ee4defb525fbf59403bc3c9247f249c",
+  "guest_bytes": "f30f1001f30f104904f30f105108f30f10590c660fd4e0660fd4e9660fd4f2660fd4fbf20f104110f20f104918f30f7e5120f30f7e5928660fd4e0660fd4e9660fd4f2660fd4fb49ffc14d39c175b1",
+  "rip": "0x201c23",
+  "end_rip": "0x201c72"
+ }
+}
