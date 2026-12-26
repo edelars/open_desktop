@@ -250,7 +250,7 @@ fn odfb_core_runs_against_two_screen_machine_bus() {
         assert_ne!(old_seq, new_seq);
         // The host has superseded the request already held by the driver; this late
         // response must be stale, then polling captures the replacement sequence.
-        assert_eq!(odfb_complete(old_seq, 2), 1);
+        assert_eq!(odfb_complete(old_seq, 2), 2);
         assert_eq!(odfb_poll(), 1);
         assert_eq!(odfb_pending_seq(), new_seq);
         assert_eq!(odfb_complete(old_seq, 0), 0);

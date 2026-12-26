@@ -3,23 +3,76 @@
 #define OD_VIDPN_INTERFACE_VERSION DXGK_VIDPN_INTERFACE_VERSION_V1
 #define OD_MONITOR_INTERFACE_VERSION DXGK_MONITOR_INTERFACE_VERSION_V1
 
+#define OD_SCREEN_LIMIT 2u
+#define OD_MODE_SNAPSHOT_LIMIT (OD_MODE_LIMIT + 2u)
+
+typedef struct _OD_MODE_SNAPSHOT {
+    OD_MODE modes[OD_MODE_SNAPSHOT_LIMIT];
+    UINT count;
+    BOOLEAN activeValid;
+    BOOLEAN pendingValid;
+    OD_MODE active;
+    OD_MODE pending;
+} OD_MODE_SNAPSHOT;
+
 static BOOLEAN
-OdIsModeSupported(const OD_ADAPTER *Adapter, UINT Width, UINT Height)
+OdModeSnapshotContains(const OD_MODE_SNAPSHOT *Snapshot, UINT Width, UINT Height)
 {
     UINT i;
-
-    if (Adapter == NULL || Width == 0 || Height == 0 ||
-        Adapter->device.count > OD_MODE_LIMIT) {
-        return FALSE;
-    }
-
-    for (i = 0; i < Adapter->device.count; ++i) {
-        if (Adapter->device.modes[i].width == Width &&
-            Adapter->device.modes[i].height == Height) {
-            return TRUE;
-        }
+    for (i = 0; i < Snapshot->count; ++i) {
+        if (Snapshot->modes[i].width == Width &&
+            Snapshot->modes[i].height == Height) return TRUE;
     }
     return FALSE;
+}
+
+static VOID
+OdModeSnapshotAdd(OD_MODE_SNAPSHOT *Snapshot, OD_MODE Mode)
+{
+    if (Snapshot->count < OD_MODE_SNAPSHOT_LIMIT &&
+        !OdModeSnapshotContains(Snapshot, Mode.width, Mode.height)) {
+        Snapshot->modes[Snapshot->count++] = Mode;
+    }
+}
+
+static NTSTATUS
+OdTakeModeSnapshot(OD_ADAPTER *Adapter, UINT SourceId, OD_MODE_SNAPSHOT *Snapshot)
+{
+    OD_DEVICE *device;
+    UINT i;
+
+    if (Adapter == NULL || Snapshot == NULL || SourceId >= Adapter->screen_count ||
+        SourceId >= OD_SCREEN_LIMIT) return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    ExAcquireFastMutex(&Adapter->device_mutex);
+    device = &Adapter->screens[SourceId].device;
+    if (device->count > OD_MODE_LIMIT) {
+        ExReleaseFastMutex(&Adapter->device_mutex);
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < device->count; ++i) {
+        OdModeSnapshotAdd(Snapshot, device->modes[i]);
+    }
+    Snapshot->activeValid = device->active_valid != 0;
+    Snapshot->pendingValid = device->pending_seq != 0;
+    if (Snapshot->activeValid) {
+        Snapshot->active = device->active;
+        OdModeSnapshotAdd(Snapshot, device->active);
+    }
+    if (Snapshot->pendingValid) {
+        Snapshot->pending = device->pending_mode;
+        OdModeSnapshotAdd(Snapshot, device->pending_mode);
+    }
+    ExReleaseFastMutex(&Adapter->device_mutex);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN
+OdIsModeSupported(const OD_MODE_SNAPSHOT *Snapshot, UINT Width, UINT Height)
+{
+    return Snapshot != NULL && Width != 0 && Height != 0 &&
+           OdModeSnapshotContains(Snapshot, Width, Height);
 }
 
 static VOID
@@ -65,7 +118,7 @@ OdFillTargetMode(D3DKMDT_VIDPN_TARGET_MODE *Mode, UINT Width, UINT Height)
 }
 
 static BOOLEAN
-OdIsSourceModeSupported(const OD_ADAPTER *Adapter,
+OdIsSourceModeSupported(const OD_MODE_SNAPSHOT *Snapshot,
                         const D3DKMDT_VIDPN_SOURCE_MODE *Mode)
 {
     UINT width, height;
@@ -80,11 +133,11 @@ OdIsSourceModeSupported(const OD_ADAPTER *Adapter,
     height = Mode->Format.Graphics.PrimSurfSize.cy;
     return width == Mode->Format.Graphics.VisibleRegionSize.cx &&
            height == Mode->Format.Graphics.VisibleRegionSize.cy &&
-           OdIsModeSupported(Adapter, width, height);
+           OdIsModeSupported(Snapshot, width, height);
 }
 
 static BOOLEAN
-OdIsTargetModeSupported(const OD_ADAPTER *Adapter,
+OdIsTargetModeSupported(const OD_MODE_SNAPSHOT *Snapshot,
                         const D3DKMDT_VIDPN_TARGET_MODE *Mode)
 {
     UINT width, height;
@@ -100,26 +153,23 @@ OdIsTargetModeSupported(const OD_ADAPTER *Adapter,
            Mode->VideoSignalInfo.HSyncFreq.Denominator == 1 &&
            Mode->VideoSignalInfo.PixelRate == D3DKMDT_FREQUENCY_NOTSPECIFIED &&
            Mode->VideoSignalInfo.ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE &&
-           OdIsModeSupported(Adapter, width, height);
+           OdIsModeSupported(Snapshot, width, height);
 }
 
 static NTSTATUS
-OdHideVidPnSource(const HANDLE hAdapter)
+OdDisableVidPnSource(OD_ADAPTER *Adapter, UINT SourceId)
 {
-    DXGKARG_SETVIDPNSOURCEVISIBILITY visibility;
-
-    RtlZeroMemory(&visibility, sizeof(visibility));
-    visibility.VidPnSourceId = OD_SOURCE_ID;
-    return OdSetVidPnSourceVisibility(hAdapter, &visibility);
+    if (SourceId >= Adapter->screen_count) return STATUS_INVALID_PARAMETER;
+    return OdDisableSource(Adapter, SourceId);
 }
 
 static BOOLEAN
-OdIsSupportedModePair(const OD_ADAPTER *Adapter,
+OdIsSupportedModePair(const OD_MODE_SNAPSHOT *Snapshot,
                       const D3DKMDT_VIDPN_SOURCE_MODE *Source,
                       const D3DKMDT_VIDPN_TARGET_MODE *Target)
 {
-    return OdIsSourceModeSupported(Adapter, Source) &&
-           OdIsTargetModeSupported(Adapter, Target) &&
+    return OdIsSourceModeSupported(Snapshot, Source) &&
+           OdIsTargetModeSupported(Snapshot, Target) &&
            Source->Format.Graphics.VisibleRegionSize.cx ==
                Target->VideoSignalInfo.ActiveSize.cx &&
            Source->Format.Graphics.VisibleRegionSize.cy ==
@@ -143,7 +193,96 @@ OdSetPathSupport(D3DKMDT_VIDPN_PRESENT_PATH *Path,
 }
 
 static NTSTATUS
-OdSourceSetContainsSize(const OD_ADAPTER *Adapter,
+OdValidateTopology(OD_ADAPTER *Adapter,
+                   D3DKMDT_HVIDPNTOPOLOGY Topology,
+                   const DXGK_VIDPNTOPOLOGY_INTERFACE *Interface,
+                   BOOLEAN AllowUnpinned,
+                   const DXGKARG_ENUMVIDPNCOFUNCMODALITY *EnumArgs)
+{
+    SIZE_T count = 0, i;
+    ULONG sourceMask = 0, targetMask = 0;
+    const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+    NTSTATUS status, releaseStatus;
+
+    status = Interface->pfnGetNumPaths(Topology, &count);
+    if (!NT_SUCCESS(status)) return status;
+    if (count > Adapter->screen_count || count > OD_SCREEN_LIMIT) {
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
+    if (count == 0) return STATUS_SUCCESS;
+
+    status = Interface->pfnAcquireFirstPathInfo(Topology, &path);
+    if (!NT_SUCCESS(status)) return status;
+    for (i = 0; i < count; ++i) {
+        ULONG sourceBit, targetBit;
+        const D3DKMDT_VIDPN_PRESENT_PATH *next = NULL;
+
+        if (path == NULL || path->VidPnSourceId >= Adapter->screen_count ||
+            path->VidPnTargetId >= Adapter->screen_count ||
+            path->VidPnSourceId != path->VidPnTargetId) {
+            status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            goto cleanup;
+        }
+        sourceBit = 1u << path->VidPnSourceId;
+        targetBit = 1u << path->VidPnTargetId;
+        if ((sourceMask & sourceBit) != 0 || (targetMask & targetBit) != 0) {
+            status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            goto cleanup;
+        }
+        sourceMask |= sourceBit;
+        targetMask |= targetBit;
+
+        if ((path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY &&
+             path->ContentTransformation.Scaling != D3DKMDT_VPPS_UNPINNED) ||
+            (path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
+             path->ContentTransformation.Rotation != D3DKMDT_VPPR_UNPINNED) ||
+            ((!AllowUnpinned ||
+              (EnumArgs != NULL && EnumArgs->EnumPivotType == D3DKMDT_EPT_SCALING &&
+               EnumArgs->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+               EnumArgs->EnumPivot.VidPnTargetId == path->VidPnTargetId)) &&
+             path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
+             !path->ContentTransformation.ScalingSupport.Identity) ||
+            ((!AllowUnpinned ||
+              (EnumArgs != NULL && EnumArgs->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+               EnumArgs->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+               EnumArgs->EnumPivot.VidPnTargetId == path->VidPnTargetId)) &&
+             path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
+             !path->ContentTransformation.RotationSupport.Identity)) {
+            status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            goto cleanup;
+        }
+
+        if (i + 1 < count) {
+            status = Interface->pfnAcquireNextPathInfo(Topology, path, &next);
+            releaseStatus = Interface->pfnReleasePathInfo(Topology, path);
+            path = NULL;
+            if (!NT_SUCCESS(releaseStatus)) {
+                if (next != NULL) Interface->pfnReleasePathInfo(Topology, next);
+                return releaseStatus;
+            }
+            if (!NT_SUCCESS(status)) {
+                if (next != NULL) Interface->pfnReleasePathInfo(Topology, next);
+                return status;
+            }
+            path = next;
+        } else {
+            releaseStatus = Interface->pfnReleasePathInfo(Topology, path);
+            path = NULL;
+            if (!NT_SUCCESS(releaseStatus)) return releaseStatus;
+        }
+    }
+    return STATUS_SUCCESS;
+
+cleanup:
+    if (path != NULL) {
+        releaseStatus = Interface->pfnReleasePathInfo(Topology, path);
+        if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+    }
+    return status;
+}
+
+static NTSTATUS
+OdSourceSetContainsSize(const OD_MODE_SNAPSHOT *Snapshot,
                         const DXGK_VIDPNSOURCEMODESET_INTERFACE *Interface,
                         D3DKMDT_HVIDPNSOURCEMODESET Set,
                         UINT Width, UINT Height, BOOLEAN *Found)
@@ -160,7 +299,7 @@ OdSourceSetContainsSize(const OD_ADAPTER *Adapter,
     while (mode != NULL) {
         const D3DKMDT_VIDPN_SOURCE_MODE *next = NULL;
         NTSTATUS nextStatus;
-        if (OdIsSourceModeSupported(Adapter, mode) &&
+        if (OdIsSourceModeSupported(Snapshot, mode) &&
             mode->Format.Graphics.VisibleRegionSize.cx == Width &&
             mode->Format.Graphics.VisibleRegionSize.cy == Height) {
             *Found = TRUE;
@@ -181,7 +320,7 @@ OdSourceSetContainsSize(const OD_ADAPTER *Adapter,
 }
 
 static NTSTATUS
-OdTargetSetContainsSize(const OD_ADAPTER *Adapter,
+OdTargetSetContainsSize(const OD_MODE_SNAPSHOT *Snapshot,
                         const DXGK_VIDPNTARGETMODESET_INTERFACE *Interface,
                         D3DKMDT_HVIDPNTARGETMODESET Set,
                         UINT Width, UINT Height, BOOLEAN *Found)
@@ -198,7 +337,7 @@ OdTargetSetContainsSize(const OD_ADAPTER *Adapter,
     while (mode != NULL) {
         const D3DKMDT_VIDPN_TARGET_MODE *next = NULL;
         NTSTATUS nextStatus;
-        if (OdIsTargetModeSupported(Adapter, mode) &&
+        if (OdIsTargetModeSupported(Snapshot, mode) &&
             mode->VideoSignalInfo.ActiveSize.cx == Width &&
             mode->VideoSignalInfo.ActiveSize.cy == Height) {
             *Found = TRUE;
@@ -224,20 +363,17 @@ OdIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUPPORTEDVIDPN *Args)
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
     const DXGK_VIDPN_INTERFACE *vidpn = NULL;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
-    const DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceInterface = NULL;
-    const DXGK_VIDPNTARGETMODESET_INTERFACE *targetInterface = NULL;
     D3DKMDT_HVIDPNTOPOLOGY topology;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
-    D3DKMDT_HVIDPNSOURCEMODESET sourceSet;
-    D3DKMDT_HVIDPNTARGETMODESET targetSet;
-    const D3DKMDT_VIDPN_SOURCE_MODE *sourceMode = NULL;
-    const D3DKMDT_VIDPN_TARGET_MODE *targetMode = NULL;
-    SIZE_T count = 0;
+    OD_MODE_SNAPSHOT snapshots[OD_SCREEN_LIMIT];
+    SIZE_T count = 0, i;
     NTSTATUS status, cleanupStatus;
-    BOOLEAN sourceAcquired = FALSE, targetAcquired = FALSE;
+    BOOLEAN supported = TRUE;
+    UINT sourceId;
 
     if (adapter == NULL || Args == NULL || Args->hDesiredVidPn == NULL ||
-        !adapter->started) {
+        !adapter->started || adapter->screen_count == 0 ||
+        adapter->screen_count > OD_SCREEN_LIMIT) {
         return STATUS_INVALID_PARAMETER;
     }
     Args->IsVidPnSupported = FALSE;
@@ -249,80 +385,88 @@ OdIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUPPORTEDVIDPN *Args)
     if (!NT_SUCCESS(status)) return status;
     status = topologyInterface->pfnGetNumPaths(topology, &count);
     if (!NT_SUCCESS(status)) return status;
+    status = OdValidateTopology(adapter, topology, topologyInterface, FALSE, NULL);
+    if (!NT_SUCCESS(status)) {
+        if (status == STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED) return STATUS_SUCCESS;
+        return status;
+    }
+    for (sourceId = 0; sourceId < adapter->screen_count; ++sourceId) {
+        status = OdTakeModeSnapshot(adapter, sourceId, &snapshots[sourceId]);
+        if (!NT_SUCCESS(status)) return status;
+    }
     if (count == 0) {
         Args->IsVidPnSupported = TRUE;
         return STATUS_SUCCESS;
     }
-    if (count != 1) return STATUS_SUCCESS;
-
     status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
     if (!NT_SUCCESS(status)) return status;
-    if (path == NULL || path->VidPnSourceId != OD_SOURCE_ID ||
-        path->VidPnTargetId != OD_CHILD_UID ||
-        (path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY &&
-         path->ContentTransformation.Scaling != D3DKMDT_VPPS_UNPINNED) ||
-        (path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
-         path->ContentTransformation.Rotation != D3DKMDT_VPPR_UNPINNED) ||
-        (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
-         !path->ContentTransformation.ScalingSupport.Identity) ||
-        (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
-         !path->ContentTransformation.RotationSupport.Identity)) {
-        status = STATUS_SUCCESS;
-        goto cleanup;
-    }
+    for (i = 0; i < count; ++i) {
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceInterface = NULL;
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *targetInterface = NULL;
+        D3DKMDT_HVIDPNSOURCEMODESET sourceSet = NULL;
+        D3DKMDT_HVIDPNTARGETMODESET targetSet = NULL;
+        const D3DKMDT_VIDPN_SOURCE_MODE *sourceMode = NULL;
+        const D3DKMDT_VIDPN_TARGET_MODE *targetMode = NULL;
+        const D3DKMDT_VIDPN_PRESENT_PATH *next = NULL;
+        BOOLEAN sourceAcquired = FALSE, targetAcquired = FALSE;
 
-    status = vidpn->pfnAcquireSourceModeSet(Args->hDesiredVidPn,
-        OD_SOURCE_ID, &sourceSet, &sourceInterface);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    sourceAcquired = TRUE;
-    status = sourceInterface->pfnAcquirePinnedModeInfo(sourceSet, &sourceMode);
-    if (!NT_SUCCESS(status)) goto cleanup;
-
-    status = vidpn->pfnAcquireTargetModeSet(Args->hDesiredVidPn,
-        OD_CHILD_UID, &targetSet, &targetInterface);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    targetAcquired = TRUE;
-    status = targetInterface->pfnAcquirePinnedModeInfo(targetSet, &targetMode);
-    if (!NT_SUCCESS(status)) goto cleanup;
-
-    if (sourceMode != NULL && !OdIsSourceModeSupported(adapter, sourceMode)) {
-        status = STATUS_SUCCESS;
-        goto cleanup;
+        if (path == NULL) return STATUS_SUCCESS;
+        sourceId = path->VidPnSourceId;
+        status = vidpn->pfnAcquireSourceModeSet(Args->hDesiredVidPn,
+            sourceId, &sourceSet, &sourceInterface);
+        if (NT_SUCCESS(status)) {
+            sourceAcquired = TRUE;
+            status = sourceInterface->pfnAcquirePinnedModeInfo(sourceSet, &sourceMode);
+        }
+        if (NT_SUCCESS(status)) {
+            status = vidpn->pfnAcquireTargetModeSet(Args->hDesiredVidPn,
+                path->VidPnTargetId, &targetSet, &targetInterface);
+            if (NT_SUCCESS(status)) {
+                targetAcquired = TRUE;
+                status = targetInterface->pfnAcquirePinnedModeInfo(targetSet, &targetMode);
+            }
+        }
+        if (NT_SUCCESS(status) &&
+            ((sourceMode != NULL && !OdIsSourceModeSupported(&snapshots[sourceId], sourceMode)) ||
+             (targetMode != NULL && !OdIsTargetModeSupported(&snapshots[sourceId], targetMode)) ||
+             (sourceMode != NULL && targetMode != NULL &&
+              !OdIsSupportedModePair(&snapshots[sourceId], sourceMode, targetMode)))) {
+            supported = FALSE;
+        }
+        if (targetMode != NULL) {
+            cleanupStatus = targetInterface->pfnReleaseModeInfo(targetSet, targetMode);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
+        }
+        if (sourceMode != NULL) {
+            cleanupStatus = sourceInterface->pfnReleaseModeInfo(sourceSet, sourceMode);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
+        }
+        if (targetAcquired) {
+            cleanupStatus = vidpn->pfnReleaseTargetModeSet(Args->hDesiredVidPn, targetSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
+        }
+        if (sourceAcquired) {
+            cleanupStatus = vidpn->pfnReleaseSourceModeSet(Args->hDesiredVidPn, sourceSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
+        }
+        if (!NT_SUCCESS(status)) {
+            topologyInterface->pfnReleasePathInfo(topology, path);
+            return status;
+        }
+        cleanupStatus = topologyInterface->pfnAcquireNextPathInfo(topology, path, &next);
+        status = topologyInterface->pfnReleasePathInfo(topology, path);
+        path = NULL;
+        if (!NT_SUCCESS(status)) {
+            if (next != NULL) topologyInterface->pfnReleasePathInfo(topology, next);
+            return status;
+        }
+        if (i + 1 < count) {
+            if (!NT_SUCCESS(cleanupStatus)) return cleanupStatus;
+            path = next;
+        }
     }
-    if (targetMode != NULL && !OdIsTargetModeSupported(adapter, targetMode)) {
-        status = STATUS_SUCCESS;
-        goto cleanup;
-    }
-    if (sourceMode != NULL && targetMode != NULL &&
-        !OdIsSupportedModePair(adapter, sourceMode, targetMode)) {
-        status = STATUS_SUCCESS;
-        goto cleanup;
-    }
-    Args->IsVidPnSupported = TRUE;
-    status = STATUS_SUCCESS;
-
-cleanup:
-    if (targetMode != NULL) {
-        cleanupStatus = targetInterface->pfnReleaseModeInfo(targetSet, targetMode);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (sourceMode != NULL) {
-        cleanupStatus = sourceInterface->pfnReleaseModeInfo(sourceSet, sourceMode);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (targetAcquired) {
-        cleanupStatus = vidpn->pfnReleaseTargetModeSet(Args->hDesiredVidPn, targetSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (sourceAcquired) {
-        cleanupStatus = vidpn->pfnReleaseSourceModeSet(Args->hDesiredVidPn, sourceSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (path != NULL) {
-        cleanupStatus = topologyInterface->pfnReleasePathInfo(topology, path);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    return status;
+    Args->IsVidPnSupported = supported;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY
@@ -332,30 +476,16 @@ OdEnumVidPnCofuncModality(const HANDLE hAdapter,
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
     const DXGK_VIDPN_INTERFACE *vidpn = NULL;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
-    const DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceInterface = NULL;
-    const DXGK_VIDPNTARGETMODESET_INTERFACE *targetInterface = NULL;
     D3DKMDT_HVIDPNTOPOLOGY topology;
-    D3DKMDT_HVIDPNSOURCEMODESET sourceSet = NULL;
-    D3DKMDT_HVIDPNTARGETMODESET targetSet = NULL;
-    D3DKMDT_HVIDPNSOURCEMODESET newSourceSet = NULL;
-    D3DKMDT_HVIDPNTARGETMODESET newTargetSet = NULL;
-    const DXGK_VIDPNSOURCEMODESET_INTERFACE *newSourceInterface = NULL;
-    const DXGK_VIDPNTARGETMODESET_INTERFACE *newTargetInterface = NULL;
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
-    D3DKMDT_VIDPN_PRESENT_PATH pathCopy;
-    const D3DKMDT_VIDPN_SOURCE_MODE *pinnedSource = NULL;
-    const D3DKMDT_VIDPN_TARGET_MODE *pinnedTarget = NULL;
-    NTSTATUS status, cleanupStatus;
-    UINT i;
+    OD_MODE_SNAPSHOT snapshots[OD_SCREEN_LIMIT];
+    NTSTATUS status, releaseStatus;
+    UINT i, sourceId;
     SIZE_T pathCount = 0;
-    BOOLEAN sourceAcquired = FALSE, targetAcquired = FALSE;
-    BOOLEAN updateScaling, updateRotation;
-    BOOLEAN sourcePivot, targetPivot;
-    BOOLEAN addSource, addTarget;
 
     if (adapter == NULL || Args == NULL || Args->hConstrainingVidPn == NULL ||
-        !adapter->started ||
-        adapter->device.count > OD_MODE_LIMIT) return STATUS_INVALID_PARAMETER;
+        !adapter->started || adapter->screen_count == 0 ||
+        adapter->screen_count > OD_SCREEN_LIMIT) return STATUS_INVALID_PARAMETER;
     status = adapter->dxgk.DxgkCbQueryVidPnInterface(
         Args->hConstrainingVidPn, OD_VIDPN_INTERFACE_VERSION, &vidpn);
     if (!NT_SUCCESS(status)) return status;
@@ -364,190 +494,200 @@ OdEnumVidPnCofuncModality(const HANDLE hAdapter,
     if (!NT_SUCCESS(status)) return status;
     status = topologyInterface->pfnGetNumPaths(topology, &pathCount);
     if (!NT_SUCCESS(status)) return status;
+    status = OdValidateTopology(adapter, topology, topologyInterface, TRUE, Args);
+    if (!NT_SUCCESS(status)) return status;
+    for (sourceId = 0; sourceId < adapter->screen_count; ++sourceId) {
+        status = OdTakeModeSnapshot(adapter, sourceId, &snapshots[sourceId]);
+        if (!NT_SUCCESS(status)) return status;
+    }
     if (pathCount == 0) return STATUS_SUCCESS;
-    if (pathCount != 1) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
     if (!NT_SUCCESS(status)) return status;
-    if (path == NULL || path->VidPnSourceId != OD_SOURCE_ID ||
-        path->VidPnTargetId != OD_CHILD_UID) {
-        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-        goto cleanup;
-    }
-    pathCopy = *path;
-    if ((pathCopy.ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY &&
-         pathCopy.ContentTransformation.Scaling != D3DKMDT_VPPS_UNPINNED) ||
-        (pathCopy.ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY &&
-         pathCopy.ContentTransformation.Rotation != D3DKMDT_VPPR_UNPINNED)) {
-        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-        goto cleanup;
-    }
-    updateScaling = pathCopy.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
-        !(Args->EnumPivotType == D3DKMDT_EPT_SCALING &&
-          Args->EnumPivot.VidPnSourceId == OD_SOURCE_ID &&
-          Args->EnumPivot.VidPnTargetId == OD_CHILD_UID);
-    updateRotation = pathCopy.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
-        !(Args->EnumPivotType == D3DKMDT_EPT_ROTATION &&
-          Args->EnumPivot.VidPnSourceId == OD_SOURCE_ID &&
-          Args->EnumPivot.VidPnTargetId == OD_CHILD_UID);
-    if ((!updateScaling &&
-         pathCopy.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
-         !pathCopy.ContentTransformation.ScalingSupport.Identity) ||
-        (!updateRotation &&
-         pathCopy.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
-         !pathCopy.ContentTransformation.RotationSupport.Identity)) {
-        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-        goto cleanup;
-    }
-    if (updateScaling || updateRotation) {
-        OdSetPathSupport(&pathCopy, updateScaling, updateRotation);
-        status = topologyInterface->pfnUpdatePathSupportInfo(topology, &pathCopy);
-        if (!NT_SUCCESS(status)) goto cleanup;
-    }
+    for (i = 0; i < pathCount; ++i) {
+        D3DKMDT_VIDPN_PRESENT_PATH pathCopy;
+        const D3DKMDT_VIDPN_PRESENT_PATH *next = NULL;
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceInterface = NULL;
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *targetInterface = NULL;
+        const DXGK_VIDPNSOURCEMODESET_INTERFACE *newSourceInterface = NULL;
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *newTargetInterface = NULL;
+        D3DKMDT_HVIDPNSOURCEMODESET sourceSet = NULL, newSourceSet = NULL;
+        D3DKMDT_HVIDPNTARGETMODESET targetSet = NULL, newTargetSet = NULL;
+        const D3DKMDT_VIDPN_SOURCE_MODE *pinnedSource = NULL;
+        const D3DKMDT_VIDPN_TARGET_MODE *pinnedTarget = NULL;
+        BOOLEAN sourceAcquired = FALSE, targetAcquired = FALSE;
+        BOOLEAN addSource, addTarget, sourcePivot, targetPivot;
+        BOOLEAN updateScaling, updateRotation;
+        UINT modesIndex, currentSource, currentTarget;
 
-    status = vidpn->pfnAcquireSourceModeSet(Args->hConstrainingVidPn,
-        OD_SOURCE_ID, &sourceSet, &sourceInterface);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    sourceAcquired = TRUE;
-    status = vidpn->pfnAcquireTargetModeSet(Args->hConstrainingVidPn,
-        OD_CHILD_UID, &targetSet, &targetInterface);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    targetAcquired = TRUE;
-    status = sourceInterface->pfnAcquirePinnedModeInfo(sourceSet, &pinnedSource);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    status = targetInterface->pfnAcquirePinnedModeInfo(targetSet, &pinnedTarget);
-    if (!NT_SUCCESS(status)) goto cleanup;
-    if ((pinnedSource != NULL && !OdIsSourceModeSupported(adapter, pinnedSource)) ||
-        (pinnedTarget != NULL && !OdIsTargetModeSupported(adapter, pinnedTarget)) ||
-        (pinnedSource != NULL && pinnedTarget != NULL &&
-         !OdIsSupportedModePair(adapter, pinnedSource, pinnedTarget))) {
-        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-        goto cleanup;
-    }
-
-    sourcePivot = Args->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE &&
-        Args->EnumPivot.VidPnSourceId == OD_SOURCE_ID;
-    targetPivot = Args->EnumPivotType == D3DKMDT_EPT_VIDPNTARGET &&
-        Args->EnumPivot.VidPnTargetId == OD_CHILD_UID;
-    addSource = pinnedSource == NULL && !sourcePivot;
-    addTarget = pinnedTarget == NULL && !targetPivot;
-
-    if (addSource) {
-        status = vidpn->pfnCreateNewSourceModeSet(Args->hConstrainingVidPn,
-            OD_SOURCE_ID, &newSourceSet, &newSourceInterface);
-        if (!NT_SUCCESS(status)) goto cleanup;
-    }
-    if (addTarget) {
-        status = vidpn->pfnCreateNewTargetModeSet(Args->hConstrainingVidPn,
-            OD_CHILD_UID, &newTargetSet, &newTargetInterface);
-        if (!NT_SUCCESS(status)) goto cleanup;
-    }
-
-    for (i = 0; i < adapter->device.count; ++i) {
-        OD_MODE mode = adapter->device.modes[i];
-        BOOLEAN sourceAllowed = TRUE, targetAllowed = TRUE, contains = FALSE;
-
+        if (path == NULL) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+        pathCopy = *path;
+        currentSource = pathCopy.VidPnSourceId;
+        currentTarget = pathCopy.VidPnTargetId;
+        updateScaling = pathCopy.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
+            !(Args->EnumPivotType == D3DKMDT_EPT_SCALING &&
+              Args->EnumPivot.VidPnSourceId == currentSource &&
+              Args->EnumPivot.VidPnTargetId == currentTarget);
+        updateRotation = pathCopy.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
+            !(Args->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+              Args->EnumPivot.VidPnSourceId == currentSource &&
+              Args->EnumPivot.VidPnTargetId == currentTarget);
+        if (updateScaling || updateRotation) {
+            OdSetPathSupport(&pathCopy, updateScaling, updateRotation);
+            status = topologyInterface->pfnUpdatePathSupportInfo(topology, &pathCopy);
+            if (!NT_SUCCESS(status)) goto path_cleanup;
+        }
+        status = vidpn->pfnAcquireSourceModeSet(Args->hConstrainingVidPn,
+            currentSource, &sourceSet, &sourceInterface);
+        if (!NT_SUCCESS(status)) goto path_cleanup;
+        sourceAcquired = TRUE;
+        status = vidpn->pfnAcquireTargetModeSet(Args->hConstrainingVidPn,
+            currentTarget, &targetSet, &targetInterface);
+        if (!NT_SUCCESS(status)) goto path_cleanup;
+        targetAcquired = TRUE;
+        status = sourceInterface->pfnAcquirePinnedModeInfo(sourceSet, &pinnedSource);
+        if (!NT_SUCCESS(status)) goto path_cleanup;
+        status = targetInterface->pfnAcquirePinnedModeInfo(targetSet, &pinnedTarget);
+        if (!NT_SUCCESS(status)) goto path_cleanup;
+        if ((pinnedSource != NULL && !OdIsSourceModeSupported(&snapshots[currentSource], pinnedSource)) ||
+            (pinnedTarget != NULL && !OdIsTargetModeSupported(&snapshots[currentSource], pinnedTarget)) ||
+            (pinnedSource != NULL && pinnedTarget != NULL &&
+             !OdIsSupportedModePair(&snapshots[currentSource], pinnedSource, pinnedTarget))) {
+            status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+            goto path_cleanup;
+        }
+        sourcePivot = Args->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE &&
+            Args->EnumPivot.VidPnSourceId == currentSource;
+        targetPivot = Args->EnumPivotType == D3DKMDT_EPT_VIDPNTARGET &&
+            Args->EnumPivot.VidPnTargetId == currentTarget;
+        addSource = pinnedSource == NULL && !sourcePivot;
+        addTarget = pinnedTarget == NULL && !targetPivot;
         if (addSource) {
-            if (pinnedTarget != NULL) {
-                sourceAllowed = pinnedTarget->VideoSignalInfo.ActiveSize.cx == mode.width &&
-                                pinnedTarget->VideoSignalInfo.ActiveSize.cy == mode.height;
-            } else if (targetPivot) {
-                status = OdTargetSetContainsSize(adapter, targetInterface, targetSet,
-                                                  mode.width, mode.height, &contains);
-                if (!NT_SUCCESS(status)) goto cleanup;
-                sourceAllowed = contains;
-            }
-            if (sourceAllowed) {
-                D3DKMDT_VIDPN_SOURCE_MODE *newMode = NULL;
-                status = newSourceInterface->pfnCreateNewModeInfo(newSourceSet, &newMode);
-                if (!NT_SUCCESS(status)) {
-                    if (newMode != NULL) {
-                        newSourceInterface->pfnReleaseModeInfo(newSourceSet, newMode);
-                    }
-                    goto cleanup;
-                }
-                OdFillSourceMode(newMode, mode.width, mode.height);
-                status = newSourceInterface->pfnAddMode(newSourceSet, newMode);
-                if (!NT_SUCCESS(status)) {
-                    newSourceInterface->pfnReleaseModeInfo(newSourceSet, newMode);
-                    goto cleanup;
-                }
-            }
+            status = vidpn->pfnCreateNewSourceModeSet(Args->hConstrainingVidPn,
+                currentSource, &newSourceSet, &newSourceInterface);
+            if (!NT_SUCCESS(status)) goto path_cleanup;
         }
         if (addTarget) {
-            if (pinnedSource != NULL) {
-                targetAllowed = pinnedSource->Format.Graphics.VisibleRegionSize.cx == mode.width &&
-                                pinnedSource->Format.Graphics.VisibleRegionSize.cy == mode.height;
-            } else if (sourcePivot) {
-                status = OdSourceSetContainsSize(adapter, sourceInterface, sourceSet,
-                                                  mode.width, mode.height, &contains);
-                if (!NT_SUCCESS(status)) goto cleanup;
-                targetAllowed = contains;
-            }
-            if (targetAllowed) {
-                D3DKMDT_VIDPN_TARGET_MODE *newMode = NULL;
-                status = newTargetInterface->pfnCreateNewModeInfo(newTargetSet, &newMode);
-                if (!NT_SUCCESS(status)) {
-                    if (newMode != NULL) {
-                        newTargetInterface->pfnReleaseModeInfo(newTargetSet, newMode);
-                    }
-                    goto cleanup;
+            status = vidpn->pfnCreateNewTargetModeSet(Args->hConstrainingVidPn,
+                currentTarget, &newTargetSet, &newTargetInterface);
+            if (!NT_SUCCESS(status)) goto path_cleanup;
+        }
+        for (modesIndex = 0; modesIndex < snapshots[currentSource].count; ++modesIndex) {
+            OD_MODE mode = snapshots[currentSource].modes[modesIndex];
+            BOOLEAN sourceAllowed = TRUE, targetAllowed = TRUE, found = FALSE;
+            if (addSource) {
+                if (pinnedTarget != NULL) {
+                    sourceAllowed = pinnedTarget->VideoSignalInfo.ActiveSize.cx == mode.width &&
+                        pinnedTarget->VideoSignalInfo.ActiveSize.cy == mode.height;
+                } else if (targetPivot) {
+                    status = OdTargetSetContainsSize(&snapshots[currentSource], targetInterface,
+                        targetSet, mode.width, mode.height, &found);
+                    if (!NT_SUCCESS(status)) goto path_cleanup;
+                    sourceAllowed = found;
                 }
-                OdFillTargetMode(newMode, mode.width, mode.height);
-                status = newTargetInterface->pfnAddMode(newTargetSet, newMode);
-                if (!NT_SUCCESS(status)) {
-                    newTargetInterface->pfnReleaseModeInfo(newTargetSet, newMode);
-                    goto cleanup;
+                if (sourceAllowed) {
+                    D3DKMDT_VIDPN_SOURCE_MODE *newMode = NULL;
+                    status = newSourceInterface->pfnCreateNewModeInfo(newSourceSet, &newMode);
+                    if (!NT_SUCCESS(status)) {
+                        if (newMode != NULL) newSourceInterface->pfnReleaseModeInfo(newSourceSet, newMode);
+                        goto path_cleanup;
+                    }
+                    OdFillSourceMode(newMode, mode.width, mode.height);
+                    status = newSourceInterface->pfnAddMode(newSourceSet, newMode);
+                    if (!NT_SUCCESS(status)) {
+                        newSourceInterface->pfnReleaseModeInfo(newSourceSet, newMode);
+                        goto path_cleanup;
+                    }
+                }
+            }
+            if (addTarget) {
+                if (pinnedSource != NULL) {
+                    targetAllowed = pinnedSource->Format.Graphics.VisibleRegionSize.cx == mode.width &&
+                        pinnedSource->Format.Graphics.VisibleRegionSize.cy == mode.height;
+                } else if (sourcePivot) {
+                    status = OdSourceSetContainsSize(&snapshots[currentSource], sourceInterface,
+                        sourceSet, mode.width, mode.height, &found);
+                    if (!NT_SUCCESS(status)) goto path_cleanup;
+                    targetAllowed = found;
+                }
+                if (targetAllowed) {
+                    D3DKMDT_VIDPN_TARGET_MODE *newMode = NULL;
+                    status = newTargetInterface->pfnCreateNewModeInfo(newTargetSet, &newMode);
+                    if (!NT_SUCCESS(status)) {
+                        if (newMode != NULL) newTargetInterface->pfnReleaseModeInfo(newTargetSet, newMode);
+                        goto path_cleanup;
+                    }
+                    OdFillTargetMode(newMode, mode.width, mode.height);
+                    status = newTargetInterface->pfnAddMode(newTargetSet, newMode);
+                    if (!NT_SUCCESS(status)) {
+                        newTargetInterface->pfnReleaseModeInfo(newTargetSet, newMode);
+                        goto path_cleanup;
+                    }
                 }
             }
         }
-    }
+        if (addSource) {
+            status = vidpn->pfnAssignSourceModeSet(Args->hConstrainingVidPn,
+                currentSource, newSourceSet);
+            if (!NT_SUCCESS(status)) goto path_cleanup;
+            newSourceSet = NULL;
+        }
+        if (addTarget) {
+            status = vidpn->pfnAssignTargetModeSet(Args->hConstrainingVidPn,
+                currentTarget, newTargetSet);
+            if (!NT_SUCCESS(status)) goto path_cleanup;
+            newTargetSet = NULL;
+        }
+        status = STATUS_SUCCESS;
 
-    if (addSource) {
-        status = vidpn->pfnAssignSourceModeSet(Args->hConstrainingVidPn,
-            OD_SOURCE_ID, newSourceSet);
-        if (!NT_SUCCESS(status)) goto cleanup;
-        newSourceSet = NULL;
+path_cleanup:
+        if (newTargetSet != NULL) {
+            releaseStatus = vidpn->pfnReleaseTargetModeSet(Args->hConstrainingVidPn, newTargetSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (newSourceSet != NULL) {
+            releaseStatus = vidpn->pfnReleaseSourceModeSet(Args->hConstrainingVidPn, newSourceSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (pinnedTarget != NULL) {
+            releaseStatus = targetInterface->pfnReleaseModeInfo(targetSet, pinnedTarget);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (pinnedSource != NULL) {
+            releaseStatus = sourceInterface->pfnReleaseModeInfo(sourceSet, pinnedSource);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (targetAcquired) {
+            releaseStatus = vidpn->pfnReleaseTargetModeSet(Args->hConstrainingVidPn, targetSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (sourceAcquired) {
+            releaseStatus = vidpn->pfnReleaseSourceModeSet(Args->hConstrainingVidPn, sourceSet);
+            if (NT_SUCCESS(status) && !NT_SUCCESS(releaseStatus)) status = releaseStatus;
+        }
+        if (!NT_SUCCESS(status)) {
+            topologyInterface->pfnReleasePathInfo(topology, path);
+            return status;
+        }
+        if (i + 1 < pathCount) {
+            status = topologyInterface->pfnAcquireNextPathInfo(topology, path, &next);
+            releaseStatus = topologyInterface->pfnReleasePathInfo(topology, path);
+            path = NULL;
+            if (!NT_SUCCESS(releaseStatus)) {
+                if (next != NULL) topologyInterface->pfnReleasePathInfo(topology, next);
+                return releaseStatus;
+            }
+            if (!NT_SUCCESS(status)) {
+                if (next != NULL) topologyInterface->pfnReleasePathInfo(topology, next);
+                return status;
+            }
+            path = next;
+        } else {
+            releaseStatus = topologyInterface->pfnReleasePathInfo(topology, path);
+            path = NULL;
+            if (!NT_SUCCESS(releaseStatus)) return releaseStatus;
+        }
     }
-    if (addTarget) {
-        status = vidpn->pfnAssignTargetModeSet(Args->hConstrainingVidPn,
-            OD_CHILD_UID, newTargetSet);
-        if (!NT_SUCCESS(status)) goto cleanup;
-        newTargetSet = NULL;
-    }
-    status = STATUS_SUCCESS;
-
-cleanup:
-    if (newTargetSet != NULL) {
-        cleanupStatus = vidpn->pfnReleaseTargetModeSet(
-            Args->hConstrainingVidPn, newTargetSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (newSourceSet != NULL) {
-        cleanupStatus = vidpn->pfnReleaseSourceModeSet(
-            Args->hConstrainingVidPn, newSourceSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (pinnedTarget != NULL) {
-        cleanupStatus = targetInterface->pfnReleaseModeInfo(targetSet, pinnedTarget);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (pinnedSource != NULL) {
-        cleanupStatus = sourceInterface->pfnReleaseModeInfo(sourceSet, pinnedSource);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (targetAcquired) {
-        cleanupStatus = vidpn->pfnReleaseTargetModeSet(Args->hConstrainingVidPn, targetSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (sourceAcquired) {
-        cleanupStatus = vidpn->pfnReleaseSourceModeSet(Args->hConstrainingVidPn, sourceSet);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    if (path != NULL) {
-        cleanupStatus = topologyInterface->pfnReleasePathInfo(topology, path);
-        if (NT_SUCCESS(status) && !NT_SUCCESS(cleanupStatus)) status = cleanupStatus;
-    }
-    return status;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY
@@ -565,23 +705,28 @@ OdCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *Args)
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
     const DXGK_VIDPN_INTERFACE *vidpn = NULL;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *topologyInterface = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY topology;
+    const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+    const D3DKMDT_VIDPN_PRESENT_PATH *next = NULL;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *sourceInterface = NULL;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *targetInterface = NULL;
-    D3DKMDT_HVIDPNTOPOLOGY topology;
-    D3DKMDT_HVIDPNSOURCEMODESET sourceSet;
-    D3DKMDT_HVIDPNTARGETMODESET targetSet;
-    const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
+    D3DKMDT_HVIDPNSOURCEMODESET sourceSet = NULL;
+    D3DKMDT_HVIDPNTARGETMODESET targetSet = NULL;
     const D3DKMDT_VIDPN_SOURCE_MODE *sourceMode = NULL;
     const D3DKMDT_VIDPN_TARGET_MODE *targetMode = NULL;
+    OD_MODE_SNAPSHOT snapshot;
     NTSTATUS status, cleanupStatus;
-    SIZE_T pathCount = 0;
+    SIZE_T pathCount = 0, i;
     BOOLEAN sourceAcquired = FALSE, targetAcquired = FALSE;
     UINT width, height;
+    UINT sourceId;
 
     if (adapter == NULL || Args == NULL || Args->hFunctionalVidPn == NULL ||
-        !adapter->started ||
-        Args->AffectedVidPnSourceId != OD_SOURCE_ID) return STATUS_INVALID_PARAMETER;
-    if (Args->Flags.PathPoweredOff) return OdHideVidPnSource(hAdapter);
+        !adapter->started || adapter->screen_count == 0 ||
+        adapter->screen_count > OD_SCREEN_LIMIT ||
+        Args->AffectedVidPnSourceId >= adapter->screen_count) return STATUS_INVALID_PARAMETER;
+    sourceId = Args->AffectedVidPnSourceId;
+    if (Args->Flags.PathPoweredOff) return OdDisableVidPnSource(adapter, sourceId);
     status = adapter->dxgk.DxgkCbQueryVidPnInterface(
         Args->hFunctionalVidPn, OD_VIDPN_INTERFACE_VERSION, &vidpn);
     if (!NT_SUCCESS(status)) return status;
@@ -590,37 +735,62 @@ OdCommitVidPn(const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *Args)
     if (!NT_SUCCESS(status)) return status;
     status = topologyInterface->pfnGetNumPaths(topology, &pathCount);
     if (!NT_SUCCESS(status)) return status;
-    if (pathCount == 0) return OdHideVidPnSource(hAdapter);
-    if (pathCount != 1) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    status = OdValidateTopology(adapter, topology, topologyInterface, FALSE, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    if (pathCount == 0) return OdDisableVidPnSource(adapter, sourceId);
     status = topologyInterface->pfnAcquireFirstPathInfo(topology, &path);
     if (!NT_SUCCESS(status)) return status;
-    if (path == NULL || path->VidPnSourceId != OD_SOURCE_ID ||
-        path->VidPnTargetId != OD_CHILD_UID ||
-        path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY ||
+    for (i = 0; i < pathCount; ++i) {
+        if (path == NULL) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+        if (path->VidPnSourceId == sourceId) break;
+        if (i + 1 == pathCount) break;
+        status = topologyInterface->pfnAcquireNextPathInfo(topology, path, &next);
+        cleanupStatus = topologyInterface->pfnReleasePathInfo(topology, path);
+        path = NULL;
+        if (!NT_SUCCESS(cleanupStatus)) {
+            if (next != NULL) topologyInterface->pfnReleasePathInfo(topology, next);
+            return cleanupStatus;
+        }
+        if (!NT_SUCCESS(status)) return status;
+        path = next;
+    }
+    if (path == NULL || path->VidPnSourceId != sourceId) {
+        if (path != NULL) {
+            cleanupStatus = topologyInterface->pfnReleasePathInfo(topology, path);
+            path = NULL;
+            if (!NT_SUCCESS(cleanupStatus)) return cleanupStatus;
+        }
+        return OdDisableVidPnSource(adapter, sourceId);
+    }
+    if (path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY ||
         path->ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY) {
-        status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-        goto cleanup;
+        cleanupStatus = topologyInterface->pfnReleasePathInfo(topology, path);
+        path = NULL;
+        return NT_SUCCESS(cleanupStatus) ?
+            STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED : cleanupStatus;
     }
     status = vidpn->pfnAcquireSourceModeSet(Args->hFunctionalVidPn,
-        OD_SOURCE_ID, &sourceSet, &sourceInterface);
+        sourceId, &sourceSet, &sourceInterface);
     if (!NT_SUCCESS(status)) goto cleanup;
     sourceAcquired = TRUE;
     status = vidpn->pfnAcquireTargetModeSet(Args->hFunctionalVidPn,
-        OD_CHILD_UID, &targetSet, &targetInterface);
+        path->VidPnTargetId, &targetSet, &targetInterface);
     if (!NT_SUCCESS(status)) goto cleanup;
     targetAcquired = TRUE;
     status = sourceInterface->pfnAcquirePinnedModeInfo(sourceSet, &sourceMode);
     if (!NT_SUCCESS(status)) goto cleanup;
     status = targetInterface->pfnAcquirePinnedModeInfo(targetSet, &targetMode);
     if (!NT_SUCCESS(status)) goto cleanup;
+    status = OdTakeModeSnapshot(adapter, sourceId, &snapshot);
+    if (!NT_SUCCESS(status)) goto cleanup;
     if (sourceMode == NULL || targetMode == NULL ||
-        !OdIsSupportedModePair(adapter, sourceMode, targetMode)) {
+        !OdIsSupportedModePair(&snapshot, sourceMode, targetMode)) {
         status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
         goto cleanup;
     }
     width = sourceMode->Format.Graphics.VisibleRegionSize.cx;
     height = sourceMode->Format.Graphics.VisibleRegionSize.cy;
-    status = OdApplyMode(adapter, width, height);
+    status = OdApplyMode(adapter, sourceId, width, height);
 
 cleanup:
     if (targetMode != NULL) {
@@ -651,9 +821,13 @@ OdUpdateActiveVidPnPresentPath(const HANDLE hAdapter,
                                const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *Args)
 {
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
-    if (adapter == NULL || Args == NULL || !adapter->started) return STATUS_INVALID_PARAMETER;
-    if (Args->VidPnPresentPathInfo.VidPnSourceId != OD_SOURCE_ID ||
-        Args->VidPnPresentPathInfo.VidPnTargetId != OD_CHILD_UID ||
+    if (adapter == NULL || Args == NULL || !adapter->started ||
+        adapter->screen_count == 0 || adapter->screen_count > OD_SCREEN_LIMIT) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Args->VidPnPresentPathInfo.VidPnSourceId >= adapter->screen_count ||
+        Args->VidPnPresentPathInfo.VidPnTargetId >= adapter->screen_count ||
+        Args->VidPnPresentPathInfo.VidPnSourceId != Args->VidPnPresentPathInfo.VidPnTargetId ||
         Args->VidPnPresentPathInfo.ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY ||
         Args->VidPnPresentPathInfo.ContentTransformation.Rotation != D3DKMDT_VPPR_IDENTITY) {
         return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
@@ -667,16 +841,21 @@ OdRecommendMonitorModes(const HANDLE hAdapter,
 {
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
     const DXGK_MONITORSOURCEMODESET_INTERFACE *interface;
-    UINT i;
+    OD_MODE_SNAPSHOT snapshot;
+    UINT i, targetId;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (adapter == NULL || Args == NULL || !adapter->started ||
-        Args->VideoPresentTargetId != OD_CHILD_UID ||
+        adapter->screen_count == 0 || adapter->screen_count > OD_SCREEN_LIMIT ||
+        Args->VideoPresentTargetId >= adapter->screen_count ||
         Args->pMonitorSourceModeSetInterface == NULL) return STATUS_INVALID_PARAMETER;
+    targetId = Args->VideoPresentTargetId;
+    status = OdTakeModeSnapshot(adapter, targetId, &snapshot);
+    if (!NT_SUCCESS(status)) return status;
     interface = Args->pMonitorSourceModeSetInterface;
-    for (i = 0; i < adapter->device.count; ++i) {
+    for (i = 0; i < snapshot.count; ++i) {
         D3DKMDT_MONITOR_SOURCE_MODE *mode = NULL;
-        OD_MODE current = adapter->device.modes[i];
+        OD_MODE current = snapshot.modes[i];
         D3DKMDT_MONITOR_SOURCE_MODE_ID id;
         status = interface->pfnCreateNewModeInfo(Args->hMonitorSourceModeSet, &mode);
         if (!NT_SUCCESS(status)) break;
@@ -689,7 +868,12 @@ OdRecommendMonitorModes(const HANDLE hAdapter,
         mode->ColorCoeffDynamicRanges.SecondChannel = 8;
         mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
         mode->Origin = D3DKMDT_MCO_DRIVER;
-        mode->Preference = D3DKMDT_MP_NOTPREFERRED;
+        mode->Preference =
+            ((snapshot.pendingValid && snapshot.pending.width == current.width &&
+              snapshot.pending.height == current.height) ||
+             (snapshot.activeValid && snapshot.active.width == current.width &&
+              snapshot.active.height == current.height))
+                ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
         status = interface->pfnAddMode(Args->hMonitorSourceModeSet, mode);
         if (!NT_SUCCESS(status)) {
             interface->pfnReleaseModeInfo(Args->hMonitorSourceModeSet, mode);
@@ -705,7 +889,8 @@ OdQueryVidPnHardwareCapability(const HANDLE hAdapter,
 {
     OD_ADAPTER *adapter = (OD_ADAPTER *)hAdapter;
     if (adapter == NULL || Args == NULL || !adapter->started ||
-        Args->SourceId != OD_SOURCE_ID || Args->TargetId != OD_CHILD_UID) {
+        Args->SourceId >= adapter->screen_count || Args->TargetId >= adapter->screen_count ||
+        Args->SourceId != Args->TargetId) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&Args->VidPnHWCaps, sizeof(Args->VidPnHWCaps));

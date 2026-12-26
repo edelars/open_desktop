@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 #define OD_MODE_LIMIT 64u
+#define OD_MODE_REQUEST_FAILED 0
+#define OD_MODE_REQUEST_COMPLETED 1
+#define OD_MODE_REQUEST_STALE 2
 
 typedef struct {
     uint32_t width;
@@ -46,12 +49,16 @@ typedef struct {
     OD_MODE pending_mode;
 } OD_DEVICE;
 
-/* All entry points return 1 on success and 0 on failure. Calls for one device
+/* Most entry points return 1 on success and 0 on failure. Calls for one device
  * must be serialized by the OS adapter. Cursor pixels are premultiplied BGRA. */
 int OdStart(OD_DEVICE *device, const OD_IO *io);
 int OdStartSecondary(OD_DEVICE *second, const OD_DEVICE *primary, const OD_IO *io);
 int OdDisableSecondary(OD_DEVICE *second);
 int OdRestoreSecondary(OD_DEVICE *second);
+/* Completion returns FAILED, COMPLETED, or STALE. COMPLETED means the device
+ * accepted the response (including a decline/failure reason), not acceptance
+ * of the requested mode itself. STALE means the device rejected the sequence
+ * as stale and the matching local pending request was cleared. */
 int OdCompleteModeRequest(OD_DEVICE *device, uint64_t seq, uint32_t reason);
 void OdStop(OD_DEVICE *device);
 int OdSetMode(OD_DEVICE *device, uint32_t width, uint32_t height);

@@ -3,6 +3,11 @@
 
 #define OD_RECT_LIMIT 4096u
 #define OD_PRESENT_BYTES_PER_PIXEL 4u
+#define OD_CAP_SECOND_SCREEN (1u << 3)
+#define OD_CAP_CURSOR (1u << 2)
+#define OD_FB_BASE_LO 0x018u
+#define OD_FB_BASE_HI 0x01cu
+#define OD_CAPS 0x008u
 
 #ifndef DXGK_ALL_VIDPN_SOURCES
 #define DXGK_ALL_VIDPN_SOURCES ((D3DDDI_VIDEO_PRESENT_SOURCE_ID)0xFFFFFFFFu)
@@ -79,52 +84,57 @@ static BOOLEAN OdCanAccessDevice(CONST OD_ADAPTER *Adapter)
 
 static BOOLEAN OdRestoreCachedStateLocked(OD_ADAPTER *Adapter)
 {
+    UINT Index;
     BOOLEAN CursorVisible;
 
-    if (!OdCanAccessDevice(Adapter)) {
+    if (!Adapter->started || !Adapter->powered || Adapter->stopping) {
         return FALSE;
     }
-    if (!Adapter->device.active_valid) {
-        return Adapter->shadow == NULL;
+    if (Adapter->screen_count == 2 && !OdRestoreSecondary(&Adapter->screens[1].device)) {
+        return FALSE;
     }
-    if (Adapter->visible) {
-        if (Adapter->shadow != NULL &&
-            !OdPresent(&Adapter->device, Adapter->shadow,
-                       Adapter->shadow_width * OD_PRESENT_BYTES_PER_PIXEL)) {
-            return FALSE;
+    for (Index = 0; Index < Adapter->screen_count; ++Index) {
+        OD_SCREEN *Screen = &Adapter->screens[Index];
+        if (Screen->device.active_valid) {
+            if (Screen->visible) {
+                if (Screen->shadow != NULL &&
+                    !OdPresent(&Screen->device, Screen->shadow,
+                               Screen->shadow_width * OD_PRESENT_BYTES_PER_PIXEL)) {
+                    return FALSE;
+                }
+            } else if (!OdBlank(&Screen->device)) {
+                return FALSE;
+            }
         }
-    } else if (!OdBlank(&Adapter->device)) {
-        return FALSE;
     }
     if (Adapter->cursor_pixels != NULL) {
-        if (!OdCursorShape(&Adapter->device, Adapter->cursor_pixels,
+        if (!OdCursorShape(&Adapter->screens[0].device, Adapter->cursor_pixels,
                            Adapter->cursor_width, Adapter->cursor_height,
                            Adapter->cursor_pitch, Adapter->cursor_hot_x,
                            Adapter->cursor_hot_y)) {
             return FALSE;
         }
-        CursorVisible = Adapter->visible && Adapter->cursor_requested_visible;
-        if (!OdCursorPosition(&Adapter->device, Adapter->cursor_x,
+        CursorVisible = Adapter->screens[0].visible && Adapter->cursor_requested_visible;
+        if (!OdCursorPosition(&Adapter->screens[0].device, Adapter->cursor_x,
                               Adapter->cursor_y, CursorVisible)) {
             return FALSE;
         }
-        Adapter->device.cursor_visible = CursorVisible;
+        Adapter->screens[0].device.cursor_visible = CursorVisible;
     }
-    Adapter->device.reset_pending = 0;
+    Adapter->screens[0].device.reset_pending = 0;
     return TRUE;
 }
 
-static BOOLEAN OdFindBars(PCM_RESOURCE_LIST Resources,
-                          PHYSICAL_ADDRESS *Bar0, PHYSICAL_ADDRESS *Bar1)
+static BOOLEAN OdFindBars(PCM_RESOURCE_LIST Resources, PHYSICAL_ADDRESS *Bar0,
+                          PHYSICAL_ADDRESS FrameBars[2], UINT *FrameBarCount)
 {
     BOOLEAN FoundBar0 = FALSE;
-    BOOLEAN FoundBar1 = FALSE;
     PCM_FULL_RESOURCE_DESCRIPTOR Full;
     ULONG DescriptorIndex;
-    ULONGLONG Bar0End;
-    ULONGLONG Bar1End;
+    UINT Count = 0;
 
-    if (Resources == NULL || Resources->Count != 1 || Bar0 == NULL || Bar1 == NULL) {
+    if (Resources == NULL || Resources->Count != 1 || Bar0 == NULL ||
+        FrameBars == NULL || FrameBarCount == NULL) {
         return FALSE;
     }
 
@@ -147,22 +157,43 @@ static BOOLEAN OdFindBars(PCM_RESOURCE_LIST Resources,
             *Bar0 = Descriptor->u.Memory.Start;
             FoundBar0 = TRUE;
         } else if (Length == OD_BAR1_APERTURE_BYTES) {
-            if (FoundBar1) {
+            if (Count >= 2) {
                 return FALSE;
             }
-            *Bar1 = Descriptor->u.Memory.Start;
-            FoundBar1 = TRUE;
+            FrameBars[Count++] = Descriptor->u.Memory.Start;
         }
     }
-    if (!FoundBar0 || !FoundBar1 || Bar0->QuadPart < 0 || Bar1->QuadPart < 0 ||
-        (ULONGLONG)Bar0->QuadPart > MAXULONGLONG - OD_BAR0_BYTES ||
-        (ULONGLONG)Bar1->QuadPart > MAXULONGLONG - OD_BAR1_APERTURE_BYTES) {
+    if (!FoundBar0 || Count == 0 || Bar0->QuadPart < 0 ||
+        ((ULONGLONG)Bar0->QuadPart & (OD_BAR0_BYTES - 1u)) != 0 ||
+        (ULONGLONG)Bar0->QuadPart > MAXULONGLONG - OD_BAR0_BYTES) {
         return FALSE;
     }
-    Bar0End = (ULONGLONG)Bar0->QuadPart + OD_BAR0_BYTES;
-    Bar1End = (ULONGLONG)Bar1->QuadPart + OD_BAR1_APERTURE_BYTES;
-    return Bar0End <= (ULONGLONG)Bar1->QuadPart ||
-           Bar1End <= (ULONGLONG)Bar0->QuadPart;
+    for (UINT Index = 0; Index < Count; ++Index) {
+        ULONGLONG FrameEnd;
+        if (FrameBars[Index].QuadPart < 0 ||
+            ((ULONGLONG)FrameBars[Index].QuadPart &
+             (OD_BAR1_APERTURE_BYTES - 1u)) != 0 ||
+            (ULONGLONG)FrameBars[Index].QuadPart >
+                MAXULONGLONG - OD_BAR1_APERTURE_BYTES) {
+            return FALSE;
+        }
+        FrameEnd = (ULONGLONG)FrameBars[Index].QuadPart + OD_BAR1_APERTURE_BYTES;
+        if (!((ULONGLONG)Bar0->QuadPart + OD_BAR0_BYTES <=
+                  (ULONGLONG)FrameBars[Index].QuadPart ||
+              FrameEnd <= (ULONGLONG)Bar0->QuadPart)) {
+            return FALSE;
+        }
+        if (Index != 0) {
+            ULONGLONG FirstEnd = (ULONGLONG)FrameBars[0].QuadPart +
+                                 OD_BAR1_APERTURE_BYTES;
+            if (!((ULONGLONG)FrameBars[Index].QuadPart >= FirstEnd ||
+                  FrameEnd <= (ULONGLONG)FrameBars[0].QuadPart)) {
+                return FALSE;
+            }
+        }
+    }
+    *FrameBarCount = Count;
+    return TRUE;
 }
 
 static VOID OdPollThread(PVOID Context)
@@ -183,7 +214,7 @@ static VOID OdPollThread(PVOID Context)
         }
         ExAcquireFastMutex(&Adapter->device_mutex);
         if (Adapter->started && Adapter->powered && !Adapter->stopping) {
-            if (OdPoll(&Adapter->device) && Adapter->device.reset_pending) {
+            if (OdPoll(&Adapter->screens[0].device) && Adapter->screens[0].device.reset_pending) {
                 OdRestoreCachedStateLocked(Adapter);
             }
         }
@@ -222,27 +253,40 @@ static VOID OdStopPolling(OD_ADAPTER *Adapter)
 
 static VOID OdReleaseDeviceResources(OD_ADAPTER *Adapter)
 {
-    if (Adapter->device.started) {
-        if (Adapter->powered) {
-            OdStop(&Adapter->device);
-        } else {
-            Adapter->device.started = 0;
-            Adapter->device.active_valid = 0;
-            Adapter->device.cursor_visible = 0;
+    INT Index;
+    for (Index = 1; Index >= 0; --Index) {
+        OD_SCREEN *Screen = &Adapter->screens[Index];
+        if (Screen->device.started) {
+            if (Adapter->powered) {
+                OdStop(&Screen->device);
+            } else {
+                Screen->device.started = 0;
+                Screen->device.active_valid = 0;
+                Screen->device.cursor_visible = 0;
+            }
+        }
+        Screen->visible = FALSE;
+        if (Screen->shadow != NULL) {
+            ExFreePoolWithTag(Screen->shadow, OD_POOL_TAG);
+            Screen->shadow = NULL;
+            Screen->shadow_bytes = 0;
+            Screen->shadow_width = 0;
+            Screen->shadow_height = 0;
+        }
+        if (Screen->candidate != NULL) {
+            ExFreePoolWithTag(Screen->candidate, OD_POOL_TAG);
+            Screen->candidate = NULL;
+        }
+        if (Screen->framebuffer_mapping != NULL) {
+            MmUnmapIoSpace(Screen->framebuffer_mapping, OD_FRAMEBUFFER_BYTES);
+            Screen->framebuffer_mapping = NULL;
+            Screen->framebuffer = NULL;
         }
     }
     Adapter->started = FALSE;
-    if (Adapter->shadow != NULL) {
-        ExFreePoolWithTag(Adapter->shadow, OD_POOL_TAG);
-        Adapter->shadow = NULL;
-        Adapter->shadow_bytes = 0;
-        Adapter->shadow_width = 0;
-        Adapter->shadow_height = 0;
-    }
-    if (Adapter->candidate != NULL) {
-        ExFreePoolWithTag(Adapter->candidate, OD_POOL_TAG);
-        Adapter->candidate = NULL;
-    }
+    Adapter->screen_count = 0;
+    Adapter->screens[0].visible = FALSE;
+    Adapter->screens[1].visible = FALSE;
     if (Adapter->cursor_pixels != NULL) {
         ExFreePoolWithTag(Adapter->cursor_pixels, OD_POOL_TAG);
         Adapter->cursor_pixels = NULL;
@@ -251,16 +295,10 @@ static VOID OdReleaseDeviceResources(OD_ADAPTER *Adapter)
         Adapter->cursor_height = 0;
         Adapter->cursor_pitch = 0;
     }
-    if (Adapter->framebuffer_mapping != NULL) {
-        MmUnmapIoSpace(Adapter->framebuffer_mapping, OD_FRAMEBUFFER_BYTES);
-        Adapter->framebuffer_mapping = NULL;
-        Adapter->framebuffer = NULL;
-    }
     if (Adapter->registers != NULL) {
         MmUnmapIoSpace(Adapter->registers, OD_BAR0_BYTES);
         Adapter->registers = NULL;
     }
-    Adapter->framebuffer_bytes = 0;
 }
 
 NTSTATUS APIENTRY OdAddDevice(PDEVICE_OBJECT PhysicalDeviceObject,
@@ -294,8 +332,12 @@ NTSTATUS APIENTRY OdStartDevice(CONST PVOID MiniportDeviceContext,
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
     DXGK_DEVICE_INFO DeviceInfo;
     PHYSICAL_ADDRESS Bar0 = { 0 };
-    PHYSICAL_ADDRESS Bar1 = { 0 };
-    OD_IO Io;
+    PHYSICAL_ADDRESS FrameBars[2] = { 0 };
+    UINT FrameBarCount = 0;
+    ULONGLONG PrimaryFrameBase;
+    uint32_t Caps;
+    OD_IO Io0;
+    OD_IO Io1;
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(DxgkStartInfo);
@@ -320,39 +362,91 @@ NTSTATUS APIENTRY OdStartDevice(CONST PVOID MiniportDeviceContext,
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    if (!OdFindBars(DeviceInfo.TranslatedResourceList, &Bar0, &Bar1)) {
+    if (!OdFindBars(DeviceInfo.TranslatedResourceList, &Bar0, FrameBars,
+                    &FrameBarCount)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     Adapter->registers_physical = Bar0;
-    Adapter->framebuffer_physical = Bar1;
     Adapter->highest_physical_address = DeviceInfo.HighestPhysicalAddress;
     Adapter->registers = (PUCHAR)MmMapIoSpaceEx(Bar0, OD_BAR0_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
     if (Adapter->registers == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    Adapter->framebuffer_mapping = MmMapIoSpaceEx(
-        Bar1, OD_FRAMEBUFFER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
-    if (Adapter->framebuffer_mapping == NULL) {
+    Caps = OdIoRead(Adapter, OD_CAPS);
+    PrimaryFrameBase = (ULONGLONG)OdIoRead(Adapter, OD_FB_BASE_LO) |
+                       ((ULONGLONG)OdIoRead(Adapter, OD_FB_BASE_HI) << 32);
+    if ((Caps & OD_CAP_SECOND_SCREEN) != 0) {
+        if (FrameBarCount != 2) {
+            OdReleaseDeviceResources(Adapter);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if ((ULONGLONG)FrameBars[1].QuadPart == PrimaryFrameBase) {
+            PHYSICAL_ADDRESS Swap = FrameBars[0];
+            FrameBars[0] = FrameBars[1];
+            FrameBars[1] = Swap;
+        } else if ((ULONGLONG)FrameBars[0].QuadPart != PrimaryFrameBase) {
+            OdReleaseDeviceResources(Adapter);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    } else if (FrameBarCount != 1 ||
+               (ULONGLONG)FrameBars[0].QuadPart != PrimaryFrameBase) {
+        OdReleaseDeviceResources(Adapter);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Adapter->screens[0].framebuffer_physical = FrameBars[0];
+    Adapter->screens[0].framebuffer_mapping = MmMapIoSpaceEx(
+        FrameBars[0], OD_FRAMEBUFFER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Adapter->screens[0].framebuffer_mapping == NULL) {
         OdReleaseDeviceResources(Adapter);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    Adapter->framebuffer = (volatile uint32_t *)Adapter->framebuffer_mapping;
-    Adapter->framebuffer_bytes = OD_FRAMEBUFFER_BYTES;
+    Adapter->screens[0].framebuffer = (volatile uint32_t *)Adapter->screens[0].framebuffer_mapping;
+    Adapter->powered = TRUE;
 
-    RtlZeroMemory(&Io, sizeof(Io));
-    Io.context = Adapter;
-    Io.read = OdIoRead;
-    Io.write = OdIoWrite;
-    Io.barrier = OdIoBarrier;
-    Io.frame = Adapter->framebuffer;
-    Io.physical = (uint64_t)Bar1.QuadPart;
-    Io.size = OD_FRAMEBUFFER_BYTES;
+    RtlZeroMemory(&Io0, sizeof(Io0));
+    Io0.context = Adapter;
+    Io0.read = OdIoRead;
+    Io0.write = OdIoWrite;
+    Io0.barrier = OdIoBarrier;
+    Io0.frame = Adapter->screens[0].framebuffer;
+    Io0.physical = (uint64_t)FrameBars[0].QuadPart;
+    Io0.size = OD_FRAMEBUFFER_BYTES;
 
-    RtlZeroMemory(&Adapter->device, sizeof(Adapter->device));
-    if (!OdStart(&Adapter->device, &Io)) {
+    RtlZeroMemory(&Adapter->screens[0].device, sizeof(Adapter->screens[0].device));
+    if (!OdStart(&Adapter->screens[0].device, &Io0)) {
         OdReleaseDeviceResources(Adapter);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Adapter->screen_count = 1;
+    if ((Adapter->screens[0].device.caps & OD_CAP_SECOND_SCREEN) != 0) {
+        if (FrameBarCount != 2) {
+            OdReleaseDeviceResources(Adapter);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Adapter->screens[1].framebuffer_physical = FrameBars[1];
+        Adapter->screens[1].framebuffer_mapping = MmMapIoSpaceEx(
+            FrameBars[1], OD_FRAMEBUFFER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+        if (Adapter->screens[1].framebuffer_mapping == NULL) {
+            OdReleaseDeviceResources(Adapter);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Adapter->screens[1].framebuffer =
+            (volatile uint32_t *)Adapter->screens[1].framebuffer_mapping;
+        RtlZeroMemory(&Io1, sizeof(Io1));
+        Io1.context = Adapter;
+        Io1.read = OdIoRead;
+        Io1.write = OdIoWrite;
+        Io1.barrier = OdIoBarrier;
+        Io1.frame = Adapter->screens[1].framebuffer;
+        Io1.physical = (uint64_t)FrameBars[1].QuadPart;
+        Io1.size = OD_FRAMEBUFFER_BYTES;
+        if (!OdStartSecondary(&Adapter->screens[1].device,
+                              &Adapter->screens[0].device, &Io1)) {
+            OdReleaseDeviceResources(Adapter);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Adapter->screen_count = 2;
     }
 
     ExAcquireFastMutex(&Adapter->device_mutex);
@@ -362,7 +456,8 @@ NTSTATUS APIENTRY OdStartDevice(CONST PVOID MiniportDeviceContext,
         return STATUS_DEVICE_BUSY;
     }
     Adapter->dxgk = *DxgkInterface;
-    Adapter->visible = FALSE;
+    Adapter->screens[0].visible = FALSE;
+    Adapter->screens[1].visible = FALSE;
     Adapter->cursor_x = 0;
     Adapter->cursor_y = 0;
     Adapter->cursor_requested_visible = FALSE;
@@ -383,8 +478,8 @@ NTSTATUS APIENTRY OdStartDevice(CONST PVOID MiniportDeviceContext,
     ExAcquireFastMutex(&Adapter->device_mutex);
     Adapter->started = TRUE;
     ExReleaseFastMutex(&Adapter->device_mutex);
-    *NumberOfVideoPresentSources = 1;
-    *NumberOfChildren = 1;
+    *NumberOfVideoPresentSources = Adapter->screen_count;
+    *NumberOfChildren = Adapter->screen_count;
     return STATUS_SUCCESS;
 }
 
@@ -417,12 +512,12 @@ NTSTATUS APIENTRY OdStopDeviceAndReleasePostDisplayOwnership(
     }
     RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
     ExAcquireFastMutex(&Adapter->device_mutex);
-    if (Adapter->started && Adapter->device.active_valid) {
-        DisplayInfo->Width = Adapter->device.active.width;
-        DisplayInfo->Height = Adapter->device.active.height;
-        DisplayInfo->Pitch = Adapter->device.active.width * OD_PRESENT_BYTES_PER_PIXEL;
+    if (Adapter->started && Adapter->screens[0].device.active_valid) {
+        DisplayInfo->Width = Adapter->screens[0].device.active.width;
+        DisplayInfo->Height = Adapter->screens[0].device.active.height;
+        DisplayInfo->Pitch = Adapter->screens[0].device.active.width * OD_PRESENT_BYTES_PER_PIXEL;
         DisplayInfo->ColorFormat = D3DDDIFMT_X8R8G8B8;
-        DisplayInfo->PhysicAddress = Adapter->framebuffer_physical;
+        DisplayInfo->PhysicAddress = Adapter->screens[0].framebuffer_physical;
         DisplayInfo->TargetId = TargetId;
     }
     ExReleaseFastMutex(&Adapter->device_mutex);
@@ -445,19 +540,26 @@ NTSTATUS APIENTRY OdQueryChildRelations(CONST PVOID MiniportDeviceContext,
                                         ULONG ChildRelationsSize)
 {
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
-    if (Adapter == NULL || ChildRelations == NULL ||
-        ChildRelationsSize < 2 * sizeof(*ChildRelations)) {
+    UINT Index;
+    SIZE_T Required;
+    if (Adapter == NULL || ChildRelations == NULL || Adapter->screen_count == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Required = (SIZE_T)(Adapter->screen_count + 1u) * sizeof(*ChildRelations);
+    if (ChildRelationsSize < Required) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    RtlZeroMemory(ChildRelations, 2 * sizeof(*ChildRelations));
-    ChildRelations->ChildDeviceType = TypeVideoOutput;
-    ChildRelations->ChildUid = OD_CHILD_UID;
-    ChildRelations->ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-        D3DKMDT_VOT_OTHER;
-    ChildRelations->ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
-        D3DKMDT_MOA_NONE;
-    ChildRelations->ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
-    ChildRelations->ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+    RtlZeroMemory(ChildRelations, Required);
+    for (Index = 0; Index < Adapter->screen_count; ++Index) {
+        ChildRelations[Index].ChildDeviceType = TypeVideoOutput;
+        ChildRelations[Index].ChildUid = Index;
+        ChildRelations[Index].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+            D3DKMDT_VOT_OTHER;
+        ChildRelations[Index].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
+            D3DKMDT_MOA_NONE;
+        ChildRelations[Index].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+        ChildRelations[Index].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -467,7 +569,8 @@ NTSTATUS APIENTRY OdQueryChildStatus(CONST PVOID MiniportDeviceContext,
 {
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
     UNREFERENCED_PARAMETER(NonDestructiveOnly);
-    if (Adapter == NULL || ChildStatus == NULL || ChildStatus->ChildUid != OD_CHILD_UID) {
+    if (Adapter == NULL || ChildStatus == NULL ||
+        ChildStatus->ChildUid >= Adapter->screen_count) {
         return STATUS_INVALID_PARAMETER;
     }
     if (ChildStatus->Type != StatusConnection) {
@@ -482,7 +585,8 @@ NTSTATUS APIENTRY OdQueryDeviceDescriptor(CONST PVOID MiniportDeviceContext,
                                           PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
     if (OdAdapterFromHandle(MiniportDeviceContext) == NULL ||
-        ChildUid != OD_CHILD_UID || DeviceDescriptor == NULL) {
+        ChildUid >= OdAdapterFromHandle(MiniportDeviceContext)->screen_count ||
+        DeviceDescriptor == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
@@ -506,9 +610,13 @@ NTSTATUS APIENTRY OdQueryAdapterInfo(CONST PVOID MiniportDeviceContext,
     Caps = (DXGK_DRIVERCAPS *)Query->pOutputData;
     RtlZeroMemory(Caps, sizeof(*Caps));
     Caps->HighestAcceptableAddress = Adapter->highest_physical_address;
-    Caps->MaxPointerWidth = Adapter->device.cursor_max_width;
-    Caps->MaxPointerHeight = Adapter->device.cursor_max_height;
-    Caps->PointerCaps.Color = TRUE;
+    if (Adapter->screen_count == 1 &&
+        (Adapter->screens[0].device.caps & OD_CAP_CURSOR) != 0) {
+        Caps->MaxPointerWidth = Adapter->screens[0].device.cursor_max_width;
+        Caps->MaxPointerHeight = Adapter->screens[0].device.cursor_max_height;
+        Caps->PointerCaps.Color = TRUE;
+    }
+    Caps->PresentationCaps.NoScreenToScreenBlt = TRUE;
     Caps->SupportNonVGA = TRUE;
     Caps->WDDMVersion = DXGKDDI_WDDMv1_2;
     return STATUS_SUCCESS;
@@ -526,17 +634,20 @@ NTSTATUS APIENTRY OdSetPointerPosition(CONST PVOID MiniportDeviceContext,
     ExAcquireFastMutex(&Adapter->device_mutex);
     if (!Adapter->started || Adapter->stopping) {
         Status = STATUS_DEVICE_NOT_READY;
+    } else if (Adapter->screen_count != 1 ||
+               (Adapter->screens[0].device.caps & OD_CAP_CURSOR) == 0) {
+        Status = STATUS_NOT_SUPPORTED;
     } else {
         Adapter->cursor_x = Position->X;
         Adapter->cursor_y = Position->Y;
         Adapter->cursor_requested_visible = Position->Flags.Visible != 0;
-        if (Adapter->powered && Adapter->visible && Adapter->device.cursor_image_valid &&
-            !OdCursorPosition(&Adapter->device, Position->X, Position->Y,
+        if (Adapter->powered && Adapter->screens[0].visible && Adapter->screens[0].device.cursor_image_valid &&
+            !OdCursorPosition(&Adapter->screens[0].device, Position->X, Position->Y,
                               Adapter->cursor_requested_visible)) {
             Status = STATUS_UNSUCCESSFUL;
-        } else if (Adapter->powered && Adapter->device.cursor_image_valid) {
-            Adapter->device.cursor_visible =
-                Adapter->visible && Adapter->cursor_requested_visible;
+        } else if (Adapter->powered && Adapter->screens[0].device.cursor_image_valid) {
+            Adapter->screens[0].device.cursor_visible =
+                Adapter->screens[0].visible && Adapter->cursor_requested_visible;
         }
     }
     ExReleaseFastMutex(&Adapter->device_mutex);
@@ -556,8 +667,7 @@ NTSTATUS APIENTRY OdSetPointerShape(CONST PVOID MiniportDeviceContext,
     if (Adapter == NULL || Shape == NULL || Shape->VidPnSourceId != OD_SOURCE_ID ||
         Shape->Flags.Value != 2u || Shape->Width == 0 || Shape->Height == 0 ||
         Shape->Width > 64u || Shape->Height > 64u ||
-        Shape->Width > Adapter->device.cursor_max_width ||
-        Shape->Height > Adapter->device.cursor_max_height || Shape->pPixels == NULL ||
+        Shape->pPixels == NULL ||
         Shape->XHot >= Shape->Width || Shape->YHot >= Shape->Height) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -587,7 +697,13 @@ NTSTATUS APIENTRY OdSetPointerShape(CONST PVOID MiniportDeviceContext,
     ExAcquireFastMutex(&Adapter->device_mutex);
     if (!OdCanAccessDevice(Adapter)) {
         Status = STATUS_DEVICE_NOT_READY;
-    } else if (!OdCursorShape(&Adapter->device, Pixels, Shape->Width,
+    } else if (Adapter->screen_count != 1 ||
+               (Adapter->screens[0].device.caps & OD_CAP_CURSOR) == 0) {
+        Status = STATUS_NOT_SUPPORTED;
+    } else if (Shape->Width > Adapter->screens[0].device.cursor_max_width ||
+               Shape->Height > Adapter->screens[0].device.cursor_max_height) {
+        Status = STATUS_INVALID_PARAMETER;
+    } else if (!OdCursorShape(&Adapter->screens[0].device, Pixels, Shape->Width,
                               Shape->Height, (UINT)RowBytes,
                               Shape->XHot, Shape->YHot)) {
         Status = STATUS_UNSUCCESSFUL;
@@ -601,13 +717,13 @@ NTSTATUS APIENTRY OdSetPointerShape(CONST PVOID MiniportDeviceContext,
         Adapter->cursor_hot_x = Shape->XHot;
         Adapter->cursor_hot_y = Shape->YHot;
         Pixels = OldPixels;
-        if (Adapter->visible && Adapter->cursor_requested_visible &&
-            !OdCursorPosition(&Adapter->device, Adapter->cursor_x,
+        if (Adapter->screens[0].visible && Adapter->cursor_requested_visible &&
+            !OdCursorPosition(&Adapter->screens[0].device, Adapter->cursor_x,
                               Adapter->cursor_y, TRUE)) {
             Status = STATUS_UNSUCCESSFUL;
         } else {
-            Adapter->device.cursor_visible =
-                Adapter->visible && Adapter->cursor_requested_visible;
+            Adapter->screens[0].device.cursor_visible =
+                Adapter->screens[0].visible && Adapter->cursor_requested_visible;
         }
     }
     ExReleaseFastMutex(&Adapter->device_mutex);
@@ -621,41 +737,58 @@ NTSTATUS APIENTRY OdSetVidPnSourceVisibility(CONST PVOID MiniportDeviceContext,
                                              CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *Visibility)
 {
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
+    UINT First;
+    UINT End;
+    UINT Index;
     NTSTATUS Status = STATUS_SUCCESS;
     if (Adapter == NULL || Visibility == NULL ||
-        (Visibility->VidPnSourceId != OD_SOURCE_ID &&
+        (Visibility->VidPnSourceId >= RTL_NUMBER_OF(Adapter->screens) &&
          Visibility->VidPnSourceId != DXGK_ALL_VIDPN_SOURCES)) {
         return STATUS_INVALID_PARAMETER;
     }
     ExAcquireFastMutex(&Adapter->device_mutex);
-    if (!Adapter->started || Adapter->stopping) {
+    if (!Adapter->started || Adapter->stopping || !Adapter->powered) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
         BOOLEAN NewVisible = Visibility->Visible != FALSE;
-        if (Adapter->powered && NewVisible && Adapter->shadow != NULL &&
-            !OdPresent(&Adapter->device, Adapter->shadow,
-                       Adapter->shadow_width * OD_PRESENT_BYTES_PER_PIXEL)) {
-            Status = STATUS_UNSUCCESSFUL;
-        } else if (Adapter->powered && !NewVisible && Adapter->device.active_valid &&
-                   !OdBlank(&Adapter->device)) {
-            Status = STATUS_UNSUCCESSFUL;
+        First = Visibility->VidPnSourceId == DXGK_ALL_VIDPN_SOURCES ? 0u :
+                Visibility->VidPnSourceId;
+        End = Visibility->VidPnSourceId == DXGK_ALL_VIDPN_SOURCES ?
+              Adapter->screen_count : First + 1u;
+        if (End > Adapter->screen_count) {
+            Status = STATUS_INVALID_PARAMETER;
         } else {
-            Adapter->visible = NewVisible;
-            if (Adapter->powered && Adapter->device.cursor_visible && !NewVisible) {
-                if (!OdCursorPosition(&Adapter->device, Adapter->cursor_x,
-                                      Adapter->cursor_y, FALSE)) {
+            for (Index = First; Index < End; ++Index) {
+                OD_SCREEN *Screen = &Adapter->screens[Index];
+                if (NewVisible && Screen->device.active_valid &&
+                    !Screen->device.disabled && Screen->shadow != NULL &&
+                    !OdPresent(&Screen->device, Screen->shadow,
+                               Screen->shadow_width * OD_PRESENT_BYTES_PER_PIXEL)) {
                     Status = STATUS_UNSUCCESSFUL;
-                } else {
-                    Adapter->device.cursor_visible = FALSE;
+                    break;
                 }
-            } else if (Adapter->powered && NewVisible &&
-                       Adapter->cursor_requested_visible &&
-                       Adapter->device.cursor_image_valid) {
-                if (!OdCursorPosition(&Adapter->device, Adapter->cursor_x,
-                                      Adapter->cursor_y, TRUE)) {
+                if (!NewVisible && Screen->device.active_valid &&
+                    !OdBlank(&Screen->device)) {
                     Status = STATUS_UNSUCCESSFUL;
-                } else {
-                    Adapter->device.cursor_visible = TRUE;
+                    break;
+                }
+                Screen->visible = NewVisible;
+                if (Index == 0 && Screen->device.cursor_visible && !NewVisible) {
+                    if (!OdCursorPosition(&Screen->device, Adapter->cursor_x,
+                                          Adapter->cursor_y, FALSE)) {
+                        Status = STATUS_UNSUCCESSFUL;
+                        break;
+                    }
+                    Screen->device.cursor_visible = FALSE;
+                } else if (Index == 0 && NewVisible &&
+                           Adapter->cursor_requested_visible &&
+                           Screen->device.cursor_image_valid) {
+                    if (!OdCursorPosition(&Screen->device, Adapter->cursor_x,
+                                          Adapter->cursor_y, TRUE)) {
+                        Status = STATUS_UNSUCCESSFUL;
+                        break;
+                    }
+                    Screen->device.cursor_visible = TRUE;
                 }
             }
         }
@@ -668,6 +801,7 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
                                        CONST DXGKARG_PRESENT_DISPLAYONLY *Present)
 {
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
+    OD_SCREEN *Screen;
     CONST D3DKMT_MOVE_RECT *Moves;
     CONST RECT *DirtyRects;
     CONST UCHAR *Source;
@@ -683,7 +817,8 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
     UINT Row;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (Adapter == NULL || Present == NULL || Present->VidPnSourceId != OD_SOURCE_ID ||
+    if (Adapter == NULL || Present == NULL ||
+        Present->VidPnSourceId >= RTL_NUMBER_OF(Adapter->screens) ||
         Present->pSource == NULL || Present->BytesPerPixel != OD_PRESENT_BYTES_PER_PIXEL ||
         Present->Pitch <= 0 || Present->Flags.Rotate ||
         (Present->Flags.Value & ~1u) != 0 || Present->NumMoves > OD_RECT_LIMIT ||
@@ -706,13 +841,17 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
     }
 
     ExAcquireFastMutex(&Adapter->device_mutex);
-    if (!OdCanAccessDevice(Adapter) || !Adapter->device.active_valid ||
-        Adapter->shadow == NULL) {
+    if (!OdCanAccessDevice(Adapter) || Present->VidPnSourceId >= Adapter->screen_count) {
         ExReleaseFastMutex(&Adapter->device_mutex);
         return STATUS_DEVICE_NOT_READY;
     }
-    Width = Adapter->device.active.width;
-    Height = Adapter->device.active.height;
+    Screen = &Adapter->screens[Present->VidPnSourceId];
+    if (!Screen->device.active_valid || Screen->shadow == NULL || Screen->candidate == NULL) {
+        ExReleaseFastMutex(&Adapter->device_mutex);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Width = Screen->device.active.width;
+    Height = Screen->device.active.height;
     RowBytes64 = (ULONGLONG)Width * OD_PRESENT_BYTES_PER_PIXEL;
     if (Width == 0 || Height == 0 || RowBytes64 > MAXULONG ||
         (ULONGLONG)SourcePitch < RowBytes64 ||
@@ -725,8 +864,8 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
         return STATUS_INVALID_PARAMETER;
     }
     Bytes = (SIZE_T)RowBytes64 * Height;
-    if (Bytes > OD_FRAMEBUFFER_BYTES || Bytes != Adapter->shadow_bytes ||
-        Width != Adapter->shadow_width || Height != Adapter->shadow_height) {
+    if (Bytes > OD_FRAMEBUFFER_BYTES || Bytes != Screen->shadow_bytes ||
+        Width != Screen->shadow_width || Height != Screen->shadow_height) {
         ExReleaseFastMutex(&Adapter->device_mutex);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -737,11 +876,11 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
         return STATUS_INVALID_PARAMETER;
     }
 
-    RtlCopyMemory(Adapter->candidate, Adapter->shadow, Bytes);
+    RtlCopyMemory(Screen->candidate, Screen->shadow, Bytes);
     __try {
         if (MoveCount == 0 && DirtyCount == 0) {
             for (Row = 0; Row < Height; ++Row) {
-                RtlCopyMemory(Adapter->candidate + (SIZE_T)Row * (SIZE_T)RowBytes64,
+                RtlCopyMemory(Screen->candidate + (SIZE_T)Row * (SIZE_T)RowBytes64,
                               Source + (SIZE_T)Row * (SIZE_T)SourcePitch,
                               (SIZE_T)RowBytes64);
             }
@@ -760,11 +899,11 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
                 MoveHeight = (UINT)(Move.DestRect.bottom - Move.DestRect.top);
                 for (MoveRow = 0; MoveRow < MoveHeight; ++MoveRow) {
                     RtlCopyMemory(
-                        Adapter->candidate +
+                        Screen->candidate +
                             (SIZE_T)(Move.DestRect.top + (LONG)MoveRow) *
                                 (SIZE_T)RowBytes64 +
                             (SIZE_T)Move.DestRect.left * OD_PRESENT_BYTES_PER_PIXEL,
-                        Adapter->shadow +
+                        Screen->shadow +
                             (SIZE_T)(Move.SourcePoint.y + (LONG)MoveRow) *
                                 (SIZE_T)RowBytes64 +
                             (SIZE_T)Move.SourcePoint.x * OD_PRESENT_BYTES_PER_PIXEL,
@@ -786,7 +925,7 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
                     DirtyHeight = (UINT)(Rect.bottom - Rect.top);
                     for (DirtyRow = 0; DirtyRow < DirtyHeight; ++DirtyRow) {
                         RtlCopyMemory(
-                            Adapter->candidate +
+                        Screen->candidate +
                                 (SIZE_T)(Rect.top + (LONG)DirtyRow) * (SIZE_T)RowBytes64 +
                                 (SIZE_T)Rect.left * OD_PRESENT_BYTES_PER_PIXEL,
                             Source +
@@ -806,28 +945,29 @@ NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
         goto PresentCleanup;
     }
 
-    if (Adapter->visible && !OdPresent(&Adapter->device, Adapter->candidate,
+    if (Screen->visible && !OdPresent(&Screen->device, Screen->candidate,
                                        (uint32_t)RowBytes64)) {
         Status = STATUS_UNSUCCESSFUL;
         goto PresentCleanup;
     }
-    RtlCopyMemory(Adapter->shadow, Adapter->candidate, Bytes);
+    RtlCopyMemory(Screen->shadow, Screen->candidate, Bytes);
 
 PresentCleanup:
     ExReleaseFastMutex(&Adapter->device_mutex);
     return Status;
 }
 
-NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT Width, UINT Height)
+NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT SourceId, UINT Width, UINT Height)
 {
     PUCHAR NewShadow;
     PUCHAR NewCandidate;
+    OD_SCREEN *Screen;
     ULONGLONG Bytes64;
     SIZE_T Bytes;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    if (Adapter == NULL || Width == 0 || Height == 0 ||
-        Width > 4096u || Height > 2304u) {
+    if (Adapter == NULL || SourceId >= RTL_NUMBER_OF(Adapter->screens) ||
+        Width == 0 || Height == 0) {
         return STATUS_INVALID_PARAMETER;
     }
     if ((ULONGLONG)Width > OD_FRAMEBUFFER_BYTES /
@@ -837,31 +977,59 @@ NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT Width, UINT Height)
     Bytes64 = (ULONGLONG)Width * Height * OD_PRESENT_BYTES_PER_PIXEL;
     Bytes = (SIZE_T)Bytes64;
     NewShadow = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, OD_POOL_TAG);
-    if (NewShadow == NULL) {
-        return STATUS_NO_MEMORY;
-    }
     NewCandidate = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, OD_POOL_TAG);
-    if (NewCandidate == NULL) {
-        ExFreePoolWithTag(NewShadow, OD_POOL_TAG);
+    if (NewShadow == NULL || NewCandidate == NULL) {
+        if (NewShadow != NULL) {
+            ExFreePoolWithTag(NewShadow, OD_POOL_TAG);
+        }
+        if (NewCandidate != NULL) {
+            ExFreePoolWithTag(NewCandidate, OD_POOL_TAG);
+        }
+        ExAcquireFastMutex(&Adapter->device_mutex);
+        if (OdCanAccessDevice(Adapter) && SourceId < Adapter->screen_count && SourceId == 0 &&
+            Adapter->screens[0].device.pending_seq != 0 &&
+            Adapter->screens[0].device.pending_mode.width == Width &&
+            Adapter->screens[0].device.pending_mode.height == Height) {
+            OdCompleteModeRequest(&Adapter->screens[0].device,
+                                  Adapter->screens[0].device.pending_seq, 3u);
+        }
+        ExReleaseFastMutex(&Adapter->device_mutex);
         return STATUS_NO_MEMORY;
     }
     RtlZeroMemory(NewShadow, Bytes);
     RtlZeroMemory(NewCandidate, Bytes);
     ExAcquireFastMutex(&Adapter->device_mutex);
-    if (!OdCanAccessDevice(Adapter)) {
+    if (!Adapter->started || !Adapter->powered || Adapter->stopping ||
+        SourceId >= Adapter->screen_count) {
         Status = STATUS_DEVICE_NOT_READY;
-    } else if (!OdSetMode(&Adapter->device, Width, Height)) {
-        Status = STATUS_NOT_SUPPORTED;
     } else {
-        PUCHAR OldShadow = Adapter->shadow;
-        PUCHAR OldCandidate = Adapter->candidate;
-        Adapter->shadow = NewShadow;
-        Adapter->candidate = NewCandidate;
-        Adapter->shadow_bytes = Bytes;
-        Adapter->shadow_width = Width;
-        Adapter->shadow_height = Height;
-        NewShadow = OldShadow;
-        NewCandidate = OldCandidate;
+        Screen = &Adapter->screens[SourceId];
+        if (Width > Screen->device.max_width || Height > Screen->device.max_height) {
+            Status = STATUS_NOT_SUPPORTED;
+        } else if (!OdSetMode(&Screen->device, Width, Height)) {
+            Status = STATUS_NOT_SUPPORTED;
+        } else {
+            PUCHAR OldShadow = Screen->shadow;
+            PUCHAR OldCandidate = Screen->candidate;
+            Screen->shadow = NewShadow;
+            Screen->candidate = NewCandidate;
+            Screen->shadow_bytes = Bytes;
+            Screen->shadow_width = Width;
+            Screen->shadow_height = Height;
+            NewShadow = OldShadow;
+            NewCandidate = OldCandidate;
+            if (SourceId == 0 && Screen->device.pending_seq != 0 &&
+                Screen->device.pending_mode.width == Width &&
+                Screen->device.pending_mode.height == Height) {
+                OdCompleteModeRequest(&Screen->device, Screen->device.pending_seq, 0u);
+            }
+        }
+        if (Status != STATUS_SUCCESS && SourceId == 0 &&
+            Screen->device.pending_seq != 0 &&
+            Screen->device.pending_mode.width == Width &&
+            Screen->device.pending_mode.height == Height) {
+            OdCompleteModeRequest(&Screen->device, Screen->device.pending_seq, 3u);
+        }
     }
     ExReleaseFastMutex(&Adapter->device_mutex);
     if (NewShadow != NULL) {
@@ -873,6 +1041,39 @@ NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT Width, UINT Height)
     return Status;
 }
 
+NTSTATUS OdDisableSource(OD_ADAPTER *Adapter, UINT SourceId)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (Adapter == NULL || SourceId >= RTL_NUMBER_OF(Adapter->screens)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ExAcquireFastMutex(&Adapter->device_mutex);
+    if (!Adapter->started || !Adapter->powered || Adapter->stopping ||
+        SourceId >= Adapter->screen_count) {
+        Status = STATUS_DEVICE_NOT_READY;
+    } else if (SourceId == 0) {
+        OD_SCREEN *Screen = &Adapter->screens[0];
+        if (Screen->device.cursor_visible &&
+            !OdCursorPosition(&Screen->device, Adapter->cursor_x,
+                              Adapter->cursor_y, FALSE)) {
+            Status = STATUS_UNSUCCESSFUL;
+        } else {
+            Screen->device.cursor_visible = FALSE;
+            if (Screen->device.active_valid && !OdBlank(&Screen->device)) {
+                Status = STATUS_UNSUCCESSFUL;
+            } else {
+                Screen->visible = FALSE;
+            }
+        }
+    } else if (!OdDisableSecondary(&Adapter->screens[1].device)) {
+        Status = STATUS_UNSUCCESSFUL;
+    } else {
+        Adapter->screens[1].visible = FALSE;
+    }
+    ExReleaseFastMutex(&Adapter->device_mutex);
+    return Status;
+}
+
 static NTSTATUS OdDispatchIoRequest(CONST PVOID MiniportDeviceContext,
                                     ULONG VidPnSourceId,
                                     PVIDEO_REQUEST_PACKET VideoRequestPacket)
@@ -881,6 +1082,79 @@ static NTSTATUS OdDispatchIoRequest(CONST PVOID MiniportDeviceContext,
     UNREFERENCED_PARAMETER(VidPnSourceId);
     UNREFERENCED_PARAMETER(VideoRequestPacket);
     return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS APIENTRY OdEscape(CONST PVOID MiniportDeviceContext,
+                           CONST DXGKARG_ESCAPE *Escape)
+{
+    OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
+    OD_RESIZE_ESCAPE Request;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Escape == NULL || Escape->hDevice != NULL ||
+        Escape->hContext != NULL || Escape->Flags.Value != 0 ||
+        Escape->pPrivateDriverData == NULL ||
+        Escape->PrivateDriverDataSize != sizeof(Request)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        RtlCopyMemory(&Request, Escape->pPrivateDriverData, sizeof(Request));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+    if (Request.magic != OD_RESIZE_MAGIC || Request.size != sizeof(Request) ||
+        Request.version != OD_RESIZE_VERSION || Request.reserved != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ExAcquireFastMutex(&Adapter->device_mutex);
+    if (!Adapter->started || !Adapter->powered || Adapter->stopping ||
+        Adapter->screen_count == 0) {
+        Status = STATUS_DEVICE_NOT_READY;
+    } else if (Request.operation == OD_RESIZE_QUERY) {
+        if (Request.result != 0 || Request.sequence != 0 ||
+            Request.width != 0 || Request.height != 0) {
+            Status = STATUS_INVALID_PARAMETER;
+        } else if (Adapter->screens[0].device.pending_seq != 0) {
+            Request.result = OD_RESIZE_RESULT_PENDING;
+            Request.sequence = Adapter->screens[0].device.pending_seq;
+            Request.width = Adapter->screens[0].device.pending_mode.width;
+            Request.height = Adapter->screens[0].device.pending_mode.height;
+        } else {
+            Request.result = OD_RESIZE_RESULT_NONE;
+        }
+    } else if (Request.operation == OD_RESIZE_DECLINE ||
+               Request.operation == OD_RESIZE_FAIL) {
+        uint32_t Reason = Request.operation == OD_RESIZE_DECLINE ? 2u : 3u;
+        if (Request.result != 0 || Request.sequence == 0 ||
+            Request.width != 0 || Request.height != 0) {
+            Status = STATUS_INVALID_PARAMETER;
+        } else if (Request.sequence != Adapter->screens[0].device.pending_seq) {
+            Request.result = OD_RESIZE_RESULT_STALE;
+        } else {
+            int Completion = OdCompleteModeRequest(&Adapter->screens[0].device,
+                                                   Request.sequence, Reason);
+            if (Completion == OD_MODE_REQUEST_STALE) {
+                Request.result = OD_RESIZE_RESULT_STALE;
+            } else if (Completion == OD_MODE_REQUEST_COMPLETED) {
+                Request.result = OD_RESIZE_RESULT_ACCEPTED;
+            } else {
+                Status = STATUS_UNSUCCESSFUL;
+            }
+        }
+    } else {
+        Status = STATUS_INVALID_PARAMETER;
+    }
+    ExReleaseFastMutex(&Adapter->device_mutex);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    __try {
+        RtlCopyMemory(Escape->pPrivateDriverData, &Request, sizeof(Request));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS OdSetPowerState(CONST PVOID MiniportDeviceContext, ULONG DeviceUid,
@@ -896,7 +1170,7 @@ static NTSTATUS OdSetPowerState(CONST PVOID MiniportDeviceContext, ULONG DeviceU
     if (DevicePowerState == PowerDeviceD0) {
         Adapter->powered = TRUE;
         if (Adapter->started && !Adapter->stopping) {
-            if (!OdPoll(&Adapter->device) || !OdRestoreCachedStateLocked(Adapter)) {
+            if (!OdPoll(&Adapter->screens[0].device) || !OdRestoreCachedStateLocked(Adapter)) {
                 Status = STATUS_UNSUCCESSFUL;
             }
         }
@@ -906,16 +1180,20 @@ static NTSTATUS OdSetPowerState(CONST PVOID MiniportDeviceContext, ULONG DeviceU
     if (DevicePowerState == PowerDeviceD1 || DevicePowerState == PowerDeviceD2 ||
         DevicePowerState == PowerDeviceD3) {
         if (Adapter->started && Adapter->powered) {
-            if (Adapter->device.cursor_visible) {
-                if (!OdCursorPosition(&Adapter->device, Adapter->cursor_x,
+            UINT Index;
+            if (Adapter->screens[0].device.cursor_visible) {
+                if (!OdCursorPosition(&Adapter->screens[0].device, Adapter->cursor_x,
                                       Adapter->cursor_y, FALSE)) {
                     Status = STATUS_UNSUCCESSFUL;
                 } else {
-                    Adapter->device.cursor_visible = FALSE;
+                    Adapter->screens[0].device.cursor_visible = FALSE;
                 }
             }
-            if (Adapter->device.active_valid && !OdBlank(&Adapter->device)) {
-                Status = STATUS_UNSUCCESSFUL;
+            for (Index = 0; Index < Adapter->screen_count; ++Index) {
+                if (Adapter->screens[Index].device.active_valid &&
+                    !OdBlank(&Adapter->screens[Index].device)) {
+                    Status = STATUS_UNSUCCESSFUL;
+                }
             }
         }
         Adapter->powered = FALSE;
@@ -938,6 +1216,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         OdStopDeviceAndReleasePostDisplayOwnership;
     InitializationData.DxgkDdiRemoveDevice = OdRemoveDevice;
     InitializationData.DxgkDdiDispatchIoRequest = OdDispatchIoRequest;
+    InitializationData.DxgkDdiEscape = OdEscape;
     InitializationData.DxgkDdiQueryChildRelations = OdQueryChildRelations;
     InitializationData.DxgkDdiQueryChildStatus = OdQueryChildStatus;
     InitializationData.DxgkDdiQueryDeviceDescriptor = OdQueryDeviceDescriptor;

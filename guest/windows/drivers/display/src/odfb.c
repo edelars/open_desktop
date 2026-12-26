@@ -643,7 +643,7 @@ int OdCompleteModeRequest(OD_DEVICE *device, uint64_t sequence, uint32_t reason)
         device->pending_seq = 0u;
         device->pending_mode = (OD_MODE){0};
     }
-    return 1;
+    return reply;
 }
 
 int OdCursorShape(OD_DEVICE *device, const void *pixels, uint32_t width,

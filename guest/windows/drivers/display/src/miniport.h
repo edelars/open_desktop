@@ -6,6 +6,7 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include "odfb.h"
+#include "resize.h"
 
 #define OD_CHILD_UID 0u
 #define OD_SOURCE_ID 0u
@@ -15,14 +16,27 @@
 #define OD_POLL_PERIOD_MS 100u
 #define OD_POOL_TAG 'dOFO'
 
+typedef struct _OD_SCREEN {
+    OD_DEVICE device;
+    BOOLEAN visible;
+    PVOID framebuffer_mapping;
+    PHYSICAL_ADDRESS framebuffer_physical;
+    volatile uint32_t *framebuffer;
+    PUCHAR shadow;
+    PUCHAR candidate;
+    SIZE_T shadow_bytes;
+    UINT shadow_width;
+    UINT shadow_height;
+} OD_SCREEN;
+
 typedef struct _OD_ADAPTER {
     PDEVICE_OBJECT physical_device;
     DXGKRNL_INTERFACE dxgk;
     PHYSICAL_ADDRESS highest_physical_address;
+    UINT screen_count;
 
     FAST_MUTEX device_mutex;
     BOOLEAN started;
-    BOOLEAN visible;
     BOOLEAN stopping;
     BOOLEAN powered;
     KEVENT poll_stop;
@@ -30,17 +44,7 @@ typedef struct _OD_ADAPTER {
 
     PUCHAR registers;
     PHYSICAL_ADDRESS registers_physical;
-    PVOID framebuffer_mapping;
-    PHYSICAL_ADDRESS framebuffer_physical;
-    volatile uint32_t *framebuffer;
-    uint32_t framebuffer_bytes;
-
-    OD_DEVICE device;
-    PUCHAR shadow;
-    PUCHAR candidate;
-    SIZE_T shadow_bytes;
-    UINT shadow_width;
-    UINT shadow_height;
+    OD_SCREEN screens[2];
     INT cursor_x;
     INT cursor_y;
     BOOLEAN cursor_requested_visible;
@@ -84,8 +88,11 @@ NTSTATUS APIENTRY OdSetVidPnSourceVisibility(CONST PVOID MiniportDeviceContext,
                                              CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *Visibility);
 NTSTATUS APIENTRY OdPresentDisplayOnly(CONST PVOID MiniportDeviceContext,
                                        CONST DXGKARG_PRESENT_DISPLAYONLY *Present);
+NTSTATUS APIENTRY OdEscape(CONST PVOID MiniportDeviceContext,
+                           CONST DXGKARG_ESCAPE *Escape);
 
-NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT Width, UINT Height);
+NTSTATUS OdApplyMode(OD_ADAPTER *Adapter, UINT SourceId, UINT Width, UINT Height);
+NTSTATUS OdDisableSource(OD_ADAPTER *Adapter, UINT SourceId);
 
 DXGKDDI_ISSUPPORTEDVIDPN OdIsSupportedVidPn;
 DXGKDDI_RECOMMENDFUNCTIONALVIDPN OdRecommendFunctionalVidPn;
