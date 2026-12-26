@@ -204,6 +204,7 @@ package final class DisplayWindow: NSObject {
 
     package init(
         presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil,
+        readableDrawable: Bool = false,
         localize: @escaping (String, String) -> String = { _, english in english }
     ) {
         self.presenter = presenter
@@ -214,7 +215,7 @@ package final class DisplayWindow: NSObject {
         let layer = view.layerForPresentation
         layer.device = presenter.device
         layer.pixelFormat = .bgra8Unorm
-        layer.framebufferOnly = true
+        layer.framebufferOnly = !readableDrawable
         layer.isOpaque = true
         layer.magnificationFilter = .nearest
         layer.minificationFilter = .nearest
@@ -235,7 +236,7 @@ package final class DisplayWindow: NSObject {
 
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: readableDrawable ? [.titled, .closable, .miniaturizable] : [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         super.init()
         window.title = title
@@ -243,7 +244,9 @@ package final class DisplayWindow: NSObject {
         window.isReleasedWhenClosed = false
         window.center()
         refresh(state: .connecting, detail: nil)
-        view.onGeometryChange = { [weak self] in self?.redraw() }
+        if !readableDrawable {
+            view.onGeometryChange = { [weak self] in self?.redraw() }
+        }
         setUpInput()
     }
 
@@ -310,6 +313,31 @@ package final class DisplayWindow: NSObject {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
     }
+
+#if OD_GRAPHICS_LAB
+    /// Makes the one-shot graphics frame visible without scheduling a second drawable render.
+    package func markGraphicsFrameReady() {
+        lastState = .showing
+        lastDetail = nil
+        label.isHidden = true
+    }
+
+    /// Presents one fixed 800×600 drawable and reads back its own texture.
+    package func presentGraphicsDrawable(
+        completion: @escaping (_ pixels: [UInt8]?, _ presentedTime: Double?) -> Void
+    ) -> Bool {
+        let layer = view.layerForPresentation
+        fputs("OD_GRAPHICS_DRAWABLE_DEBUG before_next_drawable visible=\(window.isVisible) occlusion_visible=\(window.occlusionState.contains(.visible)) miniaturized=\(window.isMiniaturized) active_space=\(window.isOnActiveSpace) app_active=\(NSApp.isActive) drawable=\(layer.drawableSize.width)x\(layer.drawableSize.height)\n", stderr)
+        guard layer.drawableSize.width == 800, layer.drawableSize.height == 600,
+              let drawable = layer.nextDrawable(), drawable.texture.width == 800,
+              drawable.texture.height == 600 else {
+            completion(nil, nil)
+            return false
+        }
+        presenter.renderDrawableReadback(to: drawable, completion: completion)
+        return true
+    }
+#endif
 
     /// Reader state together with the frame that is shown (nil when no frame is current). `shown` feeds the absolute
     /// position of mouse events (INPUT_TRANSPORT_V1.md 5.3 step 6).

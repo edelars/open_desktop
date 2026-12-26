@@ -72,6 +72,7 @@ private struct ViewerConfig {
     /// S10-15, test-only: which screen the offscreen dump renders (1 needs `--screens 2`).
     var dumpScreen = 0
     var dumpPath: String?
+    var dumpDrawablePath: String?
     /// S10-15, test-only paired dump; used with --dump-frame and --screens 2.
     var dumpScreen1Path: String?
     /// S10-24, test-only: watch the reader state for this long (see the header comment).
@@ -88,6 +89,13 @@ private struct ViewerConfig {
     var cursorTest: (x: Int, y: Int, hotX: Int, hotY: Int, enabled: Bool, translucent: Bool)?
 
     var mode: PresentMode { pixelExact ? .pixelExact : .fit }
+    var graphicsScene: Int? {
+        switch profile {
+        case "graphics-a": return 1
+        case "graphics-b": return 2
+        default: return nil
+        }
+    }
 
     static func parse(_ args: [String]) throws -> ViewerConfig {
         var values: [String: String] = [:]
@@ -130,7 +138,7 @@ private struct ViewerConfig {
             index += 2
         }
         let known: Set<String> = [
-            "vmhost", "profile", "dump-frame", "dump-screen1", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
+            "vmhost", "profile", "dump-frame", "dump-drawable", "dump-screen1", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
             "dump-cursor-test", "watch-ms", "benchmark-image", "benchmark-width", "benchmark-height", "benchmark-samples",
         ]
         if let unknown = values.keys.first(where: { !known.contains($0) }) {
@@ -183,6 +191,7 @@ private struct ViewerConfig {
             throw ViewerError.usage("benchmark options require --profile benchmark")
         }
         config.dumpPath = values["dump-frame"]
+        config.dumpDrawablePath = values["dump-drawable"]
         config.dumpScreen1Path = values["dump-screen1"]
         if config.dumpScreen1Path != nil {
             guard config.dumpPath != nil, config.screens == 2, values["dump-screen"] == nil else {
@@ -206,15 +215,27 @@ private struct ViewerConfig {
         }
         config.pixelExact = pixelExact
 #if OD_GRAPHICS_LAB
-        if config.profile == "graphics-a" || config.profile == "graphics-b" {
-            guard config.dumpPath != nil, config.screens == 1, !inputChannel,
-                  config.dumpScreen == 0, config.dumpScreen1Path == nil, config.watchMs == nil,
-                  !windowLifecycleSmoke, values["dump-size"] == nil, values["backing-scale"] == nil,
-                  values["dump-cursor-test"] == nil, values["close-after-ms"] == nil else {
-                throw ViewerError.usage("graphics-lab profiles require one unscaled --dump-frame and no input or window hooks")
+        if let scene = config.graphicsScene {
+            guard config.screens == 1, !inputChannel, config.dumpScreen == 0,
+                  config.dumpScreen1Path == nil, config.watchMs == nil, !windowLifecycleSmoke,
+                  values["dump-size"] == nil, values["backing-scale"] == nil,
+                  values["dump-cursor-test"] == nil, values["close-after-ms"] == nil,
+                  (config.dumpDrawablePath != nil) != (config.dumpPath != nil) else {
+                throw ViewerError.usage("graphics scene \(scene) needs exactly one dump output and no input, screen, or timing hooks")
             }
-            config.pixelExact = true
-            config.dumpLogicalSize = (800, 600)
+            if config.dumpDrawablePath != nil {
+                config.pixelExact = true
+            } else if config.dumpPath != nil {
+                config.pixelExact = true
+                config.dumpLogicalSize = (800, 600)
+            }
+        }
+        if config.dumpDrawablePath != nil && config.graphicsScene == nil {
+            throw ViewerError.usage("--dump-drawable needs --profile graphics-a or graphics-b")
+        }
+#else
+        if config.dumpDrawablePath != nil {
+            throw ViewerError.usage("--dump-drawable is available only in the OD_GRAPHICS_LAB build")
         }
 #endif
         config.inputChannel = inputChannel
@@ -1419,6 +1440,152 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if OD_GRAPHICS_LAB
+/// One-shot visible drawable smoke. It stops reading as soon as generation 1
+/// is accepted, then presents and reads back that drawable without blocking the
+/// AppKit run loop.
+private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
+    private let config: ViewerConfig
+    private let path: String
+    private var session: ViewerSession?
+    private var window: DisplayWindow?
+    private var timer: Timer?
+    private var deadline: UInt64 = 0
+    private var finished = false
+    private var firstFrameAccepted = false
+    private var drawableStarted = false
+    private var acceptedFrame: AcceptedFrame?
+
+    init(config: ViewerConfig, path: String) {
+        self.config = config
+        self.path = path
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            let presenter = try MetalPresenter()
+            let session = try ViewerSession(config: config, presenter: presenter)
+            self.session = session
+            let scale = NSScreen.main?.backingScaleFactor ?? 1
+            let display = DisplayWindow(
+                presenter: presenter,
+                title: "Open Desktop graphics viewer",
+                contentSize: NSSize(width: 800 / scale, height: 600 / scale),
+                mode: .pixelExact,
+                readableDrawable: true
+            )
+            self.window = display
+            display.window.center()
+            display.show()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: display.window
+            )
+            let now = DispatchTime.now().uptimeNanoseconds
+            let timeout = config.timeoutMs.multipliedReportingOverflow(by: 1_000_000)
+            let deadlineAddition = now.addingReportingOverflow(timeout.partialValue)
+            deadline = timeout.overflow || deadlineAddition.overflow ? UInt64.max : deadlineAddition.partialValue
+            timer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] _ in
+                self?.pumpFirstFrame()
+            }
+        } catch {
+            finish(error: "\(error)")
+        }
+    }
+
+    private func pumpFirstFrame() {
+        guard !finished, let session else { return }
+        if DispatchTime.now().uptimeNanoseconds >= deadline {
+            if firstFrameAccepted, !drawableStarted, let window {
+                finish(error: "timed out waiting for a visible active window before drawable acquisition " +
+                       "(visible=\(window.window.isVisible) occlusion_visible=\(window.window.occlusionState.contains(.visible)) " +
+                       "miniaturized=\(window.window.isMiniaturized) active_space=\(window.window.isOnActiveSpace) " +
+                       "app_active=\(NSApp.isActive))")
+            } else if drawableStarted {
+                finish(error: "timed out waiting for drawable callbacks")
+            } else {
+                finish(error: "timed out waiting for frame")
+            }
+            return
+        }
+        if firstFrameAccepted {
+            guard !drawableStarted, let window, let frame = acceptedFrame else { return }
+            guard window.window.isVisible, window.window.occlusionState.contains(.visible),
+                  !window.window.isMiniaturized, window.window.isOnActiveSpace else { return }
+            drawableStarted = true
+            guard window.presentGraphicsDrawable(completion: { [weak self] pixels, presentedTime in
+                self?.drawableFinished(pixels: pixels, presentedTime: presentedTime, frame: frame)
+            }) else {
+                finish(error: "could not acquire the 800x600 drawable after the window became visible")
+                return
+            }
+            return
+        }
+        _ = session.step(timeoutMs: 0)
+        guard let frame = session.reader.screens.first?.lastFrame else {
+            if session.reader.isTerminal { finish(error: "VMHost connection ended before generation 1") }
+            return
+        }
+        firstFrameAccepted = true // the timer now only enforces the shared callback deadline
+        acceptedFrame = frame
+        guard frame.width == 800, frame.height == 600, frame.generation == 1,
+              frame.modeChangeCount == 1, let window else {
+            finish(error: "unexpected first frame metadata")
+            return
+        }
+        window.markGraphicsFrameReady()
+    }
+
+    private func drawableFinished(pixels: [UInt8]?, presentedTime: Double?, frame: AcceptedFrame) {
+        guard DispatchTime.now().uptimeNanoseconds < deadline else {
+            finish(error: "drawable callback arrived after the shared deadline")
+            return
+        }
+        guard let presentedTime else {
+            finish(error: "drawable presentation callback did not provide a time")
+            return
+        }
+        guard presentedTime.isFinite, presentedTime > 0 else {
+            finish(error: "drawable presentation callback reported presentedTime=\(presentedTime)")
+            return
+        }
+        guard let pixels, pixels.count == 1_920_000 else {
+            finish(error: "drawable GPU readback failed")
+            return
+        }
+        finish(frame: frame, pixels: pixels, presented: true)
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        if !finished { finish(error: "window closed before drawable completion") }
+    }
+
+    private func finish(frame: AcceptedFrame? = nil, pixels: [UInt8]? = nil, presented: Bool = false, error: String? = nil) {
+        guard !finished else { return }
+        finished = true
+        timer?.invalidate()
+        timer = nil
+        if let error {
+            fputs("OD_GRAPHICS_DRAWABLE_DEBUG stage=\(firstFrameAccepted ? "callbacks-or-shutdown" : "frame") reason=\(error)\n", stderr)
+        }
+        let status = session?.shutdown() ?? 255
+        guard error == nil, let frame, let pixels, presented, status == 0 else {
+            fputs("display-viewer: graphics drawable failed: \(error ?? "VMHost exit status \(status)")\n", stderr)
+            Darwin.exit(1)
+        }
+        guard FileManager.default.createFile(atPath: path, contents: Data(pixels)) else {
+            fputs("display-viewer: cannot write \(path)\n", stderr)
+            Darwin.exit(1)
+        }
+        let scene = config.graphicsScene ?? 0
+        fputs("OD_GRAPHICS_DRAWABLE scene=\(scene) generation=\(frame.generation) mode_change_count=\(frame.modeChangeCount) vmhost_status=\(status) width=800 height=600 presented=1\n", stderr)
+        Darwin.exit(0)
+    }
+}
+#endif
+
 @main
 struct DisplayViewerMain {
     static func main() {
@@ -1451,6 +1618,16 @@ struct DisplayViewerMain {
             }
             return
         }
+#if OD_GRAPHICS_LAB
+        if let dumpDrawablePath = config.dumpDrawablePath {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.regular)
+            let delegate = GraphicsDrawableDelegate(config: config, path: dumpDrawablePath)
+            app.delegate = delegate
+            app.run()
+            return
+        }
+#endif
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = ViewerDelegate(config: config)

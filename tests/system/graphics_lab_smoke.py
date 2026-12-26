@@ -4,6 +4,7 @@
 Usage:
   python3 tests/system/graphics_lab_smoke.py [--vmhost PATH]
   python3 tests/system/graphics_lab_smoke.py --build
+  python3 tests/system/graphics_lab_smoke.py --build --window
   python3 tests/system/graphics_lab_smoke.py --vmhost ORDINARY_VMHOST --expect-unsupported
 
 The runner signs a temporary copy of the selected executable with the project's
@@ -240,7 +241,23 @@ def expected_graphics_frame(scene: int, width: int = 800, height: int = 600) -> 
     return bytes(output)
 
 
-def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path) -> None:
+def compare_graphics_dump(output: Path, scene: int, profile: str) -> int:
+    expected = expected_graphics_frame(scene)
+    try:
+        actual = output.read_bytes()
+    except OSError as error:
+        raise Failure(f"{profile}: cannot read frame dump: {error}") from error
+    check(len(actual) == len(expected), f"{profile}: dump length {len(actual)}, expected {len(expected)}")
+    differences = sum(a != b for a, b in zip(actual, expected))
+    if differences:
+        first_byte = next(index for index, (a, b) in enumerate(zip(actual, expected)) if a != b)
+        pixel = first_byte // 4
+        raise Failure(f"{profile}: {differences} differing bytes; first pixel x={pixel % 800} y={pixel // 800}, "
+                      f"got {actual[pixel * 4:pixel * 4 + 4].hex()}, expected {expected[pixel * 4:pixel * 4 + 4].hex()}")
+    return len(actual)
+
+
+def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path, *, window: bool = False) -> None:
     for scene, profile, draw_fence, present_fence, event in (
         (1, "graphics-a", 0, 3, 3),
         (2, "graphics-b", 6, 7, 7),
@@ -262,26 +279,38 @@ def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path) -> None:
         check(set(owner) == expected_owner_keys and owner.get("scene") == scene and owner.get("epoch") == 1 and
               owner.get("draw_fence") == draw_fence and owner.get("present_fence") == present_fence and
               owner.get("event_value") == event and owner.get("generation") == 1 and
-              type(owner.get("mode_change_count")) is int and owner["mode_change_count"] > 0 and
+              owner.get("mode_change_count") == 1 and
               owner.get("publish_status") == 0 and owner.get("read_status") == 0,
               f"{profile}: owner trace mismatch: {owner}")
         check(observed == {"scene": scene, "generation": 1,
                            "mode_change_count": owner["mode_change_count"], "vmhost_status": 0},
               f"{profile}: viewer trace does not match owner/revision: {observed}")
-        expected = expected_graphics_frame(scene)
-        try:
-            actual = output.read_bytes()
-        except OSError as error:
-            raise Failure(f"{profile}: cannot read frame dump: {error}") from error
-        check(len(actual) == len(expected), f"{profile}: dump length {len(actual)}, expected {len(expected)}")
-        differences = sum(a != b for a, b in zip(actual, expected))
-        if differences:
-            first_byte = next(index for index, (a, b) in enumerate(zip(actual, expected)) if a != b)
-            pixel = first_byte // 4
-            raise Failure(f"{profile}: {differences} differing bytes; first pixel x={pixel % 800} y={pixel // 800}, "
-                          f"got {actual[pixel * 4:pixel * 4 + 4].hex()}, expected {expected[pixel * 4:pixel * 4 + 4].hex()}")
-        print(f"{profile}: ODFT frame ok generation=1 mode_change_count={owner['mode_change_count']} "
-              f"fence={present_fence} bytes={len(actual)}")
+        actual_length = compare_graphics_dump(output, scene, profile)
+        print(f"{profile}: ODFT frame ok generation=1 mode_change_count=1 fence={present_fence} bytes={actual_length}")
+        if window:
+            drawable = workdir / f"{profile}.drawable.bgrx"
+            visible = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
+                           "--dump-drawable", str(drawable)], timeout=TIMEOUT)
+            check(visible.returncode == 0,
+                  f"{profile}: drawable viewer exit {visible.returncode}: "
+                  f"{(visible.stderr or visible.stdout).strip()[-2000:]}")
+            drawable_lines = [line for line in visible.stderr.splitlines()
+                              if line.startswith("OD_GRAPHICS_DRAWABLE ")]
+            drawable_owner_lines = [line for line in visible.stderr.splitlines()
+                                    if line.startswith("OD_GRAPHICS_LAB ")]
+            check(len(drawable_lines) == 1,
+                  f"{profile}: expected one drawable trace line, got {drawable_lines!r}")
+            check(len(drawable_owner_lines) == 1,
+                  f"{profile}: expected one owner trace line for drawable, got {drawable_owner_lines!r}")
+            drawable_owner = parse_fields(drawable_owner_lines[0], "OD_GRAPHICS_LAB", profile)
+            check(drawable_owner == owner,
+                  f"{profile}: drawable owner trace differs from headless run: {drawable_owner}")
+            trace = parse_fields(drawable_lines[0], "OD_GRAPHICS_DRAWABLE", profile)
+            check(trace == {"scene": scene, "generation": 1, "mode_change_count": 1,
+                            "vmhost_status": 0, "width": 800, "height": 600, "presented": 1},
+                  f"{profile}: drawable trace mismatch: {trace}")
+            drawable_length = compare_graphics_dump(drawable, scene, f"{profile} drawable")
+            print(f"{profile}: visible drawable ok generation=1 mode_change_count=1 presented=1 bytes={drawable_length}")
 
 
 def run_odft_rejection(viewer: Path, vmhost: Path, workdir: Path) -> None:
@@ -290,6 +319,24 @@ def run_odft_rejection(viewer: Path, vmhost: Path, workdir: Path) -> None:
                   "--screens", "2", "--dump-frame", str(output)], timeout=TIMEOUT)
     check(result.returncode != 0, "graphics-lab viewer accepted a two-screen profile")
     check(not output.exists(), "rejected graphics-lab viewer created a frame dump")
+    drawable = workdir / "unsupported-two-screen-drawable.bgrx"
+    result = run([str(viewer), "--vmhost", str(vmhost), "--profile", "graphics-a",
+                  "--screens", "2", "--dump-drawable", str(drawable)], timeout=TIMEOUT)
+    check(result.returncode != 0, "graphics-lab viewer accepted a two-screen drawable profile")
+    check(not drawable.exists(), "rejected graphics-lab viewer created a drawable dump")
+    both_frame = workdir / "both-frame.bgrx"
+    both_drawable = workdir / "both-drawable.bgrx"
+    result = run([str(viewer), "--vmhost", str(vmhost), "--profile", "graphics-a",
+                  "--dump-frame", str(both_frame), "--dump-drawable", str(both_drawable)])
+    check(result.returncode != 0, "graphics-lab viewer accepted both dump outputs")
+    check(not both_frame.exists() and not both_drawable.exists(), "rejected dual-output invocation created a dump")
+    missing_output = run([str(viewer), "--vmhost", str(vmhost), "--profile", "graphics-a"])
+    check(missing_output.returncode != 0, "graphics-lab viewer accepted a profile without output")
+    foreign = workdir / "foreign-profile-drawable.bgrx"
+    result = run([str(viewer), "--vmhost", str(vmhost), "--profile", "pattern",
+                  "--dump-drawable", str(foreign)])
+    check(result.returncode != 0, "graphics-lab viewer accepted --dump-drawable with a foreign profile")
+    check(not foreign.exists(), "foreign profile created a drawable dump")
     print("graphics-lab viewer rejects two screens without output")
 
 
@@ -382,10 +429,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--build", action="store_true", help="build opt-in od-vmhost in an isolated temporary target")
     parser.add_argument("--expect-unsupported", action="store_true",
                         help="positive control: verify an ordinary VMHost rejects --graphics-lab")
+    parser.add_argument("--window", action="store_true",
+                        help="also run the visible drawable readback smoke (requires --build or --vmhost and --viewer)")
     args = parser.parse_args(argv)
 
     try:
         check(not (args.build and args.viewer is not None), "--viewer is only for prebuilt binaries; --build builds it")
+        check(not args.window or not args.expect_unsupported,
+              "--window is incompatible with --expect-unsupported")
+        check(not args.window or args.build or (args.vmhost is not None and args.viewer is not None),
+              "--window requires --build or both --vmhost and --viewer")
         with tempfile.TemporaryDirectory(prefix="graphics_lab_smoke_") as tmp:
             workdir = Path(tmp)
             if args.build:
@@ -410,7 +463,7 @@ def main(argv: list[str]) -> int:
             run_positive(signed, workdir)
             if viewer is not None:
                 run_odft_rejection(viewer, signed, workdir)
-                run_odft_positive(viewer, signed, workdir)
+                run_odft_positive(viewer, signed, workdir, window=args.window)
     except (Failure, OSError, ValueError, TypeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

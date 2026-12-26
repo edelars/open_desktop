@@ -385,6 +385,76 @@ package final class MetalPresenter {
         return drawn?.viewport
     }
 
+#if OD_GRAPHICS_LAB
+    /// Renders the committed frame into this drawable, blits that same drawable
+    /// texture to shared memory, and presents without waiting on the main thread.
+    package func renderDrawableReadback(
+        to drawable: CAMetalDrawable,
+        completion: @escaping (_ pixels: [UInt8]?, _ presentedTime: Double?) -> Void
+    ) {
+        let width = drawable.texture.width
+        let height = drawable.texture.height
+        guard width == 800, height == 600,
+              let commandBuffer = queue.makeCommandBuffer(),
+              let drawn = encode(
+                  into: drawable.texture,
+                  background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1),
+                  mode: .pixelExact,
+                  commandBuffer: commandBuffer
+              ),
+              drawn.viewport.x == 0, drawn.viewport.y == 0,
+              drawn.viewport.width == 800, drawn.viewport.height == 600 else {
+            completion(nil, nil)
+            return
+        }
+        let rowBytes = width * 4
+        let bytesPerRow = (rowBytes + 255) & ~255
+        let byteCount = bytesPerRow * height
+        guard let buffer = device.makeBuffer(length: byteCount, options: .storageModeShared),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            completion(nil, nil)
+            return
+        }
+        blit.copy(
+            from: drawable.texture,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: width, height: height, depth: 1),
+            to: buffer,
+            destinationOffset: 0,
+            destinationBytesPerRow: bytesPerRow,
+            destinationBytesPerImage: byteCount
+        )
+        blit.endEncoding()
+
+        let gate = DrawableReadbackGate(completion: completion)
+        drawable.addPresentedHandler { drawable in
+            let time = drawable.presentedTime
+            fputs("OD_GRAPHICS_DRAWABLE_DEBUG presented_time=\(time)\n", stderr)
+            DispatchQueue.main.async { gate.setPresented(time) }
+        }
+        commandBuffer.addCompletedHandler { completed in
+            fputs("OD_GRAPHICS_DRAWABLE_DEBUG command_status=\(completed.status.rawValue)\n", stderr)
+            var pixels: [UInt8]?
+            if completed.status == .completed {
+                let source = buffer.contents().assumingMemoryBound(to: UInt8.self)
+                var tight = [UInt8](repeating: 0, count: rowBytes * height)
+                for y in 0..<height {
+                    tight.withUnsafeMutableBytes { destination in
+                        let dst = destination.baseAddress!.assumingMemoryBound(to: UInt8.self) + y * rowBytes
+                        dst.update(from: source + y * bytesPerRow, count: rowBytes)
+                    }
+                }
+                pixels = tight
+            }
+            DispatchQueue.main.async { gate.setCommand(pixels) }
+        }
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+#endif
+
     /// Offscreen path: renders the shown texture into a `targetWidth` x `targetHeight` texture (physical pixels) and reads
     /// the bytes back. With the frame size as target in `.fit` mode this is the 1:1 dump (nearest sampling, no filtering).
     /// Returns tightly packed rows (stride = targetWidth * 4) in B, G, R, X order and the viewport that was drawn,
@@ -439,6 +509,40 @@ package final class MetalPresenter {
         return pixels
     }
 }
+
+#if OD_GRAPHICS_LAB
+/// Callback state is only touched by blocks dispatched to the main queue.
+package final class DrawableReadbackGate {
+    private let completion: ([UInt8]?, Double?) -> Void
+    private var commandFinished = false
+    private var pixels: [UInt8]?
+    private var presentedTime: Double = 0
+    private var presentationReceived = false
+    private var finished = false
+
+    package init(completion: @escaping ([UInt8]?, Double?) -> Void) {
+        self.completion = completion
+    }
+
+    package func setCommand(_ pixels: [UInt8]?) {
+        commandFinished = true
+        self.pixels = pixels
+        finishIfReady()
+    }
+
+    package func setPresented(_ time: Double) {
+        presentedTime = time
+        presentationReceived = true
+        finishIfReady()
+    }
+
+    private func finishIfReady() {
+        guard !finished, commandFinished, presentationReceived else { return }
+        finished = true
+        completion(pixels, presentedTime)
+    }
+}
+#endif
 
 private func s10PresenterMachTimeNs() -> UInt64 {
     var timebase = mach_timebase_info_data_t()

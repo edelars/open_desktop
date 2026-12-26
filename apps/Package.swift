@@ -106,6 +106,7 @@ let package = Package(
             path: "macos/Sources",
             exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
             sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift"],
+            swiftSettings: graphicsLabSwiftSettings,
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
         // Smoke programs of stage 10 (windows with Metal; spawn of VMHost). They link no Rust code.
@@ -132,7 +133,8 @@ let package = Package(
         .testTarget(
             name: "OpenDesktopMacTests",
             dependencies: ["ODShared", "ODDisplay", "ODLocalization", "open-desktop-display-viewer", "OpenDesktop"],
-            path: "macos/Tests"
+            path: "macos/Tests",
+            swiftSettings: graphicsLabSwiftSettings
         ),
         .testTarget(
             name: "OpenDesktopVMHostTests",
