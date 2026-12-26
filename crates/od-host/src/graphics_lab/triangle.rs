@@ -270,6 +270,53 @@ mod tests {
     const ALT_BACKGROUND: [u8; 4] = [32, 64, 96, 255];
     const YELLOW: [u8; 4] = [255, 255, 0, 255];
     const RED: [u8; 4] = [255, 0, 0, 255];
+    const SQUARE_BACKGROUND: [u8; 4] = [37, 83, 149, 255];
+    const SQUARE_TOP_LEFT: [f32; 3] = [-31.0 / 32.0, 7.0 / 8.0, 0.0];
+    const SQUARE_TOP_RIGHT: [f32; 3] = [-19.0 / 32.0, 7.0 / 8.0, 0.0];
+    const SQUARE_BOTTOM_RIGHT: [f32; 3] = [-19.0 / 32.0, 3.0 / 8.0, 0.0];
+    const SQUARE_BOTTOM_LEFT: [f32; 3] = [-31.0 / 32.0, 3.0 / 8.0, 0.0];
+
+    fn square_half_oracle(
+        fill: [u8; 4],
+        background: [u8; 4],
+        first_half: bool,
+    ) -> (Vec<u8>, usize, usize) {
+        let mut frame = Vec::with_capacity(OUTPUT_BYTES);
+        let mut covered = 0;
+        let mut diagonal = 0;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let u = x as i32 - 12;
+                let v = y as i32 - 37;
+                let in_square = (0..150).contains(&u) && (0..150).contains(&v);
+                let on_diagonal = in_square && u + v == 150;
+                let inside = in_square
+                    && if first_half {
+                        u + v < 150
+                    } else {
+                        u + v >= 150
+                    };
+                if inside {
+                    covered += 1;
+                }
+                if on_diagonal && inside {
+                    diagonal += 1;
+                }
+                let rgba = if inside { fill } else { background };
+                frame.extend_from_slice(&[rgba[2], rgba[1], rgba[0], 0]);
+            }
+        }
+        (frame, covered, diagonal)
+    }
+
+    fn assert_bgrx_pixel(frame: &[u8], x: usize, y: usize, rgba: [u8; 4]) {
+        let offset = (y * WIDTH + x) * 4;
+        assert_eq!(
+            &frame[offset..offset + 4],
+            &[rgba[2], rgba[1], rgba[0], 0],
+            "pixel ({x}, {y})"
+        );
+    }
 
     #[test]
     fn real_metal_draw_matches_independent_full_frame_oracle_and_exact_cache_keys() {
@@ -426,6 +473,104 @@ mod tests {
         );
         assert_eq!(cull_facts.command_completed, 1);
         assert_eq!(cull_facts.event_value, red_facts.event_value + 1);
+    }
+
+    #[test]
+    fn real_metal_square_halves_match_integer_top_left_coverage() {
+        let session = Session::new().expect("system Metal session for square coverage");
+        let vertex_program = shader::vertex_program();
+        let red_program = shader::fragment_program([1, 0, 0, 1]);
+        let yellow_program = shader::fragment_program([1, 1, 0, 1]);
+        let clear = pack_rgba(SQUARE_BACKGROUND);
+        let hints = CacheHints {
+            vertex: 0x71,
+            fragment: 0x82,
+            pipeline: 0x93,
+        };
+
+        let first_vertices =
+            packed_vertices([SQUARE_TOP_LEFT, SQUARE_TOP_RIGHT, SQUARE_BOTTOM_LEFT]);
+        let (first, first_facts) = session
+            .draw(
+                &vertex_program,
+                &red_program,
+                &first_vertices,
+                clear,
+                true,
+                hints,
+            )
+            .expect("draw the upper-left square half on Metal");
+        let (first_expected, first_covered, first_diagonal) =
+            square_half_oracle(RED, SQUARE_BACKGROUND, true);
+        assert_eq!(first_covered, 11_325);
+        assert_eq!(first_diagonal, 0);
+        assert_eq!(first_facts.command_completed, 1);
+        assert_eq!(first_facts.event_value, 1);
+        assert_frame(&first, &first_expected);
+
+        let second_vertices =
+            packed_vertices([SQUARE_TOP_RIGHT, SQUARE_BOTTOM_RIGHT, SQUARE_BOTTOM_LEFT]);
+        let (second, second_facts) = session
+            .draw(
+                &vertex_program,
+                &yellow_program,
+                &second_vertices,
+                clear,
+                true,
+                hints,
+            )
+            .expect("draw the lower-right square half on Metal");
+        let (second_expected, second_covered, second_diagonal) =
+            square_half_oracle(YELLOW, SQUARE_BACKGROUND, false);
+        assert_eq!(second_covered, 11_175);
+        assert_eq!(second_diagonal, 149);
+        assert_eq!(first_covered + second_covered, 22_500);
+        assert_eq!(second_facts.command_completed, 1);
+        assert_eq!(second_facts.event_value, first_facts.event_value + 1);
+        assert_frame(&second, &second_expected);
+
+        // Pixel centers on the top/left boundary are included; the opposite
+        // geometric edges fall on the next pixel row/column and stay clear.
+        assert_bgrx_pixel(&first, 12, 37, RED);
+        assert_bgrx_pixel(&first, 12, 100, RED);
+        assert_bgrx_pixel(&second, 161, 100, YELLOW);
+        assert_bgrx_pixel(&second, 100, 186, YELLOW);
+        assert_bgrx_pixel(&first, 162, 100, SQUARE_BACKGROUND);
+        assert_bgrx_pixel(&second, 100, 187, SQUARE_BACKGROUND);
+
+        // Pixel centers on the shared diagonal are owned only by the second draw.
+        for (x, y) in [(13, 186), (87, 112), (161, 38)] {
+            assert_bgrx_pixel(&first, x, y, SQUARE_BACKGROUND);
+            assert_bgrx_pixel(&second, x, y, YELLOW);
+        }
+
+        let empty = [
+            SQUARE_BACKGROUND[2],
+            SQUARE_BACKGROUND[1],
+            SQUARE_BACKGROUND[0],
+            0,
+        ]
+        .repeat(WIDTH * HEIGHT);
+        let middle = [-25.0 / 32.0, 5.0 / 8.0, 0.0];
+        let rejected = [
+            [SQUARE_TOP_LEFT; 3],
+            [SQUARE_TOP_LEFT, middle, SQUARE_BOTTOM_RIGHT],
+            [SQUARE_TOP_LEFT, SQUARE_BOTTOM_LEFT, SQUARE_TOP_RIGHT],
+        ];
+        let mut previous_event = second_facts.event_value;
+        for (index, positions) in rejected.into_iter().enumerate() {
+            let vertices = packed_vertices(positions);
+            let (frame, facts) = session
+                .draw(&vertex_program, &red_program, &vertices, clear, true, hints)
+                .expect("degenerate or reversed draw completes with culling enabled");
+            assert_frame(&frame, &empty);
+            assert_eq!(
+                facts.command_completed, 1,
+                "rejected draw {index} completed"
+            );
+            assert_eq!(facts.event_value, previous_event + 1);
+            previous_event = facts.event_value;
+        }
     }
 
     #[test]
