@@ -4,6 +4,8 @@
 mod display;
 #[cfg(all(test, target_os = "macos"))]
 mod shader;
+#[cfg(all(test, target_os = "macos"))]
+mod triangle;
 
 use std::ffi::{CStr, c_char};
 use std::ptr;
