@@ -62,12 +62,13 @@ static void od3d11_test_zero(void *memory, SIZE_T bytes)
     for (i = 0; i < bytes; ++i) out[i] = 0;
 }
 
-int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
-                     uint32_t initial_epoch, const void *vertices,
-                     uint32_t vertex_bytes, const void *vertex_tokens,
-                     uint32_t vertex_token_bytes, const void *pixel_tokens,
-                     uint32_t pixel_token_bytes,
-                     OD3D11_DDI_TEST_RESULT *result)
+static int od3d11_ddi_test_run(OD3D11_DISPATCH dispatch, void *context,
+                               uint32_t initial_epoch, const void *vertices,
+                               uint32_t vertex_bytes, const void *vertex_tokens,
+                               uint32_t vertex_token_bytes, const void *pixel_tokens,
+                               uint32_t pixel_token_bytes, uint32_t test_mode,
+                               OD3D11_DDI_TEST_RECOVERY *recovery,
+                               OD3D11_DDI_TEST_RESULT *result)
 {
     D3D11DDI_DEVICEFUNCS funcs = {0};
     DXGI_DDI_BASE_FUNCTIONS dxgi_funcs = {0};
@@ -255,12 +256,55 @@ int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
                                             (D3D10DDI_HRTRENDERTARGETVIEW){0});
     if (test.last_error != S_OK) goto failed;
 
+    if (test_mode == OD3D11_DDI_TEST_CHECK_STALE_VIEW) {
+        D3D10DDI_HRENDERTARGETVIEW stale_view = {0};
+        if (recovery == NULL || recovery->stale_view_valid == 0u) goto failed;
+        for (token_index = 0; token_index < sizeof(recovery->stale_view.bytes);
+             ++token_index) {
+            rejected_target_storage.bytes[token_index] =
+                recovery->stale_view.bytes[token_index];
+        }
+        stale_view.pDrvPrivate = rejected_target_storage.bytes;
+        calls_before = test.dispatch_calls;
+        errors_before = test.error_calls;
+        device_funcs->pfnClearRenderTargetView(device_handle, stale_view,
+                                                clear_color);
+        if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+            test.dispatch_calls != calls_before || test.last_error != E_INVALIDARG)
+            goto failed;
+        test.last_error = S_OK;
+    }
+
     device_funcs->pfnClearRenderTargetView(device_handle, view_handle, clear_color);
     if (test.last_error != S_OK) goto failed;
     present.hDevice = (UINT_PTR)device_handle.pDrvPrivate;
     present.hSurfaceToPresent = (UINT_PTR)target_handle.pDrvPrivate;
-    if (create_device.DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnPresent(&present) != S_OK)
-        goto failed;
+    errors_before = test.error_calls;
+    status = create_device.DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnPresent(&present);
+    if (test_mode == OD3D11_DDI_TEST_EXPECT_REMOVAL) {
+        if (status != DXGI_ERROR_DEVICE_REMOVED ||
+            test.last_error != DXGI_ERROR_DEVICE_REMOVED ||
+            test.error_calls != errors_before + 1u ||
+            test.failed_transports != 1u || test.dispatch_calls != 7u ||
+            test.completed_packets != 6u || test.invalid_transport_sizes != 0u ||
+            recovery == NULL) goto failed;
+        for (token_index = 0; token_index < sizeof(recovery->stale_view.bytes);
+             ++token_index) {
+            recovery->stale_view.bytes[token_index] = view_storage.bytes[token_index];
+        }
+        recovery->stale_view_valid = 1u;
+        errors_before = test.error_calls;
+        device_funcs->pfnDestroyDevice(device_handle);
+        device_destroyed = 1u;
+        if (test.error_calls != errors_before + 1u ||
+            test.dispatch_calls != 7u ||
+            test.last_error != DXGI_ERROR_DEVICE_REMOVED) goto failed;
+        test.last_error = S_OK;
+        result->status = (uint32_t)DXGI_ERROR_DEVICE_REMOVED;
+        result->rejected_status = test.failed_transports;
+        return -5;
+    }
+    if (status != S_OK) goto failed;
 
     device_funcs->pfnIaSetVertexBuffers(device_handle, 0u, 1u, &vertex_handle,
                                         (const UINT[]){12u}, (const UINT[]){0u});
@@ -307,7 +351,9 @@ int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
     device_funcs->pfnDestroyDevice(device_handle);
     device_destroyed = 1u;
     if (test.error_calls != errors_before || test.last_error != S_OK) goto failed;
-    if (test.validation_checks != 8u || test.dispatch_calls != 13u ||
+    if (test.validation_checks !=
+            (test_mode == OD3D11_DDI_TEST_CHECK_STALE_VIEW ? 9u : 8u) ||
+        test.dispatch_calls != 13u ||
         test.completed_packets != 13u || test.failed_transports != 0u ||
         test.invalid_transport_sizes != 0u)
         goto failed;
@@ -320,4 +366,32 @@ failed:
     if (device_destroyed == 0u && funcs.pfnDestroyDevice != NULL)
         funcs.pfnDestroyDevice(device_handle);
     return -4;
+}
+
+
+int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
+                     uint32_t initial_epoch, const void *vertices,
+                     uint32_t vertex_bytes, const void *vertex_tokens,
+                     uint32_t vertex_token_bytes, const void *pixel_tokens,
+                     uint32_t pixel_token_bytes,
+                     OD3D11_DDI_TEST_RESULT *result)
+{
+    return od3d11_ddi_test_run(dispatch, context, initial_epoch, vertices,
+                               vertex_bytes, vertex_tokens, vertex_token_bytes,
+                               pixel_tokens, pixel_token_bytes,
+                               OD3D11_DDI_TEST_NORMAL, NULL, result);
+}
+
+int Od3D11DdiTestRunRecovery(OD3D11_DISPATCH dispatch, void *context,
+                             uint32_t initial_epoch, const void *vertices,
+                             uint32_t vertex_bytes, const void *vertex_tokens,
+                             uint32_t vertex_token_bytes, const void *pixel_tokens,
+                             uint32_t pixel_token_bytes, uint32_t mode,
+                             OD3D11_DDI_TEST_RECOVERY *recovery,
+                             OD3D11_DDI_TEST_RESULT *result)
+{
+    return od3d11_ddi_test_run(dispatch, context, initial_epoch, vertices,
+                               vertex_bytes, vertex_tokens, vertex_token_bytes,
+                               pixel_tokens, pixel_token_bytes, mode,
+                               recovery, result);
 }

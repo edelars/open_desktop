@@ -9,6 +9,8 @@
 #define OD_GUEST_VERTICES UINT64_C(0x00020000)
 #define OD_GUEST_VERTEX_SHADER UINT64_C(0x00021000)
 #define OD_GUEST_PIXEL_SHADER UINT64_C(0x00022000)
+#define OD_GUEST_RECOVERY_MODE UINT64_C(0x00023000)
+#define OD_GUEST_DXGI_DEVICE_REMOVED 0x887a0005u
 #define OD_GUEST_STAGING UINT64_C(0x00280000)
 #define OD_GUEST_SCRATCH UINT64_C(0x00300000)
 #define OD_GUEST_SCRATCH_END UINT64_C(0x00500000)
@@ -36,6 +38,7 @@
 #define OD_GX_STATE 0x08u
 #define OD_GX_EPOCH 0x0cu
 #define OD_GX_SLOT 0x20u
+#define OD_GX_STATE_OFF 0u
 #define OD_GX_STATE_READY 1u
 #define OD_GX_SLOT_EMPTY 0u
 
@@ -308,6 +311,7 @@ void __cdecl OdGuestEntry(void)
 {
     ODGX_IO io = {0};
     OD3D11_DDI_TEST_RESULT result = {0u, 0u};
+    OD3D11_DDI_TEST_RECOVERY recovery = {0};
     const void *vertices = (const void *)(uintptr_t)OD_GUEST_VERTICES;
     const void *vertex_shader = (const void *)(uintptr_t)OD_GUEST_VERTEX_SHADER;
     const void *pixel_shader = (const void *)(uintptr_t)OD_GUEST_PIXEL_SHADER;
@@ -315,6 +319,9 @@ void __cdecl OdGuestEntry(void)
     uint32_t pixel_shader_bytes = od_shader_bytes(OD_GUEST_PIXEL_SHADER);
     uint32_t initial_epoch;
     uint32_t display_status;
+    uint32_t recovery_mode;
+    uint32_t reset_epoch;
+    uint64_t reset_generation;
     uint32_t failure_status = 0u;
     int ddi_status;
     int stop_ok;
@@ -332,6 +339,10 @@ void __cdecl OdGuestEntry(void)
     g_guest.publications = 0u;
     g_guest.error = 0u;
     g_guest.pci_enabled = 0u;
+    recovery_mode = *(volatile uint32_t *)(uintptr_t)OD_GUEST_RECOVERY_MODE;
+    if (recovery_mode > 1u) {
+        od_halt(0xd311000du);
+    }
     if (!od_pci_enable_graphics(&g_guest) ||
         od_read32(&g_guest, 0x00u) != OD_GUEST_GX_MAGIC ||
         od_read32(&g_guest, 0x04u) != ODGX_VERSION) {
@@ -375,11 +386,57 @@ void __cdecl OdGuestEntry(void)
         od_halt(0xd3110003u);
     }
 
-    ddi_status = Od3D11DdiTestRun(
-        od_dispatch, &g_guest, initial_epoch, vertices, 36u,
-        vertex_shader, vertex_shader_bytes, pixel_shader,
-        pixel_shader_bytes, &result);
+    if (recovery_mode == 1u) {
+        ddi_status = Od3D11DdiTestRunRecovery(
+            od_dispatch, &g_guest, initial_epoch, vertices, 36u,
+            vertex_shader, vertex_shader_bytes, pixel_shader,
+            pixel_shader_bytes, OD3D11_DDI_TEST_EXPECT_REMOVAL,
+            &recovery, &result);
+        reset_epoch = od_read32(&g_guest, OD_GX_EPOCH);
+        reset_generation = od_display_generation();
+        if (ddi_status != -5 || result.status != OD_GUEST_DXGI_DEVICE_REMOVED ||
+            result.rejected_status != 1u || g_guest.error != 3u ||
+            g_guest.publications != 0u || initial_epoch == UINT32_MAX ||
+            reset_epoch != initial_epoch + 1u ||
+            od_read32(&g_guest, OD_GX_STATE) != OD_GX_STATE_OFF ||
+            od_read32(&g_guest, OD_GX_SLOT) != OD_GX_SLOT_EMPTY ||
+            reset_generation != g_guest.expected_generation ||
+            !od_display_mode_is_ready()) {
+            od_halt(0xd311000eu);
+        }
+        if (!OdGxStop(&g_kmd, OD_OWNER) ||
+            od_read32(&g_guest, OD_GX_EPOCH) != reset_epoch ||
+            od_read32(&g_guest, OD_GX_STATE) != OD_GX_STATE_OFF ||
+            od_read32(&g_guest, OD_GX_SLOT) != OD_GX_SLOT_EMPTY ||
+            od_display_generation() != reset_generation) {
+            od_halt(0xd311000fu);
+        }
+        g_guest.expected_epoch = reset_epoch;
+        g_guest.error = 0u;
+        if (!OdGxInit(&g_kmd, &io, OD_OWNER)) {
+            od_halt(0xd3110010u);
+        }
+        ddi_status = Od3D11DdiTestRunRecovery(
+            od_dispatch, &g_guest, reset_epoch, vertices, 36u,
+            vertex_shader, vertex_shader_bytes, pixel_shader,
+            pixel_shader_bytes, OD3D11_DDI_TEST_CHECK_STALE_VIEW,
+            &recovery, &result);
+    } else {
+        ddi_status = Od3D11DdiTestRun(
+            od_dispatch, &g_guest, initial_epoch, vertices, 36u,
+            vertex_shader, vertex_shader_bytes, pixel_shader,
+            pixel_shader_bytes, &result);
+    }
     stop_ok = OdGxStop(&g_kmd, OD_OWNER);
+    if (recovery_mode == 1u &&
+        (!stop_ok || reset_epoch == UINT32_MAX ||
+         od_read32(&g_guest, OD_GX_EPOCH) != reset_epoch + 1u ||
+         od_read32(&g_guest, OD_GX_STATE) != OD_GX_STATE_OFF ||
+         od_read32(&g_guest, OD_GX_SLOT) != OD_GX_SLOT_EMPTY ||
+         od_display_generation() != g_guest.expected_generation ||
+         !od_display_mode_is_ready())) {
+        od_halt(0xd3110011u);
+    }
     if (ddi_status != 0 || result.status != 0u || g_guest.error != 0u ||
         g_guest.publications != 2u || result.rejected_status != ODGX_UNSUPPORTED) {
         if (!stop_ok && g_guest.error != 3u) {

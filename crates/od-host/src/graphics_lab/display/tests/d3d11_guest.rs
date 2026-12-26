@@ -228,6 +228,74 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
             .all(|address| *address == stale.queue_base + 0x18)
     );
     assert_pci_lifecycle(&stale.pci_accesses, stale.queue_base as u32);
+
+    let recovered = d3d11_guest::execute_pci_recovery(
+        &image,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+    )
+    .unwrap_or_else(|error| panic!("recovery guest execution failed: {error}"));
+    assert_eq!(
+        recovered.hlt_status,
+        0,
+        "recovery status={:#010x} work={:?} fences={:?} steps={} generation={} doorbells={}",
+        recovered.hlt_status,
+        recovered.work,
+        recovered
+            .work
+            .iter()
+            .map(|work| work.fence)
+            .collect::<Vec<_>>(),
+        recovered.steps,
+        recovered.frame_generation,
+        recovered.display_doorbells
+    );
+    assert!(recovered.stale_present_rejected);
+    assert_eq!(recovered.mode.width, 800);
+    assert_eq!(recovered.mode.height, 600);
+    assert_eq!(recovered.mode.stride, 3200);
+    assert_eq!(recovered.mode.format, od_machine::DISPLAY_FORMAT_BGRX8888);
+    assert_eq!(recovered.mode_revision, 1);
+    assert_eq!(recovered.present_epoch, 2);
+    assert_eq!(recovered.present_fence, 8);
+    assert_eq!(recovered.event_value, 8);
+    assert_eq!(recovered.reset_epoch, 3);
+    assert_eq!(recovered.frame_generation, 2);
+    assert_eq!(recovered.display_doorbells, 2);
+    assert_eq!(
+        recovered.queue_base,
+        od_machine::graphics_lab::pci::DEFAULT_BAR
+    );
+    assert_eq!(recovered.queue_action_addresses.len(), 18);
+    assert!(
+        recovered
+            .queue_action_addresses
+            .iter()
+            .all(|address| *address == recovered.queue_base + 0x18)
+    );
+    assert_eq!(recovered.work.len(), 20);
+    assert_eq!(recovered.work[..7], stale.work[..]);
+    assert_eq!(recovered.work[7..], pass.work[..]);
+    assert_eq!(recovered.frames.len(), 2);
+    assert_eq!(recovered.scratch_frames.len(), 2);
+    for index in 0..2 {
+        assert_eq!(recovered.frames[index].0, index as u64 + 1);
+        assert_eq!(recovered.scratch_frames[index].0, index as u64 + 1);
+        assert_pixels_equal(&recovered.frames[index].1, &expected[index]);
+        assert_pixels_equal(&recovered.scratch_frames[index].1, &expected[index]);
+    }
+    assert_pci_lifecycle(
+        &recovered.pci_accesses,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+    );
+    eprintln!(
+        "x64 guest PCI recovery: steps={} fences={:?}",
+        recovered.steps,
+        recovered
+            .work
+            .iter()
+            .map(|work| work.fence)
+            .collect::<Vec<_>>()
+    );
 }
 
 fn assert_pci_lifecycle(accesses: &[d3d11_guest::PciAccess], bar: u32) {
