@@ -9,9 +9,11 @@ use od_isa::{
     AccessContext, AccessOrigin, GuestMemory, InstructionMode, LongModeState, MemoryError,
     PrivilegeLevel,
 };
+#[cfg(test)]
+use od_machine::graphics_lab::VERSION;
 use od_machine::graphics_lab::{
     GraphicsDevice, GraphicsHandle, GraphicsOperation, GraphicsSlotState, GraphicsStatus,
-    GraphicsWork, LAB_BASE, LAB_SIZE, VERSION,
+    GraphicsWork, LAB_BASE, LAB_SIZE,
 };
 use od_machine::{
     AccessWidth, BusBuildError, DisplayDevice, DisplayHandle, DisplayMode, DisplayReadError,
@@ -933,7 +935,7 @@ mod tests {
             ack(&mut lab, 2);
 
             let points = [[0.0, 0.5, 0.0], [0.5, -0.5, 0.0], [-0.5, -0.5, 0.0]];
-            let vertices = super::super::triangle::packed_vertices(points);
+            let vertices = super::super::shader::packed_vertices(points);
             let vertex_tokens = super::super::shader::vertex_program();
             let pixel_tokens = super::super::shader::fragment_program([1, 1, 0, 1]);
             // A bad physical input range is rejected before it consumes the
@@ -982,7 +984,7 @@ mod tests {
             assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
             assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 7);
 
-            let reverse_vertices = super::super::triangle::packed_vertices([
+            let reverse_vertices = super::super::shader::packed_vertices([
                 [0.0, 0.5, 0.0],
                 [-0.5, -0.5, 0.0],
                 [0.5, -0.5, 0.0],
@@ -1078,7 +1080,7 @@ mod tests {
             assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
             assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 0);
 
-            let bad_vertices = super::super::triangle::packed_vertices([
+            let bad_vertices = super::super::shader::packed_vertices([
                 [f32::NAN, 0.5, 0.0],
                 [0.5, -0.5, 0.0],
                 [-0.5, -0.5, 0.0],
@@ -1092,7 +1094,7 @@ mod tests {
             assert_completed(&mut lab, 1, GraphicsStatus::BadArgument);
             ack(&mut lab, 1);
 
-            let vertices = super::super::triangle::packed_vertices([
+            let vertices = super::super::shader::packed_vertices([
                 [0.0, 0.5, 0.0],
                 [0.5, -0.5, 0.0],
                 [-0.5, -0.5, 0.0],

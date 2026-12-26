@@ -22,6 +22,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,8 +66,8 @@ def run(argv: list[str], *, timeout: int = TIMEOUT, env: dict[str, str] | None =
         raise Failure(f"{argv!r}: {error}") from error
 
 
-def build_vmhost(scratch: Path) -> Path:
-    """Build od-host and the opt-in VMHost into isolated scratch directories."""
+def build_vmhost(scratch: Path) -> tuple[Path, Path]:
+    """Build od-host, the opt-in VMHost, and the viewer into isolated scratch directories."""
     cargo_target = scratch / "cargo-target"
     swift_scratch = scratch / "swift"
     env = os.environ.copy()
@@ -86,7 +87,16 @@ def build_vmhost(scratch: Path) -> Path:
     check(swift.returncode == 0, f"Swift build failed: {(swift.stderr or swift.stdout).strip()[-3000:]}")
     binary = swift_scratch / "debug" / "od-vmhost"
     check(binary.is_file(), f"build did not produce {binary}")
-    return binary
+    viewer_build = run(
+        ["swift", "build", "--package-path", str(ROOT / "apps"), "--scratch-path", str(swift_scratch),
+         "--product", "open-desktop-display-viewer"],
+        timeout=BUILD_TIMEOUT, env=env, cwd=ROOT,
+    )
+    check(viewer_build.returncode == 0,
+          f"Swift viewer build failed: {(viewer_build.stderr or viewer_build.stdout).strip()[-3000:]}")
+    viewer = swift_scratch / "debug" / "open-desktop-display-viewer"
+    check(viewer.is_file(), f"build did not produce {viewer}")
+    return binary, viewer
 
 
 def copy_and_sign(source: Path, destination: Path) -> dict[str, str]:
@@ -199,6 +209,90 @@ def run_positive(binary: Path, workdir: Path) -> None:
               f"event={report['event_value']} bytes={report['output_bytes']}")
 
 
+def parse_fields(line: str, prefix: str, label: str) -> dict[str, int]:
+    check(line.startswith(prefix + " "), f"{label}: malformed trace line: {line!r}")
+    fields: dict[str, int] = {}
+    for part in line[len(prefix) + 1:].split():
+        key, sep, value = part.partition("=")
+        check(sep and key and key not in fields, f"{label}: malformed or duplicate field {part!r}")
+        try:
+            fields[key] = int(value, 10)
+        except ValueError as error:
+            raise Failure(f"{label}: field {part!r} is not decimal") from error
+    return fields
+
+
+def expected_graphics_frame(scene: int, width: int = 800, height: int = 600) -> bytes:
+    output = bytearray(width * height * 4)
+    inside_count = 0
+    for y in range(height):
+        row = y * width * 4
+        for x in range(width):
+            inside = y < 450 and 3 * abs(2 * x + 1 - 800) < 2 * (2 * y + 1 - 300)
+            if inside and scene == 2:
+                output[row + x * 4:row + x * 4 + 4] = bytes((0, 255, 255, 0))
+                inside_count += 1
+            else:
+                output[row + x * 4:row + x * 4 + 4] = bytes((112, 25, 25, 0))
+    if scene == 2:
+        check(inside_count == 60_000, f"independent B scanline oracle counted {inside_count} yellow pixels")
+        check(width * height - inside_count == 420_000, "independent B scanline oracle background count mismatch")
+    return bytes(output)
+
+
+def run_odft_positive(viewer: Path, vmhost: Path, workdir: Path) -> None:
+    for scene, profile, draw_fence, present_fence, event in (
+        (1, "graphics-a", 0, 3, 3),
+        (2, "graphics-b", 6, 7, 7),
+    ):
+        output = workdir / f"{profile}.bgrx"
+        result = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
+                      "--dump-frame", str(output)], timeout=TIMEOUT)
+        check(result.returncode == 0,
+              f"{profile}: viewer exit {result.returncode}: {(result.stderr or result.stdout).strip()[-2000:]}")
+        lines = result.stderr.splitlines()
+        owner_lines = [line for line in lines if line.startswith("OD_GRAPHICS_LAB ")]
+        viewer_lines = [line for line in lines if line.startswith("OD_GRAPHICS_VIEWER ")]
+        check(len(owner_lines) == 1, f"{profile}: expected one owner trace line, got {owner_lines!r}")
+        check(len(viewer_lines) == 1, f"{profile}: expected one viewer trace line, got {viewer_lines!r}")
+        owner = parse_fields(owner_lines[0], "OD_GRAPHICS_LAB", profile)
+        observed = parse_fields(viewer_lines[0], "OD_GRAPHICS_VIEWER", profile)
+        expected_owner_keys = {"scene", "epoch", "draw_fence", "present_fence", "event_value",
+                               "generation", "mode_change_count", "publish_status", "read_status"}
+        check(set(owner) == expected_owner_keys and owner.get("scene") == scene and owner.get("epoch") == 1 and
+              owner.get("draw_fence") == draw_fence and owner.get("present_fence") == present_fence and
+              owner.get("event_value") == event and owner.get("generation") == 1 and
+              type(owner.get("mode_change_count")) is int and owner["mode_change_count"] > 0 and
+              owner.get("publish_status") == 0 and owner.get("read_status") == 0,
+              f"{profile}: owner trace mismatch: {owner}")
+        check(observed == {"scene": scene, "generation": 1,
+                           "mode_change_count": owner["mode_change_count"], "vmhost_status": 0},
+              f"{profile}: viewer trace does not match owner/revision: {observed}")
+        expected = expected_graphics_frame(scene)
+        try:
+            actual = output.read_bytes()
+        except OSError as error:
+            raise Failure(f"{profile}: cannot read frame dump: {error}") from error
+        check(len(actual) == len(expected), f"{profile}: dump length {len(actual)}, expected {len(expected)}")
+        differences = sum(a != b for a, b in zip(actual, expected))
+        if differences:
+            first_byte = next(index for index, (a, b) in enumerate(zip(actual, expected)) if a != b)
+            pixel = first_byte // 4
+            raise Failure(f"{profile}: {differences} differing bytes; first pixel x={pixel % 800} y={pixel // 800}, "
+                          f"got {actual[pixel * 4:pixel * 4 + 4].hex()}, expected {expected[pixel * 4:pixel * 4 + 4].hex()}")
+        print(f"{profile}: ODFT frame ok generation=1 mode_change_count={owner['mode_change_count']} "
+              f"fence={present_fence} bytes={len(actual)}")
+
+
+def run_odft_rejection(viewer: Path, vmhost: Path, workdir: Path) -> None:
+    output = workdir / "unsupported-two-screen.bgrx"
+    result = run([str(viewer), "--vmhost", str(vmhost), "--profile", "graphics-a",
+                  "--screens", "2", "--dump-frame", str(output)], timeout=TIMEOUT)
+    check(result.returncode != 0, "graphics-lab viewer accepted a two-screen profile")
+    check(not output.exists(), "rejected graphics-lab viewer created a frame dump")
+    print("graphics-lab viewer rejects two screens without output")
+
+
 def run_cli_rejections(binary: Path, workdir: Path) -> None:
     invalid = (
         ("zero width", ["0", "1", "191970", str(workdir / "bad-width.raw")]),
@@ -234,29 +328,89 @@ def expect_unsupported(source: Path, workdir: Path) -> None:
     print(f"ordinary VMHost rejection: ok identity={identity['identifier']} exit={result.returncode}")
 
 
+def expect_graphics_profile_unsupported(source: Path, viewer: Path, workdir: Path) -> None:
+    signed = workdir / "od-vmhost-profile-negative"
+    copy_and_sign(source, signed)
+    for profile in ("graphics-a", "graphics-b"):
+        result = run([str(signed), "--socket-fd", "3", "--display-smoke", profile])
+        check(result.returncode == 1 and "usage:" in result.stderr,
+              f"ordinary VMHost {profile} did not fail for profile usage: exit={result.returncode}, stderr={result.stderr!r}")
+    for profile in ("graphics-a", "graphics-b"):
+        output = workdir / f"ordinary-viewer-{profile}.raw"
+        result = run([str(viewer), "--vmhost", str(signed), "--profile", profile,
+                      "--dump-frame", str(output)])
+        check(result.returncode != 0 and f"unsupported --profile {profile}" in result.stderr,
+              f"ordinary viewer did not reject {profile} at profile validation: exit={result.returncode}, stderr={result.stderr!r}")
+        check(not output.exists(), f"ordinary viewer created a dump for unsupported {profile}")
+    print("ordinary VMHost/viewer reject graphics profiles")
+
+
+def run_partial_hello_timeout(binary: Path) -> None:
+    parent, child = socket.socketpair()
+    process = subprocess.Popen(
+        [str(binary), "--socket-fd", str(child.fileno()), "--display-smoke", "graphics-a"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(child.fileno(),),
+    )
+    child.close()
+    try:
+        parent.sendall(b"ODF")  # Keep the peer open after an intentionally truncated HELLO.
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            process.communicate()
+            raise Failure("partial HELLO did not time out and exit within 20 seconds") from error
+        check(process.returncode == 1, f"partial HELLO exit {process.returncode}, expected timeout error exit 1")
+        check(stderr.strip() == "od-vmhost-smoke: frame channel: owner frame HELLO timed out",
+              f"partial HELLO failed for the wrong reason: {stderr!r}")
+        check("OD_GRAPHICS_LAB " not in stderr and not stdout.strip(),
+              f"partial HELLO emitted a success trace: stdout={stdout!r}, stderr={stderr!r}")
+    finally:
+        parent.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    print("partial HELLO timed out with the peer open and no success trace")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vmhost", type=Path, default=DEFAULT_VMHOST,
+    parser.add_argument("--vmhost", type=Path,
                         help=f"already-built od-vmhost binary (default: {DEFAULT_VMHOST})")
+    parser.add_argument("--viewer", type=Path,
+                        help="prebuilt open-desktop-display-viewer; requires --vmhost")
     parser.add_argument("--build", action="store_true", help="build opt-in od-vmhost in an isolated temporary target")
     parser.add_argument("--expect-unsupported", action="store_true",
                         help="positive control: verify an ordinary VMHost rejects --graphics-lab")
     args = parser.parse_args(argv)
 
     try:
+        check(not (args.build and args.viewer is not None), "--viewer is only for prebuilt binaries; --build builds it")
         with tempfile.TemporaryDirectory(prefix="graphics_lab_smoke_") as tmp:
             workdir = Path(tmp)
-            source = build_vmhost(workdir / "build") if args.build else args.vmhost
+            if args.build:
+                source, viewer = build_vmhost(workdir / "build")
+            else:
+                source = args.vmhost or DEFAULT_VMHOST
+                viewer = args.viewer
+                check(viewer is None or args.vmhost is not None,
+                      "--viewer requires an explicit --vmhost path")
             if args.expect_unsupported:
                 expect_unsupported(source, workdir)
+                if args.viewer is not None:
+                    expect_graphics_profile_unsupported(source, args.viewer, workdir)
                 return 0
 
             signed = workdir / "od-vmhost-signed"
             identity = copy_and_sign(source, signed)
             print(f"signature ok identifier={identity['identifier']} signature={identity['signature']} "
                   f"flags={identity['flags']}")
+            run_partial_hello_timeout(signed)
             run_cli_rejections(signed, workdir)
             run_positive(signed, workdir)
+            if viewer is not None:
+                run_odft_rejection(viewer, signed, workdir)
+                run_odft_positive(viewer, signed, workdir)
     except (Failure, OSError, ValueError, TypeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

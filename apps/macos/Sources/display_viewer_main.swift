@@ -150,7 +150,11 @@ private struct ViewerConfig {
             }
         }
         if let profile = values["profile"] {
-            guard profile == "pattern" || profile == "probe" || profile == "benchmark" else {
+            var supported = profile == "pattern" || profile == "probe" || profile == "benchmark"
+#if OD_GRAPHICS_LAB
+            supported = supported || profile == "graphics-a" || profile == "graphics-b"
+#endif
+            guard supported else {
                 throw ViewerError.usage("unsupported --profile \(profile) (`pattern`, `probe`, or `benchmark`)")
             }
             guard profile == "pattern" || config.screens == 1 || config.screens == 2 else {
@@ -201,6 +205,18 @@ private struct ViewerConfig {
             config.watchMs = value
         }
         config.pixelExact = pixelExact
+#if OD_GRAPHICS_LAB
+        if config.profile == "graphics-a" || config.profile == "graphics-b" {
+            guard config.dumpPath != nil, config.screens == 1, !inputChannel,
+                  config.dumpScreen == 0, config.dumpScreen1Path == nil, config.watchMs == nil,
+                  !windowLifecycleSmoke, values["dump-size"] == nil, values["backing-scale"] == nil,
+                  values["dump-cursor-test"] == nil, values["close-after-ms"] == nil else {
+                throw ViewerError.usage("graphics-lab profiles require one unscaled --dump-frame and no input or window hooks")
+            }
+            config.pixelExact = true
+            config.dumpLogicalSize = (800, 600)
+        }
+#endif
         config.inputChannel = inputChannel
         config.windowLifecycleSmoke = windowLifecycleSmoke
         config.windowLifecyclePrimaryFirst = windowLifecyclePrimaryFirst
@@ -657,11 +673,29 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
     }
     let frameSize = presenter.shownSize
     let generation = (session.reader.screens.count > target ? session.reader.screens[target].lastFrame : nil)?.generation ?? 0
+#if OD_GRAPHICS_LAB
+    let accepted = session.reader.screens.count > target ? session.reader.screens[target].lastFrame : nil
+#endif
     let status = session.shutdown()
     guard finalState == .showing else {
         throw ViewerError.state("no frame before the end: \(describe(finalState)) (VMHost exit status \(status))")
     }
     guard let rendered, let frameSize else { throw ViewerError.metal("offscreen render failed") }
+#if OD_GRAPHICS_LAB
+    if config.profile == "graphics-a" || config.profile == "graphics-b" {
+        guard frameSize.width == 800, frameSize.height == 600, rendered.width == 800,
+              rendered.height == 600, generation == 1, let accepted,
+              accepted.modeChangeCount > 0, status == 0 else {
+            throw ViewerError.state("graphics-lab frame or VMHost status mismatch (VMHost exit status \(status))")
+        }
+        guard FileManager.default.createFile(atPath: dumpPath, contents: Data(rendered.pixels)) else {
+            throw ViewerError.io("cannot write \(dumpPath)")
+        }
+        let scene = config.profile == "graphics-a" ? 1 : 2
+        fputs("OD_GRAPHICS_VIEWER scene=\(scene) generation=\(generation) mode_change_count=\(accepted.modeChangeCount) vmhost_status=\(status)\n", stderr)
+        return
+    }
+#endif
     guard FileManager.default.createFile(atPath: dumpPath, contents: Data(rendered.pixels)) else {
         throw ViewerError.io("cannot write \(dumpPath)")
     }

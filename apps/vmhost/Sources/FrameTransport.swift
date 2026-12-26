@@ -58,6 +58,10 @@ enum DisplaySmokeProfile {
     case pattern
     /// OD_DISPLAY_PROFILE_STAGE10_PROBE (2): the guest probe of S10-08, advanced by `ProbeGuestRun`.
     case probe
+#if OD_GRAPHICS_LAB
+    case graphicsA
+    case graphicsB
+#endif
 }
 
 /// Command-line options of the test-only display smoke mode.
@@ -113,6 +117,10 @@ struct DisplaySmokeOptions {
                 switch value {
                 case "pattern": profile = .pattern
                 case "probe": profile = .probe
+#if OD_GRAPHICS_LAB
+                case "graphics-a": profile = .graphicsA
+                case "graphics-b": profile = .graphicsB
+#endif
                 default: throw FrameTransportError.usage
                 }
             case "--display-probe-budget":
@@ -149,6 +157,15 @@ struct DisplaySmokeOptions {
             index += 2
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
+#if OD_GRAPHICS_LAB
+        if profile == .graphicsA || profile == .graphicsB {
+            guard args.count == 4, args[0] == "--socket-fd", args[2] == "--display-smoke",
+                  Int32(args[1]) == socketFD, (args[3] == "graphics-a" && profile == .graphicsA) ||
+                    (args[3] == "graphics-b" && profile == .graphicsB) else {
+                throw FrameTransportError.usage
+            }
+        }
+#endif
         // The probe is the only profile with a guest to run; its bounded budget has no meaning without it.
         guard profile == .probe || probeBudget == nil, screens == 1 || screens == 2 else {
             throw FrameTransportError.usage
@@ -991,6 +1008,7 @@ enum DisplaySmoke {
     static func openOwnerFrameStream(
         on fd: Int32,
         mode: od_display_mode,
+        helloTimeoutMs: Int32? = nil,
         read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
         benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> OwnerFrameStream {
@@ -1002,7 +1020,13 @@ enum DisplaySmoke {
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
         }
-        guard let hello = try readHello(from: fd) else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
+        let hello: [UInt8]?
+        if let helloTimeoutMs {
+            hello = try readHello(from: fd, timeoutMs: helloTimeoutMs)
+        } else {
+            hello = try readHello(from: fd)
+        }
+        guard let hello else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
         guard Array(hello[0..<4]) == Message.magic else { throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic") }
         let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
         guard peerVersion == Message.version else {
@@ -1140,8 +1164,46 @@ enum DisplaySmoke {
         return buffer
     }
 
+    private static func readHello(from fd: Int32, timeoutMs: Int32) throws -> [UInt8]? {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var buffer = [UInt8](repeating: 0, count: Message.headerLength)
+        var got = 0
+        while got < buffer.count {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("owner frame HELLO timed out") }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remaining = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let ready = Darwin.poll(&descriptor, 1, remaining)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw FrameTransportError.channel("owner frame HELLO poll errno \(errno)")
+            }
+            if ready == 0 { continue }
+            if descriptor.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                throw FrameTransportError.channel("owner frame peer failed during HELLO")
+            }
+            let count = buffer.withUnsafeMutableBytes {
+                Darwin.recv(fd, $0.baseAddress!.advanced(by: got), $0.count - got, 0)
+            }
+            if count > 0 { got += count }
+            else if count == 0 {
+                if got == 0 { return nil }
+                throw FrameTransportError.protocolViolation("truncated owner frame HELLO")
+            } else if errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK {
+                throw FrameTransportError.channel("owner frame HELLO recv errno \(errno)")
+            }
+        }
+        return buffer
+    }
+
     static func run(_ options: DisplaySmokeOptions) throws {
         let fd = options.socketFD
+#if OD_GRAPHICS_LAB
+        if options.profile == .graphicsA || options.profile == .graphicsB {
+            try runGraphicsLab(profile: options.profile, fd: fd)
+            return
+        }
+#endif
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         // S10-16: the input channel exists only with --input-fd (CLOEXEC and non-blocking are set here).
@@ -1158,6 +1220,10 @@ enum DisplaySmoke {
         case .pattern:
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
+#if OD_GRAPHICS_LAB
+        case .graphicsA, .graphicsB:
+            throw FrameTransportError.usage
+#endif
         }
         var created: OpaquePointer?
         let createStatus = od_display_session_create(&config, &created)
@@ -1316,6 +1382,61 @@ enum DisplaySmoke {
             }
         }
     }
+
+#if OD_GRAPHICS_LAB
+    private static func runGraphicsLab(profile: DisplaySmokeProfile, fd: Int32) throws {
+        let scene: UInt32 = profile == .graphicsA ? 1 : 2
+        var owner: OpaquePointer?
+        var mode = od_display_mode()
+        var trace = od_graphics_lab_trace_v1()
+        let status = od_graphics_lab_display_begin_v1(scene, &owner, &mode, &trace)
+        guard status == 0, let owner else {
+            throw FrameTransportError.hostRefusal("graphics-lab begin status \(status)")
+        }
+        defer { od_graphics_lab_display_destroy_v1(owner) }
+        let expectedDrawFence: UInt32 = scene == 1 ? 0 : 6
+        let expectedPresentFence: UInt32 = scene == 1 ? 3 : 7
+        let expectedEvent: UInt64 = scene == 1 ? 3 : 7
+        guard trace.scene == scene, mode.width == 800, mode.height == 600, mode.stride == 3200,
+              mode.mode_change_count > 0, mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.flags & vmhost_display_mode_flag_has_frame() != 0,
+              trace.epoch == 1, trace.draw_fence == expectedDrawFence,
+              trace.present_fence == expectedPresentFence, trace.event_value == expectedEvent else {
+            throw FrameTransportError.hostRefusal("graphics-lab mode or trace mismatch")
+        }
+        var readStatus: UInt32 = UInt32.max
+        let stream = try openOwnerFrameStream(on: fd, mode: mode, helloTimeoutMs: 5_000) { pixels, length, info in
+            readStatus = od_graphics_lab_display_read_v1(owner, pixels, length, &info)
+            return readStatus
+        }
+        defer { stream.close() }
+        guard readStatus == OD_DISPLAY_STATUS_OK.rawValue,
+              stream.writer.lastPublishedGeneration == 1 else {
+            throw FrameTransportError.hostRefusal("graphics-lab frame was not published")
+        }
+        fputs("OD_GRAPHICS_LAB scene=\(scene) epoch=\(trace.epoch) draw_fence=\(trace.draw_fence) present_fence=\(trace.present_fence) event_value=\(trace.event_value) generation=\(stream.writer.lastPublishedGeneration) mode_change_count=\(mode.mode_change_count) publish_status=0 read_status=\(readStatus)\n", stderr)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("graphics-lab viewer did not close before deadline") }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remainingMs = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let result = Darwin.poll(&descriptor, 1, remainingMs)
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw FrameTransportError.channel("graphics-lab poll errno \(errno)")
+            }
+            if result == 0 { continue }
+            if descriptor.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return }
+            if descriptor.revents & Int16(POLLIN) != 0 {
+                var byte: UInt8 = 0
+                let count = Darwin.recv(fd, &byte, 1, 0)
+                if count == 0 { return }
+                throw FrameTransportError.protocolViolation("unexpected graphics-lab viewer data")
+            }
+        }
+    }
+#endif
 }
 
 /// Owns one ODFT socket, writer, and shared-memory mapping across multiple publications.

@@ -173,14 +173,6 @@ fn check_vertex_values(vertices: &[shader::Vertex; 3]) -> Result<(), i32> {
     Ok(())
 }
 
-pub(super) fn packed_vertices(points: [[f32; 3]; 3]) -> [u8; 36] {
-    let mut bytes = [0; 36];
-    for (index, point) in points.into_iter().flatten().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&point.to_le_bytes());
-    }
-    bytes
-}
-
 fn reverse_declaration_order(program: &[u8]) -> Vec<u8> {
     let words: Vec<u32> = program
         .chunks_exact(4)
@@ -267,6 +259,7 @@ pub(super) fn assert_frame(actual: &[u8], expected: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shader::packed_vertices;
     use super::*;
     use od_machine::graphics_lab::snapshot_input;
     use od_machine::{AccessWidth, GuestPhysicalAddress};

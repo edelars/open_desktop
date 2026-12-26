@@ -1,0 +1,706 @@
+//! Private S10B ODFT owner entry points.
+//!
+//! The opaque pointer is only valid for the single trusted Swift caller that
+//! receives it from `display_begin_v1`. Calls must be serialized. The caller
+//! must initialize `OdDisplayFrameInfo.abi_version` and `struct_size`, and pass
+//! live, writable, correctly sized, non-overlapping buffers. It must
+//! call destroy exactly once. A forged, stale, concurrently used, or double
+//! destroyed pointer cannot be validated by a C ABI and is outside this
+//! private lab contract.
+
+use super::{
+    ACTION_ACK, ACTION_OPEN, ACTION_SUBMIT, MAGIC, MetalContext, MetalFacts, REG_A, REG_ACK_ID,
+    REG_ACTION, REG_B, REG_BYTES, REG_C, REG_EPOCH, REG_EXPECT, REG_FENCE, REG_GPA_HI, REG_GPA_LO,
+    REG_ID, REG_LAST, REG_MAGIC, REG_OBJECT, REG_OP, REG_RESULT, REG_SELECT, REG_SLOT, REG_STATUS,
+    REG_VERSION, process_work,
+};
+use crate::display::{
+    ABI_VERSION, MODE_FLAG_ACTIVE, MODE_FLAG_HAS_FRAME, OdDisplayFrameInfo, OdDisplayMode,
+    STATUS_ABI_MISMATCH, STATUS_BUFFER_LENGTH, STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT,
+    STATUS_MEMORY_ERROR,
+};
+use od_machine::graphics_lab::{
+    GraphicsSlotState, GraphicsStatus, GraphicsWork, GraphicsWorkKey, LAB_BASE, VERSION,
+};
+use od_machine::{AccessWidth, DISPLAY_FORMAT_BGRX8888, DisplayMode, GuestPhysicalAddress};
+use std::mem::size_of;
+use std::ptr;
+use std::time::Instant;
+
+const CLEAR_NAVY_RGBA: u32 = 0xff70_1919;
+const STATUS_INTERNAL_ERROR_I32: i32 = STATUS_INTERNAL_ERROR as i32;
+const STATUS_INVALID_ARGUMENT_I32: i32 = STATUS_INVALID_ARGUMENT as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OdGraphicsLabTraceV1 {
+    pub scene: u32,
+    pub epoch: u32,
+    pub draw_fence: u32,
+    pub present_fence: u32,
+    pub event_value: u64,
+}
+
+struct NativeMetal(*mut MetalContext);
+
+impl NativeMetal {
+    fn create() -> Result<Self, i32> {
+        let mut context = ptr::null_mut();
+        let status = unsafe { super::od_graphics_lab_metal_create(&mut context) };
+        if status == 0 && !context.is_null() {
+            Ok(Self(context))
+        } else {
+            Err(if status == 0 {
+                STATUS_INTERNAL_ERROR_I32
+            } else {
+                status
+            })
+        }
+    }
+}
+
+impl Drop for NativeMetal {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { super::od_graphics_lab_metal_destroy(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+struct Owner {
+    lab: super::display::DisplayGraphicsLab,
+    mode: DisplayMode,
+    mode_revision: u64,
+    trace: OdGraphicsLabTraceV1,
+    frame: od_machine::FrameInfo,
+    read_done: bool,
+}
+
+struct SubmittedWork {
+    work: GraphicsWork,
+    submitted_at: Instant,
+}
+
+/// Opaque owner returned to the private Swift ODFT caller.
+#[repr(C)]
+pub struct OdGraphicsLabDisplay {
+    owner: Owner,
+}
+
+impl Owner {
+    fn begin(scene: u32) -> Result<Self, i32> {
+        if scene != 1 && scene != 2 {
+            return Err(STATUS_INVALID_ARGUMENT_I32);
+        }
+        let clock_origin = Instant::now();
+        let mut lab = if scene == 1 {
+            super::display::DisplayGraphicsLab::new(0x0040_0000)
+        } else {
+            super::display::DisplayGraphicsLab::new_programmable(0x0040_0000)
+        }
+        .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+        let metal = NativeMetal::create()?;
+        let mode = DisplayMode {
+            width: 800,
+            height: 600,
+            stride: 3200,
+            format: DISPLAY_FORMAT_BGRX8888,
+        };
+        let mode_revision = lab.set_mode(mode).map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+        lab.graphics.set_backend_ready(true);
+        open(&mut lab)?;
+        let target = submit(&mut lab, 1, 1, 1, [800, 600, 0], 0, 0, clock_origin)?;
+        run_work(&mut lab, &metal, &target, clock_origin)?;
+        acknowledge(&mut lab, target.work.key, clock_origin)?;
+
+        let clear = submit(
+            &mut lab,
+            2,
+            5,
+            1,
+            [CLEAR_NAVY_RGBA, 0, 0],
+            0,
+            0,
+            clock_origin,
+        )?;
+        let clear_facts = run_work(&mut lab, &metal, &clear, clock_origin)?;
+        if clear_facts.event_value != u64::from(clear.work.key.fence) {
+            return Err(STATUS_INTERNAL_ERROR_I32);
+        }
+        acknowledge(&mut lab, clear.work.key, clock_origin)?;
+
+        let mut draw_fence = 0;
+        if scene == 2 {
+            let vertices = super::shader::packed_vertices([
+                [0.0, 0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+            ]);
+            let vertex_shader = super::shader::vertex_program();
+            let pixel_shader = super::shader::fragment_program([1, 1, 0, 1]);
+            for (fence, op, object, gpa, bytes) in [
+                (3, 2, 3, 0x20_000, vertices.as_slice()),
+                (4, 3, 4, 0x21_000, vertex_shader.as_slice()),
+                (5, 4, 5, 0x22_000, pixel_shader.as_slice()),
+            ] {
+                write_ram(&mut lab, gpa, bytes)?;
+                let input = submit(
+                    &mut lab,
+                    fence,
+                    op,
+                    object,
+                    [0; 3],
+                    gpa,
+                    bytes.len() as u32,
+                    clock_origin,
+                )?;
+                run_work(&mut lab, &metal, &input, clock_origin)?;
+                acknowledge(&mut lab, input.work.key, clock_origin)?;
+            }
+            let draw = submit(&mut lab, 6, 6, 1, [3, 4, 5], 0, 0, clock_origin)?;
+            let facts = run_work(&mut lab, &metal, &draw, clock_origin)?;
+            if facts.event_value != 6 {
+                return Err(STATUS_INTERNAL_ERROR_I32);
+            }
+            draw_fence = draw.work.key.fence;
+            acknowledge(&mut lab, draw.work.key, clock_origin)?;
+        }
+
+        let present_fence = if scene == 1 { 3 } else { 7 };
+        let present = submit(&mut lab, present_fence, 7, 1, [0; 3], 0, 0, clock_origin)?;
+        let facts = run_work(&mut lab, &metal, &present, clock_origin)?;
+        if facts.event_value != u64::from(present_fence) {
+            return Err(STATUS_INTERNAL_ERROR_I32);
+        }
+        let frame = lab
+            .publish_present(&present.work, mode, mode_revision)
+            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+        acknowledge(&mut lab, present.work.key, clock_origin)?;
+        if scene == 2 {
+            for (fence, object) in [(8, 3), (9, 4), (10, 5)] {
+                let destroy = submit(&mut lab, fence, 8, object, [0; 3], 0, 0, clock_origin)?;
+                run_work(&mut lab, &metal, &destroy, clock_origin)?;
+                acknowledge(&mut lab, destroy.work.key, clock_origin)?;
+            }
+        }
+        let destroy_target_fence = if scene == 1 { 4 } else { 11 };
+        let destroy_target = submit(
+            &mut lab,
+            destroy_target_fence,
+            8,
+            1,
+            [0; 3],
+            0,
+            0,
+            clock_origin,
+        )?;
+        run_work(&mut lab, &metal, &destroy_target, clock_origin)?;
+        acknowledge(&mut lab, destroy_target.work.key, clock_origin)?;
+        Ok(Self {
+            lab,
+            mode,
+            mode_revision,
+            trace: OdGraphicsLabTraceV1 {
+                scene,
+                epoch: present.work.key.epoch,
+                draw_fence,
+                present_fence,
+                event_value: facts.event_value,
+            },
+            frame,
+            read_done: false,
+        })
+    }
+
+    fn read(&mut self, output: &mut [u8]) -> Result<OdDisplayFrameInfo, u32> {
+        let frame = self
+            .lab
+            .display
+            .read_frame_into(&self.lab.bus, output)
+            .map_err(|_| STATUS_MEMORY_ERROR)?;
+        if frame != self.frame {
+            return Err(STATUS_INTERNAL_ERROR as u32);
+        }
+        self.read_done = true;
+        Ok(OdDisplayFrameInfo {
+            abi_version: ABI_VERSION,
+            struct_size: size_of::<OdDisplayFrameInfo>() as u32,
+            width: frame.mode.width,
+            height: frame.mode.height,
+            stride: frame.mode.stride,
+            format: frame.mode.format,
+            reserved0: 0,
+            reserved1: 0,
+            generation: frame.generation,
+            mode_change_count: frame.mode_change_count,
+        })
+    }
+}
+
+fn write_reg(
+    lab: &mut super::display::DisplayGraphicsLab,
+    offset: u64,
+    value: u32,
+) -> Result<(), i32> {
+    lab.bus
+        .write_physical(
+            GuestPhysicalAddress::new(LAB_BASE + offset),
+            AccessWidth::Dword,
+            u64::from(value),
+            |_| {},
+        )
+        .map(|_| ())
+        .map_err(|_| STATUS_INTERNAL_ERROR_I32)
+}
+
+fn read_reg(lab: &mut super::display::DisplayGraphicsLab, offset: u64) -> Result<u32, i32> {
+    lab.bus
+        .read_physical(
+            GuestPhysicalAddress::new(LAB_BASE + offset),
+            AccessWidth::Dword,
+        )
+        .map(|value| value as u32)
+        .map_err(|_| STATUS_INTERNAL_ERROR_I32)
+}
+
+fn open(lab: &mut super::display::DisplayGraphicsLab) -> Result<(), i32> {
+    if read_reg(lab, REG_MAGIC)? != MAGIC || read_reg(lab, REG_VERSION)? != VERSION {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    write_reg(lab, REG_SELECT, VERSION)?;
+    write_reg(lab, REG_EXPECT, 1)?;
+    write_reg(lab, REG_ACTION, ACTION_OPEN)?;
+    if read_reg(lab, REG_RESULT)? == 0 {
+        Ok(())
+    } else {
+        Err(STATUS_INTERNAL_ERROR_I32)
+    }
+}
+
+fn submit(
+    lab: &mut super::display::DisplayGraphicsLab,
+    fence: u32,
+    opcode: u32,
+    object: u32,
+    args: [u32; 3],
+    gpa: u64,
+    bytes: u32,
+    clock_origin: Instant,
+) -> Result<SubmittedWork, i32> {
+    let epoch = read_reg(lab, REG_EPOCH)?;
+    for (offset, value) in [
+        (REG_ID, fence),
+        (REG_OP, opcode),
+        (REG_OBJECT, object),
+        (REG_A, args[0]),
+        (REG_B, args[1]),
+        (REG_C, args[2]),
+        (REG_GPA_LO, gpa as u32),
+        (REG_GPA_HI, (gpa >> 32) as u32),
+        (REG_BYTES, bytes),
+        (REG_EXPECT, epoch),
+    ] {
+        write_reg(lab, offset, value)?;
+    }
+    tick(lab, clock_origin)?;
+    let submitted_at = Instant::now();
+    write_reg(lab, REG_ACTION, ACTION_SUBMIT)?;
+    if read_reg(lab, REG_RESULT)? != 0 {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    tick(lab, clock_origin)?;
+    if read_reg(lab, REG_SLOT)? != GraphicsSlotState::Pending as u32 {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    let work = lab.graphics.take_work().ok_or(STATUS_INTERNAL_ERROR_I32)?;
+    if work.key.instance_id != lab.graphics.instance_id()
+        || work.key.epoch != epoch
+        || work.key.fence != fence
+    {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    Ok(SubmittedWork { work, submitted_at })
+}
+
+fn acknowledge(
+    lab: &mut super::display::DisplayGraphicsLab,
+    key: GraphicsWorkKey,
+    clock_origin: Instant,
+) -> Result<(), i32> {
+    if read_reg(lab, REG_EPOCH)? != key.epoch
+        || read_reg(lab, REG_SLOT)? != GraphicsSlotState::Done as u32
+        || read_reg(lab, REG_FENCE)? != key.fence
+        || read_reg(lab, REG_STATUS)? != GraphicsStatus::Ok as u32
+    {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    tick(lab, clock_origin)?;
+    write_reg(lab, REG_ACK_ID, key.fence)?;
+    write_reg(lab, REG_EXPECT, key.epoch)?;
+    write_reg(lab, REG_ACTION, ACTION_ACK)?;
+    if read_reg(lab, REG_RESULT)? == 0 && read_reg(lab, REG_LAST)? == key.fence {
+        Ok(())
+    } else {
+        Err(STATUS_INTERNAL_ERROR_I32)
+    }
+}
+
+fn run_work(
+    lab: &mut super::display::DisplayGraphicsLab,
+    metal: &NativeMetal,
+    submitted: &SubmittedWork,
+    clock_origin: Instant,
+) -> Result<MetalFacts, i32> {
+    let work = &submitted.work;
+    if work.key.instance_id != lab.graphics.instance_id()
+        || read_reg(lab, REG_SLOT)? != GraphicsSlotState::Pending as u32
+        || read_reg(lab, REG_EPOCH)? != work.key.epoch
+        || read_reg(lab, REG_FENCE)? != work.key.fence
+    {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    let (completion, facts) = process_work(work, metal.0, submitted.submitted_at)?;
+    tick(lab, clock_origin)?;
+    let status = completion.status;
+    if !lab.graphics.complete(work.key, completion) {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    if status != GraphicsStatus::Ok
+        || read_reg(lab, REG_EPOCH)? != work.key.epoch
+        || read_reg(lab, REG_SLOT)? != GraphicsSlotState::Done as u32
+        || read_reg(lab, REG_FENCE)? != work.key.fence
+        || read_reg(lab, REG_STATUS)? != GraphicsStatus::Ok as u32
+    {
+        return Err(STATUS_INTERNAL_ERROR_I32);
+    }
+    Ok(facts)
+}
+
+fn tick(lab: &super::display::DisplayGraphicsLab, clock_origin: Instant) -> Result<(), i32> {
+    lab.graphics
+        .tick_to(super::elapsed_ms(clock_origin))
+        .map_err(|_| STATUS_INTERNAL_ERROR_I32)
+}
+
+fn write_ram(
+    lab: &mut super::display::DisplayGraphicsLab,
+    gpa: u64,
+    bytes: &[u8],
+) -> Result<(), i32> {
+    if bytes.len() % 4 != 0 {
+        return Err(STATUS_INVALID_ARGUMENT_I32);
+    }
+    for (index, word) in bytes.chunks_exact(4).enumerate() {
+        let offset = u64::try_from(index).map_err(|_| STATUS_INTERNAL_ERROR_I32)? * 4;
+        lab.bus
+            .write_physical(
+                GuestPhysicalAddress::new(gpa + offset),
+                AccessWidth::Dword,
+                u64::from(u32::from_le_bytes(
+                    word.try_into().map_err(|_| STATUS_INTERNAL_ERROR_I32)?,
+                )),
+                |_| {},
+            )
+            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+    }
+    Ok(())
+}
+
+fn overlaps<T, U>(a: *const T, b: *const U) -> bool {
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let Some(a1) = a0.checked_add(size_of::<T>()) else {
+        return true;
+    };
+    let Some(b1) = b0.checked_add(size_of::<U>()) else {
+        return true;
+    };
+    a0 < b1 && b0 < a1
+}
+
+fn overlaps_ranges(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let Some(a1) = a0.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b1) = b0.checked_add(b_len) else {
+        return true;
+    };
+    a0 < b1 && b0 < a1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_graphics_lab_display_begin_v1(
+    scene: u32,
+    out_owner: *mut *mut OdGraphicsLabDisplay,
+    out_mode: *mut OdDisplayMode,
+    out_trace: *mut OdGraphicsLabTraceV1,
+) -> i32 {
+    if out_owner.is_null()
+        || out_mode.is_null()
+        || out_trace.is_null()
+        || (out_owner as usize) % std::mem::align_of::<*mut OdGraphicsLabDisplay>() != 0
+        || (out_mode as usize) % std::mem::align_of::<OdDisplayMode>() != 0
+        || (out_trace as usize) % std::mem::align_of::<OdGraphicsLabTraceV1>() != 0
+        || overlaps(out_owner, out_mode)
+        || overlaps(out_owner, out_trace)
+        || overlaps(out_mode, out_trace)
+    {
+        return STATUS_INVALID_ARGUMENT_I32;
+    }
+    unsafe { out_owner.write(ptr::null_mut()) };
+    if scene != 1 && scene != 2 {
+        return STATUS_INVALID_ARGUMENT_I32;
+    }
+    let owner = match Owner::begin(scene) {
+        Ok(owner) => owner,
+        Err(status) => return status,
+    };
+    let mode = OdDisplayMode {
+        abi_version: ABI_VERSION,
+        struct_size: size_of::<OdDisplayMode>() as u32,
+        width: owner.mode.width,
+        height: owner.mode.height,
+        stride: owner.mode.stride,
+        format: owner.mode.format,
+        flags: MODE_FLAG_ACTIVE | MODE_FLAG_HAS_FRAME,
+        reserved: 0,
+        generation: owner.frame.generation,
+        mode_change_count: owner.mode_revision,
+    };
+    let trace = owner.trace;
+    let boxed = Box::into_raw(Box::new(OdGraphicsLabDisplay { owner }));
+    unsafe {
+        out_mode.write(mode);
+        out_trace.write(trace);
+        out_owner.write(boxed);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_graphics_lab_display_read_v1(
+    owner: *mut OdGraphicsLabDisplay,
+    pixels: *mut u8,
+    len: usize,
+    out_info: *mut OdDisplayFrameInfo,
+) -> u32 {
+    if owner.is_null()
+        || pixels.is_null()
+        || out_info.is_null()
+        || (owner as usize) % std::mem::align_of::<OdGraphicsLabDisplay>() != 0
+        || (out_info as usize) % std::mem::align_of::<OdDisplayFrameInfo>() != 0
+    {
+        return STATUS_INVALID_ARGUMENT as u32;
+    }
+    let owner_start = owner.cast::<u8>();
+    if overlaps_ranges(
+        pixels,
+        len,
+        out_info.cast::<u8>(),
+        size_of::<OdDisplayFrameInfo>(),
+    ) || overlaps_ranges(pixels, len, owner_start, size_of::<OdGraphicsLabDisplay>())
+        || overlaps_ranges(
+            out_info.cast(),
+            size_of::<OdDisplayFrameInfo>(),
+            owner_start,
+            size_of::<OdGraphicsLabDisplay>(),
+        )
+    {
+        return STATUS_INVALID_ARGUMENT as u32;
+    }
+    let (abi_version, struct_size) = unsafe { ((*out_info).abi_version, (*out_info).struct_size) };
+    if abi_version != ABI_VERSION || struct_size as usize != size_of::<OdDisplayFrameInfo>() {
+        return STATUS_ABI_MISMATCH;
+    }
+    let owner = unsafe { &mut (*owner).owner };
+    if owner.read_done {
+        return STATUS_INVALID_ARGUMENT as u32;
+    }
+    let needed = match usize::try_from(owner.mode.frame_bytes()) {
+        Ok(needed) => needed,
+        Err(_) => return STATUS_INTERNAL_ERROR as u32,
+    };
+    if len != needed {
+        return STATUS_BUFFER_LENGTH;
+    }
+    let output = unsafe { std::slice::from_raw_parts_mut(pixels, len) };
+    match owner.read(output) {
+        Ok(info) => {
+            unsafe { out_info.write(info) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_graphics_lab_display_destroy_v1(owner: *mut OdGraphicsLabDisplay) {
+    if !owner.is_null() {
+        unsafe { drop(Box::from_raw(owner)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_struct_sizes_and_invalid_arguments_are_stable() {
+        assert_eq!(size_of::<OdGraphicsLabTraceV1>(), 24);
+        assert_eq!(size_of::<OdDisplayMode>(), 48);
+        assert_eq!(size_of::<OdDisplayFrameInfo>(), 48);
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_begin_v1(
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                STATUS_INVALID_ARGUMENT as i32
+            );
+            let mut owner = ptr::null_mut();
+            let mut mode = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
+            let mut trace = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+            assert_eq!(
+                od_graphics_lab_display_begin_v1(
+                    0,
+                    &mut owner,
+                    mode.as_mut_ptr(),
+                    trace.as_mut_ptr()
+                ),
+                STATUS_INVALID_ARGUMENT as i32
+            );
+            assert!(owner.is_null());
+            assert_eq!(
+                od_graphics_lab_display_read_v1(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut()
+                ),
+                STATUS_INVALID_ARGUMENT as u32
+            );
+            od_graphics_lab_display_destroy_v1(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn overlapping_begin_and_read_outputs_are_rejected_before_dereference() {
+        let mut owner_output = std::mem::MaybeUninit::<*mut OdGraphicsLabDisplay>::uninit();
+        let mut trace = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+        let aliased_mode = owner_output.as_mut_ptr().cast::<OdDisplayMode>();
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_begin_v1(
+                    1,
+                    owner_output.as_mut_ptr(),
+                    aliased_mode,
+                    trace.as_mut_ptr(),
+                ),
+                STATUS_INVALID_ARGUMENT as i32
+            );
+        }
+
+        #[repr(align(8))]
+        struct Aligned([u8; 256]);
+        let mut storage = Aligned([0; 256]);
+        let owner = storage.0.as_mut_ptr().cast::<OdGraphicsLabDisplay>();
+        let mut info = std::mem::MaybeUninit::<OdDisplayFrameInfo>::uninit();
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_read_v1(
+                    owner,
+                    storage.0.as_mut_ptr(),
+                    4,
+                    info.as_mut_ptr()
+                ),
+                STATUS_INVALID_ARGUMENT
+            );
+        }
+    }
+
+    #[test]
+    fn real_owner_read_checks_abi_length_overlap_and_one_shot_use() {
+        let mut raw_owner = ptr::null_mut();
+        let mut mode_out = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
+        let mut trace_out = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_begin_v1(
+                    1,
+                    &mut raw_owner,
+                    mode_out.as_mut_ptr(),
+                    trace_out.as_mut_ptr(),
+                ),
+                0
+            );
+        }
+        assert!(!raw_owner.is_null());
+        let mode = unsafe { mode_out.assume_init() };
+        let frame_len = mode.stride as usize * mode.height as usize;
+        let mut pixel_words = vec![0u64; frame_len / size_of::<u64>()];
+        let pixels = pixel_words.as_mut_ptr().cast::<u8>();
+        let mut short = [0u8; 8];
+        let mut info = OdDisplayFrameInfo {
+            abi_version: ABI_VERSION + 1,
+            struct_size: size_of::<OdDisplayFrameInfo>() as u32,
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: 0,
+            reserved0: 0,
+            reserved1: 0,
+            generation: 0,
+            mode_change_count: 0,
+        };
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_read_v1(raw_owner, pixels, frame_len, &mut info,),
+                STATUS_ABI_MISMATCH
+            );
+            info.abi_version = ABI_VERSION;
+            info.struct_size = (size_of::<OdDisplayFrameInfo>() - 1) as u32;
+            assert_eq!(
+                od_graphics_lab_display_read_v1(raw_owner, pixels, frame_len, &mut info,),
+                STATUS_ABI_MISMATCH
+            );
+            info.struct_size = size_of::<OdDisplayFrameInfo>() as u32;
+            assert_eq!(
+                od_graphics_lab_display_read_v1(
+                    raw_owner,
+                    short.as_mut_ptr(),
+                    short.len(),
+                    &mut info,
+                ),
+                STATUS_BUFFER_LENGTH
+            );
+        }
+
+        let embedded_info = unsafe { pixels.add(64).cast::<OdDisplayFrameInfo>() };
+        unsafe {
+            embedded_info.write(info);
+            assert_eq!(
+                od_graphics_lab_display_read_v1(raw_owner, pixels, frame_len, embedded_info,),
+                STATUS_INVALID_ARGUMENT
+            );
+        }
+
+        unsafe {
+            assert_eq!(
+                od_graphics_lab_display_read_v1(raw_owner, pixels, frame_len, &mut info,),
+                0
+            );
+            assert_eq!(info.generation, mode.generation);
+            assert_eq!(info.mode_change_count, mode.mode_change_count);
+            assert_eq!(
+                od_graphics_lab_display_read_v1(raw_owner, pixels, frame_len, &mut info,),
+                STATUS_INVALID_ARGUMENT
+            );
+            od_graphics_lab_display_destroy_v1(raw_owner);
+        }
+    }
+}

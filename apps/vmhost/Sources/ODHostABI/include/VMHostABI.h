@@ -50,6 +50,20 @@ uint32_t od_display_session_stage11_agent_probe_snapshot_for_test(
     od_display_session *session,
     od_stage11_agent_probe_snapshot *out_snapshot);
 
+typedef struct od_graphics_lab_display od_graphics_lab_display;
+typedef struct od_graphics_lab_trace_v1 {
+    uint32_t scene;
+    uint32_t epoch;
+    uint32_t draw_fence;
+    uint32_t present_fence;
+    uint64_t event_value;
+} od_graphics_lab_trace_v1;
+int32_t od_graphics_lab_display_begin_v1(uint32_t scene, od_graphics_lab_display **owner,
+    od_display_mode *mode, od_graphics_lab_trace_v1 *trace);
+uint32_t od_graphics_lab_display_read_v1(od_graphics_lab_display *owner, uint8_t *pixels,
+    size_t len, od_display_frame_info *info);
+void od_graphics_lab_display_destroy_v1(od_graphics_lab_display *owner);
+
 static inline uint32_t vmhost_session_abi_version_v1(void) {
     return OD_SESSION_ABI_VERSION_V1;
 }

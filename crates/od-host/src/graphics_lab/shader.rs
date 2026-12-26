@@ -576,7 +576,7 @@ fn reference_color(rgba: [u8; 4]) -> [f32; 4] {
     rgba.map(f32::from)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 pub fn vertex_program() -> Vec<u8> {
     let mut words = vec![version_word(Stage::Vertex), 0];
     push_instruction(
@@ -603,7 +603,7 @@ pub fn vertex_program() -> Vec<u8> {
     finish_program(words)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 pub fn fragment_program(rgba: [u8; 4]) -> Vec<u8> {
     let mut words = vec![version_word(Stage::Fragment), 0];
     push_instruction(
@@ -618,7 +618,17 @@ pub fn fragment_program(rgba: [u8; 4]) -> Vec<u8> {
     finish_program(words)
 }
 
-#[cfg(test)]
+/// Packs three clip-space positions as 36 little-endian XYZ32Float bytes.
+#[cfg(any(test, feature = "graphics-lab"))]
+pub(super) fn packed_vertices(points: [[f32; 3]; 3]) -> [u8; 36] {
+    let mut bytes = [0; 36];
+    for (index, value) in points.into_iter().flatten().enumerate() {
+        bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(any(test, feature = "graphics-lab"))]
 fn version_word(stage: Stage) -> u32 {
     let program_type = match stage {
         Stage::Vertex => 1,
@@ -627,31 +637,31 @@ fn version_word(stage: Stage) -> u32 {
     (program_type << 16) | 0x0040
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 fn register_operand(kind: u32, index: u32) -> u32 {
     let _ = index;
     2 | 0xf0 | (kind << 12) | (1 << 20)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 fn register_source(kind: u32, index: u32) -> u32 {
     let _ = index;
     2 | (1 << 2) | (0xe4 << 4) | (kind << 12) | (1 << 20)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 fn immediate_source() -> u32 {
     2 | (TYPE_IMMEDIATE32 << 12)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 fn push_instruction(words: &mut Vec<u32>, opcode: u32, body: &[u32]) {
     let length = body.len() + 1;
     words.push(opcode | ((length as u32) << 24));
     words.extend_from_slice(body);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graphics-lab"))]
 fn finish_program(mut words: Vec<u32>) -> Vec<u8> {
     words[1] = words.len() as u32;
     words.into_iter().flat_map(u32::to_le_bytes).collect()

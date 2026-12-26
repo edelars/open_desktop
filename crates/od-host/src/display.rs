@@ -30,23 +30,23 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-const ABI_VERSION: u32 = 0x0001_0000;
+pub(crate) const ABI_VERSION: u32 = 0x0001_0000;
 /// Identifier of the cursor extension (S10-14): the structs and functions added
 /// after v1. Existing v1 symbols keep `ABI_VERSION`.
 const ABI_VERSION_V2: u32 = 0x0002_0000;
 
 const STATUS_OK: u32 = 0;
-const STATUS_INVALID_ARGUMENT: u32 = 1;
-const STATUS_ABI_MISMATCH: u32 = 2;
+pub(crate) const STATUS_INVALID_ARGUMENT: u32 = 1;
+pub(crate) const STATUS_ABI_MISMATCH: u32 = 2;
 const STATUS_UNSUPPORTED_PROFILE: u32 = 3;
 const STATUS_INVALID_HANDLE: u32 = 4;
 const STATUS_BUSY: u32 = 5;
 const STATUS_NO_ACTIVE_MODE: u32 = 6;
 const STATUS_NO_FRAME: u32 = 7;
-const STATUS_BUFFER_LENGTH: u32 = 8;
+pub(crate) const STATUS_BUFFER_LENGTH: u32 = 8;
 const STATUS_MODE_CHANGED: u32 = 9;
-const STATUS_MEMORY_ERROR: u32 = 10;
-const STATUS_INTERNAL_ERROR: u32 = 11;
+pub(crate) const STATUS_MEMORY_ERROR: u32 = 10;
+pub(crate) const STATUS_INTERNAL_ERROR: u32 = 11;
 const STATUS_NO_CURSOR_SHAPE: u32 = 12;
 const STATUS_CURSOR_BUFFER_LENGTH: u32 = 13;
 const STATUS_NO_SUCH_SCREEN: u32 = 14;
@@ -126,8 +126,8 @@ const STAGE11_AGENT_PROBE_IMAGE: &[u8] = include_bytes!(
 const STAGE11_AGENT_PROBE_TEST_IMAGE: &[u8] =
     include_bytes!("../../../tests/fixtures/guest/stage11/agent_pio_probe/agent_pio_probe.img");
 
-const MODE_FLAG_ACTIVE: u32 = 1;
-const MODE_FLAG_HAS_FRAME: u32 = 2;
+pub(crate) const MODE_FLAG_ACTIVE: u32 = 1;
+pub(crate) const MODE_FLAG_HAS_FRAME: u32 = 2;
 
 /// Opaque type behind `od_display_session *`; never dereferenced.
 #[repr(C)]

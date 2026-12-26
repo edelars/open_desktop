@@ -115,6 +115,7 @@ let package = Package(
             path: "macos/Sources",
             exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift", ".gitkeep"],
             sources: ["display_viewer_main.swift"],
+            swiftSettings: graphicsLabSwiftSettings,
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
         .executableTarget(

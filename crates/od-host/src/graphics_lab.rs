@@ -1,8 +1,10 @@
 //! Isolated macOS Metal exercise of the S10B graphics queue, not a product ABI.
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod display;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(target_os = "macos", feature = "graphics-lab"))]
+mod owner;
+#[cfg(target_os = "macos")]
 mod shader;
 #[cfg(all(test, target_os = "macos"))]
 mod triangle;
@@ -11,11 +13,9 @@ use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, target_os = "macos"))]
-use od_machine::graphics_lab::GraphicsInputKind;
 use od_machine::graphics_lab::{
-    GraphicsCompletion, GraphicsDevice, GraphicsHandle, GraphicsImage, GraphicsOperation,
-    GraphicsStatus, GraphicsWork, LAB_BASE, LAB_SIZE, VERSION,
+    GraphicsCompletion, GraphicsDevice, GraphicsHandle, GraphicsImage, GraphicsInputKind,
+    GraphicsOperation, GraphicsStatus, GraphicsWork, LAB_BASE, LAB_SIZE, VERSION,
 };
 use od_machine::{
     AccessWidth, BusDevice, GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap,
@@ -36,6 +36,7 @@ const REG_RESULT: u64 = 0x1c;
 const REG_SLOT: u64 = 0x20;
 const REG_FENCE: u64 = 0x24;
 const REG_STATUS: u64 = 0x28;
+const REG_LAST: u64 = 0x30;
 const REG_ACK_ID: u64 = 0x34;
 const REG_ID: u64 = 0x40;
 const REG_OP: u64 = 0x44;
@@ -120,14 +121,14 @@ unsafe extern "C" {
         context: *mut MetalContext,
         out_facts: *mut MetalFacts,
     ) -> i32;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn od_graphics_lab_metal_create_vertices(
         context: *mut MetalContext,
         id: u32,
         bytes: *const u8,
         len: usize,
     ) -> i32;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn od_graphics_lab_metal_create_shader(
         context: *mut MetalContext,
         id: u32,
@@ -137,13 +138,13 @@ unsafe extern "C" {
         msl: *const u8,
         msl_len: usize,
     ) -> i32;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn od_graphics_lab_metal_destroy_resource(
         context: *mut MetalContext,
         id: u32,
         kind: u32,
     ) -> i32;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn od_graphics_lab_metal_draw(
         context: *mut MetalContext,
         vertices_id: u32,
@@ -418,9 +419,9 @@ fn process_work(
             | GraphicsOperation::PixelShader { .. }
             | GraphicsOperation::Draw { .. }
             | GraphicsOperation::DestroyInput { .. } => {
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 return process_programmable_work(work, context, timeout_ms);
-                #[cfg(not(all(test, target_os = "macos")))]
+                #[cfg(not(target_os = "macos"))]
                 return Ok((
                     GraphicsCompletion::failed(GraphicsStatus::Unsupported),
                     facts,
@@ -436,7 +437,7 @@ fn process_work(
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn process_programmable_work(
     work: &GraphicsWork,
     context: *mut MetalContext,
@@ -508,7 +509,7 @@ fn process_programmable_work(
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn process_shader_create(
     context: *mut MetalContext,
     object: u32,
