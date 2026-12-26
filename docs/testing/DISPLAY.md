@@ -175,6 +175,7 @@ out=work/vms/s10-display-test
 nice -n 10 cargo build --offline --jobs 1 -p od-image-tool
 nice -n 10 python3 -B -m unittest discover -s tools/build -p test_build_display_package.py
 nice -n 10 python3 -B -m unittest discover -s tools/build -p test_make_display_delivery_disk.py
+nice -n 10 python3 -B -m unittest discover -s tests/system -p test_display_delivery_smoke.py
 nice -n 10 python3 -B tools/build/build_display_package.py \
     --source-root work/s10-23/oddisplay-x64 --output-dir "$out/package"
 nice -n 10 python3 -B tools/build/build_display_package.py --verify-package "$out/package"
@@ -264,9 +265,7 @@ DOTNET_PROCESSOR_COUNT=1 nice -n 10 pwsh -NoProfile -NonInteractive \
 `tools/build/build_display_package_wdk.ps1 -SourceRoot <исходная-сборка> -OutputDir <новый-каталог>`.
 Сначала подписываются SYS, EXE и сценарий установки. Inf2Cat формирует
 каталог по INF и подписанному SYS, затем SignTool подписывает CAT.
-Для сборки диска из этого пакета нужны Windows, заранее проверенное
-доверие тестовому сертификату и доступные SignTool и PowerShell.
-Вызвать тот же `make_display_delivery_disk.py` с проверяемым пакетом WDK.
+Передать проверенный пакет для [сборки диска на macOS](#s10-22-wdk-export).
 
 При наличии подготовленного гостевого тестового окружения с разрешённой
 загрузкой тестового драйвера проверить отдельно известный отпечаток,
@@ -280,14 +279,58 @@ Hardware ID `PCI\VEN_4F44&DEV_0001&CC_038000` независимо от реги
 Для пакета macOS без CAT требуется отказ до установки. Успешный код
 PnPUtil требует отдельной проверки привязки устройства и режима экрана.
 
+<a id="s10-22-wdk-export"></a>
+#### Передача проверенного пакета между Windows и macOS
+
+Подписи, доверие тестовому сертификату и членство INF и SYS в CAT
+проверяются в разрешённой среде Windows с SignTool и PowerShell.
+Для [создания носителя](../../tools/build/make_display_delivery_disk.py)
+используется `od-image-tool` на macOS. В нём используются модули
+[доступа к файлам хоста](../../crates/od-host/src/lib.rs), доступные
+только на Unix. Выполнять операции по отдельности.
+
+1. В Windows использовать Python 3.13 или новее и временный каталог
+   на локальном томе с поддержкой ACL. Для закрытой рабочей копии нужен
+   режим [`0o700` на Windows](https://docs.python.org/3.13/library/os.html#os.mkdir).
+   После сборки пакета сверить отпечаток сертификата с доверенной
+   записью. Из корня репозитория вызвать
+   `python tools/build/make_display_delivery_disk.py --package-dir <WDK> --export-verified-wdk <OUT>`
+   с новым каталогом вывода. При отказе проверки экспорт использовать
+   нельзя. Передать каталог целиком. Отдельно передать полученный
+   при успешной проверке SHA-256 файла `delivery-manifest.json`
+   доверенным каналом.
+2. На macOS задать `DISPLAY_EXPORT` на переданный каталог и
+   `DISPLAY_EXPORT_SHA256` на значение из независимой записи Windows.
+   Хеш, вычисленный из полученного каталога, не подтверждает происхождение
+   файлов. Задать `CARGO_TARGET_DIR` на каталог, где собран `od-image-tool`.
+   Указать новый абсолютный путь `OD_NVME_PAYLOAD_IMAGE`.
+
+```zsh
+nice -n 10 python3 -B tools/build/make_display_delivery_disk.py \
+    --from-verified-export "$DISPLAY_EXPORT" \
+    --export-sha256 "$DISPLAY_EXPORT_SHA256" \
+    --image-tool "$CARGO_TARGET_DIR/debug/od-image-tool" \
+    --disk "$OD_NVME_PAYLOAD_IMAGE"
+export DISPLAY_PACKAGE="$DISPLAY_EXPORT/package"
+```
+
+Манифест экспорта связывает все семь файлов, включая
+`oddisplay.package.json` и `oddisplay.cat`. На macOS проверяется
+сохранность этих байтов. Для [подключения диска](#s10-22-pci-boot)
+нужен напечатанный при создании SHA-256 всего образа (`output_sha256`).
+Сохранить его как `OD_NVME_PAYLOAD_SHA256`. После создания диска проверить
+[чтение из гостя](#s10-22-efi-delivery). В гостевой ОС проверка
+подписей перед установкой остаётся обязательной.
+
 <a id="s10-22-efi-delivery"></a>
 ### S10-22. Чтение пакета драйвера из гостевой UEFI
 
 Подготовить [сборку PCI](#s10-22-pci-boot) до получения `od-runner` и
 `firmware.bin` без встроенных приложений. Сохранить переменные окружения
-и путь `work`. Задать `DISPLAY_PACKAGE` на каталог из шести файлов
-[диагностического пакета](#s10-22-delivery). SHA-256 образа брать из
-записи о проверенной сборке. Не указывать системный диск пользователя.
+и путь `work`. Для `DISPLAY_PACKAGE` использовать шесть файлов
+[диагностического пакета](#s10-22-delivery) либо каталог `package/`
+из [экспорта WDK](#s10-22-wdk-export) с семью файлами. SHA-256 образа
+брать из записи о проверенной сборке. Не указывать системный диск пользователя.
 
 ```zsh
 (cd firmware/uefi/tests/apps && nice -n 10 cargo build --release --jobs 1 \
@@ -306,13 +349,22 @@ nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
 на доступном только для чтения NVMe. Файлы из `\OD8\Display` читаются
 через Simple File System до EOF. Для каждого требуется размер от 1 байта
 до 2 МиБ. Приложение выводит через COM1 имена, размеры и SHA-256 файлов.
-Ожидаются шесть совпадений с исходным каталогом, один маркер завершения,
+Ожидаются совпадения для всех файлов, один маркер завершения,
 остановка через HLT и исходный хеш образа до и после запуска.
+При открытии `oddisplay.cat` допускается `NOT_FOUND` с пустым
+дескриптором. Хост определяет обязательность CAT по формату
+`oddisplay.package.json`. Для WDK требуется седьмая запись. В
+диагностическом варианте седьмая запись должна вызвать отказ.
 
 Для отрицательного прогона в отдельной копии исходного каталога изменить
-один байт SYS, не меняя диск. Требовать отказа при сравнении SYS.
+один байт SYS, не меняя диск. Требовать отказа при сверке с манифестом.
+Для семи файлов отдельно проверить отсутствие или изменение CAT именно
+на диске. Зафиксировать новый хеш каждого тестового образа и оставить
+неизменным ожидаемый каталог. Требовать отказа по данным COM1.
 С неверным хешем носителя отказ должен произойти до старта гостя.
-Файлы драйвера в этом опыте не исполняются. См. [результаты](../reports/STAGE_10_REPORT.md#s10-22-efi-delivery).
+Файлы драйвера в этом опыте не исполняются. См. результаты для
+[диагностического диска](../reports/STAGE_10_REPORT.md#s10-22-efi-delivery) и
+[передачи семи файлов](../reports/STAGE_10_REPORT.md#s10-22-wdk-export).
 
 <a id="s10-22-pci-boot"></a>
 ### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС
