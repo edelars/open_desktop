@@ -38,6 +38,31 @@ pub(crate) fn snapshot_input_from_memory(
     gpa: u64,
     bytes: u32,
 ) -> Result<Vec<u8>, GraphicsStatus> {
+    let range = validate_input_range(memory, opcode, gpa, bytes)?;
+    copy_input(memory, range, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_input_from_memory_with_test_failure(
+    memory: &PhysicalMemory,
+    opcode: u32,
+    gpa: u64,
+    bytes: u32,
+    fail_next_allocation: &mut bool,
+) -> Result<Vec<u8>, GraphicsStatus> {
+    let range = validate_input_range(memory, opcode, gpa, bytes)?;
+    if std::mem::take(fail_next_allocation) {
+        return Err(GraphicsStatus::NoMemory);
+    }
+    copy_input(memory, range, bytes)
+}
+
+fn validate_input_range(
+    memory: &PhysicalMemory,
+    opcode: u32,
+    gpa: u64,
+    bytes: u32,
+) -> Result<GuestPhysicalRange, GraphicsStatus> {
     validate_input_size(opcode, bytes)?;
 
     if gpa & 3 != 0 {
@@ -59,13 +84,21 @@ pub(crate) fn snapshot_input_from_memory(
         return Err(GraphicsStatus::BadAddress);
     }
 
+    Ok(range)
+}
+
+fn copy_input(
+    memory: &PhysicalMemory,
+    range: GuestPhysicalRange,
+    bytes: u32,
+) -> Result<Vec<u8>, GraphicsStatus> {
     let mut snapshot = Vec::new();
     snapshot
         .try_reserve_exact(bytes as usize)
         .map_err(|_| GraphicsStatus::NoMemory)?;
     snapshot.resize(bytes as usize, 0);
     memory
-        .load_bytes(GuestPhysicalAddress::new(gpa), &mut snapshot)
+        .load_bytes(range.start(), &mut snapshot)
         .map_err(|_| GraphicsStatus::BadAddress)?;
     Ok(snapshot)
 }
@@ -551,6 +584,8 @@ struct Inner {
     backend_ready: bool,
     backend_status: GraphicsStatus,
     reset_work: Option<Slot>,
+    #[cfg(test)]
+    fail_next_input_allocation: bool,
 }
 
 impl Inner {
@@ -572,6 +607,8 @@ impl Inner {
             backend_ready: false,
             backend_status: GraphicsStatus::Unsupported,
             reset_work: None,
+            #[cfg(test)]
+            fail_next_input_allocation: false,
         }
     }
 
@@ -593,6 +630,10 @@ impl Inner {
     }
 
     fn begin_reset(&mut self) {
+        #[cfg(test)]
+        {
+            self.fail_next_input_allocation = false;
+        }
         self.image.clear();
         self.target = None;
         self.inputs = [None; 3];
@@ -799,7 +840,16 @@ impl Inner {
                     return GraphicsStatus::Unsupported;
                 };
                 let gpa = u64::from(self.regs.gpa_lo) | (u64::from(self.regs.gpa_hi) << 32);
-                let input = match snapshotter.snapshot(self.regs.op, gpa, self.regs.bytes) {
+                #[cfg(test)]
+                let snapshot = snapshotter.snapshot_with_test_no_memory(
+                    self.regs.op,
+                    gpa,
+                    self.regs.bytes,
+                    &mut self.fail_next_input_allocation,
+                );
+                #[cfg(not(test))]
+                let snapshot = snapshotter.snapshot(self.regs.op, gpa, self.regs.bytes);
+                let input = match snapshot {
                     Ok(input) => OwnedGraphicsInput::from_snapshot(input),
                     Err(status) => return status,
                 };
@@ -1974,6 +2024,169 @@ mod tests {
         write(&mut bus, 0x18, 2);
         assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Limit as u32);
         assert_eq!(read(&mut bus, 0x30), 1);
+    }
+
+    #[test]
+    fn programmable_input_snapshot_no_memory_is_one_shot_after_preflight_per_instance() {
+        for (op, kind, bytes) in [
+            (2, GraphicsInputKind::Vertices, 36),
+            (3, GraphicsInputKind::VertexShader, 12),
+            (4, GraphicsInputKind::PixelShader, 16),
+        ] {
+            let (mut failed_bus, failed_handle) = programmable_bus();
+            let (mut other_bus, other_handle) = programmable_bus();
+            open(&mut failed_bus, &failed_handle);
+            open(&mut other_bus, &other_handle);
+            let pattern: Vec<u8> = (0..bytes)
+                .map(|value| (value as u8).wrapping_add(op as u8).wrapping_mul(3))
+                .collect();
+            write_ram(&mut failed_bus, 0x2000, &pattern);
+            write_ram(&mut other_bus, 0x2000, &pattern);
+
+            failed_handle
+                .inner
+                .lock()
+                .unwrap()
+                .fail_next_input_allocation = true;
+
+            let configure = |bus: &mut MachineBus, length: u32, gpa: u32| {
+                for (offset, value) in [
+                    (0x40, 1),
+                    (0x44, op),
+                    (0x48, 1),
+                    (0x4c, 0),
+                    (0x50, 0),
+                    (0x54, 0),
+                    (0x58, gpa),
+                    (0x5c, 0),
+                    (0x60, length),
+                ] {
+                    write(bus, offset, value);
+                }
+                write(bus, 0x14, 1);
+            };
+            let assert_empty_ready = |bus: &mut MachineBus| {
+                assert_eq!(read(bus, 0x08), GraphicsState::Ready as u32);
+                assert_eq!(read(bus, 0x20), GraphicsSlotState::Empty as u32);
+                assert_eq!(read(bus, 0x24), 0);
+                assert_eq!(read(bus, 0x30), 0);
+            };
+
+            // A second device does not share or consume the armed failure.
+            configure(&mut other_bus, bytes, 0x2000);
+            write(&mut other_bus, 0x18, 2);
+            assert_eq!(read(&mut other_bus, 0x1c), GraphicsStatus::Ok as u32);
+            let other_work = other_handle.take_work().unwrap();
+            let other_input = match &other_work.operation {
+                GraphicsOperation::Vertices { input, .. }
+                | GraphicsOperation::VertexShader { input, .. }
+                | GraphicsOperation::PixelShader { input, .. } => input.as_bytes(),
+                _ => panic!("input create work expected"),
+            };
+            assert_eq!(other_input, pattern);
+            assert!(other_handle.complete(other_work.key, GraphicsCompletion::ok()));
+            write(&mut other_bus, 0x34, 1);
+            write(&mut other_bus, 0x18, 3);
+
+            let invalid_size = if op == 2 { 35 } else { 8 };
+            configure(&mut failed_bus, invalid_size, 0x2000);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(
+                read(&mut failed_bus, 0x1c),
+                GraphicsStatus::BadArgument as u32
+            );
+            assert_empty_ready(&mut failed_bus);
+            assert!(
+                failed_handle
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .fail_next_input_allocation
+            );
+
+            configure(&mut failed_bus, bytes, u32::MAX - 3);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(
+                read(&mut failed_bus, 0x1c),
+                GraphicsStatus::BadAddress as u32
+            );
+            assert_empty_ready(&mut failed_bus);
+            assert!(
+                failed_handle
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .fail_next_input_allocation
+            );
+
+            configure(&mut failed_bus, bytes, 0x2000);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(read(&mut failed_bus, 0x1c), GraphicsStatus::NoMemory as u32);
+            assert_empty_ready(&mut failed_bus);
+            assert!(
+                !failed_handle
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .fail_next_input_allocation
+            );
+            assert!(failed_handle.take_work().is_none());
+
+            // The same ID is accepted after the one-shot allocation refusal.
+            configure(&mut failed_bus, bytes, 0x2000);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(read(&mut failed_bus, 0x1c), GraphicsStatus::Ok as u32);
+            assert_eq!(read(&mut failed_bus, 0x30), 1);
+            assert_eq!(
+                read(&mut failed_bus, 0x20),
+                GraphicsSlotState::Pending as u32
+            );
+            let work = failed_handle.take_work().unwrap();
+            assert!(matches!(
+                &work.operation,
+                GraphicsOperation::Vertices { input, .. }
+                    | GraphicsOperation::VertexShader { input, .. }
+                    | GraphicsOperation::PixelShader { input, .. } if input.as_bytes() == pattern
+            ));
+            assert!(failed_handle.complete(work.key, GraphicsCompletion::ok()));
+            write(&mut failed_bus, 0x34, 1);
+            write(&mut failed_bus, 0x18, 3);
+            assert_eq!(read(&mut failed_bus, 0x20), GraphicsSlotState::Empty as u32);
+
+            for (offset, value) in [
+                (0x40, 2),
+                (0x44, 8),
+                (0x48, 1),
+                (0x4c, 0),
+                (0x50, 0),
+                (0x54, 0),
+                (0x58, 0),
+                (0x5c, 0),
+                (0x60, 0),
+            ] {
+                write(&mut failed_bus, offset, value);
+            }
+            write(&mut failed_bus, 0x14, 1);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(read(&mut failed_bus, 0x1c), GraphicsStatus::Ok as u32);
+            let destroy = failed_handle.take_work().unwrap();
+            assert_eq!(
+                destroy.operation,
+                GraphicsOperation::DestroyInput { object: 1, kind }
+            );
+            assert!(failed_handle.complete(destroy.key, GraphicsCompletion::ok()));
+            write(&mut failed_bus, 0x34, 2);
+            write(&mut failed_bus, 0x18, 3);
+            write(&mut failed_bus, 0x40, 3);
+            write(&mut failed_bus, 0x48, 1);
+            write(&mut failed_bus, 0x14, 1);
+            write(&mut failed_bus, 0x18, 2);
+            assert_eq!(
+                read(&mut failed_bus, 0x1c),
+                GraphicsStatus::BadObject as u32
+            );
+            assert_eq!(read(&mut failed_bus, 0x30), 2);
+        }
     }
 
     #[test]

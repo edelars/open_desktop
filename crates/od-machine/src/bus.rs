@@ -32,6 +32,23 @@ impl InputRamSnapshot<'_> {
     ) -> Result<Vec<u8>, crate::graphics_lab::GraphicsStatus> {
         crate::graphics_lab::snapshot_input_from_memory(self.memory, opcode, gpa, bytes)
     }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_with_test_no_memory(
+        &self,
+        opcode: u32,
+        gpa: u64,
+        bytes: u32,
+        fail_next_allocation: &mut bool,
+    ) -> Result<Vec<u8>, crate::graphics_lab::GraphicsStatus> {
+        crate::graphics_lab::snapshot_input_from_memory_with_test_failure(
+            self.memory,
+            opcode,
+            gpa,
+            bytes,
+            fail_next_allocation,
+        )
+    }
 }
 
 fn overlaps(first: GuestPhysicalRange, second: GuestPhysicalRange) -> bool {
