@@ -10,6 +10,45 @@ function Fail([string]$Message) {
     exit 1
 }
 
+function Assert-DisplayAdapterPresent {
+    $targetHardwareId = "PCI\VEN_4F44&DEV_0001&CC_038000"
+    $targetInstanceIdPrefix = "PCI\VEN_4F44&DEV_0001&"
+    try {
+        $devices = @(Get-PnpDevice -PresentOnly -ErrorAction Stop)
+        foreach ($device in $devices) {
+            if ([string]::IsNullOrWhiteSpace([string]$device.InstanceId)) {
+                throw "a present PnP device has no instance ID"
+            }
+            if (-not ([string]$device.InstanceId).StartsWith(
+                    $targetInstanceIdPrefix,
+                    [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+
+            $hardwareProperties = @(Get-PnpDeviceProperty `
+                -InstanceId $device.InstanceId `
+                -KeyName "DEVPKEY_Device_HardwareIds" `
+                -ErrorAction Stop)
+            foreach ($property in $hardwareProperties) {
+                if ($property.KeyName -eq "DEVPKEY_Device_HardwareIds") {
+                    foreach ($hardwareId in @($property.Data)) {
+                        if ([string]::Equals(
+                                [string]$hardwareId,
+                                $targetHardwareId,
+                                [System.StringComparison]::OrdinalIgnoreCase)) {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        throw "could not verify currently present PnP devices: $($_.Exception.Message)"
+    }
+
+    throw "required display adapter hardware ID is not currently present: $targetHardwareId"
+}
+
 $package = [IO.Path]::GetFullPath($PackageDirectory)
 $required = @("oddisplay.inf", "oddisplay.sys", "odresize.exe", "oddisplay.cer", "oddisplay.cat")
 foreach ($name in $required) {
@@ -46,6 +85,12 @@ if ($null -eq $signTool) { Fail "signtool.exe is required to check INF membershi
 foreach ($name in @("oddisplay.inf", "oddisplay.sys")) {
     & $signTool.Source verify /pa /v /c (Join-Path $package "oddisplay.cat") (Join-Path $package $name)
     if ($LASTEXITCODE -ne 0) { Fail "CAT membership check failed for $name" }
+}
+
+try {
+    Assert-DisplayAdapterPresent
+} catch {
+    Fail "target display adapter presence check failed: $($_.Exception.Message)"
 }
 
 $pnputil = Get-Command "pnputil.exe" -ErrorAction SilentlyContinue
