@@ -20,6 +20,9 @@ struct VmHostSmoke {
         var socketFD: Int32 = -1
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            #if OD_GRAPHICS_LAB
+            if args.first == "--graphics-lab" { exit(GraphicsLabCLI.run(args: args)) }
+            #endif
             if args.first == "--offline-snapshot" {
                 guard let executable = Bundle.main.executableURL else { exit(EXIT_FAILURE) }
                 let runner = executable.deletingLastPathComponent().appendingPathComponent("od-runner").path

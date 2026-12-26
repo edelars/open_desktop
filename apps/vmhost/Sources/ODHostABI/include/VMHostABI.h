@@ -97,3 +97,24 @@ static inline uint64_t vmhost_input_required_capabilities_v1(void) {
 static inline int vmhost_shm_create_excl(const char *name) {
     return shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
 }
+
+/* Isolated S10B graphics laboratory ABI. Exposed only to the opt-in VMHost build. */
+typedef struct od_graphics_lab_report_v1 {
+    uint32_t width;
+    uint32_t height;
+    uint32_t epoch;
+    uint32_t target_fence;
+    uint32_t zero_present_fence;
+    uint32_t clear_fence;
+    uint32_t present_fence;
+    uint32_t repeat_present_fence;
+    uint32_t destroy_fence;
+    uint64_t event_value;
+    uint32_t event_completed;
+    uint32_t ack_count;
+    uint32_t image_hidden;
+    uint64_t output_bytes;
+    uint8_t device_name[128];
+} od_graphics_lab_report_v1;
+int32_t od_graphics_lab_run_v1(uint32_t width, uint32_t height, uint32_t rgba,
+    uint8_t *output, size_t output_len, od_graphics_lab_report_v1 *report);

@@ -1,0 +1,277 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+#include <limits.h>
+#include "graphics_lab_metal.h"
+
+@interface ODGraphicsLabMetalContext : NSObject
+@property(nonatomic, strong) id<MTLDevice> device;
+@property(nonatomic, strong) id<MTLCommandQueue> queue;
+@property(nonatomic, strong) id<MTLSharedEvent> event;
+@property(nonatomic, strong) MTLSharedEventListener *listener;
+@property(nonatomic, strong) id<MTLTexture> texture;
+@property(nonatomic) uint32_t width;
+@property(nonatomic) uint32_t height;
+@property(nonatomic) BOOL failNextTargetAllocationForTest;
+@end
+@implementation ODGraphicsLabMetalContext
+@end
+
+enum {
+    ODMetalOK = 0,
+    ODMetalInvalidArgument = 1,
+    ODMetalUnavailable = 2,
+    ODMetalAllocation = 3,
+    ODMetalEncoding = 4,
+    ODMetalTimeout = 5,
+    ODMetalCommandFailed = 6,
+    ODMetalBufferTooSmall = 7,
+};
+
+static ODGraphicsLabMetalContext *ODContext(od_graphics_lab_metal *handle) {
+    return handle == NULL ? nil : (__bridge ODGraphicsLabMetalContext *)handle;
+}
+
+static void ODSetFacts(od_graphics_lab_metal_facts *facts, uint64_t eventValue, int32_t status) {
+    if (facts == NULL) return;
+    facts->event_value = eventValue;
+    facts->completion_status = status == ODMetalOK ? 0 : -1;
+    facts->operation_status = status;
+}
+
+static dispatch_time_t ODDeadline(uint32_t timeoutMs) {
+    uint64_t timeoutNs = (uint64_t)timeoutMs * NSEC_PER_MSEC;
+    return dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutNs);
+}
+
+static int32_t ODSubmitAndWait(
+    ODGraphicsLabMetalContext *context,
+    id<MTLCommandBuffer> commandBuffer,
+    uint64_t eventValue,
+    dispatch_time_t deadline,
+    od_graphics_lab_metal_facts *facts)
+{
+    if (context == nil || commandBuffer == nil || context.event == nil || eventValue == 0) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+
+    dispatch_semaphore_t completionSignal = dispatch_semaphore_create(0);
+    dispatch_semaphore_t eventSignal = dispatch_semaphore_create(0);
+    __strong ODGraphicsLabMetalContext *retainedContext = context;
+    __block BOOL commandSucceeded = NO;
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        commandSucceeded = finished.status == MTLCommandBufferStatusCompleted;
+        dispatch_semaphore_signal(completionSignal);
+        (void)retainedContext;
+    }];
+    [context.event notifyListener:context.listener atValue:eventValue block:^(id<MTLSharedEvent> event, uint64_t value) {
+        (void)event;
+        (void)value;
+        dispatch_semaphore_signal(eventSignal);
+    }];
+    [commandBuffer commit];
+
+    if (dispatch_semaphore_wait(completionSignal, deadline) != 0) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalTimeout);
+        return ODMetalTimeout;
+    }
+    if (!commandSucceeded) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
+        return ODMetalCommandFailed;
+    }
+    if (dispatch_semaphore_wait(eventSignal, deadline) != 0 || context.event.signaledValue < eventValue) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalTimeout);
+        return ODMetalTimeout;
+    }
+    ODSetFacts(facts, context.event.signaledValue, ODMetalOK);
+    return ODMetalOK;
+}
+
+static id<MTLCommandBuffer> ODCommandBuffer(ODGraphicsLabMetalContext *context) {
+    return context == nil || context.queue == nil ? nil : [context.queue commandBuffer];
+}
+
+static BOOL ODEncodeClear(ODGraphicsLabMetalContext *context, id<MTLCommandBuffer> commandBuffer, uint32_t rgba) {
+    if (context == nil || context.texture == nil || commandBuffer == nil) return NO;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = context.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(
+        (double)(rgba & 0xffu) / 255.0,
+        (double)((rgba >> 8) & 0xffu) / 255.0,
+        (double)((rgba >> 16) & 0xffu) / 255.0,
+        (double)((rgba >> 24) & 0xffu) / 255.0);
+    id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+    if (encoder == nil) return NO;
+    [encoder endEncoding];
+    return YES;
+}
+
+int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
+    if (outContext == NULL) return ODMetalInvalidArgument;
+    *outContext = NULL;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) return ODMetalUnavailable;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    if (queue == nil || event == nil) return ODMetalAllocation;
+    event.signaledValue = 0;
+
+    ODGraphicsLabMetalContext *context = [ODGraphicsLabMetalContext new];
+    context.device = device;
+    context.queue = queue;
+    context.event = event;
+    context.listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    *outContext = (__bridge_retained od_graphics_lab_metal *)context;
+    return ODMetalOK;
+}
+
+void od_graphics_lab_metal_destroy(od_graphics_lab_metal *handle) {
+    if (handle != NULL) CFBridgingRelease(handle);
+}
+
+const char *od_graphics_lab_metal_device_name(const od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext((od_graphics_lab_metal *)handle);
+    return context == nil || context.device == nil ? "" : (context.device.name.UTF8String ?: "");
+}
+
+int32_t od_graphics_lab_metal_target(
+    od_graphics_lab_metal *handle, uint32_t width, uint32_t height, uint64_t eventValue,
+    uint32_t timeoutMs, od_graphics_lab_metal_facts *facts)
+{
+    dispatch_time_t deadline = ODDeadline(timeoutMs);
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || width == 0 || height == 0 || width > 800 || height > 600 || context.texture != nil ||
+        eventValue <= context.event.signaledValue) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+
+    if (context.failNextTargetAllocationForTest) {
+        context.failNextTargetAllocationForTest = NO;
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
+
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                           width:width
+                                                                                          height:height
+                                                                                       mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    context.texture = [context.device newTextureWithDescriptor:descriptor];
+    if (context.texture == nil) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
+    context.width = width;
+    context.height = height;
+    id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (!ODEncodeClear(context, commandBuffer, 0)) {
+        context.texture = nil;
+        ODSetFacts(facts, context.event.signaledValue, ODMetalEncoding);
+        return ODMetalEncoding;
+    }
+    [commandBuffer encodeSignalEvent:context.event value:eventValue];
+    int32_t status = ODSubmitAndWait(context, commandBuffer, eventValue, deadline, facts);
+    if (status != ODMetalOK) {
+        context.texture = nil;
+        context.width = 0;
+        context.height = 0;
+    }
+    return status;
+}
+
+int32_t od_graphics_lab_metal_clear(
+    od_graphics_lab_metal *handle, uint32_t rgba, uint64_t eventValue, uint32_t timeoutMs,
+    od_graphics_lab_metal_facts *facts)
+{
+    dispatch_time_t deadline = ODDeadline(timeoutMs);
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || context.texture == nil || eventValue <= context.event.signaledValue) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+    id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (!ODEncodeClear(context, commandBuffer, rgba)) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalEncoding);
+        return ODMetalEncoding;
+    }
+    [commandBuffer encodeSignalEvent:context.event value:eventValue];
+    return ODSubmitAndWait(context, commandBuffer, eventValue, deadline, facts);
+}
+
+int32_t od_graphics_lab_metal_present(
+    od_graphics_lab_metal *handle, uint32_t width, uint32_t height, uint8_t *outBgrx, size_t outLen,
+    uint64_t eventValue, uint32_t timeoutMs, od_graphics_lab_metal_facts *facts)
+{
+    dispatch_time_t deadline = ODDeadline(timeoutMs);
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || context.texture == nil || width != context.width || height != context.height ||
+        outBgrx == NULL || width == 0 || height == 0 || eventValue <= context.event.signaledValue ||
+        (size_t)width > SIZE_MAX / 4 || (size_t)width * 4 > SIZE_MAX - 255) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+    size_t visibleRowBytes = (size_t)width * 4;
+    size_t rowBytes = (visibleRowBytes + 255u) & ~(size_t)255u;
+    if ((size_t)height > SIZE_MAX / rowBytes) return ODMetalBufferTooSmall;
+    size_t stagingLen = rowBytes * (size_t)height;
+    size_t expectedLen = visibleRowBytes * (size_t)height;
+    if (outLen != expectedLen) return ODMetalBufferTooSmall;
+
+    id<MTLBuffer> staging = [context.device newBufferWithLength:stagingLen options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (staging == nil || commandBuffer == nil) return ODMetalAllocation;
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    if (blit == nil) return ODMetalEncoding;
+    [blit copyFromTexture:context.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1) toBuffer:staging destinationOffset:0
+    destinationBytesPerRow:rowBytes destinationBytesPerImage:stagingLen];
+    [blit endEncoding];
+    [commandBuffer encodeSignalEvent:context.event value:eventValue];
+    int32_t status = ODSubmitAndWait(context, commandBuffer, eventValue, deadline, facts);
+    if (status != ODMetalOK) return status;
+
+    const uint8_t *source = staging.contents;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *sourceRow = source + (size_t)y * rowBytes;
+        uint8_t *destinationRow = outBgrx + (size_t)y * visibleRowBytes;
+        for (uint32_t x = 0; x < width; ++x) {
+            destinationRow[(size_t)x * 4] = sourceRow[(size_t)x * 4 + 2];
+            destinationRow[(size_t)x * 4 + 1] = sourceRow[(size_t)x * 4 + 1];
+            destinationRow[(size_t)x * 4 + 2] = sourceRow[(size_t)x * 4];
+            destinationRow[(size_t)x * 4 + 3] = 0;
+        }
+    }
+    return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_destroy_target(
+    od_graphics_lab_metal *handle, od_graphics_lab_metal_facts *facts)
+{
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || context.texture == nil) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+    // DESTROY is CPU cleanup. It does not manufacture a Metal event or command buffer.
+    context.texture = nil;
+    context.width = 0;
+    context.height = 0;
+    ODSetFacts(facts, context.event.signaledValue, ODMetalOK);
+    return ODMetalOK;
+}
+
+// Internal, per-context fault injection used only by od-host unit tests.
+void od_graphics_lab_metal_fail_next_target_allocation_for_test(od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil) context.failNextTargetAllocationForTest = YES;
+}
