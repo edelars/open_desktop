@@ -10,6 +10,8 @@
 #define OD_GUEST_VERTEX_SHADER UINT64_C(0x00021000)
 #define OD_GUEST_PIXEL_SHADER UINT64_C(0x00022000)
 #define OD_GUEST_RECOVERY_MODE UINT64_C(0x00023000)
+#define OD_GUEST_REPLACEMENT_VERTICES UINT64_C(0x00024000)
+#define OD_GUEST_REPLACEMENT_PIXEL_SHADER UINT64_C(0x00025000)
 #define OD_GUEST_DXGI_DEVICE_REMOVED 0x887a0005u
 #define OD_GUEST_STAGING UINT64_C(0x00280000)
 #define OD_GUEST_SCRATCH UINT64_C(0x00300000)
@@ -340,7 +342,7 @@ void __cdecl OdGuestEntry(void)
     g_guest.error = 0u;
     g_guest.pci_enabled = 0u;
     recovery_mode = *(volatile uint32_t *)(uintptr_t)OD_GUEST_RECOVERY_MODE;
-    if (recovery_mode > 1u) {
+    if (recovery_mode > 2u) {
         od_halt(0xd311000du);
     }
     if (!od_pci_enable_graphics(&g_guest) ||
@@ -421,6 +423,19 @@ void __cdecl OdGuestEntry(void)
             vertex_shader, vertex_shader_bytes, pixel_shader,
             pixel_shader_bytes, OD3D11_DDI_TEST_CHECK_STALE_VIEW,
             &recovery, &result);
+    } else if (recovery_mode == 2u) {
+        recovery.replacement_vertices =
+            (const void *)(uintptr_t)OD_GUEST_REPLACEMENT_VERTICES;
+        recovery.replacement_vertex_bytes = 36u;
+        recovery.replacement_pixel_tokens =
+            (const void *)(uintptr_t)OD_GUEST_REPLACEMENT_PIXEL_SHADER;
+        recovery.replacement_pixel_token_bytes =
+            od_shader_bytes(OD_GUEST_REPLACEMENT_PIXEL_SHADER);
+        ddi_status = Od3D11DdiTestRunRecovery(
+            od_dispatch, &g_guest, initial_epoch, vertices, 36u,
+            vertex_shader, vertex_shader_bytes, pixel_shader,
+            pixel_shader_bytes, OD3D11_DDI_TEST_RECREATE_IMMUTABLE,
+            &recovery, &result);
     } else {
         ddi_status = Od3D11DdiTestRun(
             od_dispatch, &g_guest, initial_epoch, vertices, 36u,
@@ -438,7 +453,8 @@ void __cdecl OdGuestEntry(void)
         od_halt(0xd3110011u);
     }
     if (ddi_status != 0 || result.status != 0u || g_guest.error != 0u ||
-        g_guest.publications != 2u || result.rejected_status != ODGX_UNSUPPORTED) {
+        g_guest.publications != (recovery_mode == 2u ? 4u : 2u) ||
+        result.rejected_status != ODGX_UNSUPPORTED) {
         if (!stop_ok && g_guest.error != 3u) {
             failure_status = 0xd3110006u;
         } else if (g_guest.error == 1u) {

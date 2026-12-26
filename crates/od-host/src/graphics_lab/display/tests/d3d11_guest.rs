@@ -8,16 +8,7 @@ const STALE_STATUS: u32 = 0xd311_0007;
 #[ignore = "macOS-only end-to-end x64 guest D3D11 DDI test; requires OD_D3D11_X64_IMAGE and Metal"]
 #[cfg(target_os = "macos")]
 fn x64_guest_d3d11_ddi_draws_on_metal() {
-    let path = PathBuf::from(
-        std::env::var_os("OD_D3D11_X64_IMAGE")
-            .expect("OD_D3D11_X64_IMAGE must name od3d11_guest.bin"),
-    );
-    assert!(
-        path.is_absolute(),
-        "OD_D3D11_X64_IMAGE must be absolute: {}",
-        path.display()
-    );
-    let image = fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let image = x64_guest_image();
     let expected = expected_frames();
 
     let pass = d3d11_guest::execute(&image, false, true)
@@ -300,6 +291,153 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
     );
 }
 
+#[test]
+#[ignore = "macOS-only end-to-end x64 DDI immutable-resource replacement test; requires OD_D3D11_X64_IMAGE and Metal"]
+#[cfg(target_os = "macos")]
+fn x64_guest_d3d11_ddi_replaces_inputs_on_metal() {
+    let image = x64_guest_image();
+    let expected = expected_replacement_frames();
+    let run = d3d11_guest::execute_pci_replace_inputs(
+        &image,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+    )
+    .unwrap_or_else(|error| panic!("replacement guest execution failed: {error}"));
+
+    assert_eq!(run.hlt_status, 0, "replacement work={:?}", run.work);
+    assert!(!run.stale_present_rejected);
+    assert_eq!(run.mode.width, 800);
+    assert_eq!(run.mode.height, 600);
+    assert_eq!(run.mode.stride, 3200);
+    assert_eq!(run.mode.format, od_machine::DISPLAY_FORMAT_BGRX8888);
+    assert_eq!(run.mode_revision, 1);
+    assert_eq!(run.reset_epoch, 2);
+    assert_eq!(run.present_epoch, 1);
+    assert_eq!(run.draw_fence, 17);
+    assert_eq!(run.present_fence, 18);
+    assert_eq!(run.event_value, 18);
+    assert_eq!(run.frame_generation, 4);
+    assert_eq!(run.display_doorbells, 4);
+    assert_eq!(run.queue_base, od_machine::graphics_lab::pci::DEFAULT_BAR);
+    assert_eq!(run.queue_action_addresses.len(), 22);
+    assert!(
+        run.queue_action_addresses
+            .iter()
+            .all(|address| *address == run.queue_base + 0x18)
+    );
+    assert_pci_lifecycle(&run.pci_accesses, run.queue_base as u32);
+
+    let kinds = [
+        WorkKind::Target,
+        WorkKind::Vertices,
+        WorkKind::VertexShader,
+        WorkKind::PixelShader,
+        WorkKind::Clear,
+        WorkKind::Present,
+        WorkKind::Draw,
+        WorkKind::Present,
+        WorkKind::Clear,
+        WorkKind::Draw,
+        WorkKind::Present,
+        WorkKind::DestroyInput,
+        WorkKind::DestroyInput,
+        WorkKind::Vertices,
+        WorkKind::PixelShader,
+        WorkKind::Clear,
+        WorkKind::Draw,
+        WorkKind::Present,
+        WorkKind::Destroy,
+        WorkKind::DestroyInput,
+        WorkKind::DestroyInput,
+        WorkKind::DestroyInput,
+        WorkKind::Reset,
+    ];
+    assert_eq!(run.work.len(), kinds.len());
+    for (index, (work, kind)) in run.work.iter().zip(kinds).enumerate() {
+        let fence = if kind == WorkKind::Reset {
+            0
+        } else {
+            index as u32 + 1
+        };
+        assert_eq!(work.kind, kind, "work index {index}");
+        assert_eq!(work.fence, fence, "work index {index}");
+        assert_eq!(work.status, 0, "work index {index}");
+        let event = match kind {
+            WorkKind::Target | WorkKind::Clear | WorkKind::Draw | WorkKind::Present => {
+                u64::from(fence)
+            }
+            WorkKind::Destroy => 18, // CPU cleanup reports the last signaled Metal event.
+            WorkKind::Vertices
+            | WorkKind::VertexShader
+            | WorkKind::PixelShader
+            | WorkKind::DestroyInput
+            | WorkKind::Reset => 0,
+        };
+        assert_eq!(work.event_value, event, "work index {index}");
+    }
+    let target = run.work[0].resources[0];
+    let vertices = run.work[1].resources[0];
+    let vertex_shader = run.work[2].resources[0];
+    let pixel_shader = run.work[3].resources[0];
+    let replacement_vertices = run.work[13].resources[0];
+    let replacement_pixel_shader = run.work[14].resources[0];
+    assert_ne!(vertices, replacement_vertices);
+    assert_ne!(pixel_shader, replacement_pixel_shader);
+    assert_eq!(
+        run.work[6].resources,
+        [target, vertices, vertex_shader, pixel_shader]
+    );
+    assert_eq!(
+        run.work[9].resources,
+        [target, vertices, vertex_shader, pixel_shader]
+    );
+    assert_eq!(
+        run.work[16].resources,
+        [
+            target,
+            replacement_vertices,
+            vertex_shader,
+            replacement_pixel_shader
+        ]
+    );
+    for index in [4, 5, 8, 10, 15, 17] {
+        assert_eq!(
+            run.work[index].resources[0], target,
+            "target at work {index}"
+        );
+    }
+    assert_eq!(run.work[11].resources[0], vertices);
+    assert_eq!(run.work[12].resources[0], pixel_shader);
+    assert_eq!(run.work[18].resources[0], target);
+    assert_eq!(run.work[19].resources[0], replacement_vertices);
+    assert_eq!(run.work[20].resources[0], vertex_shader);
+    assert_eq!(run.work[21].resources[0], replacement_pixel_shader);
+    assert_eq!(run.work[22].resources, [0; 4]);
+
+    assert_eq!(run.frames.len(), 4);
+    assert_eq!(run.scratch_frames.len(), 4);
+    for (index, oracle) in expected.iter().enumerate() {
+        assert_eq!(run.frames[index].0, index as u64 + 1);
+        assert_eq!(run.scratch_frames[index].0, index as u64 + 1);
+        assert_pixels_equal(&run.frames[index].1, oracle);
+        assert_pixels_equal(&run.scratch_frames[index].1, oracle);
+    }
+    let mut final_pixels = vec![0; expected[3].len()];
+    let final_frame = run
+        .lab
+        .display
+        .read_frame_into(&run.lab.bus, &mut final_pixels)
+        .expect("final framebuffer remains readable after device destruction");
+    assert_eq!(final_frame.generation, 4);
+    assert_eq!(final_frame.mode_change_count, 1);
+    assert_eq!(run.frame.as_ref().unwrap().generation, 4);
+    assert_pixels_equal(&final_pixels, &expected[3]);
+    eprintln!(
+        "x64 guest immutable inputs: steps={} fences={:?}",
+        run.steps,
+        run.work.iter().map(|work| work.fence).collect::<Vec<_>>()
+    );
+}
+
 fn assert_pci_lifecycle(accesses: &[d3d11_guest::PciAccess], bar: u32) {
     let function =
         od_machine::PCI_ECAM_BASE + (u64::from(od_machine::graphics_lab::pci::SLOT) << 15);
@@ -333,6 +471,20 @@ fn assert_pci_lifecycle(accesses: &[d3d11_guest::PciAccess], bar: u32) {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+}
+
+#[cfg(target_os = "macos")]
+fn x64_guest_image() -> Vec<u8> {
+    let path = PathBuf::from(
+        std::env::var_os("OD_D3D11_X64_IMAGE")
+            .expect("OD_D3D11_X64_IMAGE must name od3d11_guest.bin"),
+    );
+    assert!(
+        path.is_absolute(),
+        "OD_D3D11_X64_IMAGE must be absolute: {}",
+        path.display()
+    );
+    fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
 fn assert_preflight_rejected(accesses: &[d3d11_guest::PciAccess], initial_bar: Option<u32>) {
@@ -377,6 +529,18 @@ fn expected_frames() -> [Vec<u8>; 2] {
     );
     assert_eq!(covered, 60_000);
     [clear, triangle]
+}
+
+fn expected_replacement_frames() -> [Vec<u8>; 4] {
+    let [clear, triangle] = expected_frames();
+    let (shifted_green, covered) = super::super::super::triangle::integer_oracle(
+        [[500, 150], [700, 450], [300, 450]],
+        true,
+        [0, 255, 0, 255],
+        [25, 25, 112, 255],
+    );
+    assert_eq!(covered, 60_000);
+    [clear, triangle.clone(), triangle, shifted_green]
 }
 
 fn assert_pixels_equal(actual: &[u8], expected: &[u8]) {

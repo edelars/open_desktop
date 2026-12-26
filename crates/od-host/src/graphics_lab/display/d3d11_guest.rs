@@ -10,6 +10,10 @@ const VERTICES_GPA: u64 = 0x20_000;
 const VERTEX_SHADER_GPA: u64 = 0x21_000;
 const PIXEL_SHADER_GPA: u64 = 0x22_000;
 const PCI_RECOVERY_CONTROL_GPA: u64 = 0x23_000;
+#[cfg(test)]
+const REPLACEMENT_VERTICES_GPA: u64 = 0x24_000;
+#[cfg(test)]
+const REPLACEMENT_PIXEL_SHADER_GPA: u64 = 0x25_000;
 const SCRATCH_GPA: u64 = 0x30_0000;
 const DISPLAY_BASE: u64 = od_machine::DISPLAY_REGISTERS_BASE;
 const DISPLAY_FRAME_GENERATION: u64 = 0x080;
@@ -27,6 +31,8 @@ enum GuestRunMode {
     Normal,
     InjectStale,
     RecoverAfterReset,
+    #[cfg(test)]
+    ReplaceInputs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +55,8 @@ pub(in crate::graphics_lab) struct WorkResult {
     pub kind: WorkKind,
     pub status: u32,
     pub event_value: u64,
+    #[cfg(test)]
+    pub resources: [u32; 4],
 }
 
 #[cfg(test)]
@@ -179,6 +187,21 @@ pub(in crate::graphics_lab) fn execute_pci_recovery(
     )
 }
 
+#[cfg(test)]
+pub(in crate::graphics_lab) fn execute_pci_replace_inputs(
+    image: &[u8],
+    initial_bar: u32,
+) -> Result<GuestReport, String> {
+    execute_pci_mode(
+        image,
+        GuestRunMode::ReplaceInputs,
+        true,
+        initial_bar,
+        true,
+        [1, 1, 0, 1],
+    )
+}
+
 fn execute_pci_mode(
     image: &[u8],
     mode: GuestRunMode,
@@ -211,27 +234,43 @@ fn execute_pci_mode(
             .map_err(|error| format!("create graphics lab: {error:?}"))?;
     lab.graphics.set_backend_ready(true);
     write_ram(&mut lab.bus, IMAGE_LOAD_GPA, image)?;
-    write_ram(
-        &mut lab.bus,
-        VERTICES_GPA,
-        &super::super::shader::packed_vertices([
-            [0.0, 0.5, 0.0],
-            [0.5, -0.5, 0.0],
-            [-0.5, -0.5, 0.0],
-        ]),
-    )?;
-    write_ram(
-        &mut lab.bus,
-        VERTEX_SHADER_GPA,
-        &super::super::shader::vertex_program(),
-    )?;
-    write_ram(
-        &mut lab.bus,
-        PIXEL_SHADER_GPA,
-        &super::super::shader::fragment_program(pixel),
-    )?;
+    let vertices = super::super::shader::packed_vertices([
+        [0.0, 0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [-0.5, -0.5, 0.0],
+    ]);
+    let vertex_program = super::super::shader::vertex_program();
+    let pixel_program = super::super::shader::fragment_program(pixel);
+    write_ram(&mut lab.bus, VERTICES_GPA, &vertices)?;
+    write_ram(&mut lab.bus, VERTEX_SHADER_GPA, &vertex_program)?;
+    write_ram(&mut lab.bus, PIXEL_SHADER_GPA, &pixel_program)?;
     if matches!(mode, GuestRunMode::RecoverAfterReset) {
         write_ram(&mut lab.bus, PCI_RECOVERY_CONTROL_GPA, &1u32.to_le_bytes())?;
+    }
+    #[cfg(test)]
+    if matches!(mode, GuestRunMode::ReplaceInputs) {
+        let replacement_vertices = super::super::shader::packed_vertices([
+            [0.25, 0.5, 0.0],
+            [0.75, -0.5, 0.0],
+            [-0.25, -0.5, 0.0],
+        ]);
+        let replacement_pixel_program = super::super::shader::fragment_program([0, 1, 0, 1]);
+        if replacement_vertices.len() != vertices.len()
+            || replacement_pixel_program.len() != pixel_program.len()
+        {
+            return Err("replacement DDI inputs must match original lengths".into());
+        }
+        write_ram(
+            &mut lab.bus,
+            REPLACEMENT_VERTICES_GPA,
+            &replacement_vertices,
+        )?;
+        write_ram(
+            &mut lab.bus,
+            REPLACEMENT_PIXEL_SHADER_GPA,
+            &replacement_pixel_program,
+        )?;
+        write_ram(&mut lab.bus, PCI_RECOVERY_CONTROL_GPA, &2u32.to_le_bytes())?;
     }
 
     let mut run = Run {
@@ -243,7 +282,10 @@ fn execute_pci_mode(
         scratch_frames: Vec::new(),
         doorbells: 0,
         reset_epoch: 0,
-        inject_stale: !matches!(mode, GuestRunMode::Normal),
+        inject_stale: matches!(
+            mode,
+            GuestRunMode::InjectStale | GuestRunMode::RecoverAfterReset
+        ),
         observe_frames,
         last_draw_fence: 0,
         last_present_fence: 0,
@@ -591,6 +633,8 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
                 kind,
                 status,
                 event_value: 0,
+                #[cfg(test)]
+                resources: resource_ids(&work.operation),
             });
             return Ok(());
         }
@@ -632,6 +676,8 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
         kind,
         status,
         event_value,
+        #[cfg(test)]
+        resources: resource_ids(&work.operation),
     });
     Ok(())
 }
@@ -764,6 +810,28 @@ fn kind(operation: &GraphicsOperation) -> WorkKind {
         GraphicsOperation::Draw { .. } => WorkKind::Draw,
         GraphicsOperation::DestroyInput { .. } => WorkKind::DestroyInput,
         GraphicsOperation::Reset => WorkKind::Reset,
+    }
+}
+
+#[cfg(test)]
+fn resource_ids(operation: &GraphicsOperation) -> [u32; 4] {
+    use od_machine::graphics_lab::GraphicsOperation;
+    match operation {
+        GraphicsOperation::Draw {
+            object,
+            vertices,
+            vertex_shader,
+            pixel_shader,
+        } => [*object, *vertices, *vertex_shader, *pixel_shader],
+        GraphicsOperation::Target { object, .. }
+        | GraphicsOperation::Clear { object, .. }
+        | GraphicsOperation::Present { object, .. }
+        | GraphicsOperation::Destroy { object }
+        | GraphicsOperation::Vertices { object, .. }
+        | GraphicsOperation::VertexShader { object, .. }
+        | GraphicsOperation::PixelShader { object, .. }
+        | GraphicsOperation::DestroyInput { object, .. } => [*object, 0, 0, 0],
+        GraphicsOperation::Reset => [0; 4],
     }
 }
 

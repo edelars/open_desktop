@@ -336,11 +336,24 @@ static void od3d11_bind_shader(D3D10DDI_HDEVICE handle, D3D10DDI_HSHADER shader,
     OD3D11_DDI_DEVICE *device = od3d11_device(handle);
     OD3D11_DDI_OBJECT *object = od3d11_object(shader.pDrvPrivate);
     ODGX_STATUS status;
-    if (device == NULL || object == NULL || object->kind != kind) {
-        if (device != NULL) {
-            if (kind == OD3D11_KIND_VERTEX_SHADER) device->bound_vs = (ODGX_HANDLE){0u, 0u};
-            else device->bound_ps = (ODGX_HANDLE){0u, 0u};
-        }
+    ODGX_HANDLE current = {0u, 0u};
+    ODGX_HANDLE *bound;
+    if (device == NULL) {
+        od3d11_error(device, ODGX_BAD_OBJECT);
+        return;
+    }
+    bound = kind == OD3D11_KIND_VERTEX_SHADER
+                ? &device->bound_vs : &device->bound_ps;
+    if (kind == OD3D11_KIND_VERTEX_SHADER)
+        current = device->core.vertex_shader;
+    else if (kind == OD3D11_KIND_PIXEL_SHADER)
+        current = device->core.pixel_shader;
+    if (object == NULL || object->kind != kind ||
+        (kind != OD3D11_KIND_VERTEX_SHADER &&
+         kind != OD3D11_KIND_PIXEL_SHADER) || object->handle.id == 0u ||
+        current.id == 0u || object->handle.id != current.id ||
+        object->handle.epoch != current.epoch) {
+        *bound = (ODGX_HANDLE){0u, 0u};
         od3d11_error(device, ODGX_BAD_OBJECT);
         return;
     }
