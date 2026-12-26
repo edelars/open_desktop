@@ -65,6 +65,8 @@ struct Request {
     vcpus: u32,
     nat_mac: Option<[u8; 6]>,
     data_disks: Vec<String>,
+    display_test_disk: Option<PathBuf>,
+    display_test_sha256: Option<String>,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -98,6 +100,8 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--usb-storage-fd",
             "--firmware",
             "--com1-live",
+            "--display-test-disk",
+            "--display-test-sha256",
         ],
         // `--parallel` is accepted and ignored: VMHost passes it for an unattended installation, but the
         // execution mode is the plan's decision (`od_install::plan::execution_mode`), not the caller's.
@@ -158,11 +162,37 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
                 .ok_or_else(|| Failure::usage("--firmware must be an absolute path"))
         })
         .transpose()?;
+    let display_test_disk = options
+        .get("--display-test-disk")
+        .map(|path| {
+            let path = PathBuf::from(path);
+            path.is_absolute()
+                .then_some(path)
+                .ok_or_else(|| Failure::usage("--display-test-disk must be an absolute path"))
+        })
+        .transpose()?;
+    let display_test_sha256 = options.get("--display-test-sha256").map(str::to_owned);
+    match (&display_test_disk, &display_test_sha256) {
+        (Some(_), Some(digest)) if valid_sha256(digest) => {}
+        (Some(_), Some(_)) => {
+            return Err(Failure::usage(
+                "--display-test-sha256 must be 64 hexadecimal digits",
+            ));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Failure::usage(
+                "--display-test-disk and --display-test-sha256 must be used together",
+            ));
+        }
+        (None, None) => {}
+    }
     Ok(Request {
         layout,
         memory_mib,
         vcpus,
         data_disks,
+        display_test_disk,
+        display_test_sha256,
         nat_mac: options
             .get("--nat-mac")
             .map(|value| {
@@ -320,6 +350,16 @@ fn route_from(state: Option<InstallState>, look: &TargetLook) -> Result<Route, F
 
 /// The options that the route does not allow (code 3), before anything is changed.
 fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
+    if request.display_test_disk.is_some() && !matches!(route, Route::Installed { .. }) {
+        return Err(Failure::usage(
+            "display test disk is only available for an installed system",
+        ));
+    }
+    if matches!(route, Route::Installed { .. })
+        && let Some(path) = request.display_test_disk.as_deref()
+    {
+        validate_display_test_disk_location(path, &request.layout)?;
+    }
     match route {
         Route::Install { state, .. } if state.mode == InstallMode::Manual => {
             if request.input_fd.is_none() {
@@ -359,10 +399,55 @@ fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
                     "--fast-storage is only for the installation modes",
                 ));
             }
+            if request.display_test_disk.is_some()
+                && (request.usb_storage_fd.is_some() || !request.data_disks.is_empty())
+            {
+                return Err(Failure::usage(
+                    "display test disk cannot be combined with USB or data disks",
+                ));
+            }
         }
     }
     if request.frame_shm_fd.is_some() && request.input_fd.is_none() {
         return Err(Failure::usage("--frame-shm-fd needs --input-fd"));
+    }
+    Ok(())
+}
+
+/// The installed route may remove `install/` and rotate `logs/` before the child opens its
+/// input. Require a real regular file outside both mutable bundle directories before either step.
+fn validate_display_test_disk_location(
+    path: &std::path::Path,
+    layout: &BundleLayout,
+) -> Result<(), Failure> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| Failure::io("the display test disk", &error))?;
+    if !metadata.file_type().is_file() {
+        return Err(Failure::usage(
+            "--display-test-disk must name a direct regular file",
+        ));
+    }
+    let source =
+        fs::canonicalize(path).map_err(|error| Failure::io("the display test disk", &error))?;
+    for (what, directory) in [
+        ("install/", layout.install_dir()),
+        ("logs/", layout.logs_dir()),
+    ] {
+        match fs::canonicalize(directory) {
+            Ok(directory) if source.starts_with(&directory) => {
+                return Err(Failure::usage(format!(
+                    "--display-test-disk must be outside the bundle's {what} directory",
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Failure::io(
+                    "the display test disk bundle directory",
+                    &error,
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -492,6 +577,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         "--stop-on-sigterm".to_owned(),
         "--stop-on-parent-exit".to_owned(),
     ]);
+    append_display_test_args(argv, request, matches!(route, Route::Installed { .. }));
     if let Some(live) = &request.com1_live {
         argv.extend([
             "--com1-live".to_owned(),
@@ -499,6 +585,25 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         ]);
     }
     Ok(Launch { argv: plan.argv })
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn append_display_test_args(argv: &mut Vec<String>, request: &Request, installed: bool) {
+    if installed {
+        if let (Some(path), Some(sha256)) =
+            (&request.display_test_disk, &request.display_test_sha256)
+        {
+            argv.extend([
+                "--display-test-disk".to_owned(),
+                path.to_string_lossy().into_owned(),
+                "--display-test-sha256".to_owned(),
+                sha256.clone(),
+            ]);
+        }
+    }
 }
 
 /// The RW install medium is safe only while it is a direct file in a private, owned install dir.
@@ -1156,6 +1261,109 @@ mod tests {
     }
 
     #[test]
+    fn display_test_disk_location_is_checked_before_install_or_logs_cleanup() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let request_for = |path: &std::path::Path| {
+            parse(&[
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--display-test-disk".into(),
+                path.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+            ])
+            .unwrap()
+        };
+        let installed = Route::Installed {
+            clean_install: true,
+        };
+
+        let outside = scratch.0.join("display.raw");
+        fs::write(&outside, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&outside), &installed).is_ok());
+
+        let install_source = layout.install_dir().join("display.raw");
+        fs::write(&install_source, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&install_source), &installed).is_err());
+
+        let actual_logs = scratch.0.join("actual-logs");
+        fs::create_dir(&actual_logs).unwrap();
+        let aliased_logs = layout.logs_dir();
+        std::os::unix::fs::symlink(&actual_logs, &aliased_logs).unwrap();
+        let logs_source = aliased_logs.join("display.raw");
+        fs::write(&logs_source, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&logs_source), &installed).is_err());
+
+        let symlink_source = scratch.0.join("display-link.raw");
+        std::os::unix::fs::symlink(&outside, &symlink_source).unwrap();
+        assert!(check_arguments(&request_for(&symlink_source), &installed).is_err());
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_test_disk_is_forwarded_through_the_real_installed_plan() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let runner = std::env::current_exe().unwrap();
+        let firmware = scratch.0.join("firmware.rom");
+        let files = RunFiles::in_bundle(&layout);
+        let mut paths = layout.product_boot_paths();
+        paths.payload = None;
+        paths.data_disks.clear();
+        let mut options = LaunchOptions::new(1);
+        options.vcpus = 4;
+        let mut plan = plan_installed(
+            Tools {
+                runner: &runner,
+                firmware: &firmware,
+            },
+            &paths,
+            &files,
+            &options,
+        )
+        .unwrap();
+        let disk = scratch.0.join("oddisplay.raw");
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let request = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--display-test-disk".into(),
+            disk.to_string_lossy().into_owned(),
+            "--display-test-sha256".into(),
+            digest.into(),
+        ])
+        .unwrap();
+        if !plan
+            .argv
+            .iter()
+            .any(|argument| argument == "--reset-restarts")
+        {
+            plan.argv
+                .extend(["--reset-restarts".to_owned(), "unlimited".to_owned()]);
+        }
+        plan.argv.extend([
+            "--stop-on-sigterm".to_owned(),
+            "--stop-on-parent-exit".to_owned(),
+        ]);
+        append_display_test_args(&mut plan.argv, &request, true);
+        assert!(crate::firmware_boot::display_test_disk_args_valid(
+            &plan.argv[2..]
+        ));
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|pair| pair == ["--display-test-disk", disk.to_str().unwrap()])
+        );
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|pair| pair == ["--display-test-sha256", digest])
+        );
+    }
+
+    #[test]
     fn fast_storage_is_an_explicit_flag() {
         let scratch = Scratch::new();
         let _layout = private_bundle(&scratch);
@@ -1168,6 +1376,115 @@ mod tests {
         assert!(!request.fast_storage, "the default stays read-only");
         let request = parse(&["--bundle".into(), bundle, "--fast-storage".into()]).unwrap();
         assert!(request.fast_storage);
+    }
+
+    #[test]
+    fn display_test_disk_flags_are_paired_and_forwarded_only_for_installed_runs() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let bundle = layout.root().to_string_lossy().into_owned();
+        let image = scratch.0.join("display.raw");
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let base = vec!["--bundle".into(), bundle.clone()];
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        image.to_string_lossy().into_owned()
+                    ]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec!["--display-test-sha256".into(), digest.into()]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        "relative.raw".into(),
+                        "--display-test-sha256".into(),
+                        digest.into()
+                    ]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        image.to_string_lossy().into_owned(),
+                        "--display-test-sha256".into(),
+                        "z".repeat(64),
+                    ],
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+
+        let args = [
+            base,
+            vec![
+                "--display-test-disk".into(),
+                image.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+            ],
+        ]
+        .concat();
+        let request = parse(&args).unwrap();
+        let mut installed_argv = Vec::new();
+        append_display_test_args(&mut installed_argv, &request, true);
+        assert_eq!(
+            installed_argv,
+            [
+                "--display-test-disk",
+                image.to_string_lossy().as_ref(),
+                "--display-test-sha256",
+                digest,
+            ]
+        );
+        let mut install_argv = Vec::new();
+        append_display_test_args(&mut install_argv, &request, false);
+        assert!(install_argv.is_empty());
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: manual_state(),
+                    resume: false
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
