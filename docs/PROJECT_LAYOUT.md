@@ -155,10 +155,14 @@ SUBMIT используется тот же контроль диапазона 
 только разрешение продолжить исполнение после TARGET.
 
 Для S10B `tools/build/build_stage10_graphics_probe.py` собирает
-[собственную программу x86](../tests/fixtures/guest/stage10/README.md)
-без ОС. Она исполняется только на стенде с отдельной картой памяти.
-Контроллер `crates/od-host/src/graphics_lab/display/client.rs` запускает
-интерпретатор `od-isa` и передаёт работу backend после выхода из MMIO.
+[две программы x86 без ОС](../tests/fixtures/guest/stage10/README.md).
+Они исполняются на стенде с отдельной картой памяти. Контроллер
+`crates/od-host/src/graphics_lab/display/client.rs` запускает
+`graphics_probe.bin` для сцен A и B. В тестах восстановления
+`crates/od-host/src/graphics_lab/display/tests/recovery.rs` между двумя
+запусками сцены исполняется `graphics_recovery.bin` для проверки ACK
+и RESET. В обоих случаях инструкции исполняет интерпретатор `od-isa`,
+владелец обращается к Metal после выхода из MMIO.
 
 Документы и fixture этапа 5 ([план](plans/STAGE_5.md)): отчёт `reports/STAGE_5_REPORT.md`, Linux stand `testing/LINUX_STAND.md` (S5-01), детерминированная сборка rootfs/kernel/initramfs `tools/build/build_stage5_rootfs.py` и `tools/build/build_stage5_initramfs.py`, отдельные парные tests `tools/build/test_build_stage5_rootfs.py` и `tools/build/test_build_stage5_initramfs.py`, guest fixture provenance `../tests/fixtures/guest/stage5/README.md`, pinned package locks `tools/build/stage5_*_packages.json` и saved diagnostics/evidence в `reports/data/stage5/`. Артефакты сборки остаются в ignored `work/stage5/`; наличие fixture не означает загрузку Linux-гостя или принятие сценариев.
 
