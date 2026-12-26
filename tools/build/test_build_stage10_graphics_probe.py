@@ -71,6 +71,32 @@ class Stage10GraphicsProbeBuilderTest(unittest.TestCase):
         self.assertIn(bytes.fromhex("4539ea"), code)  # cmp r10d, r13d
         self.assertIn(bytes.fromhex("4539f2"), code)  # cmp r10d, r14d
 
+    def test_recovery_fixture_is_exactly_the_generated_code(self) -> None:
+        code, manifest = BUILDER.build_recovery()
+        self.assertEqual((FIXTURES / "graphics_recovery.bin").read_bytes(), code)
+        self.assertEqual(
+            json.loads((FIXTURES / "graphics_recovery.json").read_text(encoding="utf-8")),
+            manifest,
+        )
+        self.assertEqual(manifest["code_bytes"], len(code))
+        self.assertEqual(manifest["fixture_sha256"], hashlib.sha256(code).hexdigest())
+        self.assertLess(len(code), 0x20000 - BUILDER.RIP)
+
+    def test_recovery_manifest_covers_both_baselines_and_loss_states(self) -> None:
+        code, manifest = BUILDER.build_recovery()
+        self.assertGreater(len(code), 0)
+        self.assertEqual(manifest["loss_state_register"],
+                         "R8D: 0=EMPTY, 1=PENDING, 2=DONE; all other registers start at zero")
+        self.assertEqual(manifest["setup"]["target_object"], {"A": 5, "B": 12})
+        self.assertEqual(manifest["initial_state"]["empty"]["last"], {"A": 6, "B": 13})
+        self.assertEqual(manifest["initial_state"]["pending"]["status"], 16)
+        self.assertEqual(manifest["initial_state"]["done"]["status"], 0)
+        self.assertEqual(manifest["reset_poll_limit"], 4096)
+        self.assertEqual(manifest["reset_failure_hlt"],
+                         {"timeout": "0x563", "disabled": "0x564", "unexpected_state": "0x565"})
+        self.assertEqual(manifest["success_rax"], 0)
+        self.assertIn("ACK -> EMPTY and IMAGE hidden", manifest["recovery_sequence"]["DONE"][2])
+
     def test_command_line_output_is_reproducible(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
@@ -82,6 +108,10 @@ class Stage10GraphicsProbeBuilderTest(unittest.TestCase):
                              (FIXTURES / "graphics_probe.bin").read_bytes())
             self.assertEqual((Path(directory) / "graphics_probe.json").read_bytes(),
                              (FIXTURES / "graphics_probe.json").read_bytes())
+            self.assertEqual((Path(directory) / "graphics_recovery.bin").read_bytes(),
+                             (FIXTURES / "graphics_recovery.bin").read_bytes())
+            self.assertEqual((Path(directory) / "graphics_recovery.json").read_bytes(),
+                             (FIXTURES / "graphics_recovery.json").read_bytes())
 
 
 if __name__ == "__main__":

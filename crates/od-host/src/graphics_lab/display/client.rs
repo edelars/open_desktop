@@ -891,7 +891,7 @@ fn read_reg(bus: &mut MachineBus, address: u64) -> Result<u32, ClientError> {
         .map_err(|error| ClientError::Memory(format!("register read failed: {error:?}")))
 }
 
-fn write_ram(bus: &mut MachineBus, gpa: u64, bytes: &[u8]) -> Result<(), ClientError> {
+pub(super) fn write_ram(bus: &mut MachineBus, gpa: u64, bytes: &[u8]) -> Result<(), ClientError> {
     for (index, chunk) in bytes.chunks(4).enumerate() {
         let mut word = [0; 4];
         word[..chunk.len()].copy_from_slice(chunk);

@@ -370,6 +370,267 @@ def assemble_probe() -> bytes:
     return p.finish()
 
 
+def assemble_recovery_probe() -> bytes:
+    """Build the post-loss guest; the harness enters it with only R8D set."""
+    p = Program()
+    p.imm(6, DISPLAY)
+    p.imm(7, GRAPHICS)
+    p.check_eq(7, 0x00, MAGIC, 0x501)
+    p.check_eq(7, 0x04, GRAPHICS_VERSION, 0x502)
+    p.read(7, 0x0C, 12)
+    p.check_eq(7, 0x0C, 1, 0x503)
+    p.check_eq(7, 0x08, 2, 0x504)  # LOST
+    p.check_eq(7, 0x2C, 16, 0x505)  # FAULT=DEVICE_LOST
+    p.read(7, 0x30, 14)  # Preserve LAST across the entire LOST sequence.
+
+    def emit_lost_snapshot(prefix: str, diagnostic: int) -> None:
+        p.compare(8, 0)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_empty")
+        p.compare(8, 1)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_pending")
+        p.compare(8, 2)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_done")
+        p.imm(0, diagnostic)
+        p.a.emit(0xF4)
+
+        p.label(f"{prefix}_empty")
+        p.check_eq(7, 0x20, SLOT_EMPTY, diagnostic + 1)
+        p.mfence()
+        p.check_eq(7, 0x24, 0, diagnostic + 2)
+        p.check_eq(7, 0x28, 0, diagnostic + 3)
+        p.check_eq_reg(7, 0x30, 14, diagnostic + 4)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_join")
+
+        p.label(f"{prefix}_pending")
+        p.check_eq(7, 0x20, SLOT_DONE, diagnostic + 5)
+        p.mfence()
+        p.check_eq_reg(7, 0x24, 14, diagnostic + 6)
+        p.check_eq(7, 0x28, 16, diagnostic + 7)
+        p.check_eq_reg(7, 0x30, 14, diagnostic + 8)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_join")
+
+        p.label(f"{prefix}_done")
+        p.check_eq(7, 0x20, SLOT_DONE, diagnostic + 9)
+        p.mfence()
+        p.check_eq_reg(7, 0x24, 14, diagnostic + 10)
+        p.check_eq(7, 0x28, 0, diagnostic + 11)
+        p.check_eq_reg(7, 0x30, 14, diagnostic + 12)
+        p.label(f"{prefix}_join")
+
+    def derive_target(prefix: str) -> None:
+        p.compare(8, 0)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_empty")
+        p.compare(14, 7)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_target")
+        p.compare(14, 14)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_target")
+        p.imm(0, 0x507)
+        p.a.emit(0xF4)
+        p.label(f"{prefix}_empty")
+        p.compare(14, 6)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_target")
+        p.compare(14, 13)
+        p.a.jump32(b"\x0F\x85", f"{prefix}_bad_last")
+        p.a.jump32(b"\x0F\x84", f"{prefix}_target")
+        p.label(f"{prefix}_bad_last")
+        p.imm(0, 0x508)
+        p.a.emit(0xF4)
+        p.label(f"{prefix}_target")
+        p.a.emit(0x45, 0x89, 0xF7)  # mov r15d, r14d
+        p.a.emit(0x41, 0x83, 0xEF, 0x01)  # sub r15d, 1
+        p.compare(8, 0)
+        p.a.jump32(b"\x0F\x84", f"{prefix}_done")
+        p.a.emit(0x41, 0x83, 0xEF, 0x01)  # pending/done object is LAST - 2
+        p.label(f"{prefix}_done")
+
+    emit_lost_snapshot("initial", 0x510)
+    derive_target("target")
+
+    # A stale RESET must not change LOST state or its slot/fence/status/LAST snapshot.
+    p.store_imm(7, 0x14, 0)
+    p.mfence()
+    p.store_imm(7, 0x18, 4)
+    p.mfence()
+    p.check_eq(7, 0x1C, 3, 0x520)  # STALE_EPOCH
+    p.check_eq(7, 0x08, 2, 0x521)
+    p.check_eq(7, 0x2C, 16, 0x522)
+    emit_lost_snapshot("stale", 0x523)
+
+    # Correct-epoch RESET is BUSY with a completed PENDING-loss or DONE slot.
+    p.compare(8, 0)
+    p.a.jump32(b"\x0F\x84", "skip_busy_reset")
+    p.write_reg(7, 0x14, 12)
+    p.mfence()
+    p.store_imm(7, 0x18, 4)
+    p.mfence()
+    p.check_eq(7, 0x1C, 4, 0x530)  # BUSY
+    p.check_eq(7, 0x08, 2, 0x531)
+    p.compare(8, 1)
+    p.a.jump32(b"\x0F\x84", "busy_pending")
+    p.check_eq(7, 0x20, SLOT_DONE, 0x533)
+    p.mfence()
+    p.check_eq_reg(7, 0x24, 14, 0x532)
+    p.check_eq(7, 0x28, 0, 0x534)
+    p.check_eq_reg(7, 0x30, 14, 0x535)
+    p.a.jump32(b"\x0F\x84", "skip_busy_reset")
+    p.label("busy_pending")
+    p.check_eq(7, 0x20, SLOT_DONE, 0x536)
+    p.mfence()
+    p.check_eq_reg(7, 0x24, 14, 0x539)
+    p.check_eq(7, 0x28, 16, 0x537)
+    p.check_eq_reg(7, 0x30, 14, 0x538)
+    p.label("skip_busy_reset")
+
+    # Read FENCE only after MFENCE, then ACK retained slots. DONE must hide its IMAGE after ACK.
+    p.compare(8, 0)
+    p.a.jump32(b"\x0F\x84", "skip_ack")
+    p.mfence()
+    p.read(7, 0x24, 13)
+    p.check_eq_reg(7, 0x24, 13, 0x540)
+    p.compare(8, 2)
+    p.a.jump32(b"\x0F\x85", "ack_slot")
+    p.imm(6, IMAGE)
+    p.read(6, 0, 10)
+    p.compare(10, 0)
+    p.a.jump32(b"\x0F\x85", "ack_slot")
+    p.imm(0, 0x541)
+    p.a.emit(0xF4)
+    p.label("ack_slot")
+    p.write_reg(7, 0x34, 13)
+    p.write_reg(7, 0x14, 12)
+    p.mfence()
+    p.store_imm(7, 0x18, 3)
+    p.mfence()
+    p.check_eq(7, 0x1C, 0, 0x542)
+    p.check_eq(7, 0x20, SLOT_EMPTY, 0x543)
+    p.mfence()
+    p.check_eq(7, 0x24, 0, 0x544)
+    p.check_eq(7, 0x28, 0, 0x545)
+    p.check_eq(7, 0x2C, 16, 0x546)
+    p.check_eq_reg(7, 0x30, 14, 0x547)
+    p.compare(8, 2)
+    p.a.jump32(b"\x0F\x85", "skip_image_hidden")
+    p.imm(6, IMAGE)
+    p.check_eq(6, 0, 0, 0x548)
+    p.label("skip_image_hidden")
+    p.label("skip_ack")
+
+    # Derive the next ID and TARGET object from preserved LAST; rejection must not consume it.
+    p.a.emit(0x45, 0x89, 0xF5)  # mov r13d, r14d
+    p.a.emit(0x41, 0x83, 0xC5, 0x01)  # add r13d, 1
+    for offset, value in ((0x40, 0), (0x44, 7), (0x48, 0), (0x4C, 0), (0x50, 0),
+                          (0x54, 0), (0x58, 0), (0x5C, 0), (0x60, 0)):
+        p.store_imm(7, offset, value)
+    p.write_reg(7, 0x40, 13)
+    p.write_reg(7, 0x48, 15)
+    p.write_reg(7, 0x14, 12)
+    p.mfence()
+    p.store_imm(7, 0x18, 2)
+    p.mfence()
+    p.check_eq(7, 0x1C, 16, 0x550)  # DEVICE_LOST
+    p.check_eq(7, 0x08, 2, 0x551)
+    p.check_eq(7, 0x20, SLOT_EMPTY, 0x552)
+    p.mfence()
+    p.check_eq(7, 0x24, 0, 0x553)
+    p.check_eq(7, 0x28, 0, 0x554)
+    p.check_eq(7, 0x2C, 16, 0x555)
+    p.check_eq_reg(7, 0x30, 14, 0x556)
+
+    # Successful RESET clears device state and increments EPOCH. Observe RESETTING and bound OFF polling.
+    p.write_reg(7, 0x14, 12)
+    p.mfence()
+    p.store_imm(7, 0x18, 4)
+    p.mfence()
+    p.check_eq(7, 0x1C, 0, 0x560)
+    p.check_eq(7, 0x08, 3, 0x561)  # RESETTING must be visible before owner completion.
+    p.check_eq(7, 0x0C, 2, 0x562)
+    p.imm(15, 4096)
+    p.label("reset_poll")
+    p.mfence()
+    p.read(7, 0x08, 10)
+    p.compare(10, 0)
+    p.a.jump32(b"\x0F\x84", "reset_off")
+    p.compare(10, 4)
+    p.a.jump32(b"\x0F\x84", "reset_disabled")
+    p.compare(10, 3)
+    p.a.jump32(b"\x0F\x85", "reset_bad_state")
+    p.a.emit(0x41, 0xFF, 0xCF)  # dec r15d
+    p.compare(15, 0)
+    p.a.jump32(b"\x0F\x85", "reset_poll")
+    p.imm(0, 0x563)
+    p.a.emit(0xF4)
+    p.label("reset_disabled")
+    p.imm(0, 0x564)
+    p.a.emit(0xF4)
+    p.label("reset_bad_state")
+    p.imm(0, 0x565)
+    p.a.emit(0xF4)
+    p.label("reset_off")
+    p.check_eq(7, 0x08, 0, 0x567)
+    p.check_eq(7, 0x0C, 2, 0x568)
+    p.check_eq(7, 0x1C, 0, 0x569)
+    p.check_eq(7, 0x20, SLOT_EMPTY, 0x56A)
+    p.check_eq(7, 0x24, 0, 0x56B)
+    p.check_eq(7, 0x28, 0, 0x56C)
+    p.check_eq(7, 0x2C, 0, 0x56D)
+    p.check_eq(7, 0x30, 0, 0x56E)
+    p.imm(0, SUCCESS_RAX)
+    p.a.emit(0xF4)
+    return p.finish()
+
+def build_recovery() -> tuple[bytes, dict]:
+    code = assemble_recovery_probe()
+    manifest = {
+        "schema_version": 1,
+        "name": "Stage10GraphicsRecoveryProbeV1",
+        "generator": "tools/build/build_stage10_graphics_probe.py",
+        "command": "python3 tools/build/build_stage10_graphics_probe.py --output-dir tests/fixtures/guest/stage10",
+        "fixture": "graphics_recovery.bin",
+        "fixture_format": "raw executable bytes loaded at GPA 0x9000; harness supplies a LOST graphics device",
+        "entry_gpa": RIP,
+        "loss_state_register": "R8D: 0=EMPTY, 1=PENDING, 2=DONE; all other registers start at zero",
+        "setup": {
+            "scene_a_last_before_recovery": 4,
+            "scene_b_last_before_recovery": 11,
+            "target_object": {"A": 5, "B": 12},
+            "target_fence": {"A": 5, "B": 12},
+            "clear_fence": {"A": 6, "B": 13},
+            "present_fence": {"A": 7, "B": 14},
+        },
+        "initial_state": {
+            "epoch": 1,
+            "state": "LOST",
+            "fault": "DEVICE_LOST (16)",
+            "empty": {"slot": SLOT_EMPTY, "fence": 0, "status": 0, "last": {"A": 6, "B": 13}},
+            "pending": {"slot": SLOT_DONE, "fence": {"A": 7, "B": 14}, "status": 16,
+                        "last": {"A": 7, "B": 14}},
+            "done": {"slot": SLOT_DONE, "fence": {"A": 7, "B": 14}, "status": 0,
+                     "last": {"A": 7, "B": 14}},
+        },
+        "recovery_sequence": {
+            "EMPTY": ["RESET EXPECT=0 -> STALE_EPOCH (3)",
+                      "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-1 -> DEVICE_LOST (16), queue unchanged",
+                      "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"],
+            "PENDING": ["RESET EXPECT=0 -> STALE_EPOCH (3)",
+                        "RESET EXPECT=1 -> BUSY (4)", "MFENCE, read FENCE, ACK -> EMPTY",
+                        "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-2 -> DEVICE_LOST (16), queue unchanged",
+                        "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"],
+            "DONE": ["RESET EXPECT=0 -> STALE_EPOCH (3)",
+                     "RESET EXPECT=1 -> BUSY (4)", "MFENCE, read FENCE, ACK -> EMPTY and IMAGE hidden",
+                     "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-2 -> DEVICE_LOST (16), queue unchanged",
+                     "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"],
+        },
+        "reset_poll_limit": 4096,
+        "reset_poll_states": {"RESETTING": 3, "OFF": 0, "DISABLED": 4},
+        "reset_failure_hlt": {"timeout": "0x563", "disabled": "0x564", "unexpected_state": "0x565"},
+        "status_values": {"OK": 0, "STALE_EPOCH": 3, "BUSY": 4, "DEVICE_LOST": 16},
+        "success_rax": 0,
+        "failure_rax": "fixed diagnostic ID and HLT",
+        "code_bytes": len(code),
+        "fixture_sha256": sha256(code),
+    }
+    return code, manifest
+
 def build() -> tuple[bytes, dict]:
     code = assemble_probe()
     manifest = {
@@ -413,10 +674,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     image, manifest = build()
+    recovery_image, recovery_manifest = build_recovery()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "graphics_probe.bin").write_bytes(image)
     (args.output_dir / "graphics_probe.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"fixture_sha256={manifest['fixture_sha256']} code_bytes={manifest['code_bytes']}")
+    (args.output_dir / "graphics_recovery.bin").write_bytes(recovery_image)
+    (args.output_dir / "graphics_recovery.json").write_text(
+        json.dumps(recovery_manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"graphics_probe_sha256={manifest['fixture_sha256']} code_bytes={manifest['code_bytes']}")
+    print(f"graphics_recovery_sha256={recovery_manifest['fixture_sha256']} "
+          f"code_bytes={recovery_manifest['code_bytes']}")
     return 0
 
 

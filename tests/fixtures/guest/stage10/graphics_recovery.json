@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "name": "Stage10GraphicsRecoveryProbeV1",
+  "generator": "tools/build/build_stage10_graphics_probe.py",
+  "command": "python3 tools/build/build_stage10_graphics_probe.py --output-dir tests/fixtures/guest/stage10",
+  "fixture": "graphics_recovery.bin",
+  "fixture_format": "raw executable bytes loaded at GPA 0x9000; harness supplies a LOST graphics device",
+  "entry_gpa": 36864,
+  "loss_state_register": "R8D: 0=EMPTY, 1=PENDING, 2=DONE; all other registers start at zero",
+  "setup": {
+    "scene_a_last_before_recovery": 4,
+    "scene_b_last_before_recovery": 11,
+    "target_object": {
+      "A": 5,
+      "B": 12
+    },
+    "target_fence": {
+      "A": 5,
+      "B": 12
+    },
+    "clear_fence": {
+      "A": 6,
+      "B": 13
+    },
+    "present_fence": {
+      "A": 7,
+      "B": 14
+    }
+  },
+  "initial_state": {
+    "epoch": 1,
+    "state": "LOST",
+    "fault": "DEVICE_LOST (16)",
+    "empty": {
+      "slot": 0,
+      "fence": 0,
+      "status": 0,
+      "last": {
+        "A": 6,
+        "B": 13
+      }
+    },
+    "pending": {
+      "slot": 2,
+      "fence": {
+        "A": 7,
+        "B": 14
+      },
+      "status": 16,
+      "last": {
+        "A": 7,
+        "B": 14
+      }
+    },
+    "done": {
+      "slot": 2,
+      "fence": {
+        "A": 7,
+        "B": 14
+      },
+      "status": 0,
+      "last": {
+        "A": 7,
+        "B": 14
+      }
+    }
+  },
+  "recovery_sequence": {
+    "EMPTY": [
+      "RESET EXPECT=0 -> STALE_EPOCH (3)",
+      "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-1 -> DEVICE_LOST (16), queue unchanged",
+      "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"
+    ],
+    "PENDING": [
+      "RESET EXPECT=0 -> STALE_EPOCH (3)",
+      "RESET EXPECT=1 -> BUSY (4)",
+      "MFENCE, read FENCE, ACK -> EMPTY",
+      "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-2 -> DEVICE_LOST (16), queue unchanged",
+      "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"
+    ],
+    "DONE": [
+      "RESET EXPECT=0 -> STALE_EPOCH (3)",
+      "RESET EXPECT=1 -> BUSY (4)",
+      "MFENCE, read FENCE, ACK -> EMPTY and IMAGE hidden",
+      "PRESENT EXPECT=1 ID=LAST+1 OBJECT=LAST-2 -> DEVICE_LOST (16), queue unchanged",
+      "RESET EXPECT=1 -> RESETTING, EPOCH=2, OFF"
+    ]
+  },
+  "reset_poll_limit": 4096,
+  "reset_poll_states": {
+    "RESETTING": 3,
+    "OFF": 0,
+    "DISABLED": 4
+  },
+  "reset_failure_hlt": {
+    "timeout": "0x563",
+    "disabled": "0x564",
+    "unexpected_state": "0x565"
+  },
+  "status_values": {
+    "OK": 0,
+    "STALE_EPOCH": 3,
+    "BUSY": 4,
+    "DEVICE_LOST": 16
+  },
+  "success_rax": 0,
+  "failure_rax": "fixed diagnostic ID and HLT",
+  "code_bytes": 1881,
+  "fixture_sha256": "5357c709ca76a370a9c10cfa28b8e978ec0cf906049c2a43afaa9dee46f49d21"
+}

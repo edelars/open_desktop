@@ -3,7 +3,8 @@
 use super::lifetime::{Probe, Snapshot};
 use super::*;
 use od_machine::graphics_lab::{
-    GraphicsCompletion, GraphicsOperation, GraphicsState, GraphicsStatus, GraphicsWork,
+    GraphicsCompletion, GraphicsOperation, GraphicsSlotState, GraphicsState, GraphicsStatus,
+    GraphicsWork, GraphicsWorkKey,
 };
 use std::ptr;
 use std::thread;
@@ -17,6 +18,302 @@ const B_MODE: DisplayMode = DisplayMode {
 };
 const RESET_ACTION: u32 = 4;
 const RESET_TIMEOUT_MS: u64 = 2_000;
+const RECOVERY_GUEST_RIP: u64 = 0x9000;
+const RECOVERY_GUEST_STEP_LIMIT: u64 = 200_000;
+const RECOVERY_GUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestAccess {
+    write: bool,
+    offset: u64,
+    value: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestQueueAction {
+    action: u32,
+    epoch: u32,
+    state: u32,
+    result: u32,
+    slot: u32,
+    fence: u32,
+    status: u32,
+    fault: u32,
+    last: u32,
+}
+
+#[derive(Debug)]
+struct RecoveryGuestTrace {
+    accesses: Vec<GuestAccess>,
+    actions: Vec<GuestQueueAction>,
+    reset_started_ms: Option<u64>,
+    reset_key: Option<GraphicsWorkKey>,
+    reset_completed: bool,
+    steps: u64,
+    hlt_status: u32,
+    saw_resetting_read: bool,
+    saw_off_read: bool,
+    saw_disabled_read: bool,
+    saw_epoch_2_read: bool,
+}
+
+struct RecoveryGuestMemory<'a> {
+    bus: super::super::BusMemory<'a>,
+    accesses: &'a mut Vec<GuestAccess>,
+}
+
+impl od_isa::GuestMemory for RecoveryGuestMemory<'_> {
+    fn fetch(
+        &mut self,
+        address: u64,
+        context: od_isa::AccessContext,
+    ) -> Result<u8, od_isa::MemoryError> {
+        od_isa::GuestMemory::fetch(&mut self.bus, address, context)
+    }
+
+    fn read(
+        &mut self,
+        address: u64,
+        context: od_isa::AccessContext,
+        destination: &mut [u8],
+    ) -> Result<(), od_isa::MemoryError> {
+        od_isa::GuestMemory::read(&mut self.bus, address, context, destination)?;
+        if address >= LAB_BASE && address < LAB_BASE + LAB_SIZE && destination.len() == 4 {
+            self.accesses.push(GuestAccess {
+                write: false,
+                offset: address - LAB_BASE,
+                value: u32::from_le_bytes(destination.try_into().unwrap()),
+            });
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        address: u64,
+        context: od_isa::AccessContext,
+        source: &[u8],
+    ) -> Result<(), od_isa::MemoryError> {
+        if address >= LAB_BASE && address < LAB_BASE + LAB_SIZE && source.len() == 4 {
+            let offset = address - LAB_BASE;
+            let value = u32::from_le_bytes(source.try_into().unwrap());
+            self.accesses.push(GuestAccess {
+                write: true,
+                offset,
+                value,
+            });
+        }
+        od_isa::GuestMemory::write(&mut self.bus, address, context, source)
+    }
+
+    fn mfence(&mut self, context: od_isa::AccessContext) -> Result<(), od_isa::MemoryError> {
+        od_isa::GuestMemory::mfence(&mut self.bus, context)
+    }
+}
+
+fn recovery_guest_queue_action(lab: &mut DisplayGraphicsLab, action: u32) -> GuestQueueAction {
+    GuestQueueAction {
+        action,
+        epoch: super::read_reg(&mut lab.bus, LAB_BASE + 0x0c),
+        state: super::read_reg(&mut lab.bus, LAB_BASE + 0x08),
+        result: super::read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+        slot: super::read_reg(&mut lab.bus, LAB_BASE + 0x20),
+        fence: super::read_reg(&mut lab.bus, LAB_BASE + 0x24),
+        status: super::read_reg(&mut lab.bus, LAB_BASE + 0x28),
+        fault: super::read_reg(&mut lab.bus, LAB_BASE + 0x2c),
+        last: super::read_reg(&mut lab.bus, LAB_BASE + 0x30),
+    }
+}
+
+fn assert_guest_queue_action(
+    actual: GuestQueueAction,
+    action: u32,
+    epoch: u32,
+    state: GraphicsState,
+    result: GraphicsStatus,
+    slot: u32,
+    fence: u32,
+    status: GraphicsStatus,
+    fault: GraphicsStatus,
+    last: u32,
+) {
+    assert_eq!(
+        actual,
+        GuestQueueAction {
+            action,
+            epoch,
+            state: state as u32,
+            result: result as u32,
+            slot,
+            fence,
+            status: status as u32,
+            fault: fault as u32,
+            last,
+        }
+    );
+}
+
+fn run_recovery_guest(
+    owner: &mut RecoveryOwner,
+    loss_state: u32,
+    reset_failure_site: u32,
+    mut after_action: impl FnMut(&mut DisplayGraphicsLab, &GuestQueueAction),
+) -> RecoveryGuestTrace {
+    assert!(loss_state <= 2);
+    let program =
+        include_bytes!("../../../../../../tests/fixtures/guest/stage10/graphics_recovery.bin");
+    super::super::client::write_ram(&mut owner.lab.bus, RECOVERY_GUEST_RIP, program)
+        .unwrap_or_else(|error| panic!("recovery guest RAM load failed: {error:?}"));
+
+    let mut cpu = od_isa::LongModeState::default();
+    cpu.rip = RECOVERY_GUEST_RIP;
+    cpu.gpr[8] = u64::from(loss_state);
+    cpu.activity = Some(od_isa::CpuActivity::Running);
+    cpu.sti_shadow = Some(od_isa::StiShadow::Clear);
+    cpu.rflags &= !(1 << 10);
+    let access_context = od_isa::AccessContext {
+        mode: od_isa::InstructionMode::Long64,
+        privilege: od_isa::PrivilegeLevel::Ring0,
+        origin: od_isa::AccessOrigin::Explicit,
+    };
+    let deadline = Instant::now() + RECOVERY_GUEST_TIMEOUT;
+    let mut trace = RecoveryGuestTrace {
+        accesses: Vec::new(),
+        actions: Vec::new(),
+        reset_started_ms: None,
+        reset_key: None,
+        reset_completed: false,
+        steps: 0,
+        hlt_status: 0,
+        saw_resetting_read: false,
+        saw_off_read: false,
+        saw_disabled_read: false,
+        saw_epoch_2_read: false,
+    };
+    let mut reset_work = None;
+
+    loop {
+        if Instant::now() >= deadline {
+            panic!("recovery guest exceeded its wall timeout: {trace:?}");
+        }
+        assert!(trace.steps < RECOVERY_GUEST_STEP_LIMIT, "{trace:?}");
+        owner.lab.graphics.tick_to(elapsed_ms(&owner.lab)).unwrap();
+        let before_access = trace.accesses.len();
+        let outcome = {
+            let mut memory = RecoveryGuestMemory {
+                bus: super::super::BusMemory(&mut owner.lab.bus),
+                accesses: &mut trace.accesses,
+            };
+            let outcome = od_isa::execute::step(&mut cpu, &mut memory, access_context)
+                .expect("recovery guest x86 step");
+            match outcome {
+                od_isa::execute::StepOutcome::Unsupported { opcode: 0xf4 } => {
+                    od_isa::execute::step_with_halt_profile(
+                        &mut cpu,
+                        &mut memory,
+                        access_context,
+                        &od_isa::HaltProfile::Long64V1,
+                    )
+                    .expect("recovery guest HLT")
+                }
+                other => other,
+            }
+        };
+        trace.steps += 1;
+
+        let new_accesses = &trace.accesses[before_access..];
+        if let Some(action) = new_accesses
+            .iter()
+            .find(|access| access.write && access.offset == 0x18)
+        {
+            let snapshot = recovery_guest_queue_action(&mut owner.lab, action.value);
+            trace.actions.push(snapshot);
+            after_action(&mut owner.lab, &snapshot);
+            if action.value == RESET_ACTION
+                && trace.actions.last().is_some_and(|entry| {
+                    entry.state == GraphicsState::Resetting as u32
+                        && entry.result == GraphicsStatus::Ok as u32
+                })
+            {
+                trace.reset_started_ms = Some(elapsed_ms(&owner.lab));
+            }
+        }
+        if new_accesses.iter().any(|access| {
+            !access.write
+                && access.offset == 0x08
+                && access.value == GraphicsState::Resetting as u32
+        }) {
+            trace.saw_resetting_read = true;
+        }
+        if new_accesses.iter().any(|access| {
+            !access.write && access.offset == 0x08 && access.value == GraphicsState::Off as u32
+        }) {
+            trace.saw_off_read = true;
+        }
+        if new_accesses.iter().any(|access| {
+            !access.write && access.offset == 0x08 && access.value == GraphicsState::Disabled as u32
+        }) {
+            trace.saw_disabled_read = true;
+        }
+        if new_accesses
+            .iter()
+            .any(|access| !access.write && access.offset == 0x0c && access.value == 2)
+        {
+            trace.saw_epoch_2_read = true;
+        }
+
+        if let Some(work) = owner.lab.graphics.take_work() {
+            assert!(reset_work.is_none(), "recovery guest issued duplicate work");
+            assert!(matches!(work.operation, GraphicsOperation::Reset));
+            assert_eq!(work.key.fence, 0);
+            trace.reset_key = Some(work.key);
+            reset_work = Some(work);
+        }
+        if reset_work.is_some() && trace.saw_resetting_read {
+            let work = reset_work.take().unwrap();
+            if reset_failure_site == 0 {
+                assert!(owner.wait_and_finish_reset(&work));
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(RESET_TIMEOUT_MS);
+                while Instant::now() < deadline
+                    && super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08)
+                        == GraphicsState::Resetting as u32
+                {
+                    let _ =
+                        owner.finish_reset_at_with_failure(&work, elapsed_ms, reset_failure_site);
+                    if super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08)
+                        == GraphicsState::Disabled as u32
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+                    GraphicsState::Disabled as u32
+                );
+            }
+            trace.reset_completed = true;
+        }
+
+        match outcome {
+            od_isa::execute::StepOutcome::Advanced | od_isa::execute::StepOutcome::Branched => {
+                if cpu.activity == Some(od_isa::CpuActivity::Halted) {
+                    trace.hlt_status = cpu.gpr[0] as u32;
+                    break;
+                }
+            }
+            od_isa::execute::StepOutcome::Halted => {
+                trace.hlt_status = cpu.gpr[0] as u32;
+                break;
+            }
+            od_isa::execute::StepOutcome::RepIterationBudgetExhausted => {}
+            other => panic!("recovery guest stopped with {other:?}"),
+        }
+    }
+    assert!(reset_work.is_none(), "guest halted before RESET retired");
+    trace
+}
 
 type NativeContext = super::super::super::MetalContext;
 
@@ -547,6 +844,10 @@ fn read_image(lab: &mut DisplayGraphicsLab, byte_len: usize) -> Vec<u8> {
 }
 
 fn run_signal_loss_case(scene: u32, loss_state: u32) {
+    run_signal_loss_case_with_reset_failure(scene, loss_state, 0);
+}
+
+fn run_signal_loss_case_with_reset_failure(scene: u32, loss_state: u32, reset_failure_site: u32) {
     const FIRST_CLEAR: u32 = 0xff70_1919;
     const INTERMEDIATE_CLEAR: u32 = 0xffa7_21e4;
     const REPEAT_CLEAR: u32 = 0xffd0_7a28;
@@ -615,7 +916,6 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
     );
     assert_eq!(owner.lab.display.frame_generation(), 1);
     assert_guest_frame(&mut owner.lab, scene, 1, FIRST_CLEAR);
-
     if loss_state == 1 {
         assert!(
             !owner
@@ -624,80 +924,205 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
                 .complete(pending.as_ref().unwrap().key, GraphicsCompletion::ok())
         );
     }
-    if loss_state != 0 {
-        let epoch = super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x0c);
-        super::write_queue(&mut owner.lab, 0x14, epoch);
-        super::write_queue(&mut owner.lab, 0x18, RESET_ACTION);
-        assert_eq!(
-            super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x1c),
-            GraphicsStatus::Busy as u32
-        );
-        assert_eq!(
-            super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x24),
-            present_fence
-        );
-    }
-    if loss_state == 2 {
-        assert_eq!(
-            read_image(&mut owner.lab, B_MODE.frame_bytes() as usize),
-            super::super::super::expected_bgrx(B_MODE.width, B_MODE.height, INTERMEDIATE_CLEAR,)
-                .unwrap()
-        );
-    }
-    if loss_state != 0 {
-        super::ack(&mut owner.lab, present_fence);
-    }
-    if loss_state == 2 {
-        assert!(
-            read_image(&mut owner.lab, B_MODE.frame_bytes() as usize)
-                .into_iter()
-                .all(|byte| byte == 0)
-        );
-    }
 
-    assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x20), 0);
-    assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x24), 0);
-    let last_before_reset = if loss_state == 0 {
-        first_fence + 1
+    let lost_last = if scene == 1 {
+        if loss_state == 0 { 6 } else { 7 }
+    } else if loss_state == 0 {
+        13
     } else {
-        present_fence
+        14
     };
+    let mut saw_done_image_before_guest_ack = false;
+    let trace = run_recovery_guest(&mut owner, loss_state, reset_failure_site, |lab, action| {
+        if loss_state == 2
+            && action.action == RESET_ACTION
+            && action.result == GraphicsStatus::Busy as u32
+        {
+            let expected =
+                super::super::super::expected_bgrx(B_MODE.width, B_MODE.height, INTERMEDIATE_CLEAR)
+                    .unwrap();
+            assert_eq!(read_image(lab, expected.len()), expected);
+            saw_done_image_before_guest_ack = true;
+        }
+        if loss_state == 2 && action.action == 3 {
+            assert!(
+                read_image(lab, B_MODE.frame_bytes() as usize)
+                    .into_iter()
+                    .all(|byte| byte == 0)
+            );
+        }
+    });
     assert_eq!(
-        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x30),
-        last_before_reset
+        trace.hlt_status,
+        if reset_failure_site == 0 { 0 } else { 0x564 },
+        "guest recovery HLT"
     );
-    super::write_submit_full(
-        &mut owner.lab,
-        last_before_reset + 1,
-        7,
-        first_fence,
-        [0; 3],
-        0,
-        0,
-    );
-    super::write_queue(&mut owner.lab, 0x14, first.epoch);
-    super::write_queue(&mut owner.lab, 0x18, 2);
-    assert_queue(
-        &mut owner.lab,
-        GraphicsStatus::DeviceLost,
+    assert!(trace.saw_resetting_read, "guest did not observe RESETTING");
+    if reset_failure_site == 0 {
+        assert!(
+            trace.saw_off_read && trace.saw_epoch_2_read,
+            "guest did not observe OFF/EPOCH=2"
+        );
+        assert!(!trace.saw_disabled_read);
+    } else {
+        assert!(
+            trace.saw_disabled_read && trace.saw_epoch_2_read,
+            "guest did not observe DISABLED/EPOCH=2"
+        );
+        assert!(!trace.saw_off_read);
+    }
+    assert!(trace.reset_completed);
+    assert_eq!(trace.actions.len(), if loss_state == 0 { 3 } else { 5 });
+    let reset_actions: Vec<_> = trace
+        .accesses
+        .iter()
+        .enumerate()
+        .filter(|(_, access)| access.write && access.offset == 0x18 && access.value == RESET_ACTION)
+        .collect();
+    assert_eq!(reset_actions.len(), if loss_state == 0 { 2 } else { 3 });
+    for (index, (action_index, _)) in reset_actions.iter().enumerate() {
+        let expected_epoch = if index == 0 { 0 } else { 1 };
+        let expect = trace.accesses[..*action_index]
+            .iter()
+            .rfind(|access| access.write && access.offset == 0x14)
+            .expect("guest writes EXPECT before every RESET");
+        assert_eq!(expect.value, expected_epoch, "RESET #{index} EXPECT");
+    }
+    assert_guest_queue_action(
+        trace.actions[0],
+        RESET_ACTION,
+        1,
         GraphicsState::Lost,
-        0,
+        GraphicsStatus::StaleEpoch,
+        expected_slot,
+        expected_fence,
+        expected_status,
+        GraphicsStatus::DeviceLost,
+        lost_last,
+    );
+    if loss_state != 0 {
+        assert_guest_queue_action(
+            trace.actions[1],
+            RESET_ACTION,
+            1,
+            GraphicsState::Lost,
+            GraphicsStatus::Busy,
+            GraphicsSlotState::Done as u32,
+            present_fence,
+            expected_status,
+            GraphicsStatus::DeviceLost,
+            lost_last,
+        );
+        assert_guest_queue_action(
+            trace.actions[2],
+            3,
+            1,
+            GraphicsState::Lost,
+            GraphicsStatus::Ok,
+            GraphicsSlotState::Empty as u32,
+            0,
+            GraphicsStatus::Ok,
+            GraphicsStatus::DeviceLost,
+            lost_last,
+        );
+        let ack_action = trace
+            .accesses
+            .iter()
+            .position(|access| access.write && access.offset == 0x18 && access.value == 3)
+            .unwrap();
+        let ack_id = trace
+            .accesses
+            .iter()
+            .position(|access| {
+                access.write && access.offset == 0x34 && access.value == present_fence
+            })
+            .unwrap();
+        let fence_read = trace.accesses[..ack_action]
+            .iter()
+            .rposition(|access| {
+                !access.write && access.offset == 0x24 && access.value == present_fence
+            })
+            .unwrap();
+        assert!(fence_read < ack_id && ack_id < ack_action);
+    }
+    let submit_action = trace
+        .accesses
+        .iter()
+        .position(|access| access.write && access.offset == 0x18 && access.value == 2)
+        .unwrap();
+    let submit_writes = &trace.accesses[..submit_action];
+    assert!(
+        submit_writes.iter().any(|access| {
+            access.write && access.offset == 0x40 && access.value == lost_last + 1
+        })
+    );
+    assert!(
+        submit_writes
+            .iter()
+            .any(|access| access.write && access.offset == 0x44 && access.value == 7)
+    );
+    assert!(
+        submit_writes
+            .iter()
+            .any(|access| { access.write && access.offset == 0x48 && access.value == first_fence })
+    );
+    let submit = trace.actions[trace.actions.len() - 2];
+    assert_guest_queue_action(
+        submit,
+        2,
+        1,
+        GraphicsState::Lost,
+        GraphicsStatus::DeviceLost,
+        GraphicsSlotState::Empty as u32,
         0,
         GraphicsStatus::Ok,
         GraphicsStatus::DeviceLost,
-        last_before_reset,
+        lost_last,
     );
-    let (reset, reset_started_ms) = begin_reset(&mut owner.lab);
-    assert!(owner.wait_and_finish_reset(&reset));
+    if loss_state == 2 {
+        assert!(saw_done_image_before_guest_ack);
+    }
+    let reset = *trace.actions.last().unwrap();
+    assert_guest_queue_action(
+        reset,
+        RESET_ACTION,
+        2,
+        GraphicsState::Resetting,
+        GraphicsStatus::Ok,
+        GraphicsSlotState::Empty as u32,
+        0,
+        GraphicsStatus::Ok,
+        GraphicsStatus::Ok,
+        0,
+    );
+    let reset_started_ms = trace.reset_started_ms.unwrap();
     assert!(elapsed_ms(&owner.lab) >= reset_started_ms);
-    assert_eq!(owner.created_contexts, 2);
-    assert_eq!(owner.context().event_value(), 0);
+    if reset_failure_site == 0 {
+        assert_eq!(owner.created_contexts, 2);
+        assert_eq!(owner.context().event_value(), 0);
+    } else {
+        assert_eq!(owner.created_contexts, 1);
+        assert!(owner.context.is_none());
+    }
     owner.assert_retired_probes("guest signal-loss reset");
-    assert_eq!(
-        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
-        GraphicsState::Off as u32
-    );
+    assert_eq!(trace.reset_key.unwrap().fence, 0);
     assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x0c), 2);
+    if reset_failure_site == 0 {
+        assert_queue(
+            &mut owner.lab,
+            GraphicsStatus::Ok,
+            GraphicsState::Off,
+            GraphicsSlotState::Empty as u32,
+            0,
+            GraphicsStatus::Ok,
+            GraphicsStatus::Ok,
+            0,
+        );
+    } else {
+        assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::Ok);
+    }
+    assert_eq!(owner.lab.display.frame_generation(), 1);
+    assert_guest_frame(&mut owner.lab, scene, 1, FIRST_CLEAR);
     if let Some(pending) = pending {
         assert!(
             !owner
@@ -722,10 +1147,20 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x1c),
         GraphicsStatus::StaleEpoch as u32
     );
-    assert_eq!(
-        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
-        GraphicsState::Off as u32
-    );
+    if reset_failure_site == 0 {
+        assert_eq!(
+            super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+            GraphicsState::Off as u32
+        );
+    } else {
+        assert_disabled_queue(&mut owner.lab, 2, GraphicsStatus::StaleEpoch);
+        assert_guest_frame(&mut owner.lab, scene, 1, FIRST_CLEAR);
+        eprintln!(
+            "guest recovery disabled scene={scene} loss={loss_state} status={} epoch=2 generation=1 contexts={}",
+            trace.hlt_status, owner.created_contexts,
+        );
+        return;
+    }
     let second = guest_run(&mut owner, scene, REPEAT_CLEAR);
     assert_eq!(
         (second.epoch, second.mode_revision, second.frame.generation),
@@ -736,6 +1171,22 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
     assert_eq!(second.event_value, u64::from(second.present_fence));
     assert!(elapsed_ms(&owner.lab) >= reset_started_ms);
     assert_guest_frame(&mut owner.lab, scene, 2, REPEAT_CLEAR);
+    eprintln!(
+        "guest recovery scene={scene} loss={loss_state} steps={} actions={:?} reset_epoch={} final_epoch=2 frame_gen={}",
+        trace.steps,
+        trace
+            .actions
+            .iter()
+            .map(|action| action.action)
+            .collect::<Vec<_>>(),
+        trace.reset_key.unwrap().epoch,
+        second.frame.generation,
+    );
+}
+
+#[test]
+fn guest_recovery_reports_disabled_when_reset_context_creation_fails() {
+    run_signal_loss_case_with_reset_failure(2, 0, 5);
 }
 
 fn wait_event_value(context: &Context, value: u64) {
