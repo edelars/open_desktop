@@ -1171,6 +1171,47 @@ mod tests {
         assert_eq!(read(bus, 0x1c), GraphicsStatus::Ok as u32);
     }
 
+    fn submit_command(
+        bus: &mut MachineBus,
+        epoch: u32,
+        fence: u32,
+        opcode: u32,
+        object: u32,
+        args: [u32; 3],
+    ) {
+        for (offset, value) in [
+            (0x40, fence),
+            (0x44, opcode),
+            (0x48, object),
+            (0x4c, args[0]),
+            (0x50, args[1]),
+            (0x54, args[2]),
+            (0x58, 0),
+            (0x5c, 0),
+            (0x60, 0),
+        ] {
+            write(bus, offset, value);
+        }
+        write(bus, 0x14, epoch);
+        write(bus, 0x18, 2);
+    }
+
+    fn acknowledge_command(bus: &mut MachineBus, epoch: u32, fence: u32) {
+        write(bus, 0x34, fence);
+        write(bus, 0x14, epoch);
+        write(bus, 0x18, 3);
+    }
+
+    fn open_epoch(bus: &mut MachineBus, handle: &GraphicsHandle, epoch: u32) {
+        handle.set_backend_ready(true);
+        write(bus, 0x10, VERSION);
+        write(bus, 0x14, epoch);
+        write(bus, 0x18, 1);
+        assert_eq!(read(bus, 0x1c), GraphicsStatus::Ok as u32);
+        assert_eq!(read(bus, 0x08), GraphicsState::Ready as u32);
+        assert_eq!(read(bus, 0x0c), epoch);
+    }
+
     fn write_ram(bus: &mut MachineBus, gpa: u64, input: &[u8]) {
         for (index, byte) in input.iter().copied().enumerate() {
             bus.write_physical(
@@ -1632,6 +1673,140 @@ mod tests {
         write(&mut bus, 0x14, 1);
         write(&mut bus, 0x18, 2);
         assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::Timeout as u32);
+    }
+
+    #[test]
+    fn timeout_boundary_with_nonzero_start_keeps_reused_fence_isolated_across_reset() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+
+        handle.tick_to(1_000).unwrap();
+        submit_command(&mut bus, 1, 1, 1, 1, [1, 1, 0]);
+        let early = handle.take_work().unwrap();
+        handle.tick_to(5_999).unwrap();
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Pending as u32);
+        assert!(handle.complete(early.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Ready as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x24), 1);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Ok as u32);
+        acknowledge_command(&mut bus, 1, 1);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+        assert_eq!(read(&mut bus, 0x30), 1);
+
+        submit_command(&mut bus, 1, 2, 5, 1, [0x1234_5678, 0, 0]);
+        let late = handle.take_work().unwrap();
+        assert_eq!(late.key.fence, 2);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        handle.tick_to(10_998).unwrap();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Ready as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Pending as u32);
+        handle.tick_to(10_999).unwrap();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Lost as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x24), 2);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Timeout as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Timeout as u32);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        assert!(!handle.complete(late.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Timeout as u32);
+
+        acknowledge_command(&mut bus, 1, 2);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Timeout as u32);
+        acknowledge_command(&mut bus, 1, 2);
+        assert_eq!(read(&mut bus, 0x1c), GraphicsStatus::BadState as u32);
+        assert_eq!(read(&mut bus, 0x30), 2);
+
+        write(&mut bus, 0x14, 1);
+        write(&mut bus, 0x18, 4);
+        let reset = handle.take_work().unwrap();
+        assert_eq!(reset.key.fence, 0);
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Resetting as u32);
+        assert!(handle.complete(reset.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Off as u32);
+        assert_eq!(read(&mut bus, 0x0c), 2);
+
+        open_epoch(&mut bus, &handle, 2);
+        submit_command(&mut bus, 2, 1, 1, 1, [1, 1, 0]);
+        let new_epoch_target = handle.take_work().unwrap();
+        assert!(handle.complete(new_epoch_target.key, GraphicsCompletion::ok()));
+        acknowledge_command(&mut bus, 2, 1);
+        submit_command(&mut bus, 2, 2, 5, 1, [0x1234_5678, 0, 0]);
+        let reused_fence = handle.take_work().unwrap();
+        assert_eq!(reused_fence.key.epoch, 2);
+        assert_eq!(reused_fence.key.fence, late.key.fence);
+        assert!(!handle.complete(late.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Ready as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Pending as u32);
+        assert_eq!(read(&mut bus, 0x24), 2);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        assert!(handle.complete(reused_fence.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        acknowledge_command(&mut bus, 2, 2);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+    }
+
+    #[test]
+    fn external_reset_cancels_unread_present_image_and_allows_new_epoch_work() {
+        let (mut bus, handle) = bus();
+        open(&mut bus, &handle);
+        submit_command(&mut bus, 1, 1, 1, 1, [1, 1, 0]);
+        let target = handle.take_work().unwrap();
+        assert!(handle.complete(target.key, GraphicsCompletion::ok()));
+        acknowledge_command(&mut bus, 1, 1);
+
+        submit_command(&mut bus, 1, 2, 7, 1, [0; 3]);
+        let present = handle.take_work().unwrap();
+        assert!(handle.complete(
+            present.key,
+            GraphicsCompletion {
+                status: GraphicsStatus::Ok,
+                image: Some(GraphicsImage {
+                    width: 1,
+                    height: 1,
+                    bgrx: vec![0x33, 0x22, 0x11, 0xff],
+                }),
+            },
+        ));
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Ready as u32);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x24), 2);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x30), 2);
+        assert_eq!(handle.inner.lock().unwrap().image, [0x33, 0x22, 0x11, 0]);
+
+        handle.external_reset();
+        assert_eq!(read(&mut bus, 0x08), GraphicsState::Resetting as u32);
+        assert_eq!(read(&mut bus, 0x0c), 2);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
+        assert_eq!(read(&mut bus, 0x24), 0);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x2c), GraphicsStatus::Ok as u32);
+        assert_eq!(read(&mut bus, 0x30), 0);
+        assert_eq!(read(&mut bus, IMAGE_BASE), 0);
+        assert!(!handle.complete(present.key, GraphicsCompletion::ok()));
+
+        let reset = handle.take_work().unwrap();
+        assert_eq!(reset.operation, GraphicsOperation::Reset);
+        assert!(handle.complete(reset.key, GraphicsCompletion::ok()));
+        open_epoch(&mut bus, &handle, 2);
+        submit_command(&mut bus, 2, 1, 1, 1, [1, 1, 0]);
+        let recovered = handle.take_work().unwrap();
+        assert!(handle.complete(recovered.key, GraphicsCompletion::ok()));
+        assert!(!handle.complete(present.key, GraphicsCompletion::ok()));
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Done as u32);
+        assert_eq!(read(&mut bus, 0x24), 1);
+        assert_eq!(read(&mut bus, 0x28), GraphicsStatus::Ok as u32);
+        acknowledge_command(&mut bus, 2, 1);
+        assert_eq!(read(&mut bus, 0x30), 1);
+        assert_eq!(read(&mut bus, 0x20), GraphicsSlotState::Empty as u32);
     }
 
     #[test]
