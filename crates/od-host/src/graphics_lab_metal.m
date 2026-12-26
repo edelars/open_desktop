@@ -27,6 +27,7 @@
 @property(nonatomic) BOOL failNextTargetAllocationForTest;
 @property(nonatomic) BOOL failNextPresentStagingAllocationForTest;
 @property(nonatomic) BOOL failNextVerticesAllocationForTest;
+@property(nonatomic) BOOL failNextCommandBufferForTest;
 @property(nonatomic, strong) NSLock *lifecycleLock;
 @property(nonatomic, strong) id latestCommitRetirement;
 // Test-only: mask retirement visibility without affecting the command buffer,
@@ -176,7 +177,12 @@ static int32_t ODSubmitAndWait(
 }
 
 static id<MTLCommandBuffer> ODCommandBuffer(ODGraphicsLabMetalContext *context) {
-    return context == nil || context.queue == nil ? nil : [context.queue commandBuffer];
+    if (context == nil || context.queue == nil) return nil;
+    if (context.lifecycleLock != nil) [context.lifecycleLock lock];
+    BOOL fail = context.failNextCommandBufferForTest;
+    context.failNextCommandBufferForTest = NO;
+    if (context.lifecycleLock != nil) [context.lifecycleLock unlock];
+    return fail ? nil : [context.queue commandBuffer];
 }
 
 static BOOL ODEncodeClear(ODGraphicsLabMetalContext *context, id<MTLCommandBuffer> commandBuffer, uint32_t rgba) {
@@ -282,25 +288,44 @@ ODGraphicsLabMetalPipelineEntry *ODGraphicsLabMetalCreatePipeline(
     return entry;
 }
 
-int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
+static int32_t ODCreateContext(od_graphics_lab_metal **outContext, uint32_t failureSite) {
     if (outContext == NULL) return ODMetalInvalidArgument;
     *outContext = NULL;
+    if (failureSite > 5) return ODMetalInvalidArgument;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (device == nil) return ODMetalUnavailable;
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    id<MTLSharedEvent> event = [device newSharedEvent];
-    if (queue == nil || event == nil) return ODMetalAllocation;
+    ODGraphicsLabMetalContext *context = failureSite == 1 ? nil :
+        [ODGraphicsLabMetalContext new];
+    if (context == nil) return ODMetalAllocation;
+    MTLSharedEventListener *listener = failureSite == 2 ? nil :
+        [[MTLSharedEventListener alloc] initWithDispatchQueue:
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    if (listener == nil) return ODMetalAllocation;
+    NSLock *lifecycleLock = failureSite == 3 ? nil : [NSLock new];
+    if (lifecycleLock == nil) return ODMetalAllocation;
+    id<MTLCommandQueue> queue = failureSite == 4 ? nil : [device newCommandQueue];
+    if (queue == nil) return ODMetalAllocation;
+    id<MTLSharedEvent> event = failureSite == 5 ? nil : [device newSharedEvent];
+    if (event == nil) return ODMetalAllocation;
     event.signaledValue = 0;
 
-    ODGraphicsLabMetalContext *context = [ODGraphicsLabMetalContext new];
     context.device = device;
     context.queue = queue;
     context.event = event;
-    context.listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
-    context.lifecycleLock = [NSLock new];
+    context.listener = listener;
+    context.lifecycleLock = lifecycleLock;
     context.holdRetirementVisibilityForTest = NO;
     *outContext = (__bridge_retained od_graphics_lab_metal *)context;
     return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
+    return ODCreateContext(outContext, 0);
+}
+
+int32_t od_graphics_lab_metal_create_failing_for_test(
+    od_graphics_lab_metal **outContext, uint32_t failureSite) {
+    return ODCreateContext(outContext, failureSite);
 }
 
 void od_graphics_lab_metal_destroy(od_graphics_lab_metal *handle) {
@@ -401,8 +426,17 @@ int32_t od_graphics_lab_metal_target(
     context.width = width;
     context.height = height;
     id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (commandBuffer == nil) {
+        context.texture = nil;
+        context.width = 0;
+        context.height = 0;
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
     if (!ODEncodeClear(context, commandBuffer, 0)) {
         context.texture = nil;
+        context.width = 0;
+        context.height = 0;
         ODSetFacts(facts, context.event.signaledValue, ODMetalEncoding);
         return ODMetalEncoding;
     }
@@ -432,6 +466,10 @@ int32_t od_graphics_lab_metal_clear(
         return ODMetalInvalidArgument;
     }
     id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (commandBuffer == nil) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
     if (!ODEncodeClear(context, commandBuffer, rgba)) {
         ODSetFacts(facts, context.event.signaledValue, ODMetalEncoding);
         return ODMetalEncoding;
@@ -672,4 +710,12 @@ void od_graphics_lab_metal_fail_next_present_staging_allocation_for_test(od_grap
 void od_graphics_lab_metal_fail_next_vertices_allocation_for_test(od_graphics_lab_metal *handle) {
     ODGraphicsLabMetalContext *context = ODContext(handle);
     if (context != nil) context.failNextVerticesAllocationForTest = YES;
+}
+
+void od_graphics_lab_metal_fail_next_command_buffer_for_test(od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || context.lifecycleLock == nil) return;
+    [context.lifecycleLock lock];
+    context.failNextCommandBufferForTest = YES;
+    [context.lifecycleLock unlock];
 }
