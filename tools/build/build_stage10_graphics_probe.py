@@ -106,6 +106,9 @@ class Program:
         parts.extend([0x89, mod | (reg << 3) | base, displacement])
         self.a.emit(*parts)
 
+    def store_reg(self, base: int, offset: int, source: int) -> None:
+        self.write_reg(base, offset, source)
+
     def imm(self, register: int, value: int) -> None:
         parts: list[bytes | int] = []
         if register >= 8:
@@ -125,11 +128,27 @@ class Program:
                 self.a.emit(0x41)
             self.a.emit(0x81, 0xF8 | (register & 7), u32(value))
 
+    def compare_reg(self, left: int, right: int) -> None:
+        rex = 0x40 | (0x04 if right >= 8 else 0) | (0x01 if left >= 8 else 0)
+        if rex != 0x40:
+            self.a.emit(rex)
+        self.a.emit(0x39, 0xC0 | ((right & 7) << 3) | (left & 7))
+
     def check_eq(self, base: int, offset: int, value: int, diagnostic: int) -> None:
         self.check_id += 1
         label = f"check_ok_{self.check_id}"
         self.read(base, offset)
         self.compare(10, value)
+        self.a.jump8(0x74, label)
+        self.imm(0, diagnostic)
+        self.a.emit(0xF4)
+        self.label(label)
+
+    def check_eq_reg(self, base: int, offset: int, register: int, diagnostic: int) -> None:
+        self.check_id += 1
+        label = f"check_reg_ok_{self.check_id}"
+        self.read(base, offset)
+        self.compare_reg(10, register)
         self.a.jump8(0x74, label)
         self.imm(0, diagnostic)
         self.a.emit(0xF4)
@@ -157,12 +176,12 @@ class Program:
             self.store_imm(7, offset, value)
         for index, register in (arg_registers or {}).items():
             self.write_reg(7, 0x4C + index * 4, register)
-        self.store_imm(7, 0x14, 1)
+        self.store_reg(7, 0x14, 12)
         self.mfence()
         self.store_imm(7, 0x18, 2)
         self.mfence()
         self.check_eq(7, 0x1C, 0, 0x100 + fence)
-        self.check_eq(7, 0x0C, 1, 0x120 + fence)
+        self.check_eq_reg(7, 0x0C, 12, 0x120 + fence)
         self.await_done(fence, defer_ack)
 
     def await_done(self, fence: int, defer_ack: bool = False) -> None:
@@ -173,7 +192,7 @@ class Program:
         success = f"success_{suffix}"
         self.label(poll)
         self.mfence()
-        self.check_eq(7, 0x0C, 1, 0x140 + fence)
+        self.check_eq_reg(7, 0x0C, 12, 0x140 + fence)
         self.read(7, 0x20)
         self.compare(10, SLOT_PENDING)
         self.a.jump8(0x74, f"pending_{suffix}")
@@ -189,7 +208,7 @@ class Program:
         self.a.emit(0xF4)
         self.label(done)
         self.check_eq(7, 0x24, fence, 0x1C0 + fence)
-        self.check_eq(7, 0x0C, 1, 0x1E0 + fence)
+        self.check_eq_reg(7, 0x0C, 12, 0x1E0 + fence)
         self.mfence()
         self.read(7, 0x28, 11)
         self.compare(11, 0)
@@ -203,7 +222,7 @@ class Program:
             self.ack(fence)
 
     def ack(self, fence: int) -> None:
-        self.store_imm(7, 0x14, 1)
+        self.store_reg(7, 0x14, 12)
         self.store_imm(7, 0x34, fence)
         self.mfence()
         self.store_imm(7, 0x18, 3)
@@ -212,7 +231,7 @@ class Program:
         self.check_eq(7, 0x20, SLOT_EMPTY, 0x2A0 + fence)
         self.check_eq(7, 0x24, 0, 0x2C0 + fence)
         self.check_eq(7, 0x30, fence, 0x2E0 + fence)
-        self.check_eq(7, 0x0C, 1, 0x2F0 + fence)
+        self.check_eq_reg(7, 0x0C, 12, 0x2F0 + fence)
 
     def finish(self) -> bytes:
         return self.a.finish()
@@ -229,7 +248,7 @@ def _emit_display_checks(p: Program) -> None:
 def _emit_frame_transfer(p: Program, fence: int) -> None:
     # PRESENT status/fence/epoch were checked by submit(); recheck immediately around readback.
     p.mfence()
-    p.check_eq(7, 0x0C, 1, 0x320 + fence)
+    p.check_eq_reg(7, 0x0C, 12, 0x320 + fence)
     p.check_eq(7, 0x20, SLOT_DONE, 0x330 + fence)
     p.check_eq(7, 0x24, fence, 0x340 + fence)
     p.check_eq(7, 0x28, 0, 0x350 + fence)
@@ -241,16 +260,31 @@ def _emit_frame_transfer(p: Program, fence: int) -> None:
     p.mfence()
     p.imm(6, DISPLAY)
     p.imm(7, GRAPHICS)
-    p.check_eq(7, 0x0C, 1, 0x360 + fence)
+    p.check_eq_reg(7, 0x0C, 12, 0x360 + fence)
     p.check_eq(7, 0x20, SLOT_DONE, 0x370 + fence)
     p.check_eq(7, 0x24, fence, 0x380 + fence)
     p.check_eq(7, 0x28, 0, 0x390 + fence)
     _emit_display_checks(p)
+    # Preserve the actual 64-bit display generation and refuse u64 exhaustion.
+    p.read(6, 0x80, 13)
+    p.read(6, 0x84, 14)
+    p.compare(13, 0xFFFF_FFFF)
+    p.a.jump8(0x75, f"generation_increment_{fence}")
+    p.compare(14, 0xFFFF_FFFF)
+    p.a.jump8(0x74, f"generation_overflow_{fence}")
+    p.label(f"generation_increment_{fence}")
+    p.a.emit(0x41, 0x83, 0xC5, 0x01)  # add r13d, 1
+    p.a.emit(0x41, 0x83, 0xD6, 0x00)  # adc r14d, 0
+    p.a.jump8(0xEB, f"generation_ready_{fence}")
+    p.label(f"generation_overflow_{fence}")
+    p.imm(0, 0x3D2)
+    p.a.emit(0xF4)
+    p.label(f"generation_ready_{fence}")
     p.store_imm(6, 0x80, 1)
     p.mfence()
     p.check_eq(6, 0x70, 3, 0x3A0 + fence)
-    p.check_eq(6, 0x80, 1, 0x3B0 + fence)
-    p.check_eq(6, 0x84, 0, 0x3C0 + fence)
+    p.check_eq_reg(6, 0x80, 13, 0x3B0 + fence)
+    p.check_eq_reg(6, 0x84, 14, 0x3C0 + fence)
     p.ack(fence)
 
 
@@ -260,15 +294,20 @@ def assemble_probe() -> bytes:
     p.imm(7, GRAPHICS)
     p.check_eq(7, 0x00, MAGIC, 0x401)
     p.check_eq(7, 0x04, GRAPHICS_VERSION, 0x402)
-    p.check_eq(7, 0x0C, 1, 0x403)
+    p.read(7, 0x0C, 12)
+    p.compare(12, 0)
+    p.a.jump8(0x75, "epoch_nonzero")
+    p.imm(0, 0x408)
+    p.a.emit(0xF4)
+    p.label("epoch_nonzero")
     p.store_imm(7, 0x10, GRAPHICS_VERSION)
-    p.store_imm(7, 0x14, 1)
+    p.store_reg(7, 0x14, 12)
     p.mfence()
     p.store_imm(7, 0x18, 1)
     p.mfence()
     p.check_eq(7, 0x1C, 0, 0x404)
     p.check_eq(7, 0x08, READY, 0x405)
-    p.check_eq(7, 0x0C, 1, 0x406)
+    p.check_eq_reg(7, 0x0C, 12, 0x409)
     for offset, value in [(0x40, WIDTH), (0x44, HEIGHT), (0x48, FORMAT_BGRX8888)]:
         p.store_imm(6, offset, value)
     p.store_imm(6, 0x4C, 1)
@@ -312,7 +351,7 @@ def assemble_probe() -> bytes:
             p.store_imm(7, 0x48, index)
             p.store_imm(7, 0x44, operation)
             p.store_imm(7, 0x40, index)
-            p.store_imm(7, 0x14, 1)
+            p.store_reg(7, 0x14, 12)
             p.mfence()
             p.store_imm(7, 0x18, 2)
             p.mfence()
@@ -343,6 +382,8 @@ def build() -> tuple[bytes, dict]:
         "entry_gpa": RIP,
         "scene_register": "R8D: 1=A, 2=B",
         "clear_register": "R9D: RGBA8 little-endian",
+        "epoch_source": "R12D is read once from graphics EPOCH before OPEN; zero is rejected; all EXPECT writes and later EPOCH checks use R12D",
+        "display_generation": "R13D:R14D captures FRAME_GENERATION LO:HI before the doorbell; checked increment by one includes carry, and u64 exhaustion is rejected",
         "success_rax": 0,
         "failure_rax": "diagnostic ID or 0x200 + graphics STATUS; all failures HLT before frame publication unless PRESENT already succeeded",
         "code_bytes": len(code),
@@ -358,8 +399,8 @@ def build() -> tuple[bytes, dict]:
         "diagnostics": {
             "0x100+fence": "SUBMIT RESULT not OK; not accepted; no ACK",
             "0x200+status": "accepted command DONE with non-OK STATUS; ACK then HLT",
-            "0x300..0x3cf": "display mode/frame publication mismatch",
-            "0x400..0x406": "graphics OPEN / state / epoch mismatch",
+            "0x300..0x3cf": "display mode/frame publication mismatch; generation exhaustion is 0x3d2",
+            "0x400..0x409": "graphics OPEN / state / epoch mismatch; epoch zero is 0x408",
             "other fixed codes": "identified register or queue invariant failure; no host fallback",
         },
     }

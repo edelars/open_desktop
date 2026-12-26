@@ -55,6 +55,22 @@ class Stage10GraphicsProbeBuilderTest(unittest.TestCase):
         # REP MOVSD copies the complete frame.
         self.assertIn(bytes.fromhex("f3a5"), code)
 
+    def test_epoch_is_runtime_owned_and_generation_increment_is_64_bit(self) -> None:
+        code, manifest = BUILDER.build()
+        # EPOCH is loaded once into R12D and EXPECT receives that register.
+        self.assertIn(bytes.fromhex("448b670c"), code)
+        self.assertGreaterEqual(code.count(bytes.fromhex("44896714")), 4)
+        self.assertIn(bytes.fromhex("4539e2"), code)  # cmp r10d, r12d
+        self.assertEqual(manifest["epoch_source"],
+                         "R12D is read once from graphics EPOCH before OPEN; zero is rejected; all EXPECT writes and later EPOCH checks use R12D")
+        # Snapshot both generation halves before publication, increment with carry,
+        # and verify both halves afterward.
+        self.assertIn(bytes.fromhex("448bae80000000"), code)  # mov r13d, [rsi+0x80]
+        self.assertIn(bytes.fromhex("448bb684000000"), code)  # mov r14d, [rsi+0x84]
+        self.assertIn(bytes.fromhex("4183c5014183d600"), code)  # add r13d,1; adc r14d,0
+        self.assertIn(bytes.fromhex("4539ea"), code)  # cmp r10d, r13d
+        self.assertIn(bytes.fromhex("4539f2"), code)  # cmp r10d, r14d
+
     def test_command_line_output_is_reproducible(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(

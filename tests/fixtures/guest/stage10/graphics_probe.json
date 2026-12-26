@@ -8,9 +8,11 @@
   "entry_gpa": 36864,
   "scene_register": "R8D: 1=A, 2=B",
   "clear_register": "R9D: RGBA8 little-endian",
+  "epoch_source": "R12D is read once from graphics EPOCH before OPEN; zero is rejected; all EXPECT writes and later EPOCH checks use R12D",
+  "display_generation": "R13D:R14D captures FRAME_GENERATION LO:HI before the doorbell; checked increment by one includes carry, and u64 exhaustion is rejected",
   "success_rax": 0,
   "failure_rax": "diagnostic ID or 0x200 + graphics STATUS; all failures HLT before frame publication unless PRESENT already succeeded",
-  "code_bytes": 7948,
+  "code_bytes": 7596,
   "runtime_inputs": {
     "vertices": {
       "gpa": 131072,
@@ -39,9 +41,9 @@
   "diagnostics": {
     "0x100+fence": "SUBMIT RESULT not OK; not accepted; no ACK",
     "0x200+status": "accepted command DONE with non-OK STATUS; ACK then HLT",
-    "0x300..0x3cf": "display mode/frame publication mismatch",
-    "0x400..0x406": "graphics OPEN / state / epoch mismatch",
+    "0x300..0x3cf": "display mode/frame publication mismatch; generation exhaustion is 0x3d2",
+    "0x400..0x409": "graphics OPEN / state / epoch mismatch; epoch zero is 0x408",
     "other fixed codes": "identified register or queue invariant failure; no host fallback"
   },
-  "fixture_sha256": "fb2f7cff4f671d6a61b3ac87eea122e4e4d46971987c7bc451332c59b8765829"
+  "fixture_sha256": "099fd823cc635f9626ecba16c0a9f886ccd98b37ed35ed7e059865c33331622e"
 }
