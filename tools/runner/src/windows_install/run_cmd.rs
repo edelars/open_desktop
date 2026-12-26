@@ -67,6 +67,8 @@ struct Request {
     data_disks: Vec<String>,
     display_test_disk: Option<PathBuf>,
     display_test_sha256: Option<String>,
+    display_test_pci: bool,
+    parallel: bool,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -108,6 +110,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         &[
             "--stop-on-sigterm",
             "--stop-on-parent-exit",
+            "--display-test-pci",
             "--parallel",
             "--fast-storage",
         ],
@@ -186,6 +189,12 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         }
         (None, None) => {}
     }
+    let display_test_pci = options.has("--display-test-pci");
+    if display_test_pci && display_test_disk.is_none() {
+        return Err(Failure::usage(
+            "--display-test-pci requires --display-test-disk and --display-test-sha256",
+        ));
+    }
     Ok(Request {
         layout,
         memory_mib,
@@ -193,6 +202,8 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         data_disks,
         display_test_disk,
         display_test_sha256,
+        display_test_pci,
+        parallel: options.has("--parallel"),
         nat_mac: options
             .get("--nat-mac")
             .map(|value| {
@@ -350,6 +361,11 @@ fn route_from(state: Option<InstallState>, look: &TargetLook) -> Result<Route, F
 
 /// The options that the route does not allow (code 3), before anything is changed.
 fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
+    if request.display_test_pci && request.parallel {
+        return Err(Failure::usage(
+            "--display-test-pci requires interleaved execution; --parallel is not allowed",
+        ));
+    }
     if request.display_test_disk.is_some() && !matches!(route, Route::Installed { .. }) {
         return Err(Failure::usage(
             "display test disk is only available for an installed system",
@@ -477,6 +493,18 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
     options.usb_storage_fd = request.usb_storage_fd;
+    if request.display_test_pci {
+        let (disk, sha256) = request
+            .display_test_disk
+            .clone()
+            .zip(request.display_test_sha256.clone())
+            .ok_or_else(|| {
+                Failure::usage(
+                    "--display-test-pci requires --display-test-disk and --display-test-sha256",
+                )
+            })?;
+        options.display_test_pci = Some((disk, sha256));
+    }
     let fast_storage = request.fast_storage;
     if fast_storage {
         validate_private_install_media(layout)?;
@@ -552,6 +580,11 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
                 drop(checked);
             }
             let mut paths = layout.product_boot_paths();
+            if request.display_test_pci && paths.payload.is_some() {
+                return Err(Failure::usage(
+                    "--display-test-pci requires the installed system route without a legacy payload",
+                ));
+            }
             paths.data_disks = request
                 .data_disks
                 .iter()
@@ -592,7 +625,7 @@ fn valid_sha256(value: &str) -> bool {
 }
 
 fn append_display_test_args(argv: &mut Vec<String>, request: &Request, installed: bool) {
-    if installed {
+    if installed && !request.display_test_pci {
         if let (Some(path), Some(sha256)) =
             (&request.display_test_disk, &request.display_test_sha256)
         {
@@ -1119,6 +1152,7 @@ fn completion_of(request: &Request, layout: &BundleLayout, state: &InstallState)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::process::ExitStatusExt;
 
@@ -1303,64 +1337,178 @@ mod tests {
 
     #[cfg(feature = "s8-20-nvme-fixture")]
     #[test]
-    fn display_test_disk_is_forwarded_through_the_real_installed_plan() {
+    fn display_test_pci_uses_the_real_installed_launch_for_two_and_four_vcpus() {
         let scratch = Scratch::new();
         let layout = private_bundle(&scratch);
-        let runner = std::env::current_exe().unwrap();
         let firmware = scratch.0.join("firmware.rom");
-        let files = RunFiles::in_bundle(&layout);
-        let mut paths = layout.product_boot_paths();
-        paths.payload = None;
-        paths.data_disks.clear();
-        let mut options = LaunchOptions::new(1);
-        options.vcpus = 4;
-        let mut plan = plan_installed(
-            Tools {
-                runner: &runner,
-                firmware: &firmware,
-            },
-            &paths,
-            &files,
-            &options,
-        )
-        .unwrap();
+        fs::write(&firmware, b"fixture firmware").unwrap();
+        fs::create_dir_all(layout.nvram().parent().unwrap()).unwrap();
+        fs::write(layout.nvram(), b"nvram fixture").unwrap();
+        fs::create_dir_all(layout.tpm_state().parent().unwrap()).unwrap();
+        fs::write(layout.tpm_state(), b"tpm fixture").unwrap();
+        fs::create_dir_all(layout.system_disk().parent().unwrap()).unwrap();
+        let target = fs::File::create(layout.system_disk()).unwrap();
+        target.set_len(64 * od_install::limits::GIB).unwrap();
         let disk = scratch.0.join("oddisplay.raw");
+        fs::write(&disk, b"display fixture").unwrap();
         let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let input = fs::File::open("/dev/null").unwrap();
+        let frame = fs::File::open("/dev/null").unwrap();
+        for vcpus in [2, 4] {
+            let request = parse(&[
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--firmware".into(),
+                firmware.to_string_lossy().into_owned(),
+                "--vcpus".into(),
+                vcpus.to_string(),
+                "--input-fd".into(),
+                input.as_raw_fd().to_string(),
+                "--frame-shm-fd".into(),
+                frame.as_raw_fd().to_string(),
+                "--display-test-disk".into(),
+                disk.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+                "--display-test-pci".into(),
+            ])
+            .unwrap();
+            let route = Route::Installed {
+                clean_install: true,
+            };
+            check_arguments(&request, &route).unwrap();
+            let launch = launch(&request, &route).unwrap();
+            let argv = &launch.argv;
+            assert!(argv.iter().any(|arg| arg == "--display-test-pci"));
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--display-test-disk", disk.to_str().unwrap()])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--display-test-sha256", digest])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--vcpus" && pair[1] == vcpus.to_string())
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--reset-restarts", "unlimited"])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--idle-pacing", "realtime"])
+            );
+            assert!(argv.iter().any(|arg| arg == "--xhci"));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--input-fd" && pair[1] == input.as_raw_fd().to_string()
+            }));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--frame-shm-fd" && pair[1] == frame.as_raw_fd().to_string()
+            }));
+            assert!(argv.iter().any(|arg| arg == "--stop-on-sigterm"));
+            assert!(argv.iter().any(|arg| arg == "--stop-on-parent-exit"));
+            assert!(!argv.iter().any(|arg| arg == "--turbo-compat32"));
+            assert!(argv.iter().any(|arg| arg == "--no-turbo"));
+            assert!(!argv.iter().any(|arg| arg == "--parallel"));
+            assert!(crate::firmware_boot::display_test_disk_args_valid(
+                &argv[2..]
+            ));
+            assert_eq!(
+                argv.windows(2)
+                    .filter(|pair| pair[0] == "--disk-write-cache")
+                    .count(),
+                1
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair
+                        == ["--disk-write-cache", layout.system_disk().to_str().unwrap()])
+            );
+            assert!(!argv.iter().any(|arg| arg == "--data-disk"));
+        }
+
         let request = parse(&[
             "--bundle".into(),
             layout.root().to_string_lossy().into_owned(),
+            "--firmware".into(),
+            firmware.to_string_lossy().into_owned(),
+            "--input-fd".into(),
+            input.as_raw_fd().to_string(),
+            "--frame-shm-fd".into(),
+            frame.as_raw_fd().to_string(),
             "--display-test-disk".into(),
             disk.to_string_lossy().into_owned(),
             "--display-test-sha256".into(),
             digest.into(),
         ])
         .unwrap();
-        if !plan
-            .argv
-            .iter()
-            .any(|argument| argument == "--reset-restarts")
-        {
-            plan.argv
-                .extend(["--reset-restarts".to_owned(), "unlimited".to_owned()]);
+        let route = Route::Installed {
+            clean_install: true,
+        };
+        check_arguments(&request, &route).unwrap();
+        let launch = launch(&request, &route).unwrap();
+        assert!(launch.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(!launch.argv.iter().any(|arg| arg == "--display-test-pci"));
+        assert!(
+            launch
+                .argv
+                .windows(2)
+                .any(|pair| { pair == ["--display-test-disk", disk.to_str().unwrap()] })
+        );
+    }
+
+    #[test]
+    fn display_test_pci_rejects_invalid_combinations_before_mutation() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let disk = scratch.0.join("oddisplay.raw");
+        fs::write(&disk, b"display fixture").unwrap();
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let args = || {
+            vec![
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--display-test-disk".into(),
+                disk.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+                "--display-test-pci".into(),
+            ]
+        };
+        let installed = Route::Installed {
+            clean_install: true,
+        };
+        let request = parse(&args()).unwrap();
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false,
+                }
+            )
+            .is_err()
+        );
+
+        let usb = fs::File::open("/dev/null").unwrap();
+        for extra in [
+            vec!["--parallel".into()],
+            vec!["--fast-storage".into()],
+            vec!["--data-disk".into(), "data-test.raw".into()],
+            vec!["--usb-storage-fd".into(), usb.as_raw_fd().to_string()],
+        ] {
+            let request = parse(&[args(), extra].concat()).unwrap();
+            assert!(check_arguments(&request, &installed).is_err());
         }
-        plan.argv.extend([
-            "--stop-on-sigterm".to_owned(),
-            "--stop-on-parent-exit".to_owned(),
+
+        let missing_pair = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--display-test-pci".into(),
         ]);
-        append_display_test_args(&mut plan.argv, &request, true);
-        assert!(crate::firmware_boot::display_test_disk_args_valid(
-            &plan.argv[2..]
-        ));
-        assert!(
-            plan.argv
-                .windows(2)
-                .any(|pair| pair == ["--display-test-disk", disk.to_str().unwrap()])
-        );
-        assert!(
-            plan.argv
-                .windows(2)
-                .any(|pair| pair == ["--display-test-sha256", digest])
-        );
+        assert!(missing_pair.is_err());
     }
 
     #[test]

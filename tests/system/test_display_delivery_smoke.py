@@ -48,6 +48,99 @@ class DisplayDeliverySmokeTests(unittest.TestCase):
         )
         return package, contents
 
+    def test_installed_bundle_mode_requires_a_seed_input(self) -> None:
+        smoke.validate_mode_args(True, Path("installed-fixture.efi"))
+        smoke.validate_mode_args(False, None)
+        with self.assertRaisesRegex(ValueError, "requires --seed-efi-bin"):
+            smoke.validate_mode_args(True, None)
+        with self.assertRaisesRegex(ValueError, "requires --installed-bundle"):
+            smoke.validate_mode_args(False, Path("installed-fixture.efi"))
+
+    def test_installed_report_accepts_only_clean_shutdown_and_published_state(self) -> None:
+        report = {
+            "status": "completed",
+            "exit": "stopped",
+            "stop_reason": "Shutdown",
+            "reset_restarts": 0,
+            "tpm_state": {"written": True},
+            "state_publication": {"published": True},
+        }
+        smoke.validate_shutdown_report(
+            report,
+            "synthetic installed run",
+            require_state_publication=True,
+            require_reset_restarts=True,
+        )
+        for field, value in (
+            ("status", "run_error"),
+            ("exit", "halted"),
+            ("stop_reason", "Reset"),
+            ("reset_restarts", 1),
+        ):
+            invalid = dict(report)
+            invalid[field] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                smoke.validate_shutdown_report(
+                    invalid,
+                    "synthetic installed run",
+                    require_state_publication=True,
+                    require_reset_restarts=True,
+                )
+        invalid_tpm = dict(report, tpm_state={"written": False})
+        with self.assertRaisesRegex(RuntimeError, "TPM state was not published"):
+            smoke.validate_shutdown_report(
+                invalid_tpm,
+                "synthetic installed run",
+                require_state_publication=True,
+                require_reset_restarts=True,
+            )
+        invalid_state = dict(report, state_publication={"published": False})
+        with self.assertRaisesRegex(RuntimeError, "state publication failed"):
+            smoke.validate_shutdown_report(
+                invalid_state,
+                "synthetic installed run",
+                require_state_publication=True,
+                require_reset_restarts=True,
+            )
+
+    def test_installed_com1_requires_the_single_pci_marker_and_package_records(self) -> None:
+        digest = "a" * 64
+        expected = {"oddisplay.sys": (3, digest)}
+        record = b"OD8-DISPLAY-FILE oddisplay.sys 3 " + digest.encode() + b"\r\n"
+        com1 = smoke.PCI_MARKER + b"\r\n" + record + smoke.COMPLETE
+        smoke.validate_installed_com1(com1, expected)
+        for invalid in (
+            record + smoke.COMPLETE,
+            smoke.PCI_MARKER + b"\r\n" + smoke.PCI_MARKER + b"\r\n" + record + smoke.COMPLETE,
+            smoke.PCI_MARKER + b"\r\nOD8-DISPLAY-DELIVERY FAIL pci profile\r\n",
+        ):
+            with self.subTest(com1=invalid), self.assertRaises(RuntimeError):
+                smoke.validate_installed_com1(invalid, expected)
+
+    def test_installed_run_result_requires_guest_shutdown(self) -> None:
+        smoke.validate_installed_result(
+            b'{"event":"phase","phase":"none"}\n'
+            b'{"event":"result","ok":true,"outcome":"guest_shutdown"}\n',
+            "synthetic installed run",
+        )
+        with self.assertRaisesRegex(RuntimeError, "guest_shutdown"):
+            smoke.validate_installed_result(
+                b'{"event":"result","ok":true,"outcome":"budget_exhausted"}\n',
+                "synthetic installed run",
+            )
+
+    def test_installed_report_checks_vcpu_count_and_instruction_budget(self) -> None:
+        report = {"vcpus": [0, 1], "retired": 387_684_123}
+        self.assertEqual(smoke.validate_vcpu_metrics(report, "synthetic seed", 2), (2, 387_684_123))
+        for invalid in (
+            {"vcpus": [0], "retired": 1},
+            {"vcpus": [0, 1, 2], "retired": 1},
+            {"vcpus": [0, 1], "retired": int(smoke.INSTALLED_BUDGET) + 1},
+            {"vcpus": [0, 1]},
+        ):
+            with self.subTest(report=invalid), self.assertRaises(RuntimeError):
+                smoke.validate_vcpu_metrics(invalid, "synthetic seed", 2)
+
     def test_accepts_six_file_diagnostic_package(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             package, contents = self.make_package(Path(temporary), wdk=False)

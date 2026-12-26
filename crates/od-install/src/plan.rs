@@ -288,8 +288,9 @@ pub struct LaunchOptions {
     /// `--xhci`: the USB controller with a keyboard and an absolute pointer.
     /// A manual installation and an installed system always have it (the plan
     /// sets it itself, with or without channel descriptors); the automatic
-    /// installation must not ([`PlanError::UnattendedHasNoInput`]). It runs in the parallel loop like every
-    /// other launch ([`execution_mode`]).
+    /// installation must not ([`PlanError::UnattendedHasNoInput`]). Product
+    /// launches use the parallel loop; the isolated display test uses the
+    /// interleaved loop required by its lab profile.
     pub xhci: bool,
     /// `--input-fd N`: the inherited read end of the input channel
     /// (`protocols/control/EXECUTOR_CHANNELS_V1.md`); needs `xhci`. **Contract,
@@ -299,6 +300,8 @@ pub struct LaunchOptions {
     /// `--frame-shm-fd N`: the inherited frame shared memory (same contract and
     /// state as `input_fd`, slice I-4).
     pub frame_shm_fd: Option<i32>,
+    /// Isolated S10-22 PCI delivery profile: read-only package disk and pinned SHA-256.
+    pub display_test_pci: Option<(PathBuf, String)>,
     /// Session USB storage control stream (never persisted).
     pub usb_storage_fd: Option<i32>,
 }
@@ -319,6 +322,7 @@ impl LaunchOptions {
             xhci: false,
             input_fd: None,
             frame_shm_fd: None,
+            display_test_pci: None,
             usb_storage_fd: None,
         }
     }
@@ -368,6 +372,14 @@ pub enum PlanError {
     ChannelWithoutXhci,
     /// A channel descriptor below 3 (standard streams) or the same one twice.
     BadChannelFd(i32),
+    /// The PCI delivery disk is supported only by an installed target-only launch.
+    DisplayTestPciRequiresTargetOnly,
+    /// The PCI delivery disk cannot name the writable system disk.
+    DisplayTestDiskIsSystemDisk,
+    /// The PCI delivery SHA-256 must contain exactly 64 hexadecimal characters.
+    InvalidDisplayTestSha256,
+    /// The selected option is incompatible with the PCI delivery profile.
+    DisplayTestPciIncompatibleOption(&'static str),
 }
 
 impl fmt::Display for PlanError {
@@ -408,6 +420,18 @@ impl fmt::Display for PlanError {
                 f,
                 "channel descriptor {fd} is a standard stream or used twice"
             ),
+            Self::DisplayTestPciRequiresTargetOnly => {
+                f.write_str("display-test PCI requires an installed target-only launch")
+            }
+            Self::DisplayTestDiskIsSystemDisk => {
+                f.write_str("display-test disk must not be the writable system disk")
+            }
+            Self::InvalidDisplayTestSha256 => {
+                f.write_str("display-test SHA-256 must be 64 hexadecimal characters")
+            }
+            Self::DisplayTestPciIncompatibleOption(option) => {
+                write!(f, "{option} is not supported with display-test PCI")
+            }
         }
     }
 }
@@ -432,6 +456,9 @@ pub fn plan_install(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
+    if options.display_test_pci.is_some() {
+        return Err(PlanError::DisplayTestPciRequiresTargetOnly);
+    }
     if options.xhci
         || options.input_fd.is_some()
         || options.frame_shm_fd.is_some()
@@ -490,6 +517,9 @@ pub fn plan_manual_install(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
+    if options.display_test_pci.is_some() {
+        return Err(PlanError::DisplayTestPciRequiresTargetOnly);
+    }
     if options.reset_restarts.is_none() {
         return Err(PlanError::RestartLimitRequired);
     }
@@ -552,6 +582,25 @@ pub fn plan_installed(
             "writable installation media",
         ));
     }
+    if let Some((payload, sha256)) = &options.display_test_pci {
+        if paths.payload.is_some()
+            || !paths.data_disks.is_empty()
+            || paths.target.file_name().and_then(|name| name.to_str()) != Some("system.raw")
+        {
+            return Err(PlanError::DisplayTestPciRequiresTargetOnly);
+        }
+        if options.turbo_compat32 {
+            return Err(PlanError::DisplayTestPciIncompatibleOption(
+                "--turbo-compat32",
+            ));
+        }
+        if options.usb_storage_fd.is_some() {
+            return Err(PlanError::DisplayTestPciIncompatibleOption(
+                "--usb-storage-fd",
+            ));
+        }
+        validate_display_test_disk(payload, sha256, &paths.target)?;
+    }
     // An installed system always has the USB controller (a person uses it), with or without the
     // channel descriptors: the plan, not the caller, decides (`options.xhci` is ignored).
     let options = &LaunchOptions {
@@ -610,10 +659,24 @@ pub fn plan_installed(
         Some(&paths.tpm_state_in),
     )?;
     push_turbo(&mut argv, options);
+    if let Some((payload, sha256)) = &options.display_test_pci {
+        argv.extend([
+            "--display-test-pci".to_owned(),
+            "--display-test-disk".to_owned(),
+            text(payload)?,
+            "--display-test-sha256".to_owned(),
+            sha256.clone(),
+        ]);
+        disks.push(PlannedDisk {
+            role: DiskRole::Payload,
+            path: payload.clone(),
+            read_only: true,
+        });
+    }
     if paths.payload.is_none() {
         // Product policy: every installed NVMe uses write cache. Only an explicit owner decision
         // may change this default; the payload-based verification topology remains unchanged.
-        for disk in &disks {
+        for disk in disks.iter().filter(|disk| !disk.read_only) {
             argv.push("--disk-write-cache".to_owned());
             argv.push(text(&disk.path)?);
         }
@@ -623,6 +686,24 @@ pub fn plan_installed(
         disks,
         argv,
     })
+}
+
+fn validate_display_test_disk(
+    payload: &Path,
+    sha256: &str,
+    system_disk: &Path,
+) -> Result<(), PlanError> {
+    let payload_text = text(payload)?;
+    if payload_text.contains(',') {
+        return Err(PlanError::PathHasComma(payload.to_owned()));
+    }
+    if payload == system_disk {
+        return Err(PlanError::DisplayTestDiskIsSystemDisk);
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(PlanError::InvalidDisplayTestSha256);
+    }
+    Ok(())
 }
 
 /// A path as argv text: absolute and UTF-8.
@@ -753,7 +834,7 @@ fn common_argv(
         argv.push(value);
     }
     push_xhci(&mut argv, options)?;
-    push_execution_mode(&mut argv, topology);
+    push_execution_mode(&mut argv, topology, options);
     push_idle_pacing(&mut argv, topology);
     Ok(argv)
 }
@@ -795,9 +876,10 @@ pub enum ExecutionMode {
     Parallel,
 }
 
-/// **The one place that decides the execution mode** (decision of the
-/// architect, ADR-0034, "Режим исполнения"): every launch runs in the parallel
-/// loop, which supports xHCI. The automatic installation has no xHCI and no
+/// **The one place that decides the ordinary execution mode** (decision of the
+/// architect, ADR-0034, "Режим исполнения"): product launches run in the parallel
+/// loop, which supports xHCI. The isolated display lab is an explicit exception
+/// and uses the interleaved loop. The automatic installation has no xHCI and no
 /// channels, the manual one has xHCI, `--input-fd` and `--frame-shm-fd`, and an
 /// installed system has them as well; none of them is a reason for the
 /// interleaved loop. The runner adds no check of its own on top.
@@ -810,9 +892,13 @@ pub fn execution_mode(topology: Topology) -> ExecutionMode {
     }
 }
 
-fn push_execution_mode(argv: &mut Vec<String>, topology: Topology) {
-    match execution_mode(topology) {
-        ExecutionMode::Parallel => argv.push("--parallel".to_owned()),
+fn push_execution_mode(argv: &mut Vec<String>, topology: Topology, options: &LaunchOptions) {
+    if options.display_test_pci.is_some() {
+        argv.push("--no-turbo".to_owned());
+    } else {
+        match execution_mode(topology) {
+            ExecutionMode::Parallel => argv.push("--parallel".to_owned()),
+        }
     }
 }
 

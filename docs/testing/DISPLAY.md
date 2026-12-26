@@ -209,10 +209,10 @@ nice -n 10 cargo test --offline --jobs 1 -p od-machine --lib \
 не подтверждает его происхождение. Для другой сборки нужны её собственные
 хеш и отпечаток подписанта.
 
-Профиль `windows-install run` с носителем позволяет доставить файлы.
-На его плате с 2 или 4 vCPU пока отсутствует [PCI-функция
-дисплея](../KNOWN_ISSUES.md#issue-904) из INF. Положительная проверка
-PnP требует её отдельного подключения.
+Пара пути и хеша в `windows-install run` подключает только носитель.
+Для [проверки без ОС](#s10-22-pci-bundle) добавить `--display-test-pci`.
+Этот флаг предоставляет устройство из INF и два framebuffer в отдельном
+лабораторном режиме. Приёмка PnP остаётся [открытой](../KNOWN_ISSUES.md#issue-904).
 
 Пример параметров для `od-runner windows-install run --bundle DIR`
 в лабораторной сборке с `s8-20-nvme-fixture` на macOS, только в
@@ -365,6 +365,46 @@ nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
 Файлы драйвера в этом опыте не исполняются. См. результаты для
 [диагностического диска](../reports/STAGE_10_REPORT.md#s10-22-efi-delivery) и
 [передачи семи файлов](../reports/STAGE_10_REPORT.md#s10-22-wdk-export).
+
+<a id="s10-22-pci-bundle"></a>
+### S10-22/23. PCI-дисплей и доставка в локальном пакете VM
+
+Использовать ту же [прошивку, пакет и хеш диска](#s10-22-efi-delivery).
+Этот опыт выполняется без Windows. Для подготовки состояния нужен
+`installed-fixture.efi`, для проверки устройства и диска —
+`display-delivery.efi` с отдельной возможностью `display-delivery-installed`.
+У сборки исполнителя должна быть включена `s8-20-nvme-fixture`.
+
+```zsh
+(cd firmware/uefi/tests/apps && nice -n 10 cargo build --release --jobs 1 \
+    --target x86_64-unknown-uefi --locked --offline --target-dir "$work/bundle-uefi-apps" \
+    --features display-delivery-installed --bin installed-fixture --bin display-delivery)
+bins="$work/bundle-uefi-apps/x86_64-unknown-uefi/release"
+nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
+    --runner "$CARGO_TARGET_DIR/release/od-runner" --firmware "$work/firmware.bin" \
+    --installed-bundle --seed-efi-bin "$bins/installed-fixture.efi" \
+    --efi-bin "$bins/display-delivery.efi" --package "$DISPLAY_PACKAGE" \
+    --payload-raw "$OD_NVME_PAYLOAD_IMAGE" --payload-sha256 "$OD_NVME_PAYLOAD_SHA256"
+```
+
+Сценарий создаёт собственный временный пакет VM. Сначала загружает
+`installed-fixture.efi` для получения состояния TPM и NVRAM после
+гостевого Shutdown. Затем запускает `windows-install run` с
+`--display-test-pci` и парой пути и хеша. На системном диске находится
+только собственная ESP. Для второго запуска используются файлы состояния
+первого. Диск драйвера подключается только для чтения. Ожидаются
+два успешных завершения с 2 и 4 чередуемыми vCPU.
+
+В COM1 перед списком файлов должна быть ровно одна строка
+`OD8-DISPLAY-PCI 4f44:0001 dual-bar no-accelerator`. Приложение
+читает ECAM по карте прошивки. Для `00:03.0` проверяются VID и DID,
+класс, разрешение памяти и начальные адреса BAR1 и BAR2. В слоте
+`00:0b.0` чтение идентификатора должно дать все единицы. Для файлов
+действуют [те же проверки](#s10-22-efi-delivery). После `COMPLETE`
+ожидаются Shutdown, публикация состояний и неизменный SHA-256 носителя.
+Сам Shutdown недостаточен для успеха, так как приложение вызывает
+его и после `FAIL`. Регистрация драйвера и вывод изображения в ОС
+остаются отдельными проверками.
 
 <a id="s10-22-pci-boot"></a>
 ### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС

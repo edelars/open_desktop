@@ -66,7 +66,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Собственные машинные схемы, если необходимы | `protocols/schemas/` |
 | Собственная UEFI и предоставляемые firmware-таблицы | `firmware/uefi/src/` |
 | Userspace agent Windows/Linux | `guest/<os>/agent/src/` |
-| Доставка пакета дисплея без запуска ОС | [приложение UEFI](../firmware/uefi/tests/apps/display-delivery/main.rs), [проверка с двумя NVMe](../tests/system/display_delivery_smoke.py), [тесты состава пакета и записей COM1](../tests/system/test_display_delivery_smoke.py) |
+| Доставка пакета дисплея без запуска ОС | [приложение UEFI](../firmware/uefi/tests/apps/display-delivery/main.rs), [проверка с двумя NVMe напрямую и через временный пакет VM](../tests/system/display_delivery_smoke.py), [тесты состава пакета и записей COM1](../tests/system/test_display_delivery_smoke.py) |
 | Лабораторная часть Direct3D 11 | [DDI](../guest/windows/drivers/display/src/od3d11_ddi.c), [UMD](../guest/windows/drivers/display/src/od3d11.c), [пакеты UMD и KMD](../protocols/guest/GRAPHICS_PROTOCOL_V1.md#umd-kmd) и [кодирование](../guest/windows/drivers/display/src/odgx_packet.h), [KMD и MMIO](../guest/windows/drivers/display/src/odgx.c), [прямой клиент DDI](../guest/windows/tests/od3d11_ddi_test.c), [тест UMD](../guest/windows/tests/od3d11_test.c), [тест KMD](../guest/windows/tests/odgx_test.c) |
 | Проверка от гостевого C-кода до Metal и framebuffer на macOS | [мост](../tests/system/odgx_bus.c), [сквозной тест](../crates/od-host/src/graphics_lab/display/tests/d3d11.rs) |
 | PCI-функция ускорителя в стенде DDI | [карта лабораторной машины](specs/VIRTUAL_BOARD.md#s10b-pci), [PCI и BAR0](../crates/od-machine/src/graphics_lab/pci.rs), [подключение к шине](../crates/od-host/src/graphics_lab/display.rs) |

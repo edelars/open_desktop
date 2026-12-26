@@ -2,6 +2,8 @@
 #![no_main]
 
 use core::{arch::asm, ffi::c_void, ptr, slice};
+#[cfg(feature = "display-delivery-installed")]
+use od_firmware::HANDOFF_GPA;
 use od_firmware::{
     acpi::sha256::sha256,
     block::{
@@ -18,6 +20,11 @@ use od_firmware::{
         system_table::{BootServices, SystemTable},
         types::Handle,
     },
+};
+#[cfg(feature = "display-delivery-installed")]
+use od_firmware::{
+    handoff::{HANDOFF_MINOR_MAX, HANDOFF_WINDOW_SIZE, Handoff},
+    uefi::runtime::RESET_SHUTDOWN,
 };
 extern crate od_firmware_test_apps as _;
 
@@ -82,7 +89,7 @@ unsafe fn print_file(name: &[u8], bytes: &[u8]) {
         serial(b"\r\n");
     }
 }
-unsafe fn fail(stage: &[u8], name: Option<&[u8]>) -> ! {
+unsafe fn fail(_system: *mut SystemTable, stage: &[u8], name: Option<&[u8]>) -> ! {
     unsafe {
         serial(b"\r\nOD8-DISPLAY-DELIVERY FAIL ");
         serial(stage);
@@ -96,7 +103,14 @@ unsafe fn fail(stage: &[u8], name: Option<&[u8]>) -> ! {
     unsafe {
         serial(b"\r\n");
     }
-    unsafe { asm!("cli", "2: hlt", "jmp 2b", options(nomem, nostack, noreturn)) }
+    #[cfg(feature = "display-delivery-installed")]
+    unsafe {
+        reset_shutdown(_system, Status::DEVICE_ERROR);
+    }
+    #[cfg(not(feature = "display-delivery-installed"))]
+    unsafe {
+        asm!("cli", "2: hlt", "jmp 2b", options(nomem, nostack, noreturn))
+    }
 }
 unsafe fn report_file_failure(stage: &[u8], name: &[u8]) {
     unsafe {
@@ -107,11 +121,67 @@ unsafe fn report_file_failure(stage: &[u8], name: &[u8]) {
         serial(b"\r\n");
     }
 }
+#[cfg(not(feature = "display-delivery-installed"))]
 unsafe fn halt(message: &[u8]) -> ! {
     unsafe {
         serial(message);
     }
     unsafe { asm!("cli", "2: hlt", "jmp 2b", options(nomem, nostack, noreturn)) }
+}
+
+#[cfg(feature = "display-delivery-installed")]
+unsafe fn reset_shutdown(system: *mut SystemTable, status: Status) -> ! {
+    if !system.is_null() {
+        let runtime = unsafe { (*system).runtime_services };
+        if !runtime.is_null() {
+            unsafe {
+                ((*runtime).reset_system)(RESET_SHUTDOWN, status, 0, ptr::null());
+            }
+        }
+    }
+    unsafe { asm!("cli", "2: hlt", "jmp 2b", options(nomem, nostack, noreturn)) }
+}
+
+#[cfg(feature = "display-delivery-installed")]
+fn installed_display_profile() -> bool {
+    const PCI_ID: u16 = 0x00;
+    const PCI_COMMAND: u16 = 0x04;
+    const PCI_CLASS: u16 = 0x08;
+    const PCI_BAR1: u16 = 0x14;
+    const PCI_BAR2: u16 = 0x18;
+    const COMMAND_MEMORY_SPACE: u32 = 1 << 1;
+    const DISPLAY_ID: u32 = 0x0001_4f44;
+    const DISPLAY_CLASS: u32 = 0x038000;
+    const ECAM_BUS_BYTES: u64 = 1 << 20;
+
+    let handoff_bytes =
+        unsafe { slice::from_raw_parts(HANDOFF_GPA as *const u8, HANDOFF_WINDOW_SIZE) };
+    let Ok(handoff) = Handoff::parse_for_boot(handoff_bytes, HANDOFF_MINOR_MAX) else {
+        return false;
+    };
+    let (entries, count) = handoff.device_entries();
+    let Some(ecam) = entries[..count].iter().find(|entry| {
+        entry.device_type == od_firmware::acpi::manifest::device_type::PCIE_ECAM
+            && entry.is_present()
+    }) else {
+        return false;
+    };
+    if ecam.is_pio() || ecam.base == 0 || ecam.length < ECAM_BUS_BYTES {
+        return false;
+    }
+
+    let read = |device: u8, register: u16| {
+        let offset = ((u64::from(device)) << 15) | u64::from(register & !3);
+        unsafe {
+            ptr::with_exposed_provenance::<u32>((ecam.base + offset) as usize).read_volatile()
+        }
+    };
+    read(3, PCI_ID) == DISPLAY_ID
+        && read(3, PCI_CLASS) >> 8 == DISPLAY_CLASS
+        && read(3, PCI_BAR1) == 0xf800_0000
+        && read(3, PCI_BAR2) == 0xf400_0000
+        && read(3, PCI_COMMAND) & COMMAND_MEMORY_SPACE != 0
+        && read(11, PCI_ID) == u32::MAX
 }
 
 #[unsafe(no_mangle)]
@@ -121,14 +191,30 @@ unsafe extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> S
     }
     if image.is_null() || system.is_null() {
         unsafe {
-            fail(b"invalid entry", None);
+            fail(system, b"invalid entry", None);
         }
+    }
+    #[cfg(feature = "display-delivery-installed")]
+    if !installed_display_profile() {
+        unsafe {
+            fail(system, b"pci profile", None);
+        }
+    }
+    #[cfg(feature = "display-delivery-installed")]
+    unsafe {
+        serial(b"OD8-DISPLAY-PCI 4f44:0001 dual-bar no-accelerator\r\n");
     }
     if unsafe { verify(system) }.is_none() {
         unsafe {
-            fail(b"verification", None);
+            fail(system, b"verification", None);
         }
     }
+    #[cfg(feature = "display-delivery-installed")]
+    unsafe {
+        serial(b"\r\nOD8-DISPLAY-DELIVERY COMPLETE\r\n");
+        reset_shutdown(system, Status::SUCCESS);
+    }
+    #[cfg(not(feature = "display-delivery-installed"))]
     unsafe {
         halt(b"\r\nOD8-DISPLAY-DELIVERY COMPLETE\r\n");
     }
