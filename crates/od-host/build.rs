@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(od_graphics_lab_native)");
     println!("cargo:rerun-if-changed=src/graphics_lab_metal.m");
     println!("cargo:rerun-if-changed=src/graphics_lab_metal.h");
+    println!("cargo:rerun-if-changed=src/graphics_lab_metal_internal.h");
     println!("cargo:rerun-if-changed=src/graphics_lab_triangle.m");
     println!("cargo:rerun-if-changed=src/graphics_lab_triangle.h");
     if env::var_os("CARGO_FEATURE_GRAPHICS_LAB").is_none()

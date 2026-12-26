@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include <limits.h>
 #include "graphics_lab_metal.h"
+#include "graphics_lab_metal_internal.h"
 
 @interface ODGraphicsLabMetalContext : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
@@ -10,11 +11,27 @@
 @property(nonatomic, strong) id<MTLSharedEvent> event;
 @property(nonatomic, strong) MTLSharedEventListener *listener;
 @property(nonatomic, strong) id<MTLTexture> texture;
+@property(nonatomic, strong) id<MTLBuffer> vertices;
+@property(nonatomic) uint32_t verticesId;
+@property(nonatomic, strong) ODGraphicsLabMetalShaderEntry *vertexShader;
+@property(nonatomic, strong) ODGraphicsLabMetalShaderEntry *vertexCache;
+@property(nonatomic) uint32_t vertexShaderId;
+@property(nonatomic, strong) ODGraphicsLabMetalShaderEntry *pixelShader;
+@property(nonatomic, strong) ODGraphicsLabMetalShaderEntry *pixelCache;
+@property(nonatomic) uint32_t pixelShaderId;
+@property(nonatomic, strong) ODGraphicsLabMetalPipelineEntry *pipeline;
+@property(nonatomic) BOOL lost;
 @property(nonatomic) uint32_t width;
 @property(nonatomic) uint32_t height;
 @property(nonatomic) BOOL failNextTargetAllocationForTest;
 @end
 @implementation ODGraphicsLabMetalContext
+@end
+
+@implementation ODGraphicsLabMetalShaderEntry
+@end
+
+@implementation ODGraphicsLabMetalPipelineEntry
 @end
 
 enum {
@@ -26,6 +43,7 @@ enum {
     ODMetalTimeout = 5,
     ODMetalCommandFailed = 6,
     ODMetalBufferTooSmall = 7,
+    ODMetalCompile = 8,
 };
 
 static ODGraphicsLabMetalContext *ODContext(od_graphics_lab_metal *handle) {
@@ -74,14 +92,17 @@ static int32_t ODSubmitAndWait(
     [commandBuffer commit];
 
     if (dispatch_semaphore_wait(completionSignal, deadline) != 0) {
+        context.lost = YES;
         ODSetFacts(facts, context.event.signaledValue, ODMetalTimeout);
         return ODMetalTimeout;
     }
     if (!commandSucceeded) {
+        context.lost = YES;
         ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
         return ODMetalCommandFailed;
     }
     if (dispatch_semaphore_wait(eventSignal, deadline) != 0 || context.event.signaledValue < eventValue) {
+        context.lost = YES;
         ODSetFacts(facts, context.event.signaledValue, ODMetalTimeout);
         return ODMetalTimeout;
     }
@@ -108,6 +129,92 @@ static BOOL ODEncodeClear(ODGraphicsLabMetalContext *context, id<MTLCommandBuffe
     if (encoder == nil) return NO;
     [encoder endEncoding];
     return YES;
+}
+
+static BOOL ODShaderMatches(ODGraphicsLabMetalShaderEntry *entry, NSData *tokens, NSData *msl,
+                            uint64_t hint, uint32_t stage) {
+    return entry != nil && entry.keyHint == hint && entry.stage == stage &&
+           [entry.tokenBytes isEqualToData:tokens] && [entry.mslBytes isEqualToData:msl];
+}
+
+ODGraphicsLabMetalShaderEntry *ODGraphicsLabMetalCompileShader(
+    id<MTLDevice> device, NSData *tokens, NSData *msl, uint64_t hint, uint32_t stage,
+    ODGraphicsLabMetalShaderEntry *cached, BOOL *compiled, NSError **outError) {
+    if (compiled != NULL) *compiled = NO;
+    if (ODShaderMatches(cached, tokens, msl, hint, stage)) return cached;
+    NSString *source = [[NSString alloc] initWithData:msl encoding:NSUTF8StringEncoding];
+    if (device == nil || source == nil || (stage != 3 && stage != 4)) return nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    options.fastMathEnabled = NO;
+    #pragma clang diagnostic pop
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:outError];
+    if (library == nil) return nil;
+    NSString *name = stage == 3 ? @"od_vertex" : @"od_fragment";
+    id<MTLFunction> function = [library newFunctionWithName:name];
+    MTLFunctionType expectedType = stage == 3 ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
+    if (function == nil || function.functionType != expectedType) return nil;
+    ODGraphicsLabMetalShaderEntry *entry = [ODGraphicsLabMetalShaderEntry new];
+    entry.tokenBytes = tokens;
+    entry.mslBytes = msl;
+    entry.keyHint = hint;
+    entry.stage = stage;
+    entry.library = library;
+    entry.function = function;
+    if (compiled != NULL) *compiled = YES;
+    return entry;
+}
+
+static BOOL ODPipelineMatches(ODGraphicsLabMetalPipelineEntry *entry,
+    ODGraphicsLabMetalShaderEntry *vertex, ODGraphicsLabMetalShaderEntry *fragment,
+    uint64_t vertexHint, uint64_t fragmentHint, uint64_t pipelineHint, BOOL clockwiseFront) {
+    return entry != nil && entry.vertexKeyHint == vertexHint &&
+           entry.fragmentKeyHint == fragmentHint && entry.pipelineKeyHint == pipelineHint &&
+           entry.clockwiseFront == clockwiseFront &&
+           [entry.vertexTokenBytes isEqualToData:vertex.tokenBytes] &&
+           [entry.fragmentTokenBytes isEqualToData:fragment.tokenBytes] &&
+           [entry.vertexMslBytes isEqualToData:vertex.mslBytes] &&
+           [entry.fragmentMslBytes isEqualToData:fragment.mslBytes];
+}
+
+ODGraphicsLabMetalPipelineEntry *ODGraphicsLabMetalCreatePipeline(
+    id<MTLDevice> device, ODGraphicsLabMetalShaderEntry *vertex,
+    ODGraphicsLabMetalShaderEntry *fragment, uint64_t vertexHint, uint64_t fragmentHint,
+    uint64_t pipelineHint, BOOL clockwiseFront, ODGraphicsLabMetalPipelineEntry *cached,
+    BOOL *created, NSError **outError) {
+    if (created != NULL) *created = NO;
+    if (ODPipelineMatches(cached, vertex, fragment, vertexHint, fragmentHint, pipelineHint,
+                          clockwiseFront)) return cached;
+    if (device == nil || vertex == nil || fragment == nil) return nil;
+    MTLVertexDescriptor *vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+    vertexDescriptor.attributes[0].format = MTLVertexFormatFloat3;
+    vertexDescriptor.attributes[0].offset = 0;
+    vertexDescriptor.attributes[0].bufferIndex = 0;
+    vertexDescriptor.layouts[0].stride = 12;
+    vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    vertexDescriptor.layouts[0].stepRate = 1;
+    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = vertex.function;
+    descriptor.fragmentFunction = fragment.function;
+    descriptor.vertexDescriptor = vertexDescriptor;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    descriptor.rasterSampleCount = 1;
+    id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:descriptor error:outError];
+    if (state == nil) return nil;
+    ODGraphicsLabMetalPipelineEntry *entry = [ODGraphicsLabMetalPipelineEntry new];
+    entry.vertexTokenBytes = vertex.tokenBytes;
+    entry.fragmentTokenBytes = fragment.tokenBytes;
+    entry.vertexMslBytes = vertex.mslBytes;
+    entry.fragmentMslBytes = fragment.mslBytes;
+    entry.vertexKeyHint = vertexHint;
+    entry.fragmentKeyHint = fragmentHint;
+    entry.pipelineKeyHint = pipelineHint;
+    entry.clockwiseFront = clockwiseFront;
+    entry.state = state;
+    if (created != NULL) *created = YES;
+    return entry;
 }
 
 int32_t od_graphics_lab_metal_create(od_graphics_lab_metal **outContext) {
@@ -144,6 +251,10 @@ int32_t od_graphics_lab_metal_target(
 {
     dispatch_time_t deadline = ODDeadline(timeoutMs);
     ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
+        return ODMetalCommandFailed;
+    }
     if (context == nil || width == 0 || height == 0 || width > 800 || height > 600 || context.texture != nil ||
         eventValue <= context.event.signaledValue) {
         ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
@@ -192,6 +303,10 @@ int32_t od_graphics_lab_metal_clear(
 {
     dispatch_time_t deadline = ODDeadline(timeoutMs);
     ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
+        return ODMetalCommandFailed;
+    }
     if (context == nil || context.texture == nil || eventValue <= context.event.signaledValue) {
         ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
                    ODMetalInvalidArgument);
@@ -212,6 +327,10 @@ int32_t od_graphics_lab_metal_present(
 {
     dispatch_time_t deadline = ODDeadline(timeoutMs);
     ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
+        return ODMetalCommandFailed;
+    }
     if (context == nil || context.texture == nil || width != context.width || height != context.height ||
         outBgrx == NULL || width == 0 || height == 0 || eventValue <= context.event.signaledValue ||
         (size_t)width > SIZE_MAX / 4 || (size_t)width * 4 > SIZE_MAX - 255) {
@@ -268,6 +387,144 @@ int32_t od_graphics_lab_metal_destroy_target(
     context.height = 0;
     ODSetFacts(facts, context.event.signaledValue, ODMetalOK);
     return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_create_vertices(
+    od_graphics_lab_metal *handle, uint32_t objectId, const uint8_t *bytes, size_t length) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) return ODMetalCommandFailed;
+    if (context == nil || objectId == 0 || bytes == NULL || length != 36 || context.vertices != nil ||
+        objectId == context.vertexShaderId || objectId == context.pixelShaderId) return ODMetalInvalidArgument;
+    id<MTLBuffer> buffer = [context.device newBufferWithBytes:bytes length:length
+                                                    options:MTLResourceStorageModeShared];
+    if (buffer == nil) return ODMetalAllocation;
+    context.vertices = buffer;
+    context.verticesId = objectId;
+    return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_create_shader(
+    od_graphics_lab_metal *handle, uint32_t objectId, uint32_t stage,
+    const uint8_t *tokenBytes, size_t tokenLength,
+    const uint8_t *mslBytes, size_t mslLength) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) return ODMetalCommandFailed;
+    if (context == nil || objectId == 0 ||
+        (stage != 3 && stage != 4) || tokenBytes == NULL || tokenLength == 0 || tokenLength > 4096 ||
+        mslBytes == NULL || mslLength == 0 || mslLength > 65536) return ODMetalInvalidArgument;
+    if (objectId == context.verticesId ||
+        (stage == 3 && objectId == context.pixelShaderId) ||
+        (stage == 4 && objectId == context.vertexShaderId)) return ODMetalInvalidArgument;
+    if ((stage == 3 && context.vertexShader != nil) || (stage == 4 && context.pixelShader != nil)) {
+        return ODMetalInvalidArgument;
+    }
+    NSData *tokens = [NSData dataWithBytes:tokenBytes length:tokenLength];
+    NSData *msl = [NSData dataWithBytes:mslBytes length:mslLength];
+    NSError *error = nil;
+    ODGraphicsLabMetalShaderEntry *cached = stage == 3 ? context.vertexCache : context.pixelCache;
+    ODGraphicsLabMetalShaderEntry *shader = ODGraphicsLabMetalCompileShader(
+        context.device, tokens, msl, 0, stage, cached, NULL, &error);
+    if (shader == nil) {
+        if (error != nil) fprintf(stderr, "graphics-lab Metal shader compile failed: %s\n",
+                                  error.localizedDescription.UTF8String ?: "unknown Metal error");
+        else fprintf(stderr, "graphics-lab Metal shader compile failed or function type mismatch\n");
+        return ODMetalCompile;
+    }
+    if (stage == 3) {
+        context.vertexCache = shader;
+        context.vertexShader = shader;
+        context.vertexShaderId = objectId;
+    } else {
+        context.pixelCache = shader;
+        context.pixelShader = shader;
+        context.pixelShaderId = objectId;
+    }
+    return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_destroy_resource(
+    od_graphics_lab_metal *handle, uint32_t objectId, uint32_t kind) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context == nil || objectId == 0) return ODMetalInvalidArgument;
+    if (kind == 2 && context.vertices != nil && context.verticesId == objectId) {
+        context.vertices = nil;
+        context.verticesId = 0;
+    } else if (kind == 3 && context.vertexShader != nil && context.vertexShaderId == objectId) {
+        context.vertexShader = nil;
+        context.vertexShaderId = 0;
+    } else if (kind == 4 && context.pixelShader != nil && context.pixelShaderId == objectId) {
+        context.pixelShader = nil;
+        context.pixelShaderId = 0;
+    } else {
+        return ODMetalInvalidArgument;
+    }
+    return ODMetalOK;
+}
+
+int32_t od_graphics_lab_metal_draw(
+    od_graphics_lab_metal *handle, uint32_t verticesId, uint32_t vertexShaderId,
+    uint32_t pixelShaderId, uint32_t clockwiseFront, uint64_t eventValue,
+    uint32_t timeoutMs, od_graphics_lab_metal_facts *facts) {
+    dispatch_time_t deadline = ODDeadline(timeoutMs);
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil && context.lost) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCommandFailed);
+        return ODMetalCommandFailed;
+    }
+    if (context == nil || context.texture == nil || context.vertices == nil ||
+        context.vertexShader == nil || context.pixelShader == nil || eventValue == 0 || timeoutMs == 0 ||
+        clockwiseFront != 1 || verticesId != context.verticesId ||
+        vertexShaderId != context.vertexShaderId || pixelShaderId != context.pixelShaderId ||
+        eventValue <= context.event.signaledValue) {
+        ODSetFacts(facts, context == nil || context.event == nil ? 0 : context.event.signaledValue,
+                   ODMetalInvalidArgument);
+        return ODMetalInvalidArgument;
+    }
+
+    NSError *error = nil;
+    ODGraphicsLabMetalPipelineEntry *pipeline = ODGraphicsLabMetalCreatePipeline(
+        context.device, context.vertexShader, context.pixelShader,
+        context.vertexShader.keyHint, context.pixelShader.keyHint, 0, clockwiseFront != 0,
+        context.pipeline, NULL, &error);
+    if (pipeline == nil) {
+        if (error != nil) fprintf(stderr, "graphics-lab Metal pipeline creation failed: %s\n",
+                                  error.localizedDescription.UTF8String ?: "unknown Metal error");
+        else fprintf(stderr, "graphics-lab Metal pipeline creation failed\n");
+        ODSetFacts(facts, context.event.signaledValue, ODMetalCompile);
+        return ODMetalCompile;
+    }
+    context.pipeline = pipeline;
+    if (dispatch_time(DISPATCH_TIME_NOW, 0) > deadline) {
+        context.lost = YES;
+        ODSetFacts(facts, context.event.signaledValue, ODMetalTimeout);
+        return ODMetalTimeout;
+    }
+
+    id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
+    if (commandBuffer == nil) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = context.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+    if (encoder == nil) {
+        context.lost = YES;
+        ODSetFacts(facts, context.event.signaledValue, ODMetalEncoding);
+        return ODMetalEncoding;
+    }
+    [encoder setRenderPipelineState:pipeline.state];
+    [encoder setVertexBuffer:context.vertices offset:0 atIndex:0];
+    [encoder setFrontFacingWinding:MTLWindingClockwise];
+    [encoder setCullMode:MTLCullModeBack];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commandBuffer encodeSignalEvent:context.event value:eventValue];
+    int32_t status = ODSubmitAndWait(context, commandBuffer, eventValue, deadline, facts);
+    if (status == ODMetalOK) ODSetFacts(facts, context.event.signaledValue, status);
+    return status;
 }
 
 // Internal, per-context fault injection used only by od-host unit tests.

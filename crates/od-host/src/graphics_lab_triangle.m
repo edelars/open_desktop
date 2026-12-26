@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include "graphics_lab_triangle.h"
+#include "graphics_lab_metal_internal.h"
 
 static const uint32_t ODTriangleWidth = 800;
 static const uint32_t ODTriangleHeight = 600;
@@ -13,29 +14,8 @@ enum { ODTriangleOK = 0, ODTriangleInvalid = 1, ODTriangleUnavailable = 2,
        ODTriangleNoMemory = 3, ODTriangleCompile = 13, ODTriangleTimeout = 15,
        ODTriangleDeviceLost = 16 };
 
-@interface ODTriangleShaderEntry : NSObject
-@property(nonatomic, strong) NSData *tokenBytes;
-@property(nonatomic, strong) NSData *mslBytes;
-@property(nonatomic) uint64_t keyHint;
-@property(nonatomic, strong) id<MTLLibrary> library;
-@property(nonatomic, strong) id<MTLFunction> function;
-@end
-@implementation ODTriangleShaderEntry
-@end
-
-@interface ODTrianglePipelineEntry : NSObject
-@property(nonatomic, strong) NSData *vertexTokenBytes;
-@property(nonatomic, strong) NSData *fragmentTokenBytes;
-@property(nonatomic, strong) NSData *vertexMslBytes;
-@property(nonatomic, strong) NSData *fragmentMslBytes;
-@property(nonatomic) uint64_t vertexKeyHint;
-@property(nonatomic) uint64_t fragmentKeyHint;
-@property(nonatomic) uint64_t pipelineKeyHint;
-@property(nonatomic) BOOL clockwiseFront;
-@property(nonatomic, strong) id<MTLRenderPipelineState> state;
-@end
-@implementation ODTrianglePipelineEntry
-@end
+typedef ODGraphicsLabMetalShaderEntry ODTriangleShaderEntry;
+typedef ODGraphicsLabMetalPipelineEntry ODTrianglePipelineEntry;
 
 @interface ODTriangleSession : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
@@ -84,92 +64,38 @@ static void ODTriangleLogError(const char *phase, NSError *error) {
 }
 
 static NSData *ODData(const uint8_t *bytes, size_t length) {
-    if (bytes == NULL || length == 0 || length > 4096) return nil;
+    if (bytes == NULL || length == 0 || length > 65536) return nil;
     return [NSData dataWithBytes:bytes length:length];
-}
-
-static BOOL ODShaderMatches(ODTriangleShaderEntry *entry, NSData *tokens, NSData *msl, uint64_t hint) {
-    return entry != nil && entry.keyHint == hint && [entry.tokenBytes isEqualToData:tokens] &&
-           [entry.mslBytes isEqualToData:msl];
 }
 
 static ODTriangleShaderEntry *ODCompileShader(ODTriangleSession *session, NSData *tokens,
                                                NSData *msl, uint64_t hint, BOOL vertex,
                                                NSError **outError) {
     ODTriangleShaderEntry *cached = vertex ? session.vertexCache : session.fragmentCache;
-    if (ODShaderMatches(cached, tokens, msl, hint)) return cached;
-    NSString *source = [[NSString alloc] initWithData:msl encoding:NSUTF8StringEncoding];
-    if (source == nil) return nil;
-    MTLCompileOptions *options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_1;
-    #pragma clang diagnostic push
-    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    options.fastMathEnabled = NO;
-    #pragma clang diagnostic pop
-    id<MTLLibrary> library = [session.device newLibraryWithSource:source options:options error:outError];
-    if (library == nil) { ODTriangleLogError("shader compile", *outError); return nil; }
-    NSString *functionName = vertex ? @"od_vertex" : @"od_fragment";
-    id<MTLFunction> function = [library newFunctionWithName:functionName];
-    if (function == nil) { ODTriangleLogError("function lookup", nil); return nil; }
-    ODTriangleShaderEntry *entry = [ODTriangleShaderEntry new];
-    entry.tokenBytes = tokens;
-    entry.mslBytes = msl;
-    entry.keyHint = hint;
-    entry.library = library;
-    entry.function = function;
-    if (vertex) { session.vertexCache = entry; session.vertexCompileCount++; }
-    else { session.fragmentCache = entry; session.fragmentCompileCount++; }
+    BOOL compiled = NO;
+    ODTriangleShaderEntry *entry = ODGraphicsLabMetalCompileShader(
+        session.device, tokens, msl, hint, vertex ? 3 : 4, cached, &compiled, outError);
+    if (entry == nil) {
+        ODTriangleLogError(vertex ? "vertex shader compile" : "pixel shader compile", *outError);
+        return nil;
+    }
+    if (vertex) { session.vertexCache = entry; if (compiled) session.vertexCompileCount++; }
+    else { session.fragmentCache = entry; if (compiled) session.fragmentCompileCount++; }
     return entry;
-}
-
-static BOOL ODPipelineMatches(ODTrianglePipelineEntry *entry, NSData *vertexTokens,
-    NSData *fragmentTokens, NSData *vertexMsl, NSData *fragmentMsl, uint64_t vertexHint,
-    uint64_t fragmentHint, uint64_t pipelineHint, BOOL clockwiseFront) {
-    return entry != nil && entry.vertexKeyHint == vertexHint && entry.fragmentKeyHint == fragmentHint &&
-           entry.pipelineKeyHint == pipelineHint && entry.clockwiseFront == clockwiseFront &&
-           [entry.vertexTokenBytes isEqualToData:vertexTokens] &&
-           [entry.fragmentTokenBytes isEqualToData:fragmentTokens] &&
-           [entry.vertexMslBytes isEqualToData:vertexMsl] &&
-           [entry.fragmentMslBytes isEqualToData:fragmentMsl];
 }
 
 static id<MTLRenderPipelineState> ODPipeline(ODTriangleSession *session,
     ODTriangleShaderEntry *vertex, ODTriangleShaderEntry *fragment,
-    NSData *vertexTokens, NSData *fragmentTokens, uint64_t vertexHint,
-    uint64_t fragmentHint, uint64_t pipelineHint, BOOL clockwiseFront, NSError **outError) {
-    ODTrianglePipelineEntry *cached = session.pipelineCache;
-    if (ODPipelineMatches(cached, vertexTokens, fragmentTokens, vertex.mslBytes, fragment.mslBytes,
-                          vertexHint, fragmentHint, pipelineHint, clockwiseFront)) return cached.state;
-    MTLVertexDescriptor *vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
-    vertexDescriptor.attributes[0].format = MTLVertexFormatFloat3;
-    vertexDescriptor.attributes[0].offset = 0;
-    vertexDescriptor.attributes[0].bufferIndex = 0;
-    vertexDescriptor.layouts[0].stride = 12;
-    vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
-    vertexDescriptor.layouts[0].stepRate = 1;
-
-    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction = vertex.function;
-    descriptor.fragmentFunction = fragment.function;
-    descriptor.vertexDescriptor = vertexDescriptor;
-    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    descriptor.rasterSampleCount = 1;
-    id<MTLRenderPipelineState> state = [session.device newRenderPipelineStateWithDescriptor:descriptor error:outError];
-    if (state == nil) { ODTriangleLogError("pipeline creation", *outError); return nil; }
-
-    ODTrianglePipelineEntry *entry = [ODTrianglePipelineEntry new];
-    entry.vertexTokenBytes = vertexTokens;
-    entry.fragmentTokenBytes = fragmentTokens;
-    entry.vertexMslBytes = vertex.mslBytes;
-    entry.fragmentMslBytes = fragment.mslBytes;
-    entry.vertexKeyHint = vertexHint;
-    entry.fragmentKeyHint = fragmentHint;
-    entry.pipelineKeyHint = pipelineHint;
-    entry.clockwiseFront = clockwiseFront;
-    entry.state = state;
+    uint64_t vertexHint, uint64_t fragmentHint, uint64_t pipelineHint,
+    BOOL clockwiseFront, NSError **outError) {
+    BOOL created = NO;
+    ODTrianglePipelineEntry *entry = ODGraphicsLabMetalCreatePipeline(
+        session.device, vertex, fragment, vertexHint, fragmentHint, pipelineHint,
+        clockwiseFront, session.pipelineCache, &created, outError);
+    if (entry == nil) { ODTriangleLogError("pipeline creation", *outError); return nil; }
     session.pipelineCache = entry;
-    session.pipelineCreateCount++;
-    return state;
+    if (created) session.pipelineCreateCount++;
+    return entry.state;
 }
 
 static int32_t ODWait(ODTriangleSession *session, id<MTLCommandBuffer> commandBuffer,
@@ -253,15 +179,17 @@ int32_t od_graphics_lab_triangle_draw(
     NSData *fragmentTokenData = ODData(fragmentTokens, fragmentTokensLen);
     NSData *vertexMslData = ODData(vertexMslBytes, vertexMslLen);
     NSData *fragmentMslData = ODData(fragmentMslBytes, fragmentMslLen);
-    if (vertexTokenData == nil || fragmentTokenData == nil || vertexMslData == nil || fragmentMslData == nil) return ODTriangleInvalid;
+    if (vertexTokensLen > 4096 || fragmentTokensLen > 4096 || vertexTokenData == nil ||
+        fragmentTokenData == nil || vertexMslData == nil || fragmentMslData == nil) return ODTriangleInvalid;
 
     NSError *error = nil;
     ODTriangleShaderEntry *vertex = ODCompileShader(session, vertexTokenData, vertexMslData, vertexHint, YES, &error);
     if (vertex == nil) { ODTriangleFacts(session, facts, session.event.signaledValue, NO); return ODTriangleCompile; }
     ODTriangleShaderEntry *fragment = ODCompileShader(session, fragmentTokenData, fragmentMslData, fragmentHint, NO, &error);
     if (fragment == nil) { ODTriangleFacts(session, facts, session.event.signaledValue, NO); return ODTriangleCompile; }
-    id<MTLRenderPipelineState> pipeline = ODPipeline(session, vertex, fragment, vertexTokenData,
-        fragmentTokenData, vertexHint, fragmentHint, pipelineHint, clockwiseFront != 0, &error);
+    id<MTLRenderPipelineState> pipeline = ODPipeline(
+        session, vertex, fragment, vertexHint, fragmentHint, pipelineHint,
+        clockwiseFront != 0, &error);
     if (pipeline == nil) { ODTriangleFacts(session, facts, session.event.signaledValue, NO); return ODTriangleCompile; }
     if (dispatch_time(DISPATCH_TIME_NOW, 0) > deadline) {
         ODTriangleMarkLost(session);

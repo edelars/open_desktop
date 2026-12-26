@@ -14,6 +14,12 @@ int32_t od_graphics_lab_metal_target(od_graphics_lab_metal *, uint32_t, uint32_t
 int32_t od_graphics_lab_metal_clear(od_graphics_lab_metal *, uint32_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
 int32_t od_graphics_lab_metal_present(od_graphics_lab_metal *, uint32_t, uint32_t, uint8_t *, size_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
 int32_t od_graphics_lab_metal_destroy_target(od_graphics_lab_metal *, od_graphics_lab_metal_facts *);
+int32_t od_graphics_lab_metal_create_vertices(od_graphics_lab_metal *, uint32_t, const uint8_t *, size_t);
+int32_t od_graphics_lab_metal_create_shader(od_graphics_lab_metal *, uint32_t, uint32_t,
+    const uint8_t *, size_t, const uint8_t *, size_t);
+int32_t od_graphics_lab_metal_destroy_resource(od_graphics_lab_metal *, uint32_t, uint32_t);
+int32_t od_graphics_lab_metal_draw(od_graphics_lab_metal *, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint64_t, uint32_t, od_graphics_lab_metal_facts *);
 #ifdef __cplusplus
 }
 #endif
