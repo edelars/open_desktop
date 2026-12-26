@@ -117,9 +117,11 @@ raw `execution_kind=unknown`, отдельная physical acceptance остаё�
 `crates/od-machine/src/graphics_lab.rs` для отдельного устройства
 с однокомандной очередью. Флаг `graphics-lab` не включает устройство
 в штатную карту. Контроль адресов и жизненный цикл очереди остаются
-в модели машины. Функция `snapshot_input` копирует вход B из одной
-области RAM в лаборатории с единственным владельцем шины. Вызов пока
-отделён от SUBMIT. Задания для GPU не содержат ссылок на регистры и RAM.
+в модели машины. `crates/od-machine/src/bus.rs` даёт программируемому
+профилю доступ к копированию входа при эксклюзивной записи MMIO. Для
+SUBMIT используется тот же контроль диапазона в одном регионе RAM,
+что и для отдельной проверки `snapshot_input`. Задания для GPU не
+содержат ссылок на регистры и RAM.
 
 В лабораторной сборке `crates/od-host/src/graphics_lab.rs` связывает
 инициатор на шине с Metal через локальный мост `graphics_lab_metal.h` и
@@ -128,12 +130,24 @@ raw `execution_kind=unknown`, отдельная physical acceptance остаё�
 `apps/vmhost/Sources/GraphicsLabCLI.swift`, закрытые объявления —
 `apps/vmhost/Sources/ODHostABI/include/VMHostABI.h`. Управление сборкой
 остаётся в `apps/Package.swift`. Подпись и проверку результатов выполняет
-`tests/system/graphics_lab_smoke.py`. Тест переноса IMAGE через x86 на
-обычный дисплей находится в `crates/od-host/src/graphics_lab/display.rs`.
+`tests/system/graphics_lab_smoke.py`. Перенос IMAGE через x86 на обычный дисплей
+реализован в `crates/od-host/src/graphics_lab/display.rs`.
 В том же каталоге `shader.rs` проверяет токены, строит IR и MSL,
 а `triangle.rs` сопоставляет вывод с независимым эталоном. Выделенная для
 этой проверки сессия Metal реализована в `crates/od-host/src/graphics_lab_triangle.m`
-с локальным заголовком `graphics_lab_triangle.h`.
+с локальным заголовком `graphics_lab_triangle.h`. Общие объявления
+компилятора и кеша обеих проверок находятся в закрытом заголовке
+`crates/od-host/src/graphics_lab_metal_internal.h`. Владение при RESET
+и изоляция двух экземпляров проверяются в тестовом модуле
+`crates/od-host/src/graphics_lab/display/tests/recovery.rs`.
+
+В `crates/od-host/src/graphics_lab/owner.rs` находится закрытый интерфейс
+для владения стендом в одном процессе VMHost. `apps/vmhost/Sources/FrameTransport.swift`
+передаёт поколение дисплея через [ODFT](../protocols/control/FRAME_TRANSPORT_V1.md).
+Получатель в `apps/macos/Sources/display_viewer_main.swift` запускает
+внеэкранный показ 1:1 для лабораторных профилей. Проверка двух процессов
+в `tests/system/graphics_lab_isolation_smoke.py` использует существующие
+средства чтения ODFT из `display_failure_smoke.py` и `display_transport_smoke.py`.
 
 Документы и fixture этапа 5 ([план](plans/STAGE_5.md)): отчёт `reports/STAGE_5_REPORT.md`, Linux stand `testing/LINUX_STAND.md` (S5-01), детерминированная сборка rootfs/kernel/initramfs `tools/build/build_stage5_rootfs.py` и `tools/build/build_stage5_initramfs.py`, отдельные парные tests `tools/build/test_build_stage5_rootfs.py` и `tools/build/test_build_stage5_initramfs.py`, guest fixture provenance `../tests/fixtures/guest/stage5/README.md`, pinned package locks `tools/build/stage5_*_packages.json` и saved diagnostics/evidence в `reports/data/stage5/`. Артефакты сборки остаются в ignored `work/stage5/`; наличие fixture не означает загрузку Linux-гостя или принятие сценариев.
 
