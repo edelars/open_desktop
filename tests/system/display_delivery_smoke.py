@@ -23,6 +23,8 @@ RECORD_PREFIX = b"OD8-DISPLAY-FILE"
 COMPLETE = b"\r\nOD8-DISPLAY-DELIVERY COMPLETE\r\n"
 FAIL = b"OD8-DISPLAY-DELIVERY FAIL"
 PCI_MARKER = b"OD8-DISPLAY-PCI 4f44:0001 dual-bar no-accelerator"
+DUAL_COMPLETE = b"OD8-DISPLAY-DUAL COMPLETE screen0=800x600 screen1=640x480"
+DUAL_XCTEST = "OpenDesktopVMHostTests.WindowsRunnerXCTests/testDualPCIDisplayGuest"
 INSTALLED_BUDGET = "1000000000"
 INSTALLED_TIMEOUT = 1800
 SYSTEM_DISK_BYTES = 64 << 30
@@ -82,11 +84,17 @@ def compare_records(
             )
 
 
-def validate_mode_args(installed_bundle: bool, seed_efi_bin: Path | None) -> None:
+def validate_mode_args(
+    installed_bundle: bool,
+    seed_efi_bin: Path | None,
+    dual_display_xctest: Path | None = None,
+) -> None:
     if installed_bundle and seed_efi_bin is None:
         raise ValueError("--installed-bundle requires --seed-efi-bin")
     if not installed_bundle and seed_efi_bin is not None:
         raise ValueError("--seed-efi-bin requires --installed-bundle")
+    if not installed_bundle and dual_display_xctest is not None:
+        raise ValueError("--dual-display-xctest requires --installed-bundle")
 
 
 def validate_shutdown_report(
@@ -124,13 +132,51 @@ def validate_vcpu_metrics(report: dict, label: str, expected_count: int) -> tupl
     return len(reported_vcpus), retired
 
 
-def validate_installed_com1(com1: bytes, expected: dict[str, tuple[int, str]]) -> None:
+def validate_installed_com1(
+    com1: bytes, expected: dict[str, tuple[int, str]], *, dual_display: bool = False
+) -> None:
     pci_lines = [line for line in com1.splitlines() if b"OD8-DISPLAY-PCI" in line]
     if pci_lines != [PCI_MARKER]:
         raise RuntimeError(f"expected exactly one PCI profile marker, observed {pci_lines!r}")
     if FAIL in com1 or com1.count(COMPLETE) != 1:
         raise RuntimeError("EFI delivery completion marker missing, duplicated, or failure marker present")
+    dual_lines = [line for line in com1.splitlines() if b"OD8-DISPLAY-DUAL" in line]
+    if dual_display and dual_lines != [DUAL_COMPLETE]:
+        raise RuntimeError(
+            f"expected exactly one dual-display completion marker, observed {dual_lines!r}"
+        )
+    if not dual_display and dual_lines:
+        raise RuntimeError(f"unexpected dual-display marker in ordinary installed run: {dual_lines!r}")
     compare_records(parse_records(com1), expected)
+
+
+def validate_dual_frame_report(report: dict) -> dict[str, dict]:
+    frames: dict[str, dict] = {}
+    for name in ("frame", "second_frame"):
+        frame = report.get(name)
+        if not isinstance(frame, dict):
+            raise RuntimeError(f"dual-display runner report is missing {name}: {frame}")
+        published = frame.get("published")
+        if type(published) is not int or published <= 0:
+            raise RuntimeError(f"dual-display {name} did not publish a frame: {frame}")
+        for counter in ("aborted", "oversize", "unsupported_format"):
+            if frame.get(counter) != 0:
+                raise RuntimeError(f"dual-display {name} has {counter}={frame.get(counter)}")
+        frames[name] = frame
+    return frames
+
+
+def validate_dual_xctest_output(stdout: bytes, stderr: bytes = b"") -> str:
+    output = (stdout + b"\n" + stderr).decode(errors="replace")
+    if DUAL_XCTEST.rsplit("/", 1)[-1] not in output:
+        raise RuntimeError(f"dual-display XCTest did not report the selected test: {output}")
+    if not re.search(r"Test Case .*testDualPCIDisplayGuest.* passed", output, re.IGNORECASE):
+        raise RuntimeError(
+            f"dual-display XCTest did not pass the selected test: {output}"
+        )
+    if re.search(r"Test Case .*testDualPCIDisplayGuest.* skipped", output, re.IGNORECASE):
+        raise RuntimeError("dual-display XCTest selection was skipped")
+    return output
 
 
 def validate_installed_result(stdout: bytes, label: str) -> None:
@@ -342,6 +388,100 @@ def run_installed_bundle(
         require_private_nonempty_file(bundle / "tpm" / "state.bin", f"{vcpus}-vCPU installed run")
 
 
+def run_dual_display_xctest(
+    xctest_bundle: Path,
+    work: Path,
+    bundle: Path,
+    runner: Path,
+    firmware: Path,
+    payload: Path,
+    pinned: str,
+    expected: dict[str, tuple[int, str]],
+    repo: Path,
+) -> None:
+    lab = {
+        "runner": str(runner.resolve(strict=True)),
+        "firmware": str(firmware.resolve(strict=True)),
+        "payload": str(payload.resolve(strict=True)),
+        "sha256": pinned,
+    }
+    lab_path = work / "lab.json"
+    lab_path.write_text(json.dumps(lab, indent=2) + "\n", encoding="utf-8")
+    os.chmod(lab_path, 0o600)
+    environment = os.environ.copy()
+    environment["OD_DUAL_EFI_LAB"] = str(work.resolve(strict=True))
+    command = [
+        "xcrun",
+        "xctest",
+        "-XCTest",
+        DUAL_XCTEST,
+        str(xctest_bundle.resolve(strict=True)),
+    ]
+    before = sha256(payload)
+    if before != pinned:
+        raise RuntimeError(f"payload raw SHA-256 mismatch before dual-display XCTest: {before}")
+    run = subprocess.run(
+        command,
+        cwd=repo,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=INSTALLED_TIMEOUT,
+    )
+    output = run.stdout.decode(errors="replace")
+    error_output = run.stderr.decode(errors="replace")
+    print("dual-display XCTest stdout:", flush=True)
+    print(output, end="" if output.endswith("\n") or not output else "\n", flush=True)
+    if error_output:
+        print("dual-display XCTest stderr:", flush=True)
+        print(error_output, end="" if error_output.endswith("\n") else "\n", flush=True)
+    if run.returncode != 0:
+        raise RuntimeError(
+            f"dual-display XCTest exit {run.returncode}; stdout={output}; stderr={error_output}"
+        )
+    validate_dual_xctest_output(run.stdout, run.stderr)
+    after = sha256(payload)
+    if after != before or after != pinned:
+        raise RuntimeError(
+            f"payload raw changed during dual-display XCTest: before={before}, after={after}, pinned={pinned}"
+        )
+
+    report_path = bundle / "logs" / "runner-report.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"dual-display runner report is missing or invalid: {error}") from error
+    validate_shutdown_report(
+        report,
+        "dual-display installed run",
+        require_state_publication=True,
+        require_reset_restarts=True,
+    )
+    vcpu_count, retired = validate_vcpu_metrics(report, "dual-display installed run", 2)
+    frames = validate_dual_frame_report(report)
+    com1_path = bundle / "logs" / "com1.txt"
+    try:
+        validate_installed_com1(com1_path.read_bytes(), expected, dual_display=True)
+    except OSError as error:
+        raise RuntimeError(f"dual-display COM1 log is missing: {error}") from error
+    require_private_nonempty_file(bundle / "firmware" / "nvram.bin", "dual-display installed run")
+    require_private_nonempty_file(bundle / "tpm" / "state.bin", "dual-display installed run")
+    marker = {
+        "test": DUAL_XCTEST,
+        "status": "passed",
+        "vcpus": vcpu_count,
+        "retired": retired,
+        "frame_published": frames["frame"]["published"],
+        "second_frame_published": frames["second_frame"]["published"],
+        "payload_sha256": after,
+    }
+    result_path = work / "dual-display-result.json"
+    result_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    os.chmod(result_path, 0o600)
+    print("dual-display-result=" + json.dumps(marker, sort_keys=True), flush=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", required=True, type=Path, help="built od-runner executable")
@@ -360,12 +500,24 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="own installed-fixture.efi used to initialize fresh NVRAM and TPM state",
     )
+    parser.add_argument(
+        "--dual-display-xctest",
+        type=Path,
+        help="run only the named Swift XCTest for the dual-screen installed EFI profile",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    validate_mode_args(args.installed_bundle, args.seed_efi_bin)
+    validate_mode_args(args.installed_bundle, args.seed_efi_bin, args.dual_display_xctest)
+    if args.dual_display_xctest is not None and (
+        args.dual_display_xctest.is_symlink() or not args.dual_display_xctest.is_dir()
+    ):
+        raise ValueError(
+            "--dual-display-xctest must name a direct test bundle directory: "
+            f"{args.dual_display_xctest}"
+        )
     for name, path in (("runner", args.runner), ("firmware", args.firmware), ("compiled EFI bin", args.efi_bin)):
         if not path.is_file():
             raise ValueError(f"{name} is not a file: {path}")
@@ -407,22 +559,45 @@ def main() -> int:
                 args.seed_efi_bin.resolve(strict=True),
                 repo,
             )
-            run_installed_bundle(
-                args.runner,
-                args.firmware,
-                bundle,
-                payload,
-                pinned,
-                expected,
-                repo,
-            )
+            if args.dual_display_xctest is not None:
+                run_dual_display_xctest(
+                    args.dual_display_xctest,
+                    work,
+                    bundle,
+                    args.runner,
+                    args.firmware,
+                    payload,
+                    pinned,
+                    expected,
+                    repo,
+                )
+            else:
+                run_installed_bundle(
+                    args.runner,
+                    args.firmware,
+                    bundle,
+                    payload,
+                    pinned,
+                    expected,
+                    repo,
+                )
             if sha256(payload) != pinned:
                 raise RuntimeError("payload raw SHA-256 changed after installed guest output")
-            print("display-delivery-installed-bundle: PASS")
-            print(
-                "status=completed exit=stopped stop_reason=Shutdown vcpus=2,4 "
-                f"parallel=false budget={INSTALLED_BUDGET}"
-            )
+            if args.dual_display_xctest is not None:
+                marker = json.loads((work / "dual-display-result.json").read_text(encoding="utf-8"))
+                print("display-delivery-dual-xctest: PASS")
+                print(
+                    "status=completed exit=stopped stop_reason=Shutdown "
+                    f"vcpus={marker['vcpus']} retired={marker['retired']} "
+                    f"frame.published={marker['frame_published']} "
+                    f"second_frame.published={marker['second_frame_published']}"
+                )
+            else:
+                print("display-delivery-installed-bundle: PASS")
+                print(
+                    "status=completed exit=stopped stop_reason=Shutdown vcpus=2,4 "
+                    f"parallel=false budget={INSTALLED_BUDGET}"
+                )
             print(f"payload_sha256={pinned}")
             for name in sorted(expected):
                 size, digest = expected[name]

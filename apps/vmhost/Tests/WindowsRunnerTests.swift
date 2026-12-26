@@ -27,7 +27,8 @@ final class WindowsRunnerXCTests: XCTestCase {
         return path
     }
 
-    private func makeRunner(_ helper: String, displayFD: Int32? = nil, usbFD: Int32? = nil) -> WindowsMachineRunner {
+    private func makeRunner(_ helper: String, displayFD: Int32? = nil, usbFD: Int32? = nil,
+                            displayTestDisk: (path: String, sha256: String)? = nil) -> WindowsMachineRunner {
         var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: directory.path)
         configuration.useWatchdog = false
         let firmware = directory.appendingPathComponent("firmware.bin").path
@@ -36,6 +37,8 @@ final class WindowsRunnerXCTests: XCTestCase {
         configuration.keepExecutorDescriptor = true
         configuration.displayFD = displayFD
         configuration.usbStorageFD = usbFD
+        configuration.displayTestDiskPath = displayTestDisk?.path
+        configuration.displayTestDiskSHA256 = displayTestDisk?.sha256
         configuration.frameIntervalNs = 0
         return WindowsMachineRunner(configuration: configuration)
     }
@@ -217,6 +220,42 @@ final class WindowsRunnerXCTests: XCTestCase {
             XCTAssertFalse(arguments.contains("--budget") || arguments.contains("--mode"), arguments)
             runner.teardown()
         }
+    }
+
+    func testDisplayTestPCIArgumentsAreOnlyPassedForAnInstalledNoUSBNoDataRun() throws {
+        let output = directory.appendingPathComponent("display-test-args").path
+        let helper = try script("echo \"$@\" > \"\(output)\"; exec sleep 30")
+        let runner = makeRunner(helper, displayTestDisk: ("/lab/display.raw", String(repeating: "a", count: 64)))
+        defer { runner.teardown() }
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, vcpuCount: 4, installMode: nil))
+        waitFor("helper arguments") { FileManager.default.fileExists(atPath: output) }
+        let arguments = try String(contentsOfFile: output, encoding: .utf8)
+        XCTAssertTrue(arguments.contains("--display-test-pci"), arguments)
+        XCTAssertTrue(arguments.contains("--display-test-disk /lab/display.raw"), arguments)
+        XCTAssertTrue(arguments.contains("--display-test-sha256 \(String(repeating: "a", count: 64))"), arguments)
+        XCTAssertTrue(arguments.contains("--input-fd 6 --frame-shm-fd 7"), arguments)
+        XCTAssertTrue(arguments.contains("--second-frame-shm-fd 9"), arguments)
+        XCTAssertFalse(arguments.contains("--usb-storage-fd") || arguments.contains("--data-disk"), arguments)
+        XCTAssertNotNil(runner.secondFramesForTests)
+    }
+
+    func testDisplayTestPCIRejectsInstallUSBDataAndUnsupportedVcpuConfigurations() throws {
+        let helper = try script("echo spawned > \"\(directory.path)/display-test-spawned\"")
+        let usb = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        defer { Darwin.close(usb) }
+        for options in [
+            WindowsRunOptions(memoryMiB: 4096, installMode: .manual),
+            WindowsRunOptions(memoryMiB: 4096, vcpuCount: 2, installMode: nil, dataDisks: ["data.raw"]),
+            WindowsRunOptions(memoryMiB: 4096, vcpuCount: 1, installMode: nil),
+        ] {
+            let runner = makeRunner(helper, displayTestDisk: ("/lab/display.raw", String(repeating: "b", count: 64)))
+            XCTAssertThrowsError(try runner.startRun(options))
+            XCTAssertFalse(runner.isRunActive)
+        }
+        let withUSB = makeRunner(helper, usbFD: usb,
+                                 displayTestDisk: ("/lab/display.raw", String(repeating: "b", count: 64)))
+        XCTAssertThrowsError(try withUSB.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: nil)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path + "/display-test-spawned"))
     }
 
     /// A `status` with an `error` or with an exit code other than 0 is no answer about the state, even with a `start` in it (the runner
@@ -419,6 +458,248 @@ final class WindowsRunnerXCTests: XCTestCase {
         s.executor.publish(epoch: 9, width: 640, height: 480, seed: 3)
         try s.runner.pollOnce()
         XCTAssertEqual(s.runner.framesPublished, 1)
+    }
+
+    func testDisplayTestPCIReadsAndPublishesTwoIndependentFrames() throws {
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let helper = try script("exec sleep 30")
+        let runner = makeRunner(helper, displayFD: pair[0],
+                                displayTestDisk: ("/lab/display.raw", String(repeating: "c", count: 64)))
+        defer { runner.teardown() }
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: nil))
+        try runner.start(profile: ControlV2Configure.windowsX64Profile, screens: 2)
+        let first = try XCTUnwrap(runner.framesForTests)
+        let second = try XCTUnwrap(runner.secondFramesForTests)
+        let firstProducer = try ExecutorFrameWriterForTests(reader: first)
+        let secondProducer = try ExecutorFrameWriterForTests(reader: second)
+        let reader = FrameReader(fd: pair[1], protocolVersion: 4)
+        defer { reader.teardown() }
+        XCTAssertThrowsError(try runner.start(profile: ControlV2Configure.windowsX64Profile, screens: 1),
+                             "a two-ODEF lab run cannot start as a one-screen profile")
+        reader.start(announceTimeoutMs: 10_000)
+        _ = reader.pump(timeoutMs: 0, copy: { _, _, _ in true })
+        runner.serviceDisplay(revents: Int16(POLLIN))
+        waitFor("both screen objects are announced") {
+            _ = reader.pump(timeoutMs: 10, copy: { _, _, _ in true })
+            return reader.screens.count == 2 && reader.connection == .noSignal
+        }
+
+        firstProducer.publish(epoch: 3, width: 16, height: 8, seed: 0x31)
+        secondProducer.publish(epoch: 7, width: 20, height: 10, seed: 0x72)
+        try runner.pollOnce()
+        var accepted: [Int: UInt8] = [:]
+        for _ in 0..<20 {
+            _ = reader.pump(timeoutMs: 10) { screen, pixels, _ in
+                accepted[screen] = pixels.assumingMemoryBound(to: UInt8.self).pointee
+                return true
+            }
+            if accepted.count == 2 { break }
+        }
+        XCTAssertEqual(accepted[0], 0x31)
+        XCTAssertEqual(accepted[1], 0x72)
+        XCTAssertEqual(runner.framesPublished, 1)
+        XCTAssertEqual(runner.secondFramesPublished, 1)
+        XCTAssertEqual(reader.screens.count, 2)
+
+        let secondaryFrame = try XCTUnwrap(reader.screens[1].lastFrame)
+        firstProducer.publish(epoch: 4, width: 24, height: 12, seed: 0x42) // only screen 0 changes mode
+        try runner.pollOnce()
+        for _ in 0..<20 {
+            _ = reader.pump(timeoutMs: 10) { screen, pixels, _ in
+                accepted[screen] = pixels.assumingMemoryBound(to: UInt8.self).pointee
+                return true
+            }
+            if reader.screens[0].lastFrame?.modeChangeCount == 4 { break }
+        }
+        XCTAssertEqual(accepted[0], 0x42)
+        XCTAssertEqual(reader.screens[1].lastFrame, secondaryFrame,
+                       "a screen 0 mode change must leave screen 1's generation and epoch intact")
+        XCTAssertEqual(accepted[1], 0x72, "screen 1 retains its original pixels")
+
+        secondProducer.publish(epoch: 8, width: 20, height: 10, seed: 0x74)
+        try runner.pollOnce()
+        for _ in 0..<20 {
+            _ = reader.pump(timeoutMs: 10) { screen, pixels, _ in
+                accepted[screen] = pixels.assumingMemoryBound(to: UInt8.self).pointee
+                return true
+            }
+            if reader.screens[1].lastFrame?.modeChangeCount == 8 { break }
+        }
+        let nextSecondaryFrame = try XCTUnwrap(reader.screens[1].lastFrame)
+        XCTAssertEqual(nextSecondaryFrame.generation, secondaryFrame.generation + 1,
+                       "screen 1 generation must advance by one despite a screen 0 publication")
+        XCTAssertEqual(accepted[1], 0x74)
+
+        secondProducer.publish(epoch: 7, width: 20, height: 10, seed: 0x73) // only screen 1 regresses its epoch
+        try runner.pollOnce()
+        XCTAssertNil(runner.framesFaultDescription)
+        XCTAssertNotNil(runner.secondFramesFaultDescription)
+        XCTAssertEqual(runner.framesPublished, 2)
+        XCTAssertEqual(runner.secondFramesPublished, 2)
+        XCTAssertTrue(runner.isRunActive)
+        for _ in 0..<20 {
+            _ = reader.pump(timeoutMs: 10, copy: { _, _, _ in true })
+            if reader.windowState(screen: 1) == .noSignal { break }
+        }
+        XCTAssertEqual(reader.windowState(screen: 0), .showing)
+        XCTAssertEqual(reader.windowState(screen: 1), .noSignal)
+    }
+
+    func testDualPCIDisplayGuest() throws {
+        guard let labPath = ProcessInfo.processInfo.environment["OD_DUAL_EFI_LAB"],
+              labPath.hasPrefix("/"), !labPath.contains("\0") else {
+            throw XCTSkip("set OD_DUAL_EFI_LAB to the private absolute directory containing lab.json")
+        }
+        struct Lab: Decodable {
+            let runner: String
+            let firmware: String
+            let payload: String
+            let sha256: String
+        }
+        let directory = URL(fileURLWithPath: labPath, isDirectory: true)
+        let lab = try JSONDecoder().decode(Lab.self, from: Data(contentsOf: directory.appendingPathComponent("lab.json")))
+        for path in [lab.runner, lab.firmware, lab.payload] {
+            XCTAssertTrue(path.hasPrefix("/"), "lab.json paths must be absolute")
+            XCTAssertFalse(path.contains("\0"), "lab.json paths cannot contain NUL")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path), "missing lab input: \(path)")
+        }
+        XCTAssertEqual(lab.sha256.utf8.count, 64)
+        XCTAssertTrue(lab.sha256.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("EFI.odvm").path),
+                      "the lab directory must contain its synthetic EFI.odvm bundle")
+
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else {
+            return XCTFail("socketpair failed: errno \(errno)")
+        }
+        var configuration = WindowsMachineRunner.Configuration(
+            helperPath: lab.runner, bundlePath: directory.appendingPathComponent("EFI.odvm").path)
+        configuration.firmwarePath = lab.firmware
+        configuration.displayFD = sockets[0]
+        configuration.displayTestDiskPath = lab.payload
+        configuration.displayTestDiskSHA256 = lab.sha256
+        configuration.keepExecutorDescriptor = false
+        configuration.useWatchdog = false
+        let runner = WindowsMachineRunner(configuration: configuration)
+        defer { runner.teardown() } // WindowsMachineRunner owns sockets[0].
+        let reader = FrameReader(fd: sockets[1], protocolVersion: 4)
+        defer { reader.teardown() } // FrameReader owns sockets[1].
+
+        try runner.startRun(WindowsRunOptions(memoryMiB: 512, vcpuCount: 2, installMode: nil))
+        try runner.start(profile: ControlV2Configure.windowsX64Profile, screens: 2)
+        reader.start(announceTimeoutMs: 900_000)
+
+        let oldPixel: [UInt8] = [0x20, 0x40, 0xe0, 0x00]
+        let secondaryPixel: [UInt8] = [0xe0, 0x40, 0x20, 0x00]
+        let newPixel: [UInt8] = [0x20, 0xd0, 0x20, 0x00]
+        var primaryBaseline: [UInt8]?
+        var primaryBaselineFrame: AcceptedFrame?
+        var secondaryBaseline: [UInt8]?
+        var secondaryBaselineFrame: AcceptedFrame?
+        var resizeRequested = false
+        var resizedPrimary = false
+        var resizedPrimaryFrame: AcceptedFrame?
+        var runnerExit: WindowsRunExit?
+        var postExitDeadline: Date?
+        let deadline = Date(timeIntervalSinceNow: 900)
+
+        while Date() < deadline && (postExitDeadline == nil || Date() < postExitDeadline!) {
+            let requestedEvents = runner.displayPollEvents
+            if requestedEvents != 0 {
+                var descriptor = pollfd(fd: sockets[0], events: requestedEvents, revents: 0)
+                if Darwin.poll(&descriptor, 1, 1) > 0 { runner.serviceDisplay(revents: descriptor.revents) }
+            }
+            _ = reader.pump(timeoutMs: 0) { screen, pointer, frame in
+                guard (screen == 0 && frame.width == 640 && frame.height == 480 && primaryBaseline == nil)
+                        || (screen == 1 && frame.width == 640 && frame.height == 480 && secondaryBaseline == nil)
+                        || (screen == 0 && frame.width == 800 && frame.height == 600)
+                        || (screen == 1 && secondaryBaseline != nil) else { return true }
+                let pixels = Array(UnsafeBufferPointer(start: pointer.assumingMemoryBound(to: UInt8.self),
+                                                       count: frame.stride * frame.height))
+                func isSolid(_ color: [UInt8]) -> Bool {
+                    stride(from: 0, to: pixels.count, by: 4).allSatisfy {
+                        pixels[$0] == color[0] && pixels[$0 + 1] == color[1]
+                            && pixels[$0 + 2] == color[2] && pixels[$0 + 3] == color[3]
+                    }
+                }
+                if screen == 0, frame.width == 640, frame.height == 480, isSolid(oldPixel), primaryBaseline == nil {
+                    primaryBaseline = pixels
+                    primaryBaselineFrame = frame
+                } else if screen == 1, frame.width == 640, frame.height == 480, isSolid(secondaryPixel), secondaryBaseline == nil {
+                    secondaryBaseline = pixels
+                    secondaryBaselineFrame = frame
+                } else if screen == 0, resizeRequested, !reader.connection.isTerminal,
+                          primaryBaseline != nil, secondaryBaseline != nil,
+                          let baselineFrame = primaryBaselineFrame, frame.modeChangeCount > baselineFrame.modeChangeCount,
+                          frame.width == 800, frame.height == 600, isSolid(newPixel) {
+                    resizedPrimary = true
+                    resizedPrimaryFrame = frame
+                } else if screen == 1, let baseline = secondaryBaseline, let baselineFrame = secondaryBaselineFrame {
+                    XCTAssertEqual(frame.width, baselineFrame.width)
+                    XCTAssertEqual(frame.height, baselineFrame.height)
+                    XCTAssertEqual(frame.modeChangeCount, baselineFrame.modeChangeCount)
+                    XCTAssertTrue(pixels.elementsEqual(baseline), "screen 1 pixels changed during screen 0 resize")
+                    XCTAssertLessThanOrEqual(frame.generation, baselineFrame.generation + 1,
+                                              "allow at most one same-mode final doorbell on screen 1")
+                }
+                return true
+            }
+            if !resizeRequested, primaryBaseline != nil, secondaryBaseline != nil {
+                resizeRequested = reader.requestDisplayMode(try XCTUnwrap(DisplayModeRequest(width: 800, height: 600)))
+            }
+            _ = runner.serviceOwnerSafePoint()
+            try runner.pollOnce()
+            if runnerExit == nil, let exit = runner.pollRun().exit {
+                runnerExit = exit
+                postExitDeadline = Date(timeIntervalSinceNow: 2)
+            }
+            if runnerExit != nil && resizedPrimary { break }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+
+        let diagnostics = "runnerExit=\(String(describing: runnerExit?.exit)), stderr=\(runnerExit?.stderrTail ?? "<running or unavailable>"), "
+            + "frames0=\(runner.framesPublished), frames1=\(runner.secondFramesPublished), reader=\(reader.state)"
+        XCTAssertNotNil(primaryBaseline, "screen 0 must publish a full 640x480 GOP frame; \(diagnostics)")
+        XCTAssertNotNil(secondaryBaseline, "screen 1 must publish a full 640x480 GOP frame; \(diagnostics)")
+        XCTAssertTrue(resizeRequested, "the v4 request must follow both baseline frames; \(diagnostics)")
+        XCTAssertTrue(resizedPrimary, "screen 0 must publish a changed-epoch 800x600 frame after resize; \(diagnostics)")
+        XCTAssertEqual(secondaryBaselineFrame?.width, 640)
+        XCTAssertEqual(secondaryBaselineFrame?.height, 480)
+        var replayedPixels: [UInt8]?
+        var replayedFrame: AcceptedFrame?
+        _ = reader.replayLatestFrame(screen: 1) { _, pixels, frame in
+            replayedFrame = frame
+            replayedPixels = Array(UnsafeBufferPointer(start: pixels.assumingMemoryBound(to: UInt8.self),
+                                                       count: frame.stride * frame.height))
+            return true
+        }
+        XCTAssertEqual(replayedFrame?.width, secondaryBaselineFrame?.width)
+        XCTAssertEqual(replayedFrame?.height, secondaryBaselineFrame?.height)
+        XCTAssertEqual(replayedFrame?.modeChangeCount, secondaryBaselineFrame?.modeChangeCount)
+        if let baseline = secondaryBaseline, let replayed = replayedPixels {
+            XCTAssertEqual(replayed.count, baseline.count)
+            XCTAssertTrue(replayed.elementsEqual(baseline), "screen 1 replayed pixels must match its baseline")
+        } else {
+            XCTFail("screen 1 replay must provide a full baseline frame")
+        }
+        if let generation = replayedFrame?.generation, let baseline = secondaryBaselineFrame?.generation {
+            XCTAssertLessThanOrEqual(generation, baseline + 1, "allow at most one same-mode final doorbell")
+        }
+        XCTAssertEqual(reader.windowState(screen: 0), .showing, diagnostics)
+        XCTAssertEqual(reader.windowState(screen: 1), .showing, diagnostics)
+        func report(_ frame: AcceptedFrame?) -> String {
+            guard let frame else { return "missing" }
+            return "\(frame.width)x\(frame.height) epoch=\(frame.modeChangeCount) gen=\(frame.generation)"
+        }
+        fputs("dual-pci-display: primary=\(report(primaryBaselineFrame)) secondary=\(report(secondaryBaselineFrame)) "
+              + "resized=\(report(resizedPrimaryFrame)) secondary-replay=\(report(replayedFrame))\n", stderr)
+        let exit = try XCTUnwrap(runnerExit, "the real runner must exit within 900 seconds; \(diagnostics)")
+        XCTAssertTrue(exit.exit.exitedNormally)
+        XCTAssertEqual(exit.exit.code, 0)
+        XCTAssertEqual(exit.result?.ok, true)
     }
 
     // MARK: seqlock under a real race

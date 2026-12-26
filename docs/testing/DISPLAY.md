@@ -406,6 +406,73 @@ nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
 его и после `FAIL`. Регистрация драйвера и вывод изображения в ОС
 остаются отдельными проверками.
 
+<a id="s10-23-dual-guest"></a>
+### S10-23. Два кадра EFI и запрос размера через VMHost
+
+Нужны macOS, Xcode с XCTest, прошивка, носитель и переменные из
+[проверки пакета VM](#s10-22-pci-bundle). Собрать обычную
+`libod_host.a` для Swift и лабораторный `od-runner` с
+`s8-20-nvme-fixture`. В этом опыте участвует только собственный
+код EFI. В системе гостя нет Windows.
+
+Из корня репозитория подготовить отдельную сборку. Новая папка для
+каждой сборки нужна, так как изменение содержимого внешнего объектного
+файла по тому же пути само по себе не требует повторной компоновки
+приложения Cargo.
+
+```zsh
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export CARGO_PROFILE_DEV_CODEGEN_UNITS=1 SWIFTPM_MAX_CONCURRENT_OPERATIONS=1
+export RAYON_NUM_THREADS=1
+out="$(mktemp -d "$work/dual-XXXXXX")"
+src=guest/windows/drivers/display/src
+flags=(--target=x86_64-pc-windows-msvc -std=c11 -ffreestanding -fno-builtin
+       -fno-stack-protector -fno-vectorize -fno-slp-vectorize -mno-red-zone
+       -O2 -Wall -Wextra -Werror -I"$src")
+nice -n 10 clang "${flags[@]}" -c "$src/odfb.c" -o "$out/odfb.obj"
+nice -n 10 clang "${flags[@]}" -c guest/windows/tests/odfb_efi.c -o "$out/odfb_efi.obj"
+args=(--release --jobs 1 --target x86_64-unknown-uefi
+      --manifest-path firmware/uefi/tests/apps/Cargo.toml --locked --offline
+      --target-dir "$out/apps")
+nice -n 10 cargo build "${args[@]}" --features display-delivery-installed --bin installed-fixture
+nice -n 10 cargo rustc "${args[@]}" --features display-delivery-dual --bin display-delivery -- \
+    -C "link-arg=$out/odfb.obj" -C "link-arg=$out/odfb_efi.obj"
+bins="$out/apps/x86_64-unknown-uefi/release"
+unset OD_GRAPHICS_LAB_LIBRARY OD_GRAPHICS_LAB_DDI_IMAGE OD_DUAL_EFI_LAB
+nice -n 10 swift build --package-path apps --build-system native --build-tests --jobs 1 \
+    --scratch-path "$out/swift" \
+    -Xswiftc -j1 -Xswiftc -disable-batch-mode -Xswiftc -num-threads -Xswiftc 1
+nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
+    --runner "$CARGO_TARGET_DIR/release/od-runner" --firmware "$work/firmware.bin" \
+    --installed-bundle --seed-efi-bin "$bins/installed-fixture.efi" \
+    --efi-bin "$bins/display-delivery.efi" --package "$DISPLAY_PACKAGE" \
+    --payload-raw "$OD_NVME_PAYLOAD_IMAGE" --payload-sha256 "$OD_NVME_PAYLOAD_SHA256" \
+    --dual-display-xctest "$out/swift/debug/OpenDesktopPackageTests.xctest"
+```
+
+Сценарий создаёт временную машину и запускает только
+`WindowsRunnerXCTests.testDualPCIDisplayGuest`. Через
+`WindowsMachineRunner` и два [канала ODEF](../../protocols/control/EXECUTOR_CHANNELS_V1.md#odef-second)
+приходят кадры в один сокет уведомлений ODFT v4 с двумя объектами
+памяти. Клиент EFI вызывает `OdStart`, `OdStartSecondary`,
+`OdSetMode` и `OdPresent` из того же [C-ядра](../../guest/windows/drivers/display/src/odfb.c),
+которое использует минипорт. Гостевая программа работает с реальными
+адресами BAR через MMIO.
+
+Сначала дождаться двух одноцветных кадров 640×480. Для экрана 0
+каждый пиксель BGRX равен `20 40 e0 00`, для экрана 1 — `e0 40 20 00`.
+После этого `FrameReader` отправляет запрос 800×600. Гостевой
+`OdPoll` должен получить его для экрана 0, а `OdCompleteModeRequest`
+вернуть `OD_MODE_REQUEST_COMPLETED`. Ожидается кадр 800×600
+с пикселями `20 d0 20 00`. Повторно прочитать кадр второго выхода
+и сравнить с исходным. Его режим и пиксели должны сохраниться.
+Проверить маркер `OD8-DISPLAY-DUAL COMPLETE screen0=800x600 screen1=640x480`,
+завершение Shutdown, содержимое диска и счётчики двух каналов.
+
+Проверка вне экрана использует получатель окна без AppKit. Источник
+запроса со стороны [реального окна](#s10-23-host) проверяется отдельно.
+[Результаты](../reports/STAGE_10_REPORT.md#s10-23-dual-guest).
+
 <a id="s10-22-pci-boot"></a>
 ### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС
 

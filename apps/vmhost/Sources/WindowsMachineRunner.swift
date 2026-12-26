@@ -318,6 +318,10 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         var finishTimeoutSeconds: Double = 120
         /// `--display-fd` of the process, the frame link to the UI.
         var displayFD: Int32?
+        /// Explicit lab-only disk identity used to opt an installed-system run into the PCI display test profile.
+        /// Both values must be set together; nil keeps the production runner path unchanged.
+        var displayTestDiskPath: String? = nil
+        var displayTestDiskSHA256: String? = nil
         var usbStorageFD: Int32?
         /// The reading of the frame memory is limited to this rate (EXECUTOR_CHANNELS_V1 section 3: 30 Hz).
         var frameIntervalNs: UInt64 = 33_000_000
@@ -337,11 +341,13 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         let input: ExecutorInputPipe?
         /// nil for an unattended installation: no frame memory (the window has nothing to show).
         let frames: ExecutorFrameReader?
+        let secondFrames: ExecutorFrameReader?
         var result: WindowsHelperResult?
-        init(process: HelperProcess, input: ExecutorInputPipe?, frames: ExecutorFrameReader?) {
+        init(process: HelperProcess, input: ExecutorInputPipe?, frames: ExecutorFrameReader?, secondFrames: ExecutorFrameReader?) {
             self.process = process
             self.input = input
             self.frames = frames
+            self.secondFrames = secondFrames
         }
     }
 
@@ -520,11 +526,26 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         // the frame is not shown). The execution mode (`--parallel` or not) is never passed: it is the decision of `od_install::plan` and the
         // executor's own, the same for every mode (ADR-0034).
         let wantsInput = options.installMode != .unattended
+        let displayTestRequested = configuration.displayTestDiskPath != nil || configuration.displayTestDiskSHA256 != nil
+        if displayTestRequested {
+            guard let diskPath = configuration.displayTestDiskPath, diskPath.hasPrefix("/"), !diskPath.contains("\0"),
+                  let digest = configuration.displayTestDiskSHA256,
+                  digest.utf8.count == 64, digest.utf8.allSatisfy({
+                      (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                  }),
+                  options.installMode == nil, options.vcpuCount == 2 || options.vcpuCount == 4,
+                  options.dataDisks.isEmpty, configuration.usbStorageFD == nil else {
+                throw WindowsHelperError.spawnFailed("invalid display-test PCI configuration", EINVAL)
+            }
+            _ = diskPath
+        }
         let input: ExecutorInputPipe?
         let frames: ExecutorFrameReader?
+        let secondFrames: ExecutorFrameReader?
         do {
             input = wantsInput ? try ExecutorInputPipe(version: 2) : nil
             frames = wantsInput ? try ExecutorFrameReader(slotCapacity: slotCapacity) : nil
+            secondFrames = displayTestRequested ? try ExecutorFrameReader(slotCapacity: slotCapacity) : nil
         } catch {
             throw WindowsHelperError.spawnFailed("\(error)", EIO)
         }
@@ -537,6 +558,11 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             for name in options.dataDisks { arguments += ["--data-disk", name] }
         }
         if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] }
+        if displayTestRequested, let diskPath = configuration.displayTestDiskPath,
+           let digest = configuration.displayTestDiskSHA256 {
+            arguments += ["--display-test-pci", "--display-test-disk", diskPath, "--display-test-sha256", digest,
+                          "--second-frame-shm-fd", "9"]
+        }
         // The limit of guest restarts belongs to the installation modes only; the installed system runs under the executor's own policy.
         if options.installMode != nil { arguments += ["--reset-restarts", "32"] }
         // The installation writes its private prepared medium and the target: the RW medium and the target write cache took the
@@ -552,13 +578,15 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         }
         if let input { inherit.append(HelperProcess.Inherit(source: input.readFD, target: 6)) }
         if let frames { inherit.append(HelperProcess.Inherit(source: frames.executorFD, target: 7)) }
+        if let secondFrames { inherit.append(HelperProcess.Inherit(source: secondFrames.executorFD, target: 9)) }
         let process = try spawn(arguments: arguments, inherit: inherit, environmentDefaults: Self.runEnvironmentDefaults)
         // The child holds its own copies now.
         input?.closeReadEnd()
         if !configuration.keepExecutorDescriptor { frames?.closeExecutorDescriptor() }
-        run = RunSession(process: process, input: input, frames: frames)
+        if !configuration.keepExecutorDescriptor { secondFrames?.closeExecutorDescriptor() }
+        run = RunSession(process: process, input: input, frames: frames, secondFrames: secondFrames)
         lastAbsoluteEpoch = nil
-        shownMode = nil
+        shownModes = [nil, nil]
     }
 
     func pollRun() -> (events: [WindowsHelperEvent], exit: WindowsRunExit?) {
@@ -586,12 +614,13 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
 
     /// The frame memory of the current run (the tests play the executor on it); nil without a run or for an unattended installation.
     var framesForTests: ExecutorFrameReader? { run?.frames }
+    var secondFramesForTests: ExecutorFrameReader? { run?.secondFrames }
 
     private func releaseRun() {
         run?.input?.closeWriteEnd()
         run = nil
-        writer = nil
-        shownMode = nil
+        writers = []
+        shownModes = [nil, nil]
         lastAbsoluteEpoch = nil
         pollRunning = false
     }
@@ -599,19 +628,31 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     // MARK: ProfileRunner (the display and input half of a run that `startRun` has begun)
 
     func start(profile: UInt32, screens: Int) throws {
-        guard profile == ControlV2Configure.windowsX64Profile, screens == 1 else {
+        let wantsDisplayTest = configuration.displayTestDiskPath != nil
+        guard profile == ControlV2Configure.windowsX64Profile,
+              (wantsDisplayTest && screens == 2 && run?.secondFrames != nil) || (!wantsDisplayTest && screens == 1) else {
             throw FrameTransportError.hostRefusal("windows runner: profile \(profile) with \(screens) screens")
         }
         guard run != nil else { throw WindowsHelperError.notRunning }
         if configuration.displayFD != nil {
             // The writer announces the limit of the device (FRAME_TRANSPORT_V1 2.2, 4096 x 2304): every mode that the frame memory can hold
             // can be published, and a mode of the guest never closes the connection (REVIEW-vmhost A2).
-            writer = try FrameTransportWriter(maxWidth: ExecutorFrameLayout.maxWidth, maxHeight: ExecutorFrameLayout.maxHeight,
-                                              protocolVersion: 4)
+            let queue = NotificationQueue()
+            writers = try (0..<screens).map { screen in
+                try FrameTransportWriter(maxWidth: ExecutorFrameLayout.maxWidth, maxHeight: ExecutorFrameLayout.maxHeight,
+                                         screen: screen, queue: queue, protocolVersion: 4)
+            }
         }
         pollRunning = true
         pollCount = 0
         framesPublished = 0
+        secondFramesPublished = 0
+        secondFramesDroppedByTear = 0
+        odftGenerations = [0, 0]
+        frameFaults = [nil, nil]
+        shownModes = [nil, nil]
+        oversizeTrackers = [FramesOversizeTracker(), FramesOversizeTracker()]
+        writerRefusedModes = [false, false]
         nextReadNs = 0
     }
 
@@ -621,7 +662,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     func stop() throws {
         if run != nil { _ = stopRun() }
         pollRunning = false
-        writer = nil
+        writers = []
         closeLink()
     }
 
@@ -636,7 +677,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             releaseRun()
         }
         pollRunning = false
-        writer = nil
+        writers = []
         closeLink()
     }
 
@@ -649,49 +690,62 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     private var frameProtocolVersion: UInt16 = 3
     private var modeRequestBuffer: [UInt8] = []
     private var pendingModeRequest: [UInt8]?
-    private var writer: FrameTransportWriter?
+    private var writers: [FrameTransportWriter] = []
     private var pollRunning = false
     private var nextReadNs: UInt64 = 0
-    private var odftGeneration: UInt64 = 0
-    private var frameFault: String?
+    /// ODFT generations are scoped to a screen; each FrameTransportWriter validates its own sequence.
+    private var odftGenerations: [UInt64] = [0, 0]
+    private var frameFaults: [String?] = [nil, nil]
     /// The mode of the last accepted slot, in the numbers of the published epoch (EXECUTOR_CHANNELS_V1 section 4).
-    private var shownMode: InputDisplayMode?
+    private var shownModes: [InputDisplayMode?] = [nil, nil]
     private(set) var isPolling: Bool {
         get { pollRunning }
         set { pollRunning = newValue }
     }
     private(set) var pollCount: UInt64 = 0
     private(set) var framesPublished: UInt64 = 0
+    private(set) var secondFramesPublished: UInt64 = 0
+    private(set) var secondFramesDroppedByTear: UInt64 = 0
     /// Counters of the reader (tests, diagnostics).
     private(set) var framesSkippedByRateLimit: UInt64 = 0
     private(set) var framesDroppedByTear: UInt64 = 0
 
-    var framesFaultDescription: String? { frameFault }
+    var framesFaultDescription: String? { frameFaults[0] }
+    var secondFramesFaultDescription: String? { frameFaults[1] }
     /// The last `frames_oversize` of the executor that the runner saw (0 in the normal case).
-    private(set) var oversizeTracker = FramesOversizeTracker()
+    private var oversizeTrackers = [FramesOversizeTracker(), FramesOversizeTracker()]
     /// A frame that the ODFT writer could not take (a refusal of the writer, not an error of the link): the same mark as `frames_oversize`,
     /// lifted by the next accepted publication. The connection stays open.
-    private var writerRefusedMode = false
+    private var writerRefusedModes = [false, false]
     /// "The screen mode is not supported" (EXECUTOR_CHANNELS_V1 3.3): the counter of the executor grew since the last accepted publication, or
     /// the frame link could not take the mode. The window shows "no signal" (a MODE without a frame) with the text of the guest screen.
-    var screenModeUnsupported: Bool { oversizeTracker.screenModeUnsupported || writerRefusedMode }
+    var screenModeUnsupported: Bool { screenModeUnsupported(screen: 0) }
+    func screenModeUnsupported(screen: Int) -> Bool {
+        guard oversizeTrackers.indices.contains(screen) else { return false }
+        return oversizeTrackers[screen].screenModeUnsupported || writerRefusedModes[screen]
+    }
 
     private static func nowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
     func pollOnce() throws {
-        guard pollRunning, let session = run, let frames = session.frames else { return }
+        guard pollRunning, let session = run else { return }
         pollCount += 1
         flushPendingModeRequest(session)
-        guard frameFault == nil else { return }
         let now = Self.nowNs()
         if now < nextReadNs { framesSkippedByRateLimit += 1; return }
         nextReadNs = now + configuration.frameIntervalNs
-        let wasUnsupported = oversizeTracker.screenModeUnsupported
-        oversizeTracker.observe(frames.framesOversize)
-        if oversizeTracker.screenModeUnsupported != wasUnsupported {
-            // Section 3.3 step 1: a frame larger than the slot was not published; the last accepted one stays. VMHost has no message to the
-            // window for this in the current contracts, so the mark is logged and kept in `screenModeUnsupported`.
-            fputs("od-vmhost: windows runner: screen mode not supported (frames_oversize \(oversizeTracker.seen))\n", stderr)
+        for (screen, frames) in [session.frames, session.secondFrames].enumerated() {
+            guard let frames, frameFaults[screen] == nil else { continue }
+            try pollScreen(screen: screen, frames: frames, writer: writers.indices.contains(screen) ? writers[screen] : nil)
+            if link == .closed { return }
+        }
+    }
+
+    private func pollScreen(screen: Int, frames: ExecutorFrameReader, writer: FrameTransportWriter?) throws {
+        let wasUnsupported = oversizeTrackers[screen].screenModeUnsupported
+        oversizeTrackers[screen].observe(frames.framesOversize)
+        if oversizeTrackers[screen].screenModeUnsupported != wasUnsupported {
+            fputs("od-vmhost: windows runner: screen \(screen) mode not supported (frames_oversize \(oversizeTrackers[screen].seen))\n", stderr)
         }
         switch frames.poll() {
         case .none:
@@ -699,22 +753,22 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         case .fault(let reason):
             // The executor broke the contract: no frame is read any more, the machine keeps running (REVIEW-vmhost A2). The state of the window is
             // "no signal" (an inactive MODE with the next count), and the cause is in the log. The process is controlled by the lifecycle.
-            frameFault = reason
-            fputs("od-vmhost: windows runner: frame memory fault: \(reason)\n", stderr)
-            showNoSignal(count: nil)
+            frameFaults[screen] = reason
+            fputs("od-vmhost: windows runner: screen \(screen) frame memory fault: \(reason)\n", stderr)
+            if writer != nil { showNoSignal(screen: screen, count: nil) }
         case .slot(let slot, let index):
-            oversizeTracker.publicationAccepted()
-            shownMode = slot.active ? InputDisplayMode(modeChangeCount: slot.epoch, width: slot.width, height: slot.height) : nil
+            oversizeTrackers[screen].publicationAccepted()
+            shownModes[screen] = slot.active ? InputDisplayMode(modeChangeCount: slot.epoch, width: slot.width, height: slot.height) : nil
             guard link == .streaming, let displayFD, let writer else { return }
             do {
-                try publish(slot: slot, index: index, frames: frames, writer: writer)
+                try publish(slot: slot, index: index, frames: frames, writer: writer, screen: screen)
                 try writer.flush(fd: displayFD)
             } catch FrameTransportError.hostRefusal(let what) {
                 // The writer cannot announce or publish this mode (FRAME_TRANSPORT_V1 6.3): not an error of the link. The frame is not published,
                 // the connection stays open and the window says "no signal" until a mode that fits comes.
-                if !writerRefusedMode { fputs("od-vmhost: windows runner: screen mode not supported by the frame link: \(what)\n", stderr) }
-                writerRefusedMode = true
-                showNoSignal(count: slot.epoch)
+                if !writerRefusedModes[screen] { fputs("od-vmhost: windows runner: screen \(screen) mode not supported by the frame link: \(what)\n", stderr) }
+                writerRefusedModes[screen] = true
+                showNoSignal(screen: screen, count: slot.epoch)
             } catch {
                 fputs("od-vmhost: windows runner: frame link closed: \(error)\n", stderr)
                 closeLink()
@@ -724,8 +778,9 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
 
     /// Queues an inactive MODE (the window's "no signal") when the link streams. `count` nil: one above the last announced count (a fault of the
     /// executor, whose epochs cannot be trusted any more); a count that does not grow is not announced.
-    private func showNoSignal(count: UInt64?) {
-        guard link == .streaming, let displayFD, let writer else { return }
+    private func showNoSignal(screen: Int, count: UInt64?) {
+        guard link == .streaming, let displayFD, writers.indices.contains(screen) else { return }
+        let writer = writers[screen]
         let next = count ?? writer.queuedMode + 1
         guard next > writer.queuedMode else { return }
         do {
@@ -737,7 +792,8 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         }
     }
 
-    private func publish(slot: ExecutorFrameSlot, index: Int, frames: ExecutorFrameReader, writer: FrameTransportWriter) throws {
+    private func publish(slot: ExecutorFrameSlot, index: Int, frames: ExecutorFrameReader, writer: FrameTransportWriter,
+                         screen: Int) throws {
         if !slot.active {
             // A MODE must grow its count (FRAME_TRANSPORT_V1 3.4): a slot without signal that keeps the epoch is not a new MODE.
             if slot.epoch > writer.queuedMode {
@@ -745,7 +801,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             }
             return
         }
-        odftGeneration += 1
+        let generation = odftGenerations[screen] + 1
         var mode = od_display_mode()
         mode.abi_version = vmhost_display_abi_version_v1()
         mode.struct_size = UInt32(OD_DISPLAY_MODE_SIZE_V1)
@@ -754,9 +810,8 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         mode.stride = slot.stride
         mode.format = ExecutorFrameLayout.pixelFormatBGRX8888
         mode.flags = vmhost_display_mode_flag_active()
-        mode.generation = odftGeneration
+        mode.generation = generation
         mode.mode_change_count = slot.epoch
-        let generation = odftGeneration
         let published = try writer.publishFrame(mode: mode) { destination, length, info in
             guard frames.copyPixels(slotIndex: index, slot: slot, into: destination, length: length) else {
                 return OD_DISPLAY_STATUS_NO_FRAME.rawValue
@@ -769,7 +824,13 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             info.mode_change_count = slot.epoch
             return OD_DISPLAY_STATUS_OK.rawValue
         }
-        if published { framesPublished += 1; writerRefusedMode = false } else { framesDroppedByTear += 1 }
+        if published {
+            odftGenerations[screen] = generation
+            writerRefusedModes[screen] = false
+            if screen == 0 { framesPublished += 1 } else { secondFramesPublished += 1 }
+        } else {
+            if screen == 0 { framesDroppedByTear += 1 } else { secondFramesDroppedByTear += 1 }
+        }
     }
 
     // MARK: frame link (the ODFT socket)
@@ -779,7 +840,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         switch link {
         case .none, .closed: return 0
         case .awaitingHello: return Int16(POLLIN)
-        case .streaming: return Int16(POLLIN) | (writer?.hasPendingOutput == true ? Int16(POLLOUT) : 0)
+        case .streaming: return Int16(POLLIN) | (writers.contains(where: \.hasPendingOutput) ? Int16(POLLOUT) : 0)
         }
     }
 
@@ -810,7 +871,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
                 return closeLink()
             }
             if revents & Int16(POLLOUT) != 0 {
-                do { try writer?.flush(fd: displayFD) } catch { closeLink() }
+                do { for writer in writers { try writer.flush(fd: displayFD) } } catch { closeLink() }
             }
         }
     }
@@ -837,23 +898,26 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             return closeLink()
         }
         guard hello.readLE(UInt16.self, at: 6) == 1, hello.readLE(UInt32.self, at: 8) == 0,
-              hello.readLE(UInt32.self, at: 12) == 0, let writer, let session = run else { return closeLink() }
+              hello.readLE(UInt32.self, at: 12) == 0, !writers.isEmpty, let session = run else { return closeLink() }
         do {
             frameProtocolVersion = version
-            try writer.selectProtocolVersion(version)
-            try writer.sendAnnounce(on: fd, screenCount: 1)
+            for writer in writers { try writer.selectProtocolVersion(version) }
+            for writer in writers { try writer.sendAnnounce(on: fd, screenCount: writers.count) }
             // The first MODE: the mode that the executor shows now, or "no signal". The slot of this mode is read again, so the
             // viewer gets a picture even when the executor publishes nothing new.
-            if frameFault == nil, !writerRefusedMode, let mode = shownMode {
-                try writer.queueMode(count: mode.modeChangeCount, active: true, width: mode.width, height: mode.height,
-                                     stride: mode.width * 4, format: ExecutorFrameLayout.pixelFormatBGRX8888)
-            } else {
-                try writer.queueMode(count: 0, active: false, width: 0, height: 0, stride: 0, format: 0)
+            for (screen, writer) in writers.enumerated() {
+                if frameFaults[screen] == nil, !writerRefusedModes[screen], let mode = shownModes[screen] {
+                    try writer.queueMode(count: mode.modeChangeCount, active: true, width: mode.width, height: mode.height,
+                                         stride: mode.width * 4, format: ExecutorFrameLayout.pixelFormatBGRX8888)
+                } else {
+                    try writer.queueMode(count: 0, active: false, width: 0, height: 0, stride: 0, format: 0)
+                }
             }
             session.frames?.rewind()
+            session.secondFrames?.rewind()
             nextReadNs = 0
             link = .streaming
-            try writer.flush(fd: fd)
+            for writer in writers { try writer.flush(fd: fd) }
         } catch {
             fputs("od-vmhost: windows runner: frame link closed: \(error)\n", stderr)
             closeLink()
@@ -899,7 +963,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
 
     // MARK: input
 
-    func currentInputMode() -> InputDisplayMode? { shownMode }
+    func currentInputMode() -> InputDisplayMode? { shownModes[0] }
 
     /// A run owns the input route even without a pipe: an unattended installation gets no channel to the executor, and the records that arrive
     /// are taken and thrown away with a counter (`GUEST_DELIVERY = 1` for profile 128 in every mode, INSTALL_MESSAGES.md 7).

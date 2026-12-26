@@ -414,6 +414,9 @@ fn display_test_pci_is_a_target_only_interleaved_launch_for_two_or_four_vcpus() 
         options.vcpus = vcpus;
         let sha256 = "aB".repeat(32);
         options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), sha256.clone()));
+        options.input_fd = Some(5);
+        options.frame_shm_fd = Some(6);
+        options.second_frame_shm_fd = Some(7);
         let plan = plan_installed(tools(), &paths, &files, &options).unwrap();
         assert_eq!(plan.topology, Topology::InstalledTargetOnly);
         assert_eq!(
@@ -451,6 +454,9 @@ fn display_test_pci_is_a_target_only_interleaved_launch_for_two_or_four_vcpus() 
         assert!(plan.argv.iter().any(|arg| arg == "--no-turbo"));
         assert!(!plan.argv.iter().any(|arg| arg == "--parallel"));
         assert!(plan.argv.iter().any(|arg| arg == "--xhci"));
+        assert_eq!(value_of(&plan.argv, "--input-fd"), Some("5"));
+        assert_eq!(value_of(&plan.argv, "--frame-shm-fd"), Some("6"));
+        assert_eq!(value_of(&plan.argv, "--second-frame-shm-fd"), Some("7"));
         assert_eq!(value_of(&plan.argv, "--idle-pacing"), Some("realtime"));
         assert_eq!(
             value_of(&plan.argv, "--nvram-in"),
@@ -478,6 +484,39 @@ fn display_test_pci_is_a_target_only_interleaved_launch_for_two_or_four_vcpus() 
             ["/V/Win.odvm/disks/system.raw"]
         );
     }
+}
+
+#[test]
+fn second_frame_channel_requires_display_profile_and_distinct_open_style_fd_number() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let paths = layout.product_boot_paths();
+    let mut options = LaunchOptions::new(10);
+    options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), "a".repeat(64)));
+    options.input_fd = Some(5);
+    options.frame_shm_fd = Some(6);
+    options.second_frame_shm_fd = Some(7);
+    assert!(plan_installed(tools(), &paths, &files, &options).is_ok());
+
+    for fd in [0, 1, 2, 5, 6] {
+        options.second_frame_shm_fd = Some(fd);
+        assert_eq!(
+            plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+            PlanError::BadChannelFd(fd)
+        );
+    }
+    options.second_frame_shm_fd = Some(7);
+    options.display_test_pci = None;
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::SecondFrameRequiresDisplayChannels
+    );
+    options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), "a".repeat(64)));
+    options.frame_shm_fd = None;
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::SecondFrameRequiresDisplayChannels
+    );
 }
 
 #[test]

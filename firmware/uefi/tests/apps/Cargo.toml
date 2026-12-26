@@ -12,6 +12,7 @@ firmware-bench = []
 xhci-input-probe = ["od-firmware/xhci-input-probe"]
 s8-20-nvme-fixture = []
 display-delivery-installed = ["s8-20-nvme-fixture", "od-firmware/s8-20-nvme-fixture"]
+display-delivery-dual = ["display-delivery-installed"]
 
 [dependencies]
 od-firmware = { path = "../.." }

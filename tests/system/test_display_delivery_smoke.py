@@ -50,11 +50,16 @@ class DisplayDeliverySmokeTests(unittest.TestCase):
 
     def test_installed_bundle_mode_requires_a_seed_input(self) -> None:
         smoke.validate_mode_args(True, Path("installed-fixture.efi"))
+        smoke.validate_mode_args(
+            True, Path("installed-fixture.efi"), Path("OpenDesktopPackageTests.xctest")
+        )
         smoke.validate_mode_args(False, None)
         with self.assertRaisesRegex(ValueError, "requires --seed-efi-bin"):
             smoke.validate_mode_args(True, None)
         with self.assertRaisesRegex(ValueError, "requires --installed-bundle"):
             smoke.validate_mode_args(False, Path("installed-fixture.efi"))
+        with self.assertRaisesRegex(ValueError, "--dual-display-xctest requires --installed-bundle"):
+            smoke.validate_mode_args(False, None, Path("OpenDesktopPackageTests.xctest"))
 
     def test_installed_report_accepts_only_clean_shutdown_and_published_state(self) -> None:
         report = {
@@ -116,6 +121,70 @@ class DisplayDeliverySmokeTests(unittest.TestCase):
         ):
             with self.subTest(com1=invalid), self.assertRaises(RuntimeError):
                 smoke.validate_installed_com1(invalid, expected)
+
+    def test_dual_com1_requires_the_exact_dual_completion_marker(self) -> None:
+        digest = "a" * 64
+        expected = {"oddisplay.sys": (3, digest)}
+        record = b"OD8-DISPLAY-FILE oddisplay.sys 3 " + digest.encode() + b"\r\n"
+        com1 = (
+            smoke.PCI_MARKER
+            + b"\r\n"
+            + record
+            + smoke.DUAL_COMPLETE
+            + b"\r\n"
+            + smoke.COMPLETE
+        )
+        smoke.validate_installed_com1(com1, expected, dual_display=True)
+        for invalid in (
+            smoke.PCI_MARKER + b"\r\n" + record + smoke.COMPLETE,
+            smoke.PCI_MARKER
+            + b"\r\n"
+            + record
+            + smoke.DUAL_COMPLETE
+            + b"\r\n"
+            + smoke.DUAL_COMPLETE
+            + b"\r\n"
+            + smoke.COMPLETE,
+            smoke.PCI_MARKER
+            + b"\r\nOD8-DISPLAY-DUAL COMPLETE wrong\r\n"
+            + record
+            + smoke.COMPLETE,
+        ):
+            with self.subTest(com1=invalid), self.assertRaises(RuntimeError):
+                smoke.validate_installed_com1(invalid, expected, dual_display=True)
+
+    def test_dual_report_requires_both_frames_without_errors(self) -> None:
+        report = {
+            "frame": {"published": 2, "aborted": 0, "oversize": 0, "unsupported_format": 0},
+            "second_frame": {"published": 1, "aborted": 0, "oversize": 0, "unsupported_format": 0},
+        }
+        self.assertEqual(smoke.validate_dual_frame_report(report)["second_frame"]["published"], 1)
+        for section, counter in (
+            ("frame", "aborted"),
+            ("second_frame", "oversize"),
+            ("second_frame", "unsupported_format"),
+        ):
+            invalid = json.loads(json.dumps(report))
+            invalid[section][counter] = 1
+            with self.subTest(section=section, counter=counter), self.assertRaises(RuntimeError):
+                smoke.validate_dual_frame_report(invalid)
+        no_secondary = {"frame": report["frame"]}
+        with self.assertRaisesRegex(RuntimeError, "missing second_frame"):
+            smoke.validate_dual_frame_report(no_secondary)
+
+    def test_dual_xctest_must_report_selected_test_as_passed(self) -> None:
+        passed = (
+            b"Test Case '-[OpenDesktopVMHostTests.WindowsRunnerXCTests "
+            b"testDualPCIDisplayGuest]' passed (0.1 seconds).\n"
+        )
+        smoke.validate_dual_xctest_output(passed)
+        for invalid in (
+            b"Test Case '-[OpenDesktopVMHostTests.WindowsRunnerXCTests testOther]' passed.\n",
+            b"Test Case '-[OpenDesktopVMHostTests.WindowsRunnerXCTests testDualPCIDisplayGuest]' skipped.\n",
+            b"Test Case '-[OpenDesktopVMHostTests.WindowsRunnerXCTests testDualPCIDisplayGuest]' failed.\n",
+        ):
+            with self.subTest(output=invalid), self.assertRaises(RuntimeError):
+                smoke.validate_dual_xctest_output(invalid)
 
     def test_installed_run_result_requires_guest_shutdown(self) -> None:
         smoke.validate_installed_result(

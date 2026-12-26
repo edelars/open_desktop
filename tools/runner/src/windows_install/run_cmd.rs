@@ -76,6 +76,7 @@ struct Request {
     lock_fd: Option<i32>,
     input_fd: Option<i32>,
     frame_shm_fd: Option<i32>,
+    second_frame_shm_fd: Option<i32>,
     usb_storage_fd: Option<i32>,
     firmware: Option<PathBuf>,
     /// `--com1-live FILE` (a diagnostic, not passed by VMHost): the guest's COM1 streamed into a new file.
@@ -99,6 +100,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--lock-fd",
             "--input-fd",
             "--frame-shm-fd",
+            "--second-frame-shm-fd",
             "--usb-storage-fd",
             "--firmware",
             "--com1-live",
@@ -127,6 +129,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         "--lock-fd",
         "--input-fd",
         "--frame-shm-fd",
+        "--second-frame-shm-fd",
         "--usb-storage-fd",
     ])?;
     let completion_source_com1 = match options.get("--completion-source") {
@@ -195,6 +198,14 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--display-test-pci requires --display-test-disk and --display-test-sha256",
         ));
     }
+    let lock_fd = options.fd("--lock-fd")?;
+    let input_fd = options.fd("--input-fd")?;
+    let frame_shm_fd = options.fd("--frame-shm-fd")?;
+    let second_frame_shm_fd = options.fd("--second-frame-shm-fd")?;
+    let usb_storage_fd = options.fd("--usb-storage-fd")?;
+    if let Some(second_fd) = second_frame_shm_fd {
+        reject_fd_alias(second_fd, [lock_fd, input_fd, frame_shm_fd, usb_storage_fd])?;
+    }
     Ok(Request {
         layout,
         memory_mib,
@@ -215,10 +226,11 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         completion_source_given: options.has_value("--completion-source"),
         reset_restarts,
         budget,
-        lock_fd: options.fd("--lock-fd")?,
-        input_fd: options.fd("--input-fd")?,
-        frame_shm_fd: options.fd("--frame-shm-fd")?,
-        usb_storage_fd: options.fd("--usb-storage-fd")?,
+        lock_fd,
+        input_fd,
+        frame_shm_fd,
+        second_frame_shm_fd,
+        usb_storage_fd,
         firmware,
         com1_live: options
             .get("--com1-live")
@@ -233,6 +245,36 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         stop_on_parent_exit,
         fast_storage: options.has("--fast-storage"),
     })
+}
+
+/// Reject descriptors that identify the same non-anonymous file. Some macOS
+/// shm implementations report (st_dev, st_ino) as (0, 0), which carries no
+/// identity information and must not make unrelated shared memories collide.
+fn reject_fd_alias(second_fd: i32, other_fds: [Option<i32>; 4]) -> Result<(), Failure> {
+    let second = fd_identity(second_fd)?;
+    if second != (0, 0) {
+        for fd in other_fds.into_iter().flatten() {
+            if fd_identity(fd)? == second {
+                return Err(Failure::usage(format!(
+                    "--second-frame-shm-fd {second_fd} aliases descriptor {fd}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fd_identity(fd: i32) -> Result<(u64, u64), Failure> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes one stat structure for the open descriptor checked above.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(Failure::usage(format!(
+            "descriptor {fd} could not be inspected"
+        )));
+    }
+    // SAFETY: fstat returned success and initialized the structure.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 fn execute(args: &[String]) -> Result<ExitCode, Failure> {
@@ -366,9 +408,28 @@ fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
             "--display-test-pci requires interleaved execution; --parallel is not allowed",
         ));
     }
+    if request.second_frame_shm_fd.is_some()
+        && (!request.display_test_pci
+            || request.input_fd.is_none()
+            || request.frame_shm_fd.is_none())
+    {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd requires --display-test-pci, --input-fd and --frame-shm-fd",
+        ));
+    }
+    if request.second_frame_shm_fd.is_some() && request.parallel {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd requires interleaved execution; --parallel is not allowed",
+        ));
+    }
     if request.display_test_disk.is_some() && !matches!(route, Route::Installed { .. }) {
         return Err(Failure::usage(
             "display test disk is only available for an installed system",
+        ));
+    }
+    if request.second_frame_shm_fd.is_some() && !matches!(route, Route::Installed { .. }) {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd is only available for an installed system",
         ));
     }
     if matches!(route, Route::Installed { .. })
@@ -492,6 +553,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.nat_mac = request.nat_mac;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
+    options.second_frame_shm_fd = request.second_frame_shm_fd;
     options.usb_storage_fd = request.usb_storage_fd;
     if request.display_test_pci {
         let (disk, sha256) = request
@@ -1354,6 +1416,9 @@ mod tests {
         let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
         let input = fs::File::open("/dev/null").unwrap();
         let frame = fs::File::open("/dev/null").unwrap();
+        let second_frame_path = scratch.0.join("second-frame.shm");
+        fs::write(&second_frame_path, b"independent frame memory").unwrap();
+        let second_frame = fs::File::open(&second_frame_path).unwrap();
         for vcpus in [2, 4] {
             let request = parse(&[
                 "--bundle".into(),
@@ -1366,6 +1431,8 @@ mod tests {
                 input.as_raw_fd().to_string(),
                 "--frame-shm-fd".into(),
                 frame.as_raw_fd().to_string(),
+                "--second-frame-shm-fd".into(),
+                second_frame.as_raw_fd().to_string(),
                 "--display-test-disk".into(),
                 disk.to_string_lossy().into_owned(),
                 "--display-test-sha256".into(),
@@ -1406,6 +1473,10 @@ mod tests {
             }));
             assert!(argv.windows(2).any(|pair| {
                 pair[0] == "--frame-shm-fd" && pair[1] == frame.as_raw_fd().to_string()
+            }));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--second-frame-shm-fd"
+                    && pair[1] == second_frame.as_raw_fd().to_string()
             }));
             assert!(argv.iter().any(|arg| arg == "--stop-on-sigterm"));
             assert!(argv.iter().any(|arg| arg == "--stop-on-parent-exit"));
@@ -1509,6 +1580,133 @@ mod tests {
             "--display-test-pci".into(),
         ]);
         assert!(missing_pair.is_err());
+    }
+
+    #[test]
+    fn second_frame_fd_rejects_missing_channels_duplicate_bad_and_aliased_descriptors() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let base = vec![
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+        ];
+        let parse_second = |second: i32| {
+            parse(
+                &[
+                    base.clone(),
+                    vec!["--second-frame-shm-fd".into(), second.to_string()],
+                ]
+                .concat(),
+            )
+        };
+        assert!(parse_second(2).is_err());
+        assert!(parse_second(i32::MAX).is_err());
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--second-frame-shm-fd".into(),
+                        "3".into(),
+                        "--second-frame-shm-fd".into(),
+                        "4".into(),
+                    ],
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+
+        let frame_path = scratch.0.join("same-frame.shm");
+        fs::write(&frame_path, b"frame").unwrap();
+        let frame = fs::File::open(&frame_path).unwrap();
+        let alias = fs::File::open(&frame_path).unwrap();
+        let alias_request = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                    "--second-frame-shm-fd".into(),
+                    alias.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        assert!(alias_request.is_err());
+        let numeric_collision = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                    "--second-frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        assert!(numeric_collision.is_err());
+
+        let incomplete_frame_path = scratch.0.join("incomplete-second-frame.shm");
+        fs::write(&incomplete_frame_path, b"second frame").unwrap();
+        let incomplete_frame = fs::File::open(incomplete_frame_path).unwrap();
+        let incomplete = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--display-test-pci".into(),
+                    "--display-test-disk".into(),
+                    scratch.0.join("display.raw").to_string_lossy().into_owned(),
+                    "--display-test-sha256".into(),
+                    "a".repeat(64),
+                    "--second-frame-shm-fd".into(),
+                    incomplete_frame.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        let incomplete = incomplete.unwrap();
+        assert!(
+            check_arguments(
+                &incomplete,
+                &Route::Installed {
+                    clean_install: true,
+                }
+            )
+            .is_err()
+        );
+
+        let input = fs::File::open("/dev/null").unwrap();
+        let frame = fs::File::open("/dev/null").unwrap();
+        let second_path = scratch.0.join("second-frame.shm");
+        fs::write(&second_path, b"second frame").unwrap();
+        let second = fs::File::open(second_path).unwrap();
+        let mut install_args = base;
+        install_args.extend([
+            "--display-test-pci".into(),
+            "--display-test-disk".into(),
+            scratch.0.join("display.raw").to_string_lossy().into_owned(),
+            "--display-test-sha256".into(),
+            "a".repeat(64),
+            "--input-fd".into(),
+            input.as_raw_fd().to_string(),
+            "--frame-shm-fd".into(),
+            frame.as_raw_fd().to_string(),
+            "--second-frame-shm-fd".into(),
+            second.as_raw_fd().to_string(),
+        ]);
+        let request = parse(&install_args).unwrap();
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false,
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

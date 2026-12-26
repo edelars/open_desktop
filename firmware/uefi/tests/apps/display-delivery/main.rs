@@ -143,10 +143,12 @@ unsafe fn reset_shutdown(system: *mut SystemTable, status: Status) -> ! {
 }
 
 #[cfg(feature = "display-delivery-installed")]
-fn installed_display_profile() -> bool {
+fn installed_display_bars() -> Option<(u64, u64, u64)> {
     const PCI_ID: u16 = 0x00;
     const PCI_COMMAND: u16 = 0x04;
     const PCI_CLASS: u16 = 0x08;
+    #[cfg(feature = "display-delivery-dual")]
+    const PCI_BAR0: u16 = 0x10;
     const PCI_BAR1: u16 = 0x14;
     const PCI_BAR2: u16 = 0x18;
     const COMMAND_MEMORY_SPACE: u32 = 1 << 1;
@@ -157,17 +159,15 @@ fn installed_display_profile() -> bool {
     let handoff_bytes =
         unsafe { slice::from_raw_parts(HANDOFF_GPA as *const u8, HANDOFF_WINDOW_SIZE) };
     let Ok(handoff) = Handoff::parse_for_boot(handoff_bytes, HANDOFF_MINOR_MAX) else {
-        return false;
+        return None;
     };
     let (entries, count) = handoff.device_entries();
-    let Some(ecam) = entries[..count].iter().find(|entry| {
+    let ecam = entries[..count].iter().find(|entry| {
         entry.device_type == od_firmware::acpi::manifest::device_type::PCIE_ECAM
             && entry.is_present()
-    }) else {
-        return false;
-    };
+    })?;
     if ecam.is_pio() || ecam.base == 0 || ecam.length < ECAM_BUS_BYTES {
-        return false;
+        return None;
     }
 
     let read = |device: u8, register: u16| {
@@ -176,12 +176,39 @@ fn installed_display_profile() -> bool {
             ptr::with_exposed_provenance::<u32>((ecam.base + offset) as usize).read_volatile()
         }
     };
-    read(3, PCI_ID) == DISPLAY_ID
+    #[cfg(feature = "display-delivery-dual")]
+    let bar0 = read(3, PCI_BAR0);
+    #[cfg(not(feature = "display-delivery-dual"))]
+    let bar0 = 0u32;
+    let bar1 = read(3, PCI_BAR1);
+    let bar2 = read(3, PCI_BAR2);
+    (read(3, PCI_ID) == DISPLAY_ID
         && read(3, PCI_CLASS) >> 8 == DISPLAY_CLASS
-        && read(3, PCI_BAR1) == 0xf800_0000
-        && read(3, PCI_BAR2) == 0xf400_0000
+        && bar1 == 0xf800_0000
+        && bar2 == 0xf400_0000
         && read(3, PCI_COMMAND) & COMMAND_MEMORY_SPACE != 0
-        && read(11, PCI_ID) == u32::MAX
+        && read(11, PCI_ID) == u32::MAX)
+        .then_some((u64::from(bar0), u64::from(bar1), u64::from(bar2)))
+}
+
+#[cfg(feature = "display-delivery-dual")]
+unsafe extern "efiapi" fn dual_stall(context: *mut c_void, microseconds: usize) -> usize {
+    if context.is_null() {
+        return Status::INVALID_PARAMETER.raw();
+    }
+    let boot = unsafe { &mut *context.cast::<BootServices>() };
+    unsafe { (boot.stall)(microseconds) }.raw()
+}
+
+#[cfg(feature = "display-delivery-dual")]
+unsafe extern "efiapi" {
+    fn odfb_efi_run(
+        bar0: u64,
+        bar1: u64,
+        bar2: u64,
+        stall_context: *mut c_void,
+        stall: unsafe extern "efiapi" fn(*mut c_void, usize) -> usize,
+    ) -> i32;
 }
 
 #[unsafe(no_mangle)]
@@ -194,8 +221,17 @@ unsafe extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> S
             fail(system, b"invalid entry", None);
         }
     }
-    #[cfg(feature = "display-delivery-installed")]
-    if !installed_display_profile() {
+    #[cfg(feature = "display-delivery-dual")]
+    let bars = installed_display_bars()
+        .filter(|bars| bars.0 == 0xfc00_0000)
+        .unwrap_or_else(|| unsafe {
+            fail(system, b"pci profile", None);
+        });
+    #[cfg(all(
+        feature = "display-delivery-installed",
+        not(feature = "display-delivery-dual")
+    ))]
+    if installed_display_bars().is_none() {
         unsafe {
             fail(system, b"pci profile", None);
         }
@@ -207,6 +243,20 @@ unsafe extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> S
     if unsafe { verify(system) }.is_none() {
         unsafe {
             fail(system, b"verification", None);
+        }
+    }
+    #[cfg(feature = "display-delivery-dual")]
+    {
+        let boot = unsafe { (*system).boot_services };
+        if boot.is_null()
+            || unsafe { odfb_efi_run(bars.0, bars.1, bars.2, boot.cast(), dual_stall) } != 1
+        {
+            unsafe {
+                fail(system, b"display integration", None);
+            }
+        }
+        unsafe {
+            serial(b"OD8-DISPLAY-DUAL COMPLETE screen0=800x600 screen1=640x480\r\n");
         }
     }
     #[cfg(feature = "display-delivery-installed")]

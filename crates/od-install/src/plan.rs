@@ -300,6 +300,9 @@ pub struct LaunchOptions {
     /// `--frame-shm-fd N`: the inherited frame shared memory (same contract and
     /// state as `input_fd`, slice I-4).
     pub frame_shm_fd: Option<i32>,
+    /// `--second-frame-shm-fd N`: an independent inherited ODEF v1 frame
+    /// shared memory descriptor for the lab PCI display profile.
+    pub second_frame_shm_fd: Option<i32>,
     /// Isolated S10-22 PCI delivery profile: read-only package disk and pinned SHA-256.
     pub display_test_pci: Option<(PathBuf, String)>,
     /// Session USB storage control stream (never persisted).
@@ -322,6 +325,7 @@ impl LaunchOptions {
             xhci: false,
             input_fd: None,
             frame_shm_fd: None,
+            second_frame_shm_fd: None,
             display_test_pci: None,
             usb_storage_fd: None,
         }
@@ -363,8 +367,8 @@ pub enum PlanError {
     RelativePath(PathBuf),
     /// An installed launch always exports the TPM state again, so it needs a path.
     MissingTpmStateOut,
-    /// The automatic installation through VMHost gets no xHCI and no input
-    /// channel (nobody types into it): `xhci`, `input_fd` or `frame_shm_fd` was set.
+    /// The automatic installation through VMHost gets no xHCI or channels
+    /// (nobody types into it): an xHCI or channel option was set.
     UnattendedHasNoInput,
     /// An installation mode needs `reset_restarts`; it was `None`.
     RestartLimitRequired,
@@ -372,6 +376,8 @@ pub enum PlanError {
     ChannelWithoutXhci,
     /// A channel descriptor below 3 (standard streams) or the same one twice.
     BadChannelFd(i32),
+    /// The second frame channel requires the display PCI profile and both existing channels.
+    SecondFrameRequiresDisplayChannels,
     /// The PCI delivery disk is supported only by an installed target-only launch.
     DisplayTestPciRequiresTargetOnly,
     /// The PCI delivery disk cannot name the writable system disk.
@@ -415,10 +421,13 @@ impl fmt::Display for PlanError {
             Self::RestartLimitRequired => {
                 f.write_str("an installation needs a restart limit (--reset-restarts)")
             }
-            Self::ChannelWithoutXhci => f.write_str("--input-fd and --frame-shm-fd need --xhci"),
+            Self::ChannelWithoutXhci => f.write_str("input and frame descriptors need --xhci"),
             Self::BadChannelFd(fd) => write!(
                 f,
                 "channel descriptor {fd} is a standard stream or used twice"
+            ),
+            Self::SecondFrameRequiresDisplayChannels => f.write_str(
+                "--second-frame-shm-fd requires --display-test-pci, --input-fd and --frame-shm-fd",
             ),
             Self::DisplayTestPciRequiresTargetOnly => {
                 f.write_str("display-test PCI requires an installed target-only launch")
@@ -449,7 +458,7 @@ pub struct LaunchPlan {
 
 /// The automatic (`unattended`) installation: [media (read-only unless
 /// `install_media_write`), target, payload], a fresh TPM. **No xHCI and no input channel** (nobody types into
-/// it); `options.xhci`, `input_fd` and `frame_shm_fd` must be unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
+/// it); `options.xhci` and all channel descriptors must be unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
 pub fn plan_install(
     tools: Tools<'_>,
     paths: &InstallPaths,
@@ -462,6 +471,7 @@ pub fn plan_install(
     if options.xhci
         || options.input_fd.is_some()
         || options.frame_shm_fd.is_some()
+        || options.second_frame_shm_fd.is_some()
         || options.usb_storage_fd.is_some()
     {
         return Err(PlanError::UnattendedHasNoInput);
@@ -517,6 +527,9 @@ pub fn plan_manual_install(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
+    if options.second_frame_shm_fd.is_some() {
+        return Err(PlanError::SecondFrameRequiresDisplayChannels);
+    }
     if options.display_test_pci.is_some() {
         return Err(PlanError::DisplayTestPciRequiresTargetOnly);
     }
@@ -574,6 +587,15 @@ pub fn plan_installed(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
+    let second_frame_shm_fd = options.second_frame_shm_fd;
+    if second_frame_shm_fd.is_some() {
+        if options.display_test_pci.is_none()
+            || options.input_fd.is_none()
+            || options.frame_shm_fd.is_none()
+        {
+            return Err(PlanError::SecondFrameRequiresDisplayChannels);
+        }
+    }
     if options.target_write_cache {
         return Err(PlanError::OptionNotForInstalled("--disk-write-cache"));
     }
@@ -907,6 +929,7 @@ fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), Plan
     let channels = [
         options.input_fd,
         options.frame_shm_fd,
+        options.second_frame_shm_fd,
         options.usb_storage_fd,
     ];
     if !options.xhci {
@@ -930,6 +953,10 @@ fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), Plan
     }
     if let Some(fd) = options.frame_shm_fd {
         argv.push("--frame-shm-fd".to_owned());
+        argv.push(fd.to_string());
+    }
+    if let Some(fd) = options.second_frame_shm_fd {
+        argv.push("--second-frame-shm-fd".to_owned());
         argv.push(fd.to_string());
     }
     if let Some(fd) = options.usb_storage_fd {

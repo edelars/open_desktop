@@ -471,7 +471,7 @@ fn budget_json(budget: u64) -> Value {
 }
 
 const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps>|unlimited [--stop-on-sigterm [--stop-on-parent-exit]] [--com1-live <new file>] [--idle-pacing instant|realtime] \
-                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
+                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--second-frame-shm-fd <n>] [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path> ...] [--nvme-mdts <1..8>]] \
@@ -692,6 +692,8 @@ struct Options {
     /// `--frame-shm-fd N` (unified Windows, 2..=4 vCPUs): the shared-memory frame channel
     /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
     frame_shm_fd: Option<i32>,
+    /// `--second-frame-shm-fd N` (display-test PCI): an independent ODEF channel for screen 1.
+    second_frame_shm_fd: Option<i32>,
     usb_storage_fd: Option<i32>,
     frame_interval: std::time::Duration,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
@@ -1295,11 +1297,15 @@ pub fn run(args: &[String]) -> ExitCode {
         idle_pacing: options.idle_pacing,
         input: None,
         frame: None,
+        second_frame: None,
         epoch: None,
         usb_storage_fd: options.usb_storage_fd,
     };
     // The headers are checked before the guest starts: a bad channel is a refusal (code 3).
-    if options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+    if options.input_fd.is_some()
+        || options.frame_shm_fd.is_some()
+        || options.second_frame_shm_fd.is_some()
+    {
         diagnostics.epoch = Some(crate::published_epoch::shared());
     }
     if let (Some(fd), Some(epoch)) = (options.input_fd, &diagnostics.epoch) {
@@ -1316,6 +1322,19 @@ pub fn run(args: &[String]) -> ExitCode {
                 diagnostics.frame = Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
             }
             Err(detail) => return emit(failure("invalid_input", "frame_shm_fd", detail), 3),
+        }
+    }
+    if let Some(fd) = options.second_frame_shm_fd {
+        match crate::frame_channel::FrameChannel::open_second(
+            fd,
+            crate::published_epoch::shared(),
+            options.frame_interval,
+        ) {
+            Ok(channel) => {
+                diagnostics.second_frame =
+                    Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
+            }
+            Err(detail) => return emit(failure("invalid_input", "second_frame_shm_fd", detail), 3),
         }
     }
     // The live COM1 file is created last of the refusals, so a run that is refused for its arguments
@@ -2658,7 +2677,8 @@ struct Diagnostics {
     input: Option<std::sync::Arc<std::sync::Mutex<crate::input_channel::InputChannel>>>,
     /// The frame channel of `--frame-shm-fd`: one for the whole run.
     frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
-    /// The published epoch both channels share; told about every new board by `boot`.
+    second_frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
+    /// The published epoch shared by input and primary-frame channels; advanced by `boot`.
     epoch: Option<crate::published_epoch::SharedEpoch>,
     usb_storage_fd: Option<i32>,
 }
@@ -3577,6 +3597,7 @@ fn boot(
     let host_stop_issued = std::sync::atomic::AtomicBool::new(false);
     let input = diagnostics.input.clone();
     let frame = diagnostics.frame.clone();
+    let second_frame = diagnostics.second_frame.clone();
     let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let mut rip_hit_result: Option<Result<Value, String>> = None;
@@ -3949,6 +3970,13 @@ fn boot(
             frame.new_board();
             frame.set_quantum_skip(quantum_skip);
         }
+        if let Some(frame) = &second_frame {
+            let mut frame = frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            frame.new_board();
+            frame.set_quantum_skip(quantum_skip);
+        }
         let step_input = || {
             if let Some(input) = &input {
                 input
@@ -3964,6 +3992,12 @@ fn boot(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .step(bus, display);
             }
+            if let Some(frame) = &second_frame {
+                frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .step_second(bus, display);
+            }
         };
         let frame_journal = diagnostics.parallel
             && diagnostics
@@ -3972,13 +4006,17 @@ fn boot(
                 .is_some_and(|journal| journal.frame_interval().is_some());
         let frame_observer_path = diagnostics.parallel
             && !frame_journal
-            && (stop_flag.is_some() || input.is_some() || frame.is_some());
+            && (stop_flag.is_some()
+                || input.is_some()
+                || frame.is_some()
+                || second_frame.is_some());
         let quantum_hook_path = !diagnostics.parallel
             && (diagnostics.journal.is_some()
                 || !diagnostics.scheduled_xhci.is_empty()
                 || stop_flag.is_some()
                 || input.is_some()
-                || frame.is_some());
+                || frame.is_some()
+                || second_frame.is_some());
         let run = if let Some(signature) = diagnostics.page_fault_signature.as_deref() {
             od_machine::run_firmware_unified_guest_with_page_fault_signature(
                 &mut board,
@@ -4061,6 +4099,14 @@ fn boot(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if frame.due() {
                             frame.look_now(board.bus(), &board.display());
+                        }
+                    }
+                    if let Some(frame) = &second_frame {
+                        let mut frame = frame
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if frame.due() {
+                            frame.look_now_second(board.bus(), &board.display());
                         }
                     }
                     if last_quanta.replace(progress.quanta) == Some(progress.quanta) {
@@ -4547,6 +4593,13 @@ fn boot(
         frame.finish_board(board.bus(), &board.display());
         result["frame"] = frame.report();
     }
+    if let Some(frame) = &second_frame {
+        let mut frame = frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        frame.finish_board_second(board.bus(), &board.display());
+        result["second_frame"] = frame.report();
+    }
     if diagnostics.stop_on_sigterm {
         let stopped = host_stop_issued.load(std::sync::atomic::Ordering::Acquire)
             && report.stop_reason == Some(MachineStopReason::Shutdown);
@@ -4887,6 +4940,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut idle_pacing: Option<IdlePacing> = None;
     let mut input_fd: Option<i32> = None;
     let mut frame_shm_fd: Option<i32> = None;
+    let mut second_frame_shm_fd: Option<i32> = None;
     let mut usb_storage_fd: Option<i32> = None;
     let mut frame_interval_ms: Option<u64> = None;
     let mut xhci = false;
@@ -5056,6 +5110,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--frame-shm-fd" if frame_shm_fd.is_none() => {
                 frame_shm_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
                     || format!("invalid --frame-shm-fd '{value}'; expected a descriptor above 2"),
+                )?);
+            }
+            "--second-frame-shm-fd" if second_frame_shm_fd.is_none() => {
+                second_frame_shm_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
+                    || format!("invalid --second-frame-shm-fd '{value}'; expected a descriptor above 2"),
                 )?);
             }
             "--frame-interval-ms" if frame_interval_ms.is_none() => {
@@ -5726,6 +5785,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             || phase_log.is_some()
             || framebuffer.is_some()
             || frame_shm_fd.is_some()
+            || second_frame_shm_fd.is_some()
             || stop_on_sigterm
             || stop_on_parent_exit
             || input_fd.is_some()
@@ -5753,11 +5813,28 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .to_owned(),
         );
     }
-    if usb_storage_fd.is_some() && (usb_storage_fd == input_fd || usb_storage_fd == frame_shm_fd) {
+    if usb_storage_fd.is_some()
+        && (usb_storage_fd == input_fd
+            || usb_storage_fd == frame_shm_fd
+            || usb_storage_fd == second_frame_shm_fd)
+    {
         return Err("--usb-storage-fd conflicts with another channel".to_owned());
     }
     if input_fd.is_some() && input_fd == frame_shm_fd {
         return Err("--input-fd and --frame-shm-fd name the same descriptor".to_owned());
+    }
+    if second_frame_shm_fd.is_some()
+        && (second_frame_shm_fd == input_fd
+            || second_frame_shm_fd == frame_shm_fd
+            || second_frame_shm_fd == usb_storage_fd
+            || !display_test_pci
+            || frame_shm_fd.is_none()
+            || input_fd.is_none()
+            || parallel
+            || !no_turbo
+            || !matches!(vcpus, 2 | 4))
+    {
+        return Err("--second-frame-shm-fd requires display-test PCI, interleaved two/four-vCPU execution, --input-fd and --frame-shm-fd".to_owned());
     }
     if input_fd.is_some() {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -5839,6 +5916,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         scheduled_xhci,
         input_fd,
         frame_shm_fd,
+        second_frame_shm_fd,
         usb_storage_fd,
         frame_interval: frame_interval_ms.map_or(
             crate::frame_channel::DEFAULT_INTERVAL,
@@ -6806,6 +6884,88 @@ mod tests {
             ]
             .concat(),
         ];
+        for candidate in denied {
+            assert!(
+                parse(&candidate).is_err(),
+                "accepted incompatible args: {candidate:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn second_frame_channel_is_limited_to_the_interleaved_display_test_profile() {
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let profile = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--no-turbo",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-test-disk",
+            "/tmp/oddisplay.raw",
+            "--display-test-sha256",
+            digest,
+        ]);
+        let mut valid = profile;
+        valid.extend(args(&[
+            "--display-test-pci",
+            "--xhci",
+            "--input-fd",
+            "5",
+            "--frame-shm-fd",
+            "6",
+            "--second-frame-shm-fd",
+            "7",
+        ]));
+        assert_eq!(parse(&valid).unwrap().second_frame_shm_fd, Some(7));
+
+        let mut valid_four = valid.clone();
+        let vcpu = valid_four.iter().position(|arg| arg == "2").unwrap();
+        valid_four[vcpu] = "4".into();
+        assert_eq!(parse(&valid_four).unwrap().second_frame_shm_fd, Some(7));
+
+        let mut denied = Vec::new();
+        let mut candidate = valid.clone();
+        candidate.retain(|arg| arg != "--display-test-pci");
+        denied.push(candidate);
+        for flag in ["--input-fd", "--frame-shm-fd"] {
+            let mut candidate = valid.clone();
+            let index = candidate.iter().position(|arg| arg == flag).unwrap();
+            candidate.drain(index..=index + 1);
+            denied.push(candidate);
+        }
+        for value in ["5", "6", "2"] {
+            let mut candidate = valid.clone();
+            let index = candidate
+                .iter()
+                .position(|arg| arg == "--second-frame-shm-fd")
+                .unwrap()
+                + 1;
+            candidate[index] = value.into();
+            denied.push(candidate);
+        }
+        let mut candidate = valid.clone();
+        candidate.push("--second-frame-shm-fd".into());
+        candidate.push("8".into());
+        denied.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.retain(|arg| arg != "--no-turbo");
+        denied.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.extend(args(&["--parallel", "--turbo-order", "tso"]));
+        denied.push(candidate);
         for candidate in denied {
             assert!(
                 parse(&candidate).is_err(),
