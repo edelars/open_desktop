@@ -1,5 +1,6 @@
 //! Real Metal allocation refusal checks after the guest SUBMIT has been accepted.
 
+use super::lifetime::Probe;
 use super::*;
 use od_machine::graphics_lab::{GraphicsState, GraphicsStatus};
 use std::ptr;
@@ -18,6 +19,7 @@ unsafe extern "C" {
         out_context: *mut *mut NativeContext,
         failure_site: u32,
     ) -> i32;
+    fn od_graphics_lab_metal_fail_next_preparation_for_test(context: *mut NativeContext, site: u32);
     fn od_graphics_lab_metal_fail_next_command_buffer_for_test(context: *mut NativeContext);
     fn od_graphics_lab_metal_fail_next_present_staging_allocation_for_test(
         context: *mut NativeContext,
@@ -26,17 +28,15 @@ unsafe extern "C" {
     fn od_graphics_lab_metal_event_value_for_test(context: *const NativeContext) -> u64;
 }
 
-struct Context(*mut NativeContext);
+struct Context(*mut NativeContext, Probe);
 
 impl Context {
     fn new() -> Self {
+        let probe = Probe::new();
         let mut context = ptr::null_mut();
-        assert_eq!(
-            unsafe { super::super::super::od_graphics_lab_metal_create(&mut context) },
-            0
-        );
+        assert_eq!(probe.create_context(0, &mut context), 0);
         assert!(!context.is_null());
-        Self(context)
+        Self(context, probe)
     }
 
     fn fail_next_present_staging(&self) {
@@ -57,6 +57,13 @@ impl Drop for Context {
         unsafe { super::super::super::od_graphics_lab_metal_destroy(self.0) };
     }
 }
+
+fn fail_preparation(context: &Context, site: u32) {
+    unsafe { od_graphics_lab_metal_fail_next_preparation_for_test(context.0, site) };
+}
+
+mod preparation;
+mod submission;
 
 fn publish_first_frame(lab: &mut DisplayGraphicsLab, context: &Context) -> Vec<u8> {
     lab.set_mode(MODE).unwrap();

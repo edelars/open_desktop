@@ -73,8 +73,9 @@ static ODTriangleShaderEntry *ODCompileShader(ODTriangleSession *session, NSData
                                                NSError **outError) {
     ODTriangleShaderEntry *cached = vertex ? session.vertexCache : session.fragmentCache;
     BOOL compiled = NO;
+    ODGraphicsLabMetalPreparationStatus preparation = ODGraphicsLabMetalPreparationOK;
     ODTriangleShaderEntry *entry = ODGraphicsLabMetalCompileShader(
-        session.device, tokens, msl, hint, vertex ? 3 : 4, cached, &compiled, outError);
+        session.device, tokens, msl, hint, vertex ? 3 : 4, cached, nil, &compiled, &preparation, outError);
     if (entry == nil) {
         ODTriangleLogError(vertex ? "vertex shader compile" : "pixel shader compile", *outError);
         return nil;
@@ -89,9 +90,10 @@ static id<MTLRenderPipelineState> ODPipeline(ODTriangleSession *session,
     uint64_t vertexHint, uint64_t fragmentHint, uint64_t pipelineHint,
     BOOL clockwiseFront, NSError **outError) {
     BOOL created = NO;
+    ODGraphicsLabMetalPreparationStatus preparation = ODGraphicsLabMetalPreparationOK;
     ODTrianglePipelineEntry *entry = ODGraphicsLabMetalCreatePipeline(
         session.device, vertex, fragment, vertexHint, fragmentHint, pipelineHint,
-        clockwiseFront, session.pipelineCache, &created, outError);
+        clockwiseFront, session.pipelineCache, nil, &created, &preparation, outError);
     if (entry == nil) { ODTriangleLogError("pipeline creation", *outError); return nil; }
     session.pipelineCache = entry;
     if (created) session.pipelineCreateCount++;

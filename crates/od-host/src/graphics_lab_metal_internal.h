@@ -5,6 +5,13 @@
 #import <Metal/Metal.h>
 
 @class ODGraphicsLabMetalProbe;
+@class ODGraphicsLabMetalContext;
+
+typedef enum {
+    ODGraphicsLabMetalPreparationOK = 0,
+    ODGraphicsLabMetalPreparationAllocation = 1,
+    ODGraphicsLabMetalPreparationCompile = 2,
+} ODGraphicsLabMetalPreparationStatus;
 
 @interface ODGraphicsLabMetalShaderEntry : NSObject
 @property(nonatomic, strong) ODGraphicsLabMetalProbe *probe;
@@ -31,12 +38,14 @@
 
 ODGraphicsLabMetalShaderEntry *ODGraphicsLabMetalCompileShader(
     id<MTLDevice> device, NSData *tokens, NSData *msl, uint64_t hint, uint32_t stage,
-    ODGraphicsLabMetalShaderEntry *cached, BOOL *compiled, NSError **outError);
+    ODGraphicsLabMetalShaderEntry *cached, ODGraphicsLabMetalContext *context,
+    BOOL *compiled, ODGraphicsLabMetalPreparationStatus *status, NSError **outError);
 
 ODGraphicsLabMetalPipelineEntry *ODGraphicsLabMetalCreatePipeline(
     id<MTLDevice> device, ODGraphicsLabMetalShaderEntry *vertex,
     ODGraphicsLabMetalShaderEntry *fragment, uint64_t vertexHint, uint64_t fragmentHint,
     uint64_t pipelineHint, BOOL clockwiseFront, ODGraphicsLabMetalPipelineEntry *cached,
-    BOOL *created, NSError **outError);
+    ODGraphicsLabMetalContext *context, BOOL *created, ODGraphicsLabMetalPreparationStatus *status,
+    NSError **outError);
 
 #endif
