@@ -66,7 +66,8 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Собственные машинные схемы, если необходимы | `protocols/schemas/` |
 | Собственная UEFI и предоставляемые firmware-таблицы | `firmware/uefi/src/` |
 | Userspace agent Windows/Linux | `guest/<os>/agent/src/` |
-| Windows display/WDDM | `guest/windows/drivers/display/src/` |
+| Windows display-only KMDOD, его установочный INF и тесты протокола | [guest/windows/drivers/display/src/miniport.c](../guest/windows/drivers/display/src/miniport.c), [oddisplay.inf](../guest/windows/drivers/display/oddisplay.inf), [odfb_test.c](../guest/windows/tests/odfb_test.c) |
+| Кросс-сборка KMDOD и проверка C-ядра на реальном `MachineBus` | [build_windows_display.py](../tools/build/build_windows_display.py), [odfb_bus.rs](../tests/system/odfb_bus.rs), [odfb_bus.c](../tests/system/odfb_bus.c) |
 | Прочие Windows drivers | `guest/windows/drivers/devices/src/` |
 | Необходимые Linux kernel drivers | `guest/linux/drivers/src/` |
 | Host headless runner | `tools/runner/src/` |

@@ -81,6 +81,86 @@ PY
 
 `ebs` должен завершиться `Halted` после проверки физического адреса framebuffer. Для `gop` приложение возвращает `EFI_SUCCESS`; runner фиксирует это firmware stop `code=0x21, detail=0` (поле отчёта `status` — `firmware_stop`, это не код завершения процесса). Метаданные последнего режима должны быть 640×480, `FORMAT = 1`, `STRIDE = 2560`, `generation = 15` и `mode_change_count = 4`; размер кадра — 1 228 800 байт. `QueryMode` при этом проверяет информацию о запрошенных номерах режимов. Эталон `bars` и дамп должны иметь одинаковый SHA-256, а `display_compare.py` — сообщить 0 отличий из 307 200 пикселей.
 
+<a id="s10-22-driver"></a>
+### S10-22. Сборка и проверка display-only драйвера без запуска ОС
+
+В драйвере три части.
+[odfb.c](../../guest/windows/drivers/display/src/odfb.c) реализует [протокол](../../protocols/guest/DISPLAY_DRIVER_V1.md)
+на C, без зависимостей от WDK. [miniport.c](../../guest/windows/drivers/display/src/miniport.c) соединяет его с диспетчером
+устройств Windows, управляет отображением ресурсов PCI и опросом.
+[vidpn.c](../../guest/windows/drivers/display/src/vidpn.c) отвечает за поддерживаемые пути и режимы дисплея.
+Вход через
+[DriverEntry и KMDDOD_INITIALIZATION_DATA](https://github.com/microsoftdocs/windows-driver-docs/blob/staging/windows-driver-docs-pr/display/driverentry-of-display-miniport-driver.md).
+По [правилам WDDM для дисплея без VSync](https://github.com/microsoftdocs/windows-driver-docs/blob/staging/windows-driver-docs-pr/display/saving-energy-with-vsync-control.md)
+не объявлять управление прерываниями развёртки или номер текущей строки.
+
+Для повторения на Apple Silicon нужны Apple Clang, компоновщик LLD с
+поддержкой COFF и два официальных пакета Microsoft для разработки.
+Использованы [WDK x64 10.0.26100.6584](https://www.nuget.org/packages/Microsoft.Windows.WDK.x64/10.0.26100.6584)
+и [SDK C++ 10.0.26100.9457](https://www.nuget.org/packages/Microsoft.Windows.SDK.CPP/10.0.26100.9457).
+Взять каталоги `c/Include/10.0.26100.0` обоих пакетов и
+`c/Lib/10.0.26100.0/km/x64` из WDK. Они остаются вне Git.
+Для просмотра PE нужен `x86_64-w64-mingw32-objdump`.
+[Сборщик](../../tools/build/build_windows_display.py) по умолчанию берёт `rust-lld` из установленного Rust для Apple Silicon. Для отдельного `lld-link` указать путь через `--lld`. В командах ниже `WDK_ROOT` и `SDK_ROOT` указывают на каталоги распакованных
+пакетов, содержащие `c/`. Сборка гостя отдельная от Cargo workspace.
+
+```sh
+src=guest/windows/drivers/display/src
+out=work/s10-22
+nice -n 10 python3 -B tools/build/build_windows_display.py \
+    --wdk-root "$WDK_ROOT" --sdk-root "$SDK_ROOT" --output-dir "$out/oddisplay-x64"
+nice -n 10 x86_64-w64-mingw32-objdump -x "$out/oddisplay-x64/oddisplay.sys"
+```
+
+Проверить у полученного PE архитектуру AMD64, подсистему Native, точку
+входа, таблицы импорта, обработки исключений и перемещений, контрольную
+сумму. В импорте не должно быть пользовательских библиотек. Сверить
+имя файла в INF, службе и каталоге результата. Пакет предназначен для
+временного PCI ID профиля S10-12. Уникальность идентификатора
+не подтверждена. Проверка пакета ограничена тестовой конфигурацией.
+
+Проверить отдельно [C-ядро](../../guest/windows/tests/odfb_test.c)
+на macOS. Подать корректные и ошибочные параметры ресурсов и таблицы
+режимов, менять шаг строки, проверять X-байты, выход за границы, событие,
+курсор, сброс и остановку. Воспроизвести в режиме с проверкой адресов
+и неопределённого поведения.
+
+```sh
+nice -n 10 clang -std=c11 -I"$src" -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    "$src/odfb.c" guest/windows/tests/odfb_test.c -o "$out/odfb_test"
+nice -n 10 "$out/odfb_test"
+```
+
+В [межкомпонентном тесте](../../tests/system/odfb_bus.rs) исходный
+C-код управляет регистрами `DisplayDevice` через `MachineBus`.
+[Адаптер теста](../../tests/system/odfb_bus.c) передаёт ему локальную
+память кадра. При записи doorbell содержимое переводится в записи
+на шине, затем передаётся сама запись doorbell. Такое подключение
+проверяет порядок команд и формат пикселей без запуска Windows.
+Оно не проверяет отображение BAR диспетчером PnP.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/work/s10-22/cargo"
+export CARGO_PROFILE_DEV_CODEGEN_UNITS=1
+nice -n 10 cargo build --jobs 1 --offline -p od-machine --lib
+nice -n 10 clang -std=c11 -Wall -Wextra -Werror -O1 -I"$src" -c "$src/odfb.c" -o "$out/driver_core.o"
+nice -n 10 clang -std=c11 -Wall -Wextra -Werror -O1 -I"$src" -c tests/system/odfb_bus.c -o "$out/test_bus.o"
+nice -n 10 rustc --test -D warnings --edition 2024 -C codegen-units=1 \
+    -C link-arg="$out/driver_core.o" -C link-arg="$out/test_bus.o" \
+    -L dependency="$CARGO_TARGET_DIR/debug/deps" \
+    --extern od_machine="$CARGO_TARGET_DIR/debug/libod_machine.rlib" \
+    tests/system/odfb_bus.rs -o "$out/test_bus"
+nice -n 10 "$out/test_bus" --test-threads=1
+```
+
+Для приёмки на целевой ОС остаётся подтвердить назначение перемещаемых
+ресурсов на штатной плате, проверить пакет средствами WDK, подготовить
+каталог и тестовую подпись. Нужны загрузка и повторная остановка
+драйвера, проверка VidPn, смена режима из ОС, снимки экрана и курсора,
+контроль интервала опроса и испытания при потере устройства. Установку
+или показ кадра нельзя выводить из успешной кросс-сборки.
+
 <a id="s10-26-reproduction"></a>
 ### S10-26: единая команда проверки G1–G3
 
