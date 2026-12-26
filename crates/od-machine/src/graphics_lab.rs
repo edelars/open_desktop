@@ -1,5 +1,7 @@
 //! Opt-in model of the isolated S10B graphics queue. This module is not part of the default board.
 
+pub mod pci;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
