@@ -280,6 +280,40 @@ Hardware ID `PCI\VEN_4F44&DEV_0001&CC_038000` независимо от реги
 Для пакета macOS без CAT требуется отказ до установки. Успешный код
 PnPUtil требует отдельной проверки привязки устройства и режима экрана.
 
+<a id="s10-22-efi-delivery"></a>
+### S10-22. Чтение пакета драйвера из гостевой UEFI
+
+Подготовить [сборку PCI](#s10-22-pci-boot) до получения `od-runner` и
+`firmware.bin` без встроенных приложений. Сохранить переменные окружения
+и путь `work`. Задать `DISPLAY_PACKAGE` на каталог из шести файлов
+[диагностического пакета](#s10-22-delivery). SHA-256 образа брать из
+записи о проверенной сборке. Не указывать системный диск пользователя.
+
+```zsh
+(cd firmware/uefi/tests/apps && nice -n 10 cargo build --release --jobs 1 \
+    --target x86_64-unknown-uefi --locked --offline --target-dir "$work/uefi-apps" \
+    --features s8-20-nvme-fixture --bin display-delivery)
+nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
+    --runner "$CARGO_TARGET_DIR/release/od-runner" --firmware "$work/firmware.bin" \
+    --efi-bin "$work/uefi-apps/x86_64-unknown-uefi/release/display-delivery.efi" \
+    --package "$DISPLAY_PACKAGE" --payload-raw "$OD_NVME_PAYLOAD_IMAGE" \
+    --payload-sha256 "$OD_NVME_PAYLOAD_SHA256"
+```
+
+[Стенд](../../tests/system/display_delivery_smoke.py) создаёт временный
+загрузочный диск с собственным [приложением UEFI](../../firmware/uefi/tests/apps/display-delivery/main.rs).
+Гостевой код ищет единственный подходящий раздел Basic Data с FAT
+на доступном только для чтения NVMe. Файлы из `\OD8\Display` читаются
+через Simple File System до EOF. Для каждого требуется размер от 1 байта
+до 2 МиБ. Приложение выводит через COM1 имена, размеры и SHA-256 файлов.
+Ожидаются шесть совпадений с исходным каталогом, один маркер завершения,
+остановка через HLT и исходный хеш образа до и после запуска.
+
+Для отрицательного прогона в отдельной копии исходного каталога изменить
+один байт SYS, не меняя диск. Требовать отказа при сравнении SYS.
+С неверным хешем носителя отказ должен произойти до старта гостя.
+Файлы драйвера в этом опыте не исполняются. См. [результаты](../reports/STAGE_10_REPORT.md#s10-22-efi-delivery).
+
 <a id="s10-22-pci-boot"></a>
 ### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС
 
@@ -706,6 +740,37 @@ nice -n 10 cargo test --offline --jobs 1 -p od-host --features graphics-lab --li
 DRAW без выбора топологии, после выбора линий и с четырьмя вершинами.
 Проверяются вызовы обработчика ошибки и отсутствие новых обращений к
 KMD для каждого такого случая. [Результаты и ограничения](../reports/STAGE_10_REPORT.md#s10b-ddi).
+
+<a id="s10b-packet"></a>
+#### Пакеты между UMD и KMD
+
+Проверить [формат](../../protocols/guest/GRAPHICS_PROTOCOL_V1.md#umd-kmd)
+в обоих тестах C и с обеими библиотеками [стенда Metal](#s10b-ddi).
+С теми же переменными в zsh собрать код KMD отдельно с заголовками WDK.
+
+```zsh
+nice -n 10 clang --target=x86_64-pc-windows-msvc -std=c11 -ffreestanding -fms-extensions \
+    -fms-compatibility-version=19.40 -fstack-protector-strong -funwind-tables \
+    -mgeneral-regs-only -mno-red-zone -O1 -D_AMD64_ -DAMD64 -D_KERNEL_MODE \
+    -D_WIN32_WINNT=0x0a00 -DNTDDI_VERSION=0x0A000008 \
+    -isystem "$wi/km" -isystem "$wi/shared" -isystem "$si/shared" \
+    -isystem "$wi/km/crt" -isystem "$si/ucrt" -isystem "$si/um" -isystem "$wi/um" \
+    -I"$s" -Werror -Wall -Wextra -include ntddk.h -c "$s/odgx.c" -o "$out/odgx.obj"
+nice -n 10 "$lld" -flavor link /lib /machine:x64 "/out:$out/odgx_lab.lib" "$out/odgx.obj"
+```
+
+[Тест KMD](../../guest/windows/tests/odgx_test.c) проверяет отказ до MMIO
+при неверной длине, чужом владельце и повторе вызова. Изменение исходных
+данных во время исполнения не должно менять уже принятую команду.
+[Тест UMD](../../guest/windows/tests/od3d11_test.c) подменяет ответы
+и проверяет, что при неопределённом результате отправка прекращается.
+
+Повторить [запуск AMD64](#s10b-x64-ddi) и [проверку окна](#s10b-ddi-window).
+Для положительного прогона [клиент DDI](../../guest/windows/tests/od3d11_ddi_test.c)
+требует восемь локально отклонённых вызовов и 13 завершённых обменов
+с KMD, включая OPEN и четыре DESTROY. Счётчик пакетов отличается от
+номера fence очереди. [Результаты](../reports/STAGE_10_REPORT.md#s10b-packet)
+относятся к синхронному обмену внутри одного адресного пространства.
 
 <a id="s10b-x64-ddi"></a>
 #### Гостевой код AMD64 с таблицами D3D11 и DXGI
