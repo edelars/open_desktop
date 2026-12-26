@@ -57,7 +57,7 @@ def header(kind: int, payload_length: int = 0, version: int = VERSION) -> bytes:
 class Host:
     """VMHost child with the control socket on fd 3 (posix_spawn, like the launcher)."""
 
-    def __init__(self, binary: Path, extra: list[str]) -> None:
+    def __init__(self, binary: Path, extra: list[str], profile: str = "pattern") -> None:
         self.stderr_path = tempfile.NamedTemporaryFile(prefix="vmhost_stderr_", delete=False).name
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         # A high duplicate: dup2 onto 3 in the child must not be a no-op on a CLOEXEC fd.
@@ -65,7 +65,7 @@ class Host:
         try:
             self.pid = os.posix_spawn(
                 str(binary),
-                [str(binary), "--socket-fd", "3", "--display-smoke", "pattern", *extra],
+                [str(binary), "--socket-fd", "3", "--display-smoke", profile, *extra],
                 os.environ,
                 file_actions=[
                     (os.POSIX_SPAWN_DUP2, child_fd, 3),
