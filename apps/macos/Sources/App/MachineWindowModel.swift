@@ -190,6 +190,28 @@ enum MachineWindowModel {
         return true
     }
 
+    /// Dynamic host resize requests are for the interactive Windows window. The unattended install boot has no interactive resize
+    /// contract, including the short interval before its install status file is visible.
+    static func usesDynamicDisplayModeRequests(
+        profile: MachineProfile?, installMode: InstallMode, installStatus: InstallMachineStatus?, liveInstallPhase: InstallPhase?
+    ) -> Bool {
+        guard profile == .windowsX64 else { return false }
+        if installMode == .unattended {
+            if case .installing? = installStatus { return false }
+            if liveInstallPhase == .installing { return false }
+        }
+        return true
+    }
+
+    /// Chooses a guest mode from the current drawable in backing pixels, proportionally fitting the device limits.
+    static func displayModeRequest(drawableWidth: Int, drawableHeight: Int) -> DisplayModeRequest? {
+        guard drawableWidth > 0, drawableHeight > 0 else { return nil }
+        let factor = min(1, min(4096.0 / Double(drawableWidth), 2304.0 / Double(drawableHeight)))
+        let width = max(1, Int((Double(drawableWidth) * factor).rounded(.down)))
+        let height = max(1, Int((Double(drawableHeight) * factor).rounded(.down)))
+        return DisplayModeRequest(width: UInt32(width), height: UInt32(height))
+    }
+
     /// A click on the picture captures the input only for profile 128 (the other profiles keep the menu item and the chord).
     static func capturesByClick(profile: MachineProfile?) -> Bool { profile == .windowsX64 }
 

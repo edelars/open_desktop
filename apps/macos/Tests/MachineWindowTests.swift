@@ -839,3 +839,27 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         XCTAssertTrue(alertMessages.filter { $0.contains("Product lifecycle") }.count >= 2, "cancel and confirm used the production alert decision point")
     }
 }
+
+
+final class MachineWindowDisplayModeGateXCTests: XCTestCase {
+    func testDynamicDisplayModeRequestGateTracksUnattendedInstallPhase() {
+        func enabled(_ profile: MachineProfile?, mode: InstallMode = .unattended, status: InstallMachineStatus? = nil, phase: InstallPhase? = nil) -> Bool {
+            MachineWindowModel.usesDynamicDisplayModeRequests(
+                profile: profile, installMode: mode, installStatus: status, liveInstallPhase: phase)
+        }
+
+        XCTAssertFalse(enabled(.displayTestPattern))
+        XCTAssertFalse(enabled(.windowsX64, status: .installing(restarts: 0)))
+        XCTAssertFalse(enabled(.windowsX64, phase: .installing))
+        XCTAssertTrue(enabled(.windowsX64, mode: .manual, status: .manualInstalling, phase: .installing))
+        XCTAssertTrue(enabled(.windowsX64, status: .installed))
+        XCTAssertTrue(enabled(.windowsX64))
+        XCTAssertTrue(enabled(.windowsX64, mode: .manual, status: .manualInstalling))
+
+        XCTAssertEqual(MachineWindowModel.displayModeRequest(drawableWidth: 1600, drawableHeight: 900),
+                       DisplayModeRequest(width: 1600, height: 900))
+        XCTAssertEqual(MachineWindowModel.displayModeRequest(drawableWidth: 6000, drawableHeight: 3000),
+                       DisplayModeRequest(width: 4096, height: 2048))
+        XCTAssertNil(MachineWindowModel.displayModeRequest(drawableWidth: 0, drawableHeight: 900))
+    }
+}

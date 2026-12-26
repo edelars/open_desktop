@@ -33,11 +33,12 @@ enum ExecutorChannelError: Error, CustomStringConvertible {
 final class ExecutorInputPipe {
     static let magic: [UInt8] = Array("ODEI".utf8)
     static let headerLength = 16
+    let version: UInt16
 
-    /// The 16 bytes of section 2.1.
-    static func header() -> [UInt8] {
+    /// The 16 bytes of section 2.1. Version 1 remains the default for existing callers.
+    static func header(version: UInt16 = 1) -> [UInt8] {
         var bytes = magic
-        bytes += [1, 0]                                      // version 1
+        bytes += [UInt8(truncatingIfNeeded: version), UInt8(truncatingIfNeeded: version >> 8)]
         bytes += [UInt8(InputEventEncoderV1.recordSize), 0] // record_size 64
         bytes += [UInt8](repeating: 0, count: 8)            // flags, reserved
         return bytes
@@ -58,7 +59,9 @@ final class ExecutorInputPipe {
     private(set) var isDead = false
 
     /// Creates the pipe and writes the header in one `write(2)` before the executor exists (section 2.1: the buffer is empty).
-    init() throws {
+    init(version: UInt16 = 1) throws {
+        guard version == 1 || version == 2 else { throw ExecutorChannelError.setup("unsupported ODEI version \(version)") }
+        self.version = version
         var fds: [Int32] = [-1, -1]
         guard pipe(&fds) == 0 else { throw ExecutorChannelError.setup("pipe errno \(errno)") }
         readFD = fds[0]
@@ -70,7 +73,7 @@ final class ExecutorInputPipe {
             guard flags >= 0, fcntl(writeFD, F_SETFL, flags | O_NONBLOCK) == 0 else {
                 throw ExecutorChannelError.setup("O_NONBLOCK errno \(errno)")
             }
-            let header = Self.header()
+            let header = Self.header(version: version)
             let count = header.withUnsafeBytes { Darwin.write(writeFD, $0.baseAddress, $0.count) }
             guard count == header.count else { throw ExecutorChannelError.setup("header write returned \(count), errno \(errno)") }
         } catch {
@@ -100,6 +103,13 @@ final class ExecutorInputPipe {
             isDead = true
             return .failed(EIO)
         }
+    }
+
+    /// ODEI v2 display mode request. The remaining 48 bytes are reserved zeroes.
+    static func displayModeRecord(_ request: DisplayModeRequest) -> [UInt8] {
+        var bytes = request.bytes
+        bytes += [UInt8](repeating: 0, count: InputEventEncoderV1.recordSize - bytes.count)
+        return bytes
     }
 
     /// After the spawn: the executor holds its own copy of the reading end.

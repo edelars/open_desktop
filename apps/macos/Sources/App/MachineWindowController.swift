@@ -56,13 +56,13 @@ final class MachineFrameSession {
 
     /// Takes ownership of `fd`.
     init(
-        fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(),
+        fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(), protocolVersion: UInt16 = 3,
         acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
         acceptedSHAObserver: ((UUID, Int, AcceptedFrame, String) -> Void)? = nil,
         readerStoppedObserver: ((UUID) -> Void)? = nil,
         readerDescriptorClosedObserver: (() -> Void)? = nil
     ) {
-        reader = FrameReader(fd: fd)
+        reader = FrameReader(fd: fd, protocolVersion: protocolVersion)
         reader.descriptorClosedObserverForTesting = readerDescriptorClosedObserver
         presenters = [0: presenter]
         self.runID = runID
@@ -116,9 +116,13 @@ final class MachineFrameSession {
         return result
     }
 
+    func requestDisplayMode(_ request: DisplayModeRequest) {
+        _ = reader.requestDisplayMode(request)
+    }
+
     func start() {
-        reader.start(announceTimeoutMs: MachineFrameSession.announceTimeoutMs)
         let thread = Thread { [self] in
+            reader.start(announceTimeoutMs: MachineFrameSession.announceTimeoutMs)
             loop()
             guard let readerStoppedObserver else { return }
             DispatchQueue.main.async { [weak self] in
@@ -292,6 +296,8 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     private var screenCoordinator: MachineScreenCoordinator!
     private var auxiliaryWindow: MachineAuxiliaryWindowController?
     private var closed = false
+    private var displayModeUpdateScheduled = false
+    private var lastRequestedDisplayMode: DisplayModeRequest?
 
     private(set) var runState: MachineRunState
     private(set) var frameState: FrameReaderState = .connecting
@@ -338,7 +344,9 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel,
             localize: { AppLocalization.string($0, defaultValue: $1) })
         frames = MachineFrameSession(
-            fd: displayFD, presenter: presenter, runID: runID, acceptedFrameObserver: acceptedFrameObserver,
+            fd: displayFD, presenter: presenter, runID: runID,
+            protocolVersion: Self.usesDynamicDisplayModeRequests(for: machine) ? 4 : 3,
+            acceptedFrameObserver: acceptedFrameObserver,
             acceptedSHAObserver: acceptedSHAObserver, readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
                 { callbackRunID in
                     observer(callbackRunID, .frameReaderThreadFinished)
@@ -403,6 +411,10 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         }
         apply()
         display.show()
+        if Self.usesDynamicDisplayModeRequests(for: machine) {
+            lastRequestedDisplayMode = MachineWindowModel.displayModeRequest(
+                drawableWidth: display.benchmarkGeometry.physicalWidth, drawableHeight: display.benchmarkGeometry.physicalHeight)
+        }
         channel?.start()
         frames.start()
     }
@@ -592,6 +604,41 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         screenCoordinator.primaryWindowClosed(runID: runID)
         center?.windowClosed(self)
     }
+
+    func windowDidResize(_ notification: Notification) {
+        guard display.window.inLiveResize == false else { return }
+        scheduleDisplayModeUpdate()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        scheduleDisplayModeUpdate()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        scheduleDisplayModeUpdate()
+    }
+
+    private func scheduleDisplayModeUpdate() {
+        guard Self.usesDynamicDisplayModeRequests(for: machine), !closed, !isEnded, !displayModeUpdateScheduled else { return }
+        displayModeUpdateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.displayModeUpdateScheduled = false
+            guard !self.closed, !self.isEnded else { return }
+            let geometry = self.display.benchmarkGeometry
+            guard let request = MachineWindowModel.displayModeRequest(drawableWidth: geometry.physicalWidth, drawableHeight: geometry.physicalHeight),
+                  request != self.lastRequestedDisplayMode else { return }
+            self.lastRequestedDisplayMode = request
+            self.frames.requestDisplayMode(request)
+        }
+    }
+
+    private static func usesDynamicDisplayModeRequests(for machine: MachineController) -> Bool {
+        MachineWindowModel.usesDynamicDisplayModeRequests(
+            profile: machine.config?.machineProfile, installMode: machine.installMode, installStatus: machine.installStatus,
+            liveInstallPhase: machine.installPhase.flatMap { InstallPhase(rawValue: $0.phase) })
+    }
+
 
     func windowDidBecomeKey(_ notification: Notification) {
         center?.windowBecameKey(self)

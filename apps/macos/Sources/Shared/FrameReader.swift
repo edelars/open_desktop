@@ -117,6 +117,40 @@ private struct ModeMessage {
     let height: Int
 }
 
+/// ODFT v4 request to change the single guest display mode.
+package struct DisplayModeRequest: Equatable {
+    package static let byteCount = 16
+
+    package let width: UInt32
+    package let height: UInt32
+
+    package init?(width: UInt32, height: UInt32) {
+        guard (1...4096).contains(width), (1...2304).contains(height) else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    package init?(bytes: [UInt8]) {
+        guard bytes.count == Self.byteCount,
+              Array(bytes[0..<4]) == Array("ODMR".utf8),
+              bytes[4] == 1, bytes[5] == 0,
+              bytes[6] == 0, bytes[7] == 0 else { return nil }
+        let width = UInt32(bytes[8]) | UInt32(bytes[9]) << 8 | UInt32(bytes[10]) << 16 | UInt32(bytes[11]) << 24
+        let height = UInt32(bytes[12]) | UInt32(bytes[13]) << 8 | UInt32(bytes[14]) << 16 | UInt32(bytes[15]) << 24
+        guard let request = Self(width: width, height: height) else { return nil }
+        self = request
+    }
+
+    package var bytes: [UInt8] {
+        var bytes = Array("ODMR".utf8)
+        Wire.appendLE(&bytes, UInt16(1))
+        Wire.appendLE(&bytes, UInt16(0))
+        Wire.appendLE(&bytes, width)
+        Wire.appendLE(&bytes, height)
+        return bytes
+    }
+}
+
 /// Wire helpers shared by the connection and the screens.
 private enum Wire {
     static func readLE<T: FixedWidthInteger>(_ type: T.Type, _ bytes: [UInt8], _ offset: Int) -> T {
@@ -144,7 +178,7 @@ public final class ScreenReader {
     private static let granule = 16384
     /// Version 3 (section 11): frame slots start at 65536, after the cursor image slots.
     private static let slotsOffset = 65536
-    static let messageVersion: UInt16 = 3
+    private let messageVersion: UInt16
     private static let minTotal = 65536 + 2 * 16384
     private static let maxTotal = 65536 + 4 * 37_748_736
     private static let slotSizeMax = 37_748_736
@@ -198,8 +232,9 @@ public final class ScreenReader {
     private var lastCursorNotificationSeq: UInt64 = 0
     private var sawCursorNotification = false
 
-    init(screen: Int) {
+    init(screen: Int, messageVersion: UInt16 = 3) {
         self.screen = screen
+        self.messageVersion = messageVersion
     }
 
     deinit { unmapAll() }
@@ -306,7 +341,7 @@ public final class ScreenReader {
         guard magic == 0x5346_444F else { // "ODFS" little-endian
             throw IncompatibleFailure("memory header magic is not ODFS")
         }
-        guard version == ScreenReader.messageVersion else {
+        guard version == messageVersion else {
             throw IncompatibleFailure("memory header version \(version)")
         }
         guard headerSize == 64, readerBlockOffset == 64, descriptorsOffset == 128, descriptorSize == 64,
@@ -615,7 +650,7 @@ public final class ScreenReader {
 public final class FrameReader {
     /// Called immediately after the owned transport descriptor is closed. Used by product lifecycle smoke observers.
     package var descriptorClosedObserverForTesting: (() -> Void)?
-    private static let messageVersion = ScreenReader.messageVersion
+    package let protocolVersion: UInt16
     private static let kindVersion: UInt16 = 0
     private static let kindHello: UInt16 = 1
     private static let kindAnnounce: UInt16 = 2
@@ -626,6 +661,11 @@ public final class FrameReader {
     private static let payloadLength: [UInt16: Int] = [2: 24, 3: 32, 4: 24, 5: 16]
 
     private var fd: Int32
+    private let outboundLock = NSLock()
+    private var queuedDisplayMode: DisplayModeRequest?
+    private var outboundBytes: [UInt8]?
+    private var outboundOffset = 0
+    private var helloSent = false
     /// Connection state: `connecting` until every screen is announced; terminal states apply to every screen.
     private var connectionState: FrameReaderState = .connecting
     /// One reader per screen; created by the first ANNOUNCE (section 11.4.1), empty before it.
@@ -639,8 +679,12 @@ public final class FrameReader {
     private var pendingDescriptor: Int32?
 
     /// `fd` is the UI end of the socketpair; the connection owns it and closes it in `teardown()`.
-    public init(fd: Int32) {
+    public init(fd: Int32, protocolVersion: UInt16 = 3) {
+        precondition(protocolVersion == 3 || protocolVersion == 4)
         self.fd = fd
+        self.protocolVersion = protocolVersion
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     }
 
     deinit { teardown() }
@@ -699,22 +743,37 @@ public final class FrameReader {
             return
         }
         announceDeadline = Wire.nowMs() + announceTimeoutMs
-        var hello = [UInt8]()
-        hello.append(contentsOf: Array("ODFT".utf8))
-        Wire.appendLE(&hello, FrameReader.messageVersion)
+        var hello = Array("ODFT".utf8)
+        Wire.appendLE(&hello, protocolVersion)
         Wire.appendLE(&hello, FrameReader.kindHello)
         Wire.appendLE(&hello, UInt32(0))
         Wire.appendLE(&hello, UInt32(0))
-        var sent = 0
-        while sent < hello.count {
-            let n = hello.withUnsafeBytes { raw in
-                Darwin.send(fd, raw.baseAddress! + sent, hello.count - sent, 0)
+        guard protocolVersion == 4 else {
+            var sent = 0
+            while sent < hello.count {
+                let count = hello.withUnsafeBytes { raw in
+                    Darwin.send(fd, raw.baseAddress! + sent, hello.count - sent, 0)
+                }
+                if count > 0 { sent += count; continue }
+                if count < 0 && errno == EINTR { continue }
+                fail(.disconnected("could not send HELLO (errno \(errno))"))
+                return
             }
-            if n > 0 { sent += n; continue }
-            if n < 0 && errno == EINTR { continue }
-            fail(.disconnected("could not send HELLO (errno \(errno))"))
+            helloSent = true
             return
         }
+        outboundBytes = hello
+        outboundOffset = 0
+    }
+
+    /// Coalesces a mode change request. The reader's pump thread is the only code that writes to this socket.
+    @discardableResult
+    package func requestDisplayMode(_ request: DisplayModeRequest) -> Bool {
+        guard protocolVersion == 4 else { return false }
+        outboundLock.lock()
+        queuedDisplayMode = request
+        outboundLock.unlock()
+        return true
     }
 
     /// Releases every mapping and the socket. The connection is terminal afterwards.
@@ -762,24 +821,33 @@ public final class FrameReader {
         let beforeFrames = screens.map(\.lastFrame)
         let beforeCursor = primary?.cursor
         let beforeStates = screens.map(\.state)
+        if !flushOutbound() { return true }
         if announcedCount < expectedScreens {
             if Wire.nowMs() >= announceDeadline {
                 fail(.disconnected("timeout waiting for ANNOUNCE"))
                 return true
             }
         }
-        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var events = Int16(POLLIN)
+        if outboundBytes != nil || hasQueuedDisplayMode { events |= Int16(POLLOUT) }
+        var descriptor = pollfd(fd: fd, events: events, revents: 0)
         let ready = Darwin.poll(&descriptor, 1, timeoutMs)
         if ready < 0 {
             if errno != EINTR { fail(.disconnected("poll failed (errno \(errno))")) }
             return state != before
         }
         if ready == 0 {
-            return false
+            return flushOutbound() ? false : true
         }
         do {
-            try receiveAvailable()
-            let pending = try processMessages()
+            var pending = PendingNotifications()
+            if descriptor.revents & Int16(POLLIN) != 0 {
+                try receiveAvailable()
+                pending = try processMessages()
+            } else if descriptor.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+                throw ConnectionFailure(reason: "frame transport socket closed while writing")
+            }
+            guard flushOutbound() else { return true }
             for (index, frame) in pending.frames.enumerated() {
                 if let frame {
                     try screens[index].readSlot(frame, copy: { base, accepted in copy(index, base, accepted) },
@@ -803,6 +871,47 @@ public final class FrameReader {
         let changed = state != before || screens.map(\.state) != beforeStates
             || screens.map(\.lastFrame) != beforeFrames || primary?.cursor != beforeCursor
         return changed
+    }
+
+    private var hasQueuedDisplayMode: Bool {
+        outboundLock.lock()
+        defer { outboundLock.unlock() }
+        return queuedDisplayMode != nil
+    }
+
+    /// Sends HELLO first, then at most the latest pending mode request. `MSG_DONTWAIT` bounds every write;
+    /// partial records are resumed without interleaving, EAGAIN is retried on the next pump, and SO_NOSIGPIPE
+    /// prevents a peer close from delivering SIGPIPE to the application.
+    private func flushOutbound() -> Bool {
+        while fd >= 0 {
+            if outboundBytes == nil {
+                guard helloSent, protocolVersion == 4 else { return true }
+                outboundLock.lock()
+                let request = queuedDisplayMode
+                queuedDisplayMode = nil
+                outboundLock.unlock()
+                guard let request else { return true }
+                outboundBytes = request.bytes
+                outboundOffset = 0
+            }
+            guard let bytes = outboundBytes else { return true }
+            let count = bytes.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress! + outboundOffset, bytes.count - outboundOffset, MSG_DONTWAIT)
+            }
+            if count > 0 {
+                outboundOffset += count
+                if outboundOffset < bytes.count { continue }
+                outboundBytes = nil
+                outboundOffset = 0
+                if !helloSent { helloSent = true }
+                continue
+            }
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return true }
+            fail(.disconnected("could not write frame transport record (errno \(errno))"))
+            return false
+        }
+        return false
     }
 
     // MARK: Receive (section 4.3, 11.4.1)
@@ -915,9 +1024,9 @@ public final class FrameReader {
                     throw ProtocolFailure("bad message magic")
                 }
                 let version = UInt16(inbound[4]) | UInt16(inbound[5]) << 8
-                if version != FrameReader.messageVersion {
+                if version != protocolVersion {
                     closePendingDescriptor()
-                    throw IncompatibleFailure("incompatible version: VMHost speaks frame transport v\(version), this viewer v\(FrameReader.messageVersion)")
+                    throw IncompatibleFailure("incompatible version: VMHost speaks frame transport v\(version), this viewer v\(protocolVersion)")
                 }
             }
             guard inbound.count >= 16 else { return pending }
@@ -926,7 +1035,7 @@ public final class FrameReader {
             let length = Int(Wire.readLE(UInt32.self, inbound, 12))
             guard let expectedLength = FrameReader.payloadLength[kind] else {
                 closePendingDescriptor()
-                if kind == FrameReader.kindVersion { throw ProtocolFailure("VERSION with version \(FrameReader.messageVersion)") }
+                if kind == FrameReader.kindVersion { throw ProtocolFailure("VERSION with version \(protocolVersion)") }
                 throw ProtocolFailure("unknown or misdirected message kind \(kind)")
             }
             guard reserved == 0, length == expectedLength else {
@@ -1002,7 +1111,7 @@ public final class FrameReader {
             throw ProtocolFailure("ANNOUNCE for screen \(screenValue) out of order (expected \(announcedCount))")
         }
         if screens.isEmpty {
-            screens = (0..<countValue).map { ScreenReader(screen: $0) }
+            screens = (0..<countValue).map { ScreenReader(screen: $0, messageVersion: protocolVersion) }
         }
         try screens[screenValue].accept(payload: payload, descriptor: descriptor)
         announcedCount += 1

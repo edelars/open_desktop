@@ -447,6 +447,7 @@ class InputPipe:
         self.eof = False
         self.records_read = 0
         self.invalid = 0
+        self.version = 1
         header = b""
         deadline = time.monotonic() + 5
         while len(header) < 16 and time.monotonic() < deadline:
@@ -454,9 +455,11 @@ class InputPipe:
             if not chunk:
                 break
             header += chunk
-        if header != b"ODEI" + struct.pack("<HHII", 1, RECORD, 0, 0):
+        if (len(header) != 16 or header[:4] != b"ODEI" or
+                struct.unpack_from("<HHII", header, 4) not in ((1, RECORD, 0, 0), (2, RECORD, 0, 0))):
             sys.stderr.write("bad input header\n")
             sys.exit(3)
+        self.version = struct.unpack_from("<H", header, 4)[0]
         os.set_blocking(fd, False)
 
     def read(self) -> list[bytes]:
@@ -481,6 +484,12 @@ class InputPipe:
 
 
 def decode(record: bytes) -> dict | None:
+    if len(record) == RECORD and record[:4] == b"ODMR":
+        version, screen, width, height = struct.unpack_from("<HHII", record, 4)
+        if (version == 1 and screen == 0 and 1 <= width <= 4096 and 1 <= height <= 2304 and
+                record[16:] == bytes(48)):
+            return {"kind": "mode", "width": width, "height": height}
+        return None
     (version, size, kind, flags, epoch, page, usage, value, abs_x, abs_y, wheel, pan) = struct.unpack_from("<IIIIQHHIHHii", record, 0)
     if version != 0x00010000 or size != 64 or record[44:] != bytes(20) or kind not in (KEY, MOTION, BUTTON, FOCUS_LOST):
         return None
@@ -559,6 +568,15 @@ def do_run(options: dict) -> None:
                 record = pending.pop(0)
                 pipe.records_read += 1
                 event = decode(record)
+                if event is not None and event["kind"] == "mode":
+                    if pipe.version != 2:
+                        pipe.invalid += 1
+                        continue
+                    epoch += 1
+                    width, height = event["width"], event["height"]
+                    com1.write(f"OD8 mode {width}x{height}\n")
+                    dirty = True
+                    continue
                 if event is None:
                     pipe.invalid += 1
                     continue

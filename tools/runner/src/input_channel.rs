@@ -26,12 +26,12 @@ pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(
 /// A read paused by back pressure this long drops the backlog when it resumes (hypothesis).
 pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The header the executor accepts: magic `ODEI`, version 1, record size 64, flags and reserved 0.
+/// The header the executor accepts: magic `ODEI`, version 1 or 2, record size 64, flags and reserved 0.
 pub fn header_is_valid(header: &[u8; HEADER_BYTES]) -> Result<(), &'static str> {
     if &header[0..4] != b"ODEI" {
         return Err("input channel header: wrong magic");
     }
-    if u16::from_le_bytes([header[4], header[5]]) != 1 {
+    if !matches!(u16::from_le_bytes([header[4], header[5]]), 1 | 2) {
         return Err("input channel header: unsupported version");
     }
     if u16::from_le_bytes([header[6], header[7]]) as usize != RECORD_BYTES {
@@ -71,7 +71,10 @@ mod imp {
     use od_host::input_adapter::{
         FirmwareInputError, FirmwareInputRecord, InputAdapter, parse_input_record,
     };
-    use od_machine::{DisplayHandle, DisplayMode, HidDevices, LoadedFirmwareBoard, XhciHandle};
+    use od_machine::{
+        DisplayHandle, DisplayMode, DisplayRequestError, HidDevices, LoadedFirmwareBoard,
+        XhciHandle,
+    };
     use serde_json::{Value, json};
     use std::fs::File;
     use std::io::{ErrorKind, Read};
@@ -87,6 +90,8 @@ mod imp {
     /// `USBCMD.RS`: the guest's xHCI driver has started the controller.
     /// The most 4096-byte reads one call spends on throwing the pipe's backlog away.
     const DISCARD_READS_PER_CALL: usize = 64;
+    /// A continuously writing v2 peer cannot keep one runner step busy forever.
+    const RECORDS_PER_READ_LIMIT: u64 = 64;
 
     /// The guest's HID Interrupt IN endpoint runs (the driver is ready for input). One atomic
     /// load; the single place that says "ready", to replace if the controller's signal changes.
@@ -104,6 +109,44 @@ mod imp {
         )
     }
 
+    /// ODEI v2's display request occupies the first 16 bytes of a 64-byte record.
+    fn parse_mode_request(bytes: &[u8]) -> Option<(u32, u32)> {
+        if bytes.len() != RECORD_BYTES
+            || &bytes[0..4] != b"ODMR"
+            || u16::from_le_bytes([bytes[4], bytes[5]]) != 1
+            || u16::from_le_bytes([bytes[6], bytes[7]]) != 0
+            || bytes[16..].iter().any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        ((1..=4096).contains(&width) && (1..=2304).contains(&height)).then_some((width, height))
+    }
+
+    fn is_mode_request_prefix(bytes: &[u8]) -> bool {
+        !bytes.is_empty()
+            && (bytes.starts_with(b"ODMR") || (bytes.len() < 4 && b"ODMR".starts_with(bytes)))
+    }
+
+    fn post_pending_mode_request(
+        display: &DisplayHandle,
+        pending: &mut Option<(u32, u32)>,
+        invalid: &mut u64,
+    ) {
+        let Some((width, height)) = *pending else {
+            return;
+        };
+        match display.post_mode_request(width, height, 1) {
+            Ok(_) => *pending = None,
+            Err(DisplayRequestError::NoDriver | DisplayRequestError::QueueFull) => {}
+            Err(_) => {
+                *pending = None;
+                *invalid += 1;
+            }
+        }
+    }
+
     struct Bound {
         xhci: XhciHandle,
         display: DisplayHandle,
@@ -112,11 +155,16 @@ mod imp {
 
     pub struct InputChannel {
         file: File,
+        version: u16,
         adapter: InputAdapter,
         /// The start of a record a short `read` left (fewer than 64 bytes).
         partial: Vec<u8>,
         /// A decoded record the adapter refused for a full queue: retried first, in order.
         held: Option<FirmwareInputRecord>,
+        pending_mode_request: Option<(u32, u32)>,
+        discard_mode_requests_until_empty: bool,
+        discard_partial_mode_request: bool,
+        discard_partial: Vec<u8>,
         focus_lost_pending: bool,
         /// The previous read saw the guest's HID endpoints configured.
         was_ready: bool,
@@ -202,6 +250,7 @@ mod imp {
                 }
             }
             header_is_valid(&header).map_err(str::to_owned)?;
+            let version = u16::from_le_bytes([header[4], header[5]]);
             // SAFETY: `fcntl` on the open descriptor; the flag is per open file description of the
             // read end, the writer's end is not touched.
             unsafe {
@@ -212,20 +261,32 @@ mod imp {
                     return Err("cannot make the input channel non-blocking".to_owned());
                 }
             }
-            Ok(Self::with_file(file, POLL_INTERVAL, STALE_AFTER, epoch))
+            Ok(Self::with_file_version(
+                file,
+                POLL_INTERVAL,
+                STALE_AFTER,
+                epoch,
+                version,
+            ))
         }
 
-        fn with_file(
+        fn with_file_version(
             file: File,
             poll_interval: Duration,
             stale_after: Duration,
             epoch: SharedEpoch,
+            version: u16,
         ) -> Self {
             Self {
                 file,
+                version,
                 adapter: InputAdapter::default(),
                 partial: Vec::with_capacity(RECORD_BYTES),
                 held: None,
+                pending_mode_request: None,
+                discard_mode_requests_until_empty: false,
+                discard_partial_mode_request: false,
+                discard_partial: Vec::with_capacity(RECORD_BYTES),
                 focus_lost_pending: false,
                 was_ready: false,
                 skip_every: 0,
@@ -261,6 +322,7 @@ mod imp {
             if self.boards > 0 {
                 self.adapter.rebind();
                 self.forget_the_old_board();
+                self.discard_mode_requests_until_empty = true;
             }
             self.boards += 1;
             self.bound = board.xhci().map(|xhci| Bound {
@@ -281,6 +343,7 @@ mod imp {
             self.focus_lost_pending = false;
             self.was_ready = false;
             self.blocked_since = None;
+            self.pending_mode_request = None;
         }
 
         /// The board is done: its device-side counters are carried into the totals.
@@ -313,14 +376,17 @@ mod imp {
                 return;
             }
             self.skip_left = self.skip_every;
-            let Some(bound) = &self.bound else {
-                return;
+            let (active, epoch, ready) = {
+                let Some(bound) = &self.bound else {
+                    return;
+                };
+                let active = bound.display.current_mode() != DisplayMode::NONE;
+                let epoch = self
+                    .epoch
+                    .observe(bound.display.mode_change_count(), active);
+                self.adapter.service(&bound.xhci, active, epoch);
+                (active, epoch, guest_driver_ready(bound))
             };
-            let active = bound.display.current_mode() != DisplayMode::NONE;
-            let epoch = self
-                .epoch
-                .observe(bound.display.mode_change_count(), active);
-            self.adapter.service(&bound.xhci, active, epoch);
             let now = Instant::now();
             if self
                 .last_read
@@ -329,11 +395,18 @@ mod imp {
                 return;
             }
             self.last_read = Some(now);
-            let ready = guest_driver_ready(bound);
             self.read(now, active, epoch, ready);
+            if let Some(bound) = &self.bound {
+                post_pending_mode_request(
+                    &bound.display,
+                    &mut self.pending_mode_request,
+                    &mut self.invalid,
+                );
+            }
         }
 
         fn read(&mut self, now: Instant, active: bool, epoch: u64, ready: bool) {
+            let mut mode_records_processed = 0;
             // The guest's driver went away (a controller reset, a port reset, the OS took over):
             // what the guest was told is down is released, and the endpoints may be gone before a
             // key-up arrives.
@@ -375,12 +448,19 @@ mod imp {
                 && now.duration_since(since) > self.stale_after
             {
                 self.discard_backlog();
-                if self.eof {
+                if self.eof || self.discarding {
                     return;
                 }
             }
+            self.process(ready, active, epoch, &mut mode_records_processed);
+            if mode_records_processed >= RECORDS_PER_READ_LIMIT {
+                return;
+            }
             let mut chunk = [0u8; RECORD_BYTES * 16];
             loop {
+                if mode_records_processed >= RECORDS_PER_READ_LIMIT {
+                    return;
+                }
                 let room = QUEUE_LIMIT.saturating_sub(self.adapter.pending());
                 if room == 0 || self.held.is_some() {
                     self.blocked_since.get_or_insert(now);
@@ -401,10 +481,18 @@ mod imp {
                     }
                     Ok(count) => {
                         self.partial.extend_from_slice(&chunk[..count]);
-                        self.process(ready, active, epoch);
+                        self.process(ready, active, epoch, &mut mode_records_processed);
                     }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if self.discard_mode_requests_until_empty
+                            && is_mode_request_prefix(&self.partial)
+                        {
+                            self.discard_partial_mode_request = true;
+                        }
+                        self.discard_mode_requests_until_empty = false;
+                        return;
+                    }
                     // A broken pipe is the end of the input like EOF.
                     Err(_) => {
                         self.end_of_input();
@@ -416,12 +504,35 @@ mod imp {
 
         /// Decodes the complete records of `partial`; a record the adapter refuses for a full
         /// queue stays as `held` and the rest waits in `partial`.
-        fn process(&mut self, ready: bool, active: bool, epoch: u64) {
+        fn process(
+            &mut self,
+            ready: bool,
+            active: bool,
+            epoch: u64,
+            mode_records_processed: &mut u64,
+        ) {
             let mut used = 0;
             while self.partial.len() - used >= RECORD_BYTES && self.held.is_none() {
                 let bytes = &self.partial[used..used + RECORD_BYTES];
                 used += RECORD_BYTES;
                 self.records_read += 1;
+                if self.version == 2 && bytes.starts_with(b"ODMR") {
+                    *mode_records_processed += 1;
+                    let discard_this =
+                        self.discard_mode_requests_until_empty || self.discard_partial_mode_request;
+                    self.discard_partial_mode_request = false;
+                    match parse_mode_request(bytes) {
+                        Some((width, height)) if !discard_this => {
+                            self.pending_mode_request = Some((width, height));
+                        }
+                        Some(_) => self.dropped_backlog += 1,
+                        None => self.invalid += 1,
+                    }
+                    if *mode_records_processed >= RECORDS_PER_READ_LIMIT {
+                        break;
+                    }
+                    continue;
+                }
                 match parse_input_record(bytes) {
                     Err(_) => self.invalid += 1,
                     // Presses and motion wait for a driver; releases and the loss of focus never
@@ -462,6 +573,8 @@ mod imp {
                 self.dropped_backlog += 1;
             }
             self.discarded_bytes = self.partial.len() as u64;
+            self.discard_partial.clear();
+            self.discard_partial.extend_from_slice(&self.partial);
             self.partial.clear();
             self.discarding = true;
             self.discard_backlog_step();
@@ -476,7 +589,24 @@ mod imp {
                         self.end_of_input();
                         return;
                     }
-                    Ok(count) => self.discarded_bytes += count as u64,
+                    Ok(count) => {
+                        self.discarded_bytes += count as u64;
+                        self.discard_partial.extend_from_slice(&buffer[..count]);
+                        while self.discard_partial.len() >= RECORD_BYTES {
+                            if self.version == 2 && self.discard_partial.starts_with(b"ODMR") {
+                                let discard_this = self.discard_mode_requests_until_empty
+                                    || self.discard_partial_mode_request;
+                                self.discard_partial_mode_request = false;
+                                if !discard_this
+                                    && let Some(request) =
+                                        parse_mode_request(&self.discard_partial[..RECORD_BYTES])
+                                {
+                                    self.pending_mode_request = Some(request);
+                                }
+                            }
+                            self.discard_partial.drain(..RECORD_BYTES);
+                        }
+                    }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         self.finish_discard();
@@ -496,6 +626,13 @@ mod imp {
             self.dropped_backlog += self.discarded_bytes / RECORD_BYTES as u64;
             self.discarded_bytes = 0;
             self.discarding = false;
+            if self.discard_mode_requests_until_empty
+                && is_mode_request_prefix(&self.discard_partial)
+            {
+                self.discard_partial_mode_request = true;
+            }
+            self.discard_mode_requests_until_empty = false;
+            self.partial = std::mem::take(&mut self.discard_partial);
         }
 
         /// EOF: the records already read stay queued, the tail shorter than a record is dropped,
@@ -516,6 +653,11 @@ mod imp {
 
         #[cfg(test)]
         fn for_test(stale_after: Duration) -> (Self, File) {
+            Self::for_test_version(stale_after, 1)
+        }
+
+        #[cfg(test)]
+        fn for_test_version(stale_after: Duration, version: u16) -> (Self, File) {
             let (reader, writer) = std::io::pipe().expect("pipe");
             let reader: File = std::os::fd::OwnedFd::from(reader).into();
             // SAFETY: `fcntl` on the open read end.
@@ -525,11 +667,12 @@ mod imp {
             }
             let writer: File = std::os::fd::OwnedFd::from(writer).into();
             (
-                Self::with_file(
+                Self::with_file_version(
                     reader,
                     Duration::ZERO,
                     stale_after,
                     crate::published_epoch::shared(),
+                    version,
                 ),
                 writer,
             )
@@ -572,7 +715,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::io::Write;
+        use std::io::{Seek, SeekFrom, Write};
 
         fn record(kind: u32, usage_page: u16, usage: u16, value: u32) -> [u8; RECORD_BYTES] {
             let mut bytes = [0u8; RECORD_BYTES];
@@ -587,6 +730,15 @@ mod imp {
 
         fn key(usage: u16, down: bool) -> [u8; RECORD_BYTES] {
             record(1, 7, usage, u32::from(down))
+        }
+
+        fn mode_request(width: u32, height: u32) -> [u8; RECORD_BYTES] {
+            let mut bytes = [0u8; RECORD_BYTES];
+            bytes[..4].copy_from_slice(b"ODMR");
+            bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+            bytes[8..12].copy_from_slice(&width.to_le_bytes());
+            bytes[12..16].copy_from_slice(&height.to_le_bytes());
+            bytes
         }
 
         fn counters(channel: &InputChannel) -> Value {
@@ -736,32 +888,45 @@ mod imp {
         }
 
         #[test]
-        fn discarding_the_backlog_is_bounded_per_call() {
-            let (mut channel, mut writer) = InputChannel::for_test(Duration::from_millis(1));
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag = stop.clone();
-            let handle = std::thread::spawn(move || {
-                let block = [0u8; 4096];
-                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = writer.write(&block);
-                }
-                writer
-            });
-            // Let the pipe fill, then discard: one call reads at most the bound.
-            std::thread::sleep(Duration::from_millis(20));
-            channel.discard_backlog();
-            assert!(channel.discarded_bytes <= (DISCARD_READS_PER_CALL * 4096) as u64);
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let writer = handle.join().unwrap();
-            // The writer is idle: the discard ends at the next reads.
-            for _ in 0..8 {
-                if !channel.discarding {
-                    break;
-                }
-                channel.discard_backlog_step();
+        fn discarding_the_backlog_is_bounded_and_makes_progress_without_a_writer_thread() {
+            let path = std::env::temp_dir().join(format!(
+                "od-input-discard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let block = [0u8; 4096];
+            for _ in 0..=DISCARD_READS_PER_CALL {
+                file.write_all(&block).unwrap();
             }
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut channel = InputChannel::with_file_version(
+                file,
+                Duration::ZERO,
+                STALE_AFTER,
+                crate::published_epoch::shared(),
+                1,
+            );
+            channel.discarding = true;
+            channel.discard_backlog_step();
+            assert!(channel.discarding);
+            assert_eq!(
+                channel.discarded_bytes,
+                (DISCARD_READS_PER_CALL * 4096) as u64
+            );
+            channel.discard_backlog_step();
             assert!(!channel.discarding);
-            drop(writer);
+            assert!(channel.eof);
+            assert_eq!(channel.discarded_bytes, 0);
         }
 
         #[test]
@@ -809,6 +974,217 @@ mod imp {
             let missing = sent - read;
             assert!(dropped >= missing && dropped <= missing + 1, "{report}");
         }
+
+        #[test]
+        fn odei_v2_decodes_only_a_bounded_primary_display_request() {
+            let mut record = [0u8; RECORD_BYTES];
+            record[..4].copy_from_slice(b"ODMR");
+            record[4..6].copy_from_slice(&1u16.to_le_bytes());
+            record[8..12].copy_from_slice(&1280u32.to_le_bytes());
+            record[12..16].copy_from_slice(&720u32.to_le_bytes());
+            assert_eq!(parse_mode_request(&record), Some((1280, 720)));
+            record[6..8].copy_from_slice(&1u16.to_le_bytes());
+            assert_eq!(
+                parse_mode_request(&record),
+                None,
+                "screen 1 is outside the v2 host resize path"
+            );
+            record[6..8].copy_from_slice(&0u16.to_le_bytes());
+            record[63] = 1;
+            assert_eq!(
+                parse_mode_request(&record),
+                None,
+                "reserved bytes are strict"
+            );
+        }
+
+        #[test]
+        fn v2_pipe_posts_the_latest_request_to_the_real_display_device_without_windows() {
+            let (mut device, display) = od_machine::DisplayDevice::new_with_handle();
+            od_machine::BusDevice::write(
+                &mut device,
+                od_machine::DeviceAccess {
+                    space: od_machine::IoSpace::Mmio,
+                    offset: 0x104,
+                    width: od_machine::AccessWidth::Dword,
+                },
+                1,
+            )
+            .unwrap();
+            let (mut channel, mut writer) = InputChannel::for_test_version(STALE_AFTER, 2);
+            let first = mode_request(1280, 720);
+            writer.write_all(&first[..9]).unwrap();
+            channel.read(Instant::now(), true, 1, true);
+            assert_eq!(
+                channel.pending_mode_request, None,
+                "partial input is not decoded early"
+            );
+            writer.write_all(&first[9..]).unwrap();
+            writer.write_all(&mode_request(1600, 900)).unwrap();
+            channel.read(Instant::now(), true, 1, true);
+            post_pending_mode_request(
+                &display,
+                &mut channel.pending_mode_request,
+                &mut channel.invalid,
+            );
+            let state = display.mode_request_state().unwrap();
+            assert_eq!((state.width, state.height, state.format), (1600, 900, 1));
+            assert_eq!(channel.pending_mode_request, None);
+        }
+
+        #[test]
+        fn stale_hid_discard_keeps_the_latest_complete_or_partial_mode_request() {
+            let (mut device, display) = od_machine::DisplayDevice::new_with_handle();
+            od_machine::BusDevice::write(
+                &mut device,
+                od_machine::DeviceAccess {
+                    space: od_machine::IoSpace::Mmio,
+                    offset: 0x104,
+                    width: od_machine::AccessWidth::Dword,
+                },
+                1,
+            )
+            .unwrap();
+            let (mut channel, mut writer) = InputChannel::for_test_version(STALE_AFTER, 2);
+            let partial = mode_request(1280, 720);
+            channel.partial.extend_from_slice(&partial[..7]);
+            writer.write_all(&partial[7..]).unwrap();
+            writer.write_all(&key(0x04, true)).unwrap();
+            writer.write_all(&mode_request(1920, 1080)).unwrap();
+            channel.discard_backlog();
+            post_pending_mode_request(
+                &display,
+                &mut channel.pending_mode_request,
+                &mut channel.invalid,
+            );
+            let state = display.mode_request_state().unwrap();
+            assert_eq!((state.width, state.height), (1920, 1080));
+            assert_eq!(channel.pending_mode_request, None);
+        }
+
+        #[test]
+        fn reset_discards_one_partial_mode_record_without_shifting_following_hid_or_new_mode() {
+            let (mut device, display) = od_machine::DisplayDevice::new_with_handle();
+            od_machine::BusDevice::write(
+                &mut device,
+                od_machine::DeviceAccess {
+                    space: od_machine::IoSpace::Mmio,
+                    offset: 0x104,
+                    width: od_machine::AccessWidth::Dword,
+                },
+                1,
+            )
+            .unwrap();
+            let (mut channel, mut writer) = InputChannel::for_test_version(STALE_AFTER, 2);
+            let old_mode = mode_request(1280, 720);
+            writer.write_all(&old_mode[..7]).unwrap();
+            channel.read(Instant::now(), true, 1, true);
+            channel.forget_the_old_board();
+            channel.discard_mode_requests_until_empty = true;
+            channel.read(Instant::now(), true, 1, true);
+            assert_eq!(channel.partial.as_slice(), &old_mode[..7]);
+            assert!(channel.discard_partial_mode_request);
+            writer.write_all(&old_mode[7..]).unwrap();
+            writer.write_all(&key(0x04, true)).unwrap();
+            channel.read(Instant::now(), true, 1, true);
+            assert_eq!(channel.pending_mode_request, None);
+            assert_eq!(
+                channel.partial.len(),
+                0,
+                "the stale ODMR record ended on its own 64-byte boundary"
+            );
+            assert_eq!(
+                channel.adapter.pending(),
+                1,
+                "the following HID press remains aligned"
+            );
+
+            writer.write_all(&mode_request(1600, 900)).unwrap();
+            channel.read(Instant::now(), true, 1, true);
+            post_pending_mode_request(
+                &display,
+                &mut channel.pending_mode_request,
+                &mut channel.invalid,
+            );
+            let state = display.mode_request_state().unwrap();
+            assert_eq!((state.width, state.height), (1600, 900));
+        }
+
+        #[test]
+        fn reset_mid_bounded_discard_drops_old_mode_records_from_later_chunks() {
+            let path = std::env::temp_dir().join(format!(
+                "od-input-reset-discard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let block = [0u8; 4096];
+            for _ in 0..DISCARD_READS_PER_CALL {
+                file.write_all(&block).unwrap();
+            }
+            let old_mode = mode_request(1280, 720);
+            file.write_all(&old_mode[7..]).unwrap();
+            file.write_all(&key(0x04, true)).unwrap();
+            file.write_all(&mode_request(1920, 1080)).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut channel = InputChannel::with_file_version(
+                file,
+                Duration::ZERO,
+                STALE_AFTER,
+                crate::published_epoch::shared(),
+                2,
+            );
+            channel.discarding = true;
+            channel.discard_backlog_step();
+            assert!(channel.discarding, "the first discard call is bounded");
+            channel.discard_partial.extend_from_slice(&old_mode[..7]);
+            channel.pending_mode_request = Some((800, 600));
+            channel.forget_the_old_board();
+            assert_eq!(
+                channel.discard_partial,
+                old_mode[..7],
+                "reset keeps the record framing fragment"
+            );
+            channel.discard_mode_requests_until_empty = true;
+            channel.discard_backlog_step();
+            assert!(channel.eof);
+            assert_eq!(
+                channel.pending_mode_request, None,
+                "the later old ODMR record did not cross reset"
+            );
+            assert!(channel.discard_partial.is_empty());
+        }
+
+        #[test]
+        fn reset_forgets_a_pending_mode_request_for_the_old_board() {
+            let (mut channel, _writer) = InputChannel::for_test_version(STALE_AFTER, 2);
+            channel.pending_mode_request = Some((1280, 720));
+            channel.forget_the_old_board();
+            assert_eq!(channel.pending_mode_request, None);
+        }
+
+        #[test]
+        fn a_real_display_handle_keeps_a_request_until_the_guest_enables_the_driver_protocol() {
+            let (_device, display) = od_machine::DisplayDevice::new_with_handle();
+            let mut pending = Some((1280, 720));
+            let mut invalid = 0;
+            post_pending_mode_request(&display, &mut pending, &mut invalid);
+            assert_eq!(
+                pending,
+                Some((1280, 720)),
+                "NoDriver is retryable and does not lose the latest request"
+            );
+            assert_eq!(invalid, 0);
+        }
     }
 }
 
@@ -823,7 +1199,13 @@ mod tests {
         header[4..6].copy_from_slice(&1u16.to_le_bytes());
         header[6..8].copy_from_slice(&64u16.to_le_bytes());
         assert!(header_is_valid(&header).is_ok());
-        for (offset, value) in [(0, b'X'), (4, 2), (6, 32), (8, 1), (12, 1), (15, 9)] {
+        header[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            header_is_valid(&header).is_ok(),
+            "v2 retains the fixed 64-byte record header"
+        );
+        header[4..6].copy_from_slice(&1u16.to_le_bytes());
+        for (offset, value) in [(0, b'X'), (4, 3), (6, 32), (8, 1), (12, 1), (15, 9)] {
             let mut bad = header;
             bad[offset] = value;
             assert!(header_is_valid(&bad).is_err(), "byte {offset}");

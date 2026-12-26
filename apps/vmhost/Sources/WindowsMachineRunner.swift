@@ -523,7 +523,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         let input: ExecutorInputPipe?
         let frames: ExecutorFrameReader?
         do {
-            input = wantsInput ? try ExecutorInputPipe() : nil
+            input = wantsInput ? try ExecutorInputPipe(version: 2) : nil
             frames = wantsInput ? try ExecutorFrameReader(slotCapacity: slotCapacity) : nil
         } catch {
             throw WindowsHelperError.spawnFailed("\(error)", EIO)
@@ -606,7 +606,8 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         if configuration.displayFD != nil {
             // The writer announces the limit of the device (FRAME_TRANSPORT_V1 2.2, 4096 x 2304): every mode that the frame memory can hold
             // can be published, and a mode of the guest never closes the connection (REVIEW-vmhost A2).
-            writer = try FrameTransportWriter(maxWidth: ExecutorFrameLayout.maxWidth, maxHeight: ExecutorFrameLayout.maxHeight)
+            writer = try FrameTransportWriter(maxWidth: ExecutorFrameLayout.maxWidth, maxHeight: ExecutorFrameLayout.maxHeight,
+                                              protocolVersion: 4)
         }
         pollRunning = true
         pollCount = 0
@@ -645,6 +646,9 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     private var link: Link
     private var displayFD: Int32?
     private var helloBuffer: [UInt8] = []
+    private var frameProtocolVersion: UInt16 = 3
+    private var modeRequestBuffer: [UInt8] = []
+    private var pendingModeRequest: [UInt8]?
     private var writer: FrameTransportWriter?
     private var pollRunning = false
     private var nextReadNs: UInt64 = 0
@@ -677,6 +681,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     func pollOnce() throws {
         guard pollRunning, let session = run, let frames = session.frames else { return }
         pollCount += 1
+        flushPendingModeRequest(session)
         guard frameFault == nil else { return }
         let now = Self.nowNs()
         if now < nextReadNs { framesSkippedByRateLimit += 1; return }
@@ -788,15 +793,19 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             readHello(fd: displayFD)
         case .streaming:
             if revents & Int16(POLLIN) != 0 {
-                var byte: UInt8 = 0
-                let count = Darwin.recv(displayFD, &byte, 1, Int32(MSG_DONTWAIT))
-                if count > 0 {
-                    fputs("od-vmhost: windows runner: frame link closed: bytes from the reader after HELLO\n", stderr)
-                    closeLink()
+                if frameProtocolVersion == 3 {
+                    var byte: UInt8 = 0
+                    let count = Darwin.recv(displayFD, &byte, 1, Int32(MSG_DONTWAIT))
+                    if count > 0 {
+                        fputs("od-vmhost: windows runner: frame link closed: bytes from the reader after HELLO\n", stderr)
+                        closeLink()
+                        return
+                    }
+                    if count == 0 { return closeLink() }
+                    if errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR { return closeLink() }
+                } else if !readModeRequests(fd: displayFD) {
                     return
                 }
-                if count == 0 { return closeLink() }
-                if errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR { return closeLink() }
             } else if revents & Int16(POLLERR | POLLNVAL | POLLHUP) != 0 {
                 return closeLink()
             }
@@ -819,8 +828,9 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         let hello = helloBuffer
         helloBuffer = []
         guard Array(hello[0..<4]) == Array("ODFT".utf8) else { return closeLink() }
-        // Version 3 of FrameTransport.swift (`Message.version`); another version gets a VERSION reply.
-        if hello.readLE(UInt16.self, at: 4) != 3 {
+        let version = hello.readLE(UInt16.self, at: 4)
+        // Existing viewers remain on v3. V4 is available only with the interactive ODEI v2 pipe.
+        guard version == 3 || (version == 4 && run?.input?.version == 2) else {
             var reply = Array("ODFT".utf8)
             reply += [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
@@ -829,6 +839,8 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         guard hello.readLE(UInt16.self, at: 6) == 1, hello.readLE(UInt32.self, at: 8) == 0,
               hello.readLE(UInt32.self, at: 12) == 0, let writer, let session = run else { return closeLink() }
         do {
+            frameProtocolVersion = version
+            try writer.selectProtocolVersion(version)
             try writer.sendAnnounce(on: fd, screenCount: 1)
             // The first MODE: the mode that the executor shows now, or "no signal". The slot of this mode is read again, so the
             // viewer gets a picture even when the executor publishes nothing new.
@@ -851,6 +863,38 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     private func closeLink() {
         if let displayFD, link != .closed, link != .none { Darwin.close(displayFD) }
         if link != .none { link = .closed }
+        modeRequestBuffer.removeAll(keepingCapacity: false)
+        pendingModeRequest = nil
+    }
+
+    /// Reads a bounded number of fixed v4 records so a chatty viewer cannot starve frame output or the runner loop.
+    private func readModeRequests(fd: Int32) -> Bool {
+        for _ in 0..<16 {
+            var chunk = [UInt8](repeating: 0, count: 16 - modeRequestBuffer.count)
+            let count = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress, $0.count, Int32(MSG_DONTWAIT)) }
+            if count == 0 {
+                if !modeRequestBuffer.isEmpty { fputs("od-vmhost: windows runner: truncated ODMR record\n", stderr) }
+                closeLink()
+                return false
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return true }
+                closeLink()
+                return false
+            }
+            modeRequestBuffer.append(contentsOf: chunk[..<count])
+            guard modeRequestBuffer.count == 16 else { continue }
+            let bytes = modeRequestBuffer
+            modeRequestBuffer.removeAll(keepingCapacity: true)
+            guard let request = DisplayModeRequest(bytes: bytes) else {
+                fputs("od-vmhost: windows runner: invalid ODMR record\n", stderr)
+                closeLink()
+                return false
+            }
+            pendingModeRequest = ExecutorInputPipe.displayModeRecord(request)
+        }
+        return true
     }
 
     // MARK: input
@@ -891,7 +935,21 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
     }
 
     /// The pipe has no safe point to run: it stays usable while it is not dead.
-    func serviceOwnerSafePoint() -> Bool { run.map { $0.input.map { !$0.isDead } ?? true } ?? false }
+    func serviceOwnerSafePoint() -> Bool {
+        guard let session = run else { return false }
+        flushPendingModeRequest(session)
+        return session.input.map { !$0.isDead } ?? true
+    }
+
+    private func flushPendingModeRequest(_ session: RunSession) {
+        if let pendingModeRequest, let input = session.input {
+            switch input.write(record: pendingModeRequest) {
+            case .written: self.pendingModeRequest = nil
+            case .wouldBlock: break
+            case .closed, .failed: self.pendingModeRequest = nil
+            }
+        }
+    }
     /// Records of ODIT that an unattended run (no input channel to the executor) threw away.
     private(set) var inputRecordsDiscardedUnattended: UInt64 = 0
 }

@@ -10,7 +10,8 @@ import ODAtomics
 import ODHostABI
 #endif
 
-// Writer side of frame transport v3 (protocols/control/FRAME_TRANSPORT_V1.md; section 10 is the cursor, S10-14;
+// Writer side of frame transport v3/v4 (protocols/control/FRAME_TRANSPORT_V1.md; v4 enables ODMR only for interactive Windows runs;
+// section 10 is the cursor, S10-14;
 // section 11 is up to two screens, S10-15: one shared-memory object and one notification stream per screen).
 //
 // TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest. `--display-smoke probe --display-screens 2`
@@ -302,8 +303,8 @@ private enum Message {
 
     /// Section 11.4: `flags` bit 0 ACTIVE, bit 1 DISABLED (screen 1 only); `screen` at offset 28.
     static func mode(count: UInt64, active: Bool, disabled: Bool = false, width: UInt32, height: UInt32, stride: UInt32,
-                     format: UInt32, screen: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindMode, payloadLength: 32)
+                     format: UInt32, screen: UInt32, version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindMode, payloadLength: 32, version: version)
         bytes.appendLE(count)
         bytes.appendLE(UInt32((active ? 1 : 0) | (disabled ? 2 : 0)))
         // ACTIVE = 0 means "no signal": the remaining fields are zero (section 4.2).
@@ -316,8 +317,9 @@ private enum Message {
     }
 
     /// Section 11.4: `screen` at offset 20.
-    static func frame(generation: UInt64, modeChangeCount: UInt64, slot: UInt32, screen: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindFrame, payloadLength: 24)
+    static func frame(generation: UInt64, modeChangeCount: UInt64, slot: UInt32, screen: UInt32,
+                      version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindFrame, payloadLength: 24, version: version)
         bytes.appendLE(generation)
         bytes.appendLE(modeChangeCount)
         bytes.appendLE(slot)
@@ -326,8 +328,8 @@ private enum Message {
     }
 
     /// Section 11.4: `screen` at offset 12; CURSOR exists for screen 0 only.
-    static func cursor(seq: UInt64, slot: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindCursor, payloadLength: 16)
+    static func cursor(seq: UInt64, slot: UInt32, version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindCursor, payloadLength: 16, version: version)
         bytes.appendLE(seq)
         bytes.appendLE(slot)
         bytes.appendLE(UInt32(0))
@@ -335,8 +337,9 @@ private enum Message {
     }
 
     /// Section 11.4: ANNOUNCE of one screen object, 24 bytes of payload.
-    static func announce(totalSize: UInt64, slotCount: UInt32, screen: UInt32, screenCount: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindAnnounce, payloadLength: 24)
+    static func announce(totalSize: UInt64, slotCount: UInt32, screen: UInt32, screenCount: UInt32,
+                         version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindAnnounce, payloadLength: 24, version: version)
         bytes.appendLE(totalSize)
         bytes.appendLE(slotCount)
         bytes.appendLE(screen)
@@ -497,6 +500,7 @@ final class FrameTransportWriter {
     private let slotSize: Int
     private let maxWidth: UInt32
     private let maxHeight: UInt32
+    private(set) var protocolVersion: UInt16
     private var shmFD: Int32
     // Private writer state; the writer never reads descriptors or the header back (section 5.1).
     private var slotGeneration: [UInt64]
@@ -517,9 +521,14 @@ final class FrameTransportWriter {
     private var cursorSlotShape = [UInt64](repeating: 0, count: Layout.cursorSlotCount)
 
     /// Steps 1-7 of section 2.2 for a fixed maximum mode (test-only writer).
-    init(maxWidth: UInt32, maxHeight: UInt32, screen: Int = 0, queue: NotificationQueue = NotificationQueue()) throws {
+    init(maxWidth: UInt32, maxHeight: UInt32, screen: Int = 0, queue: NotificationQueue = NotificationQueue(),
+         protocolVersion: UInt16 = Message.version) throws {
         self.screen = screen
         self.queue = queue
+        guard protocolVersion == 3 || protocolVersion == 4 else {
+            throw FrameTransportError.hostRefusal("unsupported ODFT version \(protocolVersion)")
+        }
+        self.protocolVersion = protocolVersion
         guard Self.pageSizeSupported() else { throw FrameTransportError.unsupportedHostPage }
         guard (1...Layout.deviceMaxWidth).contains(maxWidth), (1...Layout.deviceMaxHeight).contains(maxHeight) else {
             throw FrameTransportError.hostRefusal("mode \(maxWidth)x\(maxHeight) outside device limits")
@@ -578,7 +587,7 @@ final class FrameTransportWriter {
         base.storeBytes(of: Layout.magic[1], toByteOffset: 1, as: UInt8.self)
         base.storeBytes(of: Layout.magic[2], toByteOffset: 2, as: UInt8.self)
         base.storeBytes(of: Layout.magic[3], toByteOffset: 3, as: UInt8.self)
-        base.storeBytes(of: Message.version.littleEndian, toByteOffset: 4, as: UInt16.self)
+        base.storeBytes(of: protocolVersion.littleEndian, toByteOffset: 4, as: UInt16.self)
         base.storeBytes(of: UInt16(Layout.headerSize).littleEndian, toByteOffset: 6, as: UInt16.self)
         base.storeBytes(of: UInt32(screen).littleEndian, toByteOffset: 60, as: UInt32.self)
         base.storeBytes(of: UInt32(Layout.readerBlockOffset).littleEndian, toByteOffset: 8, as: UInt32.self)
@@ -608,6 +617,16 @@ final class FrameTransportWriter {
     deinit {
         munmap(base, totalSize)
         if shmFD >= 0 { Darwin.close(shmFD) }
+    }
+
+    /// The shared-memory object has not been announced yet, so a peer's v3/v4 HELLO may select its header version.
+    func selectProtocolVersion(_ version: UInt16) throws {
+        guard version == 3 || version == 4, shmFD >= 0 else {
+            throw FrameTransportError.protocolViolation("cannot select ODFT version \(version) after ANNOUNCE")
+        }
+        protocolVersion = version
+        base.storeBytes(of: version.littleEndian, toByteOffset: 4, as: UInt16.self)
+        odft_fence_release()
     }
 
     private static func pageSizeSupported() -> Bool {
@@ -642,7 +661,7 @@ final class FrameTransportWriter {
     /// One `sendmsg` with the descriptor. On EAGAIN/EINTR the same `sendmsg` is repeated.
     func sendAnnounce(on fd: Int32, screenCount: Int) throws {
         var message = Message.announce(totalSize: UInt64(totalSize), slotCount: UInt32(slotCount),
-                                       screen: UInt32(screen), screenCount: UInt32(screenCount))
+                                       screen: UInt32(screen), screenCount: UInt32(screenCount), version: protocolVersion)
         // cmsghdr on Darwin: len u32, level i32, type i32, data at offset 12; CMSG_LEN(4) = CMSG_SPACE(4) = 16.
         var control = [UInt8](repeating: 0, count: 16)
         control.withUnsafeMutableBytes { raw in
@@ -717,7 +736,7 @@ final class FrameTransportWriter {
         }
         queue.queueMode(screen: screen, Message.mode(count: count, active: active, disabled: disabled, width: width,
                                                      height: height, stride: stride, format: format,
-                                                     screen: UInt32(screen)))
+                                                     screen: UInt32(screen), version: protocolVersion))
         queuedModeCount = count
         queuedModeActive = active
     }
@@ -829,7 +848,8 @@ final class FrameTransportWriter {
         lastPublished = generation
         benchmarkSample?(generation, copyWallTime, copyCPUTime, publishMachTime)
         // Step 8: the socket write happens after the publication.
-        queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount, slot: UInt32(slot), screen: UInt32(screen)))
+        queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount,
+                                                       slot: UInt32(slot), screen: UInt32(screen), version: protocolVersion))
         return true
     }
 
@@ -905,7 +925,7 @@ final class FrameTransportWriter {
         odft_store_release_u64(word64(descriptor), state.cursorSeq)
         // Step 7.
         cursorSlotSeq[slot] = state.cursorSeq
-        queue.queueCursor(Message.cursor(seq: state.cursorSeq, slot: UInt32(slot)))
+        queue.queueCursor(Message.cursor(seq: state.cursorSeq, slot: UInt32(slot), version: protocolVersion))
         cursorFront = slot
         lastCursorSeq = state.cursorSeq
         return true

@@ -385,7 +385,7 @@ def check_idle_pacing(env, label):
 
 
 def check_headers(env, label):
-    for name, header, close in (("bad-magic", b"XXXX" + HEADER[4:], False), ("version", HEADER[:4] + b"\x02\x00" + HEADER[6:], False),
+    for name, header, close in (("bad-magic", b"XXXX" + HEADER[4:], False), ("version", HEADER[:4] + b"\x03\x00" + HEADER[6:], False),
                                 ("record-size", HEADER[:6] + b"\x20\x00" + HEADER[8:], False),
                                 ("flags", HEADER[:8] + b"\x01" + HEADER[9:], False),
                                 ("truncated", HEADER[:9], True)):

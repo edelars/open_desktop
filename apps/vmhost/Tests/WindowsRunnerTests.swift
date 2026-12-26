@@ -297,10 +297,14 @@ final class WindowsRunnerXCTests: XCTestCase {
     private final class Peer {
         let fd: Int32
         init(_ fd: Int32) { self.fd = fd }
-        func hello() {
+        func hello(version: UInt16 = 3) {
             var bytes = Array("ODFT".utf8)
-            bytes += [3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] // version 3, kind HELLO, reserved
+            bytes += [UInt8(version), 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] // version, kind HELLO, reserved
             _ = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+        }
+        func modeRequest(width: UInt32, height: UInt32) {
+            let request = try! XCTUnwrap(DisplayModeRequest(width: width, height: height))
+            _ = request.bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
         }
         /// Everything that is readable now.
         func drain() -> [UInt8] {
@@ -354,6 +358,43 @@ final class WindowsRunnerXCTests: XCTestCase {
         XCTAssertEqual(s.runner.framesPublished, 2)
         XCTAssertNotNil(s.runner.displayDescriptor)
         XCTAssertFalse(s.peer.drain().isEmpty, "the viewer was sent MODE and FRAME")
+    }
+
+    /// ODFT v4 accepts one ODMR record and forwards it as an atomic 64-byte ODEI v2 record to the executor pipe.
+    func testV4ModeRequestTravelsFromSocketToV2ExecutorPipe() throws {
+        let output = directory.appendingPathComponent("mode-request.bin").path
+        let helper = try script("""
+        python3 -c 'import os; b=bytearray(); exec("while len(b)<80:\\n chunk=os.read(6,80-len(b))\\n if not chunk: break\\n b.extend(chunk)"); open("\(output)", "wb").write(b)'
+        """)
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let runner = makeRunner(helper, displayFD: pair[0])
+        defer { runner.teardown() }
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: .manual))
+        try runner.start(profile: 128, screens: 1)
+        let reader = FrameReader(fd: pair[1], protocolVersion: 4)
+        defer { reader.teardown() }
+        reader.start(announceTimeoutMs: 10_000)
+        _ = reader.pump(timeoutMs: 0, copy: { _, _, _ in false })
+        runner.serviceDisplay(revents: Int16(POLLIN))
+        waitFor("FrameReader accepts the v4 announcement and mode") {
+            _ = reader.pump(timeoutMs: 10, copy: { _, _, _ in false })
+            return reader.state == .noSignal
+        }
+        XCTAssertEqual(reader.state, .noSignal, "the v4 ANNOUNCE and inactive MODE were accepted by the real FrameReader")
+        XCTAssertTrue(reader.requestDisplayMode(try XCTUnwrap(DisplayModeRequest(width: 1280, height: 720))))
+        _ = reader.pump(timeoutMs: 0, copy: { _, _, _ in false })
+        runner.serviceDisplay(revents: Int16(POLLIN))
+        XCTAssertTrue(runner.serviceOwnerSafePoint())
+        waitFor("the executor captured the ODEI record") { FileManager.default.fileExists(atPath: output) }
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: output))
+        XCTAssertEqual(bytes.count, 80)
+        guard bytes.count == 80 else { return XCTFail("short executor input capture: \(bytes.count) bytes") }
+        XCTAssertEqual(Array(bytes[0..<16]), ExecutorInputPipe.header(version: 2))
+        XCTAssertEqual(Array(bytes[16..<20]), Array("ODMR".utf8))
+        XCTAssertEqual(Array(bytes[24..<28]), [0x00, 0x05, 0x00, 0x00])
+        XCTAssertEqual(Array(bytes[28..<32]), [0xd0, 0x02, 0x00, 0x00])
+        XCTAssertEqual(Array(bytes[32..<80]), [UInt8](repeating: 0, count: 48))
     }
 
     /// A fault of the executor (a broken header): reading stops, the link stays open, the viewer is told "no signal" (an inactive MODE), the
