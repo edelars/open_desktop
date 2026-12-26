@@ -1,5 +1,8 @@
 //! Isolated macOS Metal exercise of the S10B graphics queue, not a product ABI.
 
+#[cfg(all(test, target_os = "macos"))]
+mod shader;
+
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::time::{Duration, Instant};
