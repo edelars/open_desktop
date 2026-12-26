@@ -283,6 +283,45 @@ fn shader_entry_failure_survives_cache_hit_and_invalid_msl_until_new_key() {
     assert_released(context, [1, 1, 2, 0, 3]);
 }
 
+#[test]
+fn accepted_shader_allocation_refusal_can_be_recreated_destroyed_and_rebound() {
+    let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+    let context = Context::new();
+    let _previous = super::publish_first_frame(&mut lab, &context);
+    create_vertices(&mut lab, &context, 4);
+    prepare_other_shader(&mut lab, &context, 5, 3);
+
+    let fragment = shader::fragment_program([1, 1, 0, 1]);
+    super::fail_preparation(&context, 1);
+    input(&mut lab, &context, 6, 4, 0x22_000, &fragment);
+    assert_failed(&mut lab, &context, 6, GraphicsStatus::NoMemory, 3);
+    super::ack(&mut lab, 6);
+
+    input(&mut lab, &context, 7, 4, 0x22_000, &fragment);
+    super::assert_completed(&mut lab, 7, GraphicsStatus::Ok);
+    super::ack(&mut lab, 7);
+    destroy_input(&mut lab, &context, 8, 7);
+
+    super::write_submit_full(&mut lab, 9, 6, 1, [4, 5, 7], 0, 0);
+    super::write_queue(&mut lab, 0x14, 1);
+    super::write_queue(&mut lab, 0x18, 2);
+    assert_eq!(
+        super::read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+        GraphicsStatus::BadObject as u32,
+        "destroyed shader ID cannot bind to DRAW"
+    );
+
+    assert_eq!(super::read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+    assert_eq!(super::read_reg(&mut lab.bus, LAB_BASE + 0x24), 0);
+    assert_eq!(super::read_reg(&mut lab.bus, LAB_BASE + 0x30), 8);
+    input(&mut lab, &context, 9, 4, 0x22_000, &fragment);
+    super::assert_completed(&mut lab, 9, GraphicsStatus::Ok);
+    super::ack(&mut lab, 9);
+    draw_and_publish(&mut lab, &context, 10, [4, 5, 9]);
+
+    assert_released(context, [1, 1, 1, 1, 5]);
+}
+
 fn pipeline_failure(site: u32) {
     let mut lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
     let context = Context::new();
