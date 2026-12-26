@@ -145,9 +145,17 @@ SUBMIT используется тот же контроль диапазона 
 для владения стендом в одном процессе VMHost. `apps/vmhost/Sources/FrameTransport.swift`
 передаёт поколение дисплея через [ODFT](../protocols/control/FRAME_TRANSPORT_V1.md).
 Получатель в `apps/macos/Sources/display_viewer_main.swift` запускает
-внеэкранный показ 1:1 для лабораторных профилей. Проверка двух процессов
+внеэкранный показ 1:1 для лабораторных профилей. Для проверки окна
+используются `DisplayWindow.swift` и `MetalPresenter.swift` в том же
+каталоге. Проверка двух процессов
 в `tests/system/graphics_lab_isolation_smoke.py` использует существующие
 средства чтения ODFT из `display_failure_smoke.py` и `display_transport_smoke.py`.
+
+Для S10B `tools/build/build_stage10_graphics_probe.py` собирает
+[собственную программу x86](../tests/fixtures/guest/stage10/README.md)
+без ОС. Она исполняется только на стенде с отдельной картой памяти.
+Контроллер `crates/od-host/src/graphics_lab/display/client.rs` запускает
+интерпретатор `od-isa` и передаёт работу backend после выхода из MMIO.
 
 Документы и fixture этапа 5 ([план](plans/STAGE_5.md)): отчёт `reports/STAGE_5_REPORT.md`, Linux stand `testing/LINUX_STAND.md` (S5-01), детерминированная сборка rootfs/kernel/initramfs `tools/build/build_stage5_rootfs.py` и `tools/build/build_stage5_initramfs.py`, отдельные парные tests `tools/build/test_build_stage5_rootfs.py` и `tools/build/test_build_stage5_initramfs.py`, guest fixture provenance `../tests/fixtures/guest/stage5/README.md`, pinned package locks `tools/build/stage5_*_packages.json` и saved diagnostics/evidence в `reports/data/stage5/`. Артефакты сборки остаются в ignored `work/stage5/`; наличие fixture не означает загрузку Linux-гостя или принятие сценариев.
 
