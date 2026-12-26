@@ -270,6 +270,27 @@ mod imp {
             ))
         }
 
+        /// A real ODEI v2 pipe for runner integration tests. The only test override is a zero
+        /// polling interval so quantum-boundary delivery does not depend on wall-clock timing.
+        #[cfg(all(test, feature = "s8-20-nvme-fixture"))]
+        pub(crate) fn test_odei_v2_pipe(epoch: SharedEpoch) -> (Self, File) {
+            use std::io::Write;
+            use std::os::fd::{IntoRawFd, OwnedFd};
+
+            let (reader, writer) = std::io::pipe().expect("create ODEI test pipe");
+            let reader: File = OwnedFd::from(reader).into();
+            let mut writer: File = OwnedFd::from(writer).into();
+            let mut header = [0u8; HEADER_BYTES];
+            header[..4].copy_from_slice(b"ODEI");
+            header[4..6].copy_from_slice(&2u16.to_le_bytes());
+            header[6..8].copy_from_slice(&(RECORD_BYTES as u16).to_le_bytes());
+            writer.write_all(&header).expect("write ODEI v2 header");
+            let mut channel =
+                Self::open(reader.into_raw_fd(), epoch).expect("open ODEI v2 input channel");
+            channel.poll_interval = Duration::ZERO;
+            (channel, writer)
+        }
+
         fn with_file_version(
             file: File,
             poll_interval: Duration,
