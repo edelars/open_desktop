@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Tests for the code-only Stage 10 graphics/display probe."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tools/build/build_stage10_graphics_probe.py"
+FIXTURES = ROOT / "tests/fixtures/guest/stage10"
+SPEC = importlib.util.spec_from_file_location("stage10_graphics_probe_builder", SCRIPT)
+assert SPEC and SPEC.loader
+BUILDER = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = BUILDER
+SPEC.loader.exec_module(BUILDER)
+
+
+class Stage10GraphicsProbeBuilderTest(unittest.TestCase):
+    def test_committed_fixture_is_exactly_the_generated_code(self) -> None:
+        code, manifest = BUILDER.build()
+        self.assertEqual((FIXTURES / "graphics_probe.bin").read_bytes(), code)
+        self.assertEqual(
+            json.loads((FIXTURES / "graphics_probe.json").read_text(encoding="utf-8")),
+            manifest,
+        )
+        self.assertEqual(manifest["code_bytes"], len(code))
+        self.assertEqual(manifest["fixture_sha256"], hashlib.sha256(code).hexdigest())
+
+    def test_fixture_is_raw_code_and_runtime_inputs_are_not_embedded(self) -> None:
+        code, manifest = BUILDER.build()
+        self.assertLess(len(code), 0x20000 - BUILDER.RIP)
+        self.assertEqual(manifest["fixture_format"],
+                         "raw executable bytes loaded at GPA 0x9000; harness supplies all runtime RAM")
+        self.assertEqual(set(manifest["runtime_inputs"]),
+                         {"vertices", "vertex_shader", "pixel_shader"})
+        # These are payload prefixes from the runtime objects, not instruction encodings.
+        self.assertNotIn(bytes.fromhex("000000000000003f00000000"), code)
+        self.assertNotIn(bytes.fromhex("4000010000000000"), code)
+        self.assertNotIn(bytes.fromhex("4000000000000000"), code)
+
+    def test_register_and_displacement_encodings_are_valid(self) -> None:
+        code, _ = BUILDER.build()
+        # CMP R8D, 2 followed by near JE to the B scene.
+        self.assertIn(bytes.fromhex("4181f8020000000f84"), code)
+        # MOV [RSI+0x80], ECX uses mod=10 disp32, not sign-extended disp8.
+        self.assertIn(bytes.fromhex("898e80000000"), code)
+        # REP MOVSD copies the complete frame.
+        self.assertIn(bytes.fromhex("f3a5"), code)
+
+    def test_command_line_output_is_reproducible(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--output-dir", directory],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((Path(directory) / "graphics_probe.bin").read_bytes(),
+                             (FIXTURES / "graphics_probe.bin").read_bytes())
+            self.assertEqual((Path(directory) / "graphics_probe.json").read_bytes(),
+                             (FIXTURES / "graphics_probe.json").read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

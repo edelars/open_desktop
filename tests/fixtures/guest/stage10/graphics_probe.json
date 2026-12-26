@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "name": "Stage10GraphicsDisplayProbeV1",
+  "generator": "tools/build/build_stage10_graphics_probe.py",
+  "command": "python3 tools/build/build_stage10_graphics_probe.py --output-dir tests/fixtures/guest/stage10",
+  "fixture": "graphics_probe.bin",
+  "fixture_format": "raw executable bytes loaded at GPA 0x9000; harness supplies all runtime RAM",
+  "entry_gpa": 36864,
+  "scene_register": "R8D: 1=A, 2=B",
+  "clear_register": "R9D: RGBA8 little-endian",
+  "success_rax": 0,
+  "failure_rax": "diagnostic ID or 0x200 + graphics STATUS; all failures HLT before frame publication unless PRESENT already succeeded",
+  "code_bytes": 7948,
+  "runtime_inputs": {
+    "vertices": {
+      "gpa": 131072,
+      "bytes": 36
+    },
+    "vertex_shader": {
+      "gpa": 135168,
+      "byte_length": "u32 at GPA+4 times 4"
+    },
+    "pixel_shader": {
+      "gpa": 139264,
+      "byte_length": "u32 at GPA+4 times 4"
+    }
+  },
+  "display": {
+    "registers": 4227858432,
+    "framebuffer": 4160749568,
+    "image": 4234149888,
+    "width": 800,
+    "height": 600,
+    "stride": 3200,
+    "format": 1,
+    "dwords_copied": 480000
+  },
+  "graphics_registers": 4232052736,
+  "diagnostics": {
+    "0x100+fence": "SUBMIT RESULT not OK; not accepted; no ACK",
+    "0x200+status": "accepted command DONE with non-OK STATUS; ACK then HLT",
+    "0x300..0x3cf": "display mode/frame publication mismatch",
+    "0x400..0x406": "graphics OPEN / state / epoch mismatch",
+    "other fixed codes": "identified register or queue invariant failure; no host fallback"
+  },
+  "fixture_sha256": "fb2f7cff4f671d6a61b3ac87eea122e4e4d46971987c7bc451332c59b8765829"
+}

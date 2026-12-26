@@ -50,3 +50,33 @@
 Loader-тест запускает образ на двухэкранной firmware board, проверяет обе активные mode/generation записи и сравнивает оба скопированных framebuffer побайтно со своими raw fixtures. Это headless guest-MMIO evidence; тест не запускает AppKit окна, драйвер ОС или гостевую ОС.
 
 Сравнение кадра с эталоном: `python3 tests/system/display_compare.py EXPECTED ACTUAL --width 64 --height 48 [--tolerance N]`.
+
+## Графический клиент x86-64 без ОС (стенд S10B)
+
+Файлы `graphics_probe.bin` и `graphics_probe.json` получены из
+[собственного генератора](../../../../tools/build/build_stage10_graphics_probe.py).
+Он использует сборщик инструкций и меток из S10-08. Для отдельной
+[карты стенда](../../../../docs/specs/VIRTUAL_BOARD.md#изолированный-стенд-s10b)
+нужна плоская программа при `RIP = 0x9000`, CPL0, DF = 0. Заголовка
+`ODFWIMG1` у неё нет. В поставляемый образ firmware она не входит.
+
+```sh
+python3 -B tools/build/build_stage10_graphics_probe.py --output-dir tests/fixtures/guest/stage10
+python3 -B -m unittest tools/build/test_build_stage10_graphics_probe.py
+```
+
+Длина `graphics_probe.bin` составляет 7948 байт, SHA-256
+`fb2f7cff4f671d6a61b3ac87eea122e4e4d46971987c7bc451332c59b8765829`.
+
+В `R8D` передаётся номер сцены (A = 1, B = 2), в `R9D` цвет RGBA8
+с младшим байтом R. Для B испытательная среда отдельно размещает
+вершины и программы VS/PS в RAM. Длину каждой программы в байтах
+клиент получает из второго слова заголовка, умножая его на четыре.
+
+Клиент устанавливает режим 800×600 BGRX8888 и управляет
+[очередью](../../../../protocols/guest/GRAPHICS_PROTOCOL_V1.md).
+До ACK успешного PRESENT он выполняет `REP MOVSD` для 480 000 слов,
+снова проверяет состояние устройств и сигнализирует о готовности
+кадра. В конце он удаляет ресурсы. Для успеха требуется `HLT` с
+`EAX = 0`. Ненулевой код указывает на причину остановки по манифесту.
+Подробности проверки описаны в [методике](../../../../docs/testing/DISPLAY.md#s10b-lab).
