@@ -208,6 +208,11 @@ nice -n 10 cargo test --offline --jobs 1 -p od-machine --lib \
 не подтверждает его происхождение. Для другой сборки нужны её собственные
 хеш и отпечаток подписанта.
 
+Профиль `windows-install run` с носителем позволяет доставить файлы.
+На его плате с 2 или 4 vCPU пока отсутствует [PCI-функция
+дисплея](../KNOWN_ISSUES.md#issue-904) из INF. Положительная проверка
+PnP требует её отдельного подключения.
+
 Пример параметров для `od-runner windows-install run --bundle DIR`
 в лабораторной сборке с `s8-20-nvme-fixture` на macOS, только в
 разрешённом окружении Windows.
@@ -243,6 +248,17 @@ nice -n 10 cargo test --offline --jobs 1 -p od-runner \
 диска должны дать исходный SHA-256. Состояние Windows и установка драйвера
 по этому тесту не определяются.
 
+**Проверка условия установки без Windows.** В PowerShell на macOS выполнить
+[изолированную проверку](../../guest/windows/tests/install_display_presence_test.ps1).
+Она извлекает функцию из установщика и передаёт ей тестовые ответы PnP.
+Остальные части установщика не выполняются. Отдельно сверяются модель
+из INF и позиция вызова перед PnPUtil. [Результат и хеш нового диска](../reports/STAGE_10_REPORT.md#s10-22-presence).
+
+```sh
+DOTNET_PROCESSOR_COUNT=1 nice -n 10 pwsh -NoProfile -NonInteractive \
+    -File guest/windows/tests/install_display_presence_test.ps1
+```
+
 **Отдельная проверка WDK в разрешённом тестовом окружении Windows.**
 В Windows PowerShell 5.1 с доступными WDK, OpenSSL и SignTool вызвать
 `tools/build/build_display_package_wdk.ps1 -SourceRoot <исходная-сборка> -OutputDir <новый-каталог>`.
@@ -257,8 +273,10 @@ nice -n 10 cargo test --offline --jobs 1 -p od-runner \
 доверие к сертификату и подпись сценария перед запуском. Запускать
 `OD8\Display\install-display.ps1` с правами установки драйвера и доступным
 SignTool только с проверенного носителя. Скрипт сверяет подписанта
-сценария, SYS, EXE и CAT, проверяет членство INF и SYS в каталоге и только
-потом вызывает PnPUtil. Установщик не меняет BCD и хранилище доверия.
+сценария, SYS, EXE и CAT, проверяет членство INF и SYS в каталоге.
+Перед вызовом PnPUtil в списке присутствующих устройств требуется точный
+Hardware ID `PCI\VEN_4F44&DEV_0001&CC_038000` независимо от регистра.
+Ошибка опроса и отсутствие адаптера должны остановить установку. Установщик не меняет BCD и хранилище доверия.
 Для пакета macOS без CAT требуется отказ до установки. Успешный код
 PnPUtil требует отдельной проверки привязки устройства и режима экрана.
 
@@ -796,6 +814,56 @@ framebuffer на четыре байта в тестовой копии прог
 применении режима после 1024 слов `REP MOVSD` поколение должно остаться
 равным 0. На той же границе проверить внешний сброс в отдельном запуске.
 Должна измениться эпоха очереди, дальнейшие записи в framebuffer запрещены.
+
+<a id="s10b-ddi-window"></a>
+#### От гостевого DDI до окна VMHost
+
+Начать с [подготовки образа AMD64](#s10b-x64-ddi). Использовать
+`od3d11_guest.bin` именно проверенной сборки. Во время сборки `od-host`
+переменная `OD_GRAPHICS_LAB_DDI_IMAGE` должна содержать абсолютный путь.
+При заданной переменной в лабораторной конфигурации
+[скрипт сборки](../../crates/od-host/build.rs) сверяет длину и SHA-256
+с прочитанными байтами и передаёт их компилятору. Обычная сборка
+работает без этого образа. Путь к файлу и ожидаемый хеш через командную
+строку VMHost не передаются.
+
+Нужны Mac с Metal и активная графическая сессия. Выбрать новые каталоги
+сборки. При замене статической библиотеки VMHost требуется перелинковать.
+
+```zsh
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1
+export CARGO_PROFILE_DEV_CODEGEN_UNITS=1 CARGO_PROFILE_TEST_CODEGEN_UNITS=1
+export OD_GRAPHICS_LAB_DDI_IMAGE="$PWD/work/s10b-x64/od3d11_guest.bin"
+export CARGO_TARGET_DIR="$PWD/work/s10b-ddi-lab"
+nice -n 10 cargo build --config 'profile.dev.package.od-host.debug=0' \
+    --offline --jobs 1 -p od-host --features graphics-lab
+export OD_GRAPHICS_LAB_LIBRARY="$CARGO_TARGET_DIR/debug/libod_host.a"
+swift_root="$CARGO_TARGET_DIR/swift"
+for product in od-vmhost open-desktop-display-viewer; do
+    nice -n 10 swift build --package-path apps --scratch-path "$swift_root" \
+        --jobs 1 -Xswiftc -j1 -Xswiftc -disable-batch-mode \
+        -Xswiftc -num-threads -Xswiftc 1 --product "$product" || exit 1
+done
+unset OD_GRAPHICS_LAB_DDI_IMAGE OD_GRAPHICS_LAB_LIBRARY
+nice -n 10 python3 -B tests/system/graphics_lab_smoke.py --ddi-only --window \
+    --vmhost "$swift_root/debug/od-vmhost" \
+    --viewer "$swift_root/debug/open-desktop-display-viewer"
+```
+
+При заблокированном экране убрать `--window` для внеэкранного прогона.
+Для полного прогона оставить `--window` и обеспечить видимость окна.
+Сверить отдельные запуски `--dump-frame` и `--dump-drawable` для
+`graphics-x86-ddi`. Проверить фактическое событие показа и все байты
+BGRX по независимому расчёту для треугольника. В обоих случаях ожидаются
+режим 800×600, одна смена режима, второе поколение кадра, DRAW 7 и
+PRESENT 8 в эпохе 1. После очистки ресурсов ожидается эпоха 2.
+Два кадра проверяются на дисплее гостя, через ODFT передаётся итоговый.
+
+На обычных сборках VMHost и viewer повторить последнюю команду
+с их путями и `--expect-unsupported` вместо `--window`. Не должно
+остаться дампа. Проверить отдельно отказ сборки `graphics-lab`
+с обрезанным файлом и при изменении одного байта полного образа.
+[Результаты и границы проверки](../reports/STAGE_10_REPORT.md#s10b-ddi-window).
 
 #### Проверка собственного окна macOS
 
