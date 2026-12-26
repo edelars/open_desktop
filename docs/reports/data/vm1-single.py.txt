@@ -1,0 +1,53 @@
+from pathlib import Path
+import json, sys, os, subprocess as sp, time, hashlib
+assert os.getuid()==501 and os.geteuid()==501 and os.getpriority(os.PRIO_PROCESS,0)==-5
+p=Path('work/tmp/vm-perf-20261226').resolve()
+fw=Path("work/debian-bench/firmware.bin")
+disk=Path("work/debian-bench/out-geekbench-pc-snapshot/firmware-disk.raw")
+seed=Path("work/debian-bench/runs/or24-scalar-20261226-p1/seed.nv")
+def sha(path):
+ with path.open('rb') as f: return hashlib.file_digest(f,"sha256").hexdigest()
+def clone(src,dst): sp.run(["cp","-c",str(src),str(dst)],check=True)
+assert sha(seed)=='d728e2abbd6ecbbdda22d1a99e537fd5c41104a19f929f0bdc23bc140a87629f'
+assert sha(fw)=='3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887'
+initial=disk.stat()
+assert sha(disk)=='c9cd111f7de22b916893993025f26baacd872289c9eb30db73458c8c26c935f8'
+group=p/sys.argv[1]
+group.mkdir()
+origin=None
+for idx,key in enumerate(sys.argv[2],1):
+ target=group/f'{idx}-{key}'
+ target.mkdir()
+ runner=p/f'runner-{key}'
+ before=sha(runner)
+ working=target/'working.raw'
+ clone(disk,working)
+ clone(seed,target/'seed.nv')
+ trace=target/'trace.txt'
+ cpu=dict(HOME='/Users/senya',PATH='/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',OD_WINDOWS_2P_QUANTUM='65536',OD_COM1_LF_TRACE_OUT=str(trace))
+ args=[runner,'boot-firmware','--image',fw,'--disk',working,'--disk-write-cache',working,'--nvme-pci','--nvram-in',target/'seed.nv','--nvram-out',target/'nvram.out','--com1-out',target/'com1.bin','--com1-live',target/'com1-live.txt','--budget','6000000000','--ram-mib','4096','--cpu-loop','unified','--guest','windows','--msr-unknown','gp']
+ with (target/'stdout.txt').open('wb') as stdout,(target/'stderr.txt').open('wb') as stderr:
+  with sp.Popen(args,env=cpu,stdout=stdout,stderr=stderr) as child:
+   uid,prio=map(int,sp.check_output(['ps','-o','uid=,ni=','-p',str(child.pid)]).split())
+   assert uid==501 and prio==-5
+   assert child.wait(timeout=180)==5
+ assert sha(runner)==before and initial.st_size==disk.stat().st_size and initial.st_mtime_ns==disk.stat().st_mtime_ns
+ h=json.loads((target/'stdout.txt').read_text())
+ assert h['exit']=='budget_exhausted' and h['budget']==6000000000 and h["retired"]<=h["budget"] and h["budget"]-h["retired"]<65536 and h['time_step_ns_per_instruction']==1
+ com=(target/'com1.bin').read_bytes()
+ assert com==(target/'com1-live.txt').read_bytes() and com.count(b'ODBENCH-BEGIN mode=geekbench-pc-snapshot cpus=1 ')==1
+ at=com.index(b'\n',com.index(b'ODBENCH-BEGIN'))
+ lines=trace.read_text().splitlines()
+ assert lines[0]=='com1-lf-v1 dropped=0 clock_error=false'
+ assert lines[-1]==f'end {h["retired"]} {lines[-1].split()[2]} BudgetExhausted {len(com)}'
+ events=[list(map(int,l.split()[1:])) for l in lines if l.startswith('lf ')]
+ assert [x[0] for x in events]==[i for i,b in enumerate(com) if b==10]
+ chosen=[(pos,n) for pos,n,ns in events if pos<=at]
+ [(pos,retired,elapsed)]=[e for e in events if e[0]==at]
+ item=dict(run=target.name,pid=child.pid,uid=uid,nice=prio,runner_sha256=before,marker_offset=at,marker_retired=retired,marker_ns=elapsed,lf_count=len(chosen),prefix_sha256=hashlib.sha256(com[:at+1]).hexdigest(),lf_sha256=hashlib.sha256(json.dumps(chosen).encode()).hexdigest(),trace_sha256=sha(trace),final_retired=h["retired"],com1_sha256=sha(target/'com1.bin'),stdout_sha256=sha(target/'stdout.txt'))
+ fingerprint=tuple(item[k] for k in ('marker_offset','marker_retired','lf_count','prefix_sha256','lf_sha256'))
+ if origin is None: origin=fingerprint
+ assert fingerprint==origin, (target.name,fingerprint,origin)
+ with (group/'metrics.jsonl').open('a') as out: print(json.dumps(item),file=out)
+ print(target.name,retired,elapsed,item['prefix_sha256'][:12],item['lf_sha256'][:12],h["retired"],flush=True)
+ working.unlink()

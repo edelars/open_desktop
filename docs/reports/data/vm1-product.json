@@ -1,0 +1,114 @@
+[
+ {
+  "name": "product2",
+  "hashes": {
+   "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+   "guest_inputs": {
+    "esp.raw": "3fc3aaebf9b412727cefe321625f0efd92bd92012b0fa702660cc8adbc625af8",
+    "init": "be0d3c33f3efcdfc8a47bbac7cf5738e07e7f4c7f8acc429215b7f17edc6dc65",
+    "init.c": "14921227f061412014c5d119f3eedac398525b7a674bb407bcaa9a06527c1034",
+    "initrd.img": "c7fb8d23cbcf48b2ae6611c8620d55e5eeccc6446cee214051fcca6ba8e20748",
+    "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+   },
+   "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+   "runner_a": "392923fb99fd36bbf04fde8aa802ec5e13cf2ab9bb2712ad4b44231b0a43c896",
+   "runner_b": "d1a05476f4b98fc02f061abe545e9d22d4ff6a89a8c2f735b0ea3c629cdfdf5f"
+  },
+  "original_sha256": "a9efd077f72df42d3fe97918750a6b32051a3878acb850fbbab03e22ec862f8c",
+  "rows": [
+   {
+    "variant": "A",
+    "mode": "P",
+    "runner_started_monotonic_ns": 662768420466916,
+    "host_cpu_seconds": 9.000371999999999,
+    "peak_rss_bytes": 2524184576,
+    "wall_seconds": 6.955521750031039,
+    "cpl3": [
+     2080412599,
+     2080557548,
+     2080593680,
+     2080533247
+    ],
+    "retired": 11834948474,
+    "page_faults": 32803,
+    "boot": 6.410791583941318,
+    "warm": 0.2914006670471281,
+    "uid": 501,
+    "nice": -5,
+    "status": "Shutdown",
+    "com1_sha256": "5eabde2981dd305252ab348cbf7d8fb533f45b5c8238235c06fcb820f716bf6a",
+    "log_sha256": "ae58b6450bbf67a22d54758028e60d2f7727cb5805b002dcdcfaa3ce9a4c1822"
+   },
+   {
+    "variant": "B",
+    "mode": "P",
+    "runner_started_monotonic_ns": 662775382002375,
+    "host_cpu_seconds": 4.252021,
+    "peak_rss_bytes": 2508931072,
+    "wall_seconds": 2.2311406660592183,
+    "cpl3": [
+     2080412582,
+     2080537419,
+     2080533413,
+     2080534007
+    ],
+    "retired": 11909866149,
+    "page_faults": 32798,
+    "boot": 1.6933474580291659,
+    "warm": 0.29406479094177485,
+    "uid": 501,
+    "nice": -5,
+    "status": "Shutdown",
+    "com1_sha256": "28f6b90021c1dfc802feff0b6c3f721abb6aa75799eb8c8f4279d9e9af0b3992",
+    "log_sha256": "c02619e39e13884931b856cdf178a81506aedcb07fda821cc1f9c0c778f06d5d"
+   },
+   {
+    "variant": "B",
+    "mode": "P",
+    "runner_started_monotonic_ns": 662777619782208,
+    "host_cpu_seconds": 4.229965,
+    "peak_rss_bytes": 2499444736,
+    "wall_seconds": 2.226235624984838,
+    "cpl3": [
+     2080412612,
+     2080581481,
+     2080589922,
+     2080420086
+    ],
+    "retired": 11879498905,
+    "page_faults": 32799,
+    "boot": 1.690181832993403,
+    "warm": 0.29781891708262265,
+    "uid": 501,
+    "nice": -5,
+    "status": "Shutdown",
+    "com1_sha256": "0354445b5f87768c9f0d6ca9650092a9896c6c69372793b88ab8f30ee86be780",
+    "log_sha256": "d56dc097302c34b7e2928319c004aec03b6f7fae7610f2327452e410c807937e"
+   },
+   {
+    "variant": "A",
+    "mode": "P",
+    "runner_started_monotonic_ns": 662779853251125,
+    "host_cpu_seconds": 8.997822,
+    "peak_rss_bytes": 2460942336,
+    "wall_seconds": 6.943146625068039,
+    "cpl3": [
+     2080536583,
+     2080412597,
+     2080434038,
+     2080583713
+    ],
+    "retired": 12017703021,
+    "page_faults": 32799,
+    "boot": 6.405666999984533,
+    "warm": 0.29408641695044935,
+    "uid": 501,
+    "nice": -5,
+    "status": "Shutdown",
+    "com1_sha256": "3109669f8e323b5c1b9de20f9032be205a0e3c5004e603f6c4df69d2f89df53b",
+    "log_sha256": "0bb9a4880fe3ae1ad6cd9313696e8a5f70d535988db31a611ec79fb97da27c7b"
+   }
+  ]
+ }
+]

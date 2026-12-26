@@ -1,0 +1,236 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1172,7 +1172,26 @@
+                 _ => None,
+             }
+         }
+-        // VEX BMI direct subset; BZHI, PDEP and PEXT ride the general step.
++        // Register BZHI defines CF/ZF/SF/OF; PF/AF are undefined. Memory BZHI remains on the
++        // general step so this path cannot bypass its fault/replay behavior.
++        Operation::Bmi {
++            kind: od_isa::long_decode::BmiKind::Bzhi,
++            dst,
++            aux: Some(aux),
++            src,
++            ..
++        } if insn.prefixes.segment.is_none()
++            && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
++            && aux.size() == dst.size() =>
++        {
++            match src {
++                Operand::Register(view) if view.size() == dst.size() => {
++                    p(Role::Straight, 0, F_CF | F_ZF | F_SF | F_OF, false)
++                }
++                _ => None,
++            }
++        }
++        // Other VEX BMI direct forms; PDEP and PEXT stay on the general step.
+         // Flag definedness per SDM below.
+         Operation::Bmi {
+             kind,
+@@ -1190,7 +1209,7 @@
+             && aux.is_none_or(|view| view.size() == dst.size()) =>
+         {
+             // SDM definedness: BLS*/ANDN write CF/ZF/SF/OF, BEXTR writes CF/ZF/OF,
+-            // the directly admitted BMI2 forms write no flags (BZHI uses the general step).
++            // the directly admitted BMI2 forms write no flags.
+             let flags = match kind {
+                 od_isa::long_decode::BmiKind::Blsi
+                 | od_isa::long_decode::BmiKind::Blsmsk
+@@ -18185,6 +18204,33 @@
+                         asm.emit(a64::rmif(14, 0, mask));
+                         self.store_reg(13, dst, true);
+                     }
++                    BK::Bzhi => {
++                        // The index is only its low byte. Keep the source intact until
++                        // both result and CF are derived, including dst/source aliases.
++                        let width = if x64 { 64 } else { 32 };
++                        asm.emit(a64::and_imm(false, T0, T0, 0xff).unwrap());
++                        // NZCV from index-width identifies the valid-index case (LO).
++                        // Non-flag-setting mask arithmetic and CSEL preserve that compare.
++                        asm.emit(a64::subs_imm(false, 31, T0, width, false));
++                        asm.emit(a64::movz(true, 13, 1, 0));
++                        asm.emit(a64::lslv(true, 13, 13, T0));
++                        asm.emit(a64::sub_imm(true, 13, 13, 1, false));
++                        asm.emit(a64::and_reg(x64, T2, T1, 13));
++                        asm.emit(a64::csel(x64, T2, T2, T1, Cond::Lo));
++                        // Preserve the compare result before TST replaces NZCV.
++                        asm.emit(a64::cset(false, 14, Cond::Lo));
++                        // Z/N follow the selected result; TST clears host C/V. BZHI
++                        // leaves PF/AF undefined, represented by the same neutral
++                        // backing values as the direct ANDN template.
++                        asm.emit(a64::tst_reg(x64, T2, T2));
++                        asm.emit(a64::movz(false, 26, 1, 0));
++                        asm.emit(a64::movz(true, 27, 0, 0));
++                        // Guest CF is the inverse of host C in flags_image. BZHI sets
++                        // guest CF for an out-of-range index, so host C is index < width.
++                        asm.emit(a64::lsl_imm(false, 14, 14, 1));
++                        asm.emit(a64::rmif(14, 0, 0b0010));
++                        self.store_reg(T2, dst, true);
++                    }
+                     BK::Bextr => {
+                         // Out-of-range control (idx >= width, len > width, len == 64) bails
+                         // to the general step before the instruction. The checks use only
+@@ -18228,7 +18274,7 @@
+                         asm.emit(a64::rmif(14, 0, 0b0011));
+                         self.store_reg(T1, dst, true);
+                     }
+-                    BK::Pdep | BK::Pext | BK::Bzhi => {
++                    BK::Pdep | BK::Pext => {
+                         unreachable!("general-step BMI forms are not admitted")
+                     }
+                 }
+--- a/crates/od-machine/src/turbo/tests_stage4.rs
++++ b/crates/od-machine/src/turbo/tests_stage4.rs
+@@ -314,9 +314,107 @@
+     check_templates(&["bmi_slow"], 8);
+ }
+
+-/// BZHI exits Turbo before execution, then retires through the general step at CPL0 and CPL3.
++/// Direct register BZHI covers both widths, byte-index boundaries and destination aliases.
+ #[test]
+-fn bzhi_general_step_fallback_at_both_privileges() {
++fn bzhi_register_forms_run_directly() {
++    for wide in [false, true] {
++        for index in [0u64, 1, 31, 32, 63, 64, 255, 256] {
++            for (dst, aux, src) in [
++                (R15, R14, R13),
++                (R13, R14, R13),
++                (R14, R14, R13),
++                (R14, R14, R14),
++            ] {
++                let mut asm = Asm::new(CODE);
++                asm.enc_vex3w(2, 0, wide, 0xf5, dst, aux, Rm::R(src), &[]);
++                asm.hlt();
++                let program = asm.bytes;
++                let prepare = |machine: &mut Machine| {
++                    machine.code(CODE, &program);
++                    machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
++                    machine.state.gpr[R14 as usize] = index;
++                    machine.state.gpr[R13 as usize] = 0xfedc_ba98_f654_3211;
++                    machine.state.gpr[R15 as usize] = 0xdead_beef_dead_beef;
++                };
++                let (relaxed, tso) = Case::new("register BZHI", 0xb271, &prepare)
++                    .program(&program)
++                    .budget(1)
++                    .calls(1)
++                    .check_both_orders();
++                for outcome in [&relaxed, &tso] {
++                    assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
++                }
++            }
++        }
++    }
++}
++
++/// BZHI writes defined flags consumed by SETcc; BMI2 PDEP and PEXT retain one general step.
++#[test]
++fn bzhi_flag_consumers_and_bmi2_fallbacks() {
++    let mut asm = Asm::new(CODE);
++    asm.enc_vex3w(2, 0, true, 0xf5, R15, R14, Rm::R(R13), &[]);
++    for (cc, dst) in [(0x92, R11), (0x94, R12), (0x98, R8), (0x90, R9)] {
++        asm.op(&[], 1, &[0x0f, cc], 0, Rm::R(dst), &[]);
++    }
++    asm.hlt();
++    let program = asm.bytes;
++    for (source, expected_zf) in [(0x1234_5678, 0), (0, 1)] {
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &program);
++            machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
++            machine.state.rflags = CF | ZF | OF | 2;
++            machine.state.gpr[R14 as usize] = 64;
++            machine.state.gpr[R13 as usize] = source;
++        };
++        let (relaxed, tso) = Case::new("BZHI flags and consumers", 0xb273, &prepare)
++            .program(&program)
++            .budget(5)
++            .calls(1)
++            .check_both_orders();
++        for outcome in [&relaxed, &tso] {
++            assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
++            assert_eq!(outcome.state.gpr[R11 as usize] & 0xff, 1); // CF
++            assert_eq!(
++                outcome.state.gpr[R12 as usize] & 0xff,
++                expected_zf,
++                "ZF from result"
++            );
++            assert_eq!(outcome.state.gpr[R8 as usize] & 0xff, 0); // SF from result
++            assert_eq!(outcome.state.gpr[R9 as usize] & 0xff, 0); // OF cleared
++            assert_eq!(outcome.report.rflags_defined & (PF | AF), 0);
++        }
++    }
++
++    for (name, pp, wide) in [("PDEP", 3, false), ("PEXT", 2, true)] {
++        let mut asm = Asm::new(CODE);
++        asm.enc_vex3w(2, pp, wide, 0xf5, R15, R14, Rm::R(R13), &[]);
++        asm.hlt();
++        let program = asm.bytes;
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &program);
++            machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
++            machine.state.gpr[R14 as usize] = 0x55aa;
++            machine.state.gpr[R13 as usize] = 0x0f0f;
++        };
++        let (relaxed, tso) = Case::new(name, 0xb274, &prepare)
++            .program(&program)
++            .budget(1)
++            .calls(1)
++            .check_both_orders();
++        for outcome in [&relaxed, &tso] {
++            assert_eq!(
++                outcome.stats.general_steps, 1,
++                "{name}: {:?}",
++                outcome.stats
++            );
++        }
++    }
++}
++
++/// Register BZHI is direct; memory BZHI remains general at both privileges and memory orders.
++#[test]
++fn bzhi_register_and_memory_dispatch_at_both_privileges() {
+     for user in [false, true] {
+         for memory_source in [false, true] {
+             let code = [
+@@ -334,7 +432,7 @@
+                 machine.state.gpr[2] = if memory_source { DATA_PTR } else { u64::MAX };
+                 put_qword(&machine.bus, DATA_PTR, u64::MAX);
+             };
+-            let case = Case::new("BZHI general step", 1, &prepare)
++            let case = Case::new("BZHI", 1, &prepare)
+                 .program(&code)
+                 .budget(1)
+                 .calls(1)
+@@ -343,7 +441,12 @@
+             let (relaxed, tso) = case.check_both_orders();
+             for outcome in [&relaxed, &tso] {
+                 assert_eq!(outcome.state.gpr[0], 31);
+-                assert_eq!(outcome.stats.general_steps, 1);
++                assert_eq!(
++                    outcome.stats.general_steps,
++                    u64::from(memory_source),
++                    "memory_source={memory_source}: {:?}",
++                    outcome.stats
++                );
+                 assert_eq!(outcome.state.rflags & (CF | ZF | SF | OF), 0);
+             }
+         }
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -78109,12 +78109,12 @@
+     Ok(StepOutcome::Advanced)
+ }
+
+-/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). The
+-/// OSXSAVE gate is the only `#UD` gate (CR4.OSXSAVE=0); the forms touch no vector state.
++/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). These
++/// forms touch no vector state and do not require CR4.OSXSAVE.
+ /// The source operand and `aux` are read completely before any write, so a memory fault
+ /// leaves the state untouched and an aliased MULX destination pair sees the old values in
+-/// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR; the
+-/// BZHI also writes flags; definedness is in `flag_effects`).
++/// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR and BZHI;
++/// definedness is in `flag_effects`).
+ fn step_bmi(
+     state: &mut LongModeState,
+     memory: &mut impl GuestMemory,

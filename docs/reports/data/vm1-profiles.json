@@ -1,0 +1,246 @@
+[
+  {
+    "run": "base",
+    "runner_sha256": "54d3a7574baef0d84e8bd15f39ac847728460db3973bff4e7038b2f64880ed0c",
+    "pid": 72573,
+    "uid": 501,
+    "nice": -5,
+    "report_sha256": "5018c3d1e12ea72980628c3764330309d5495c8f40f0fb68ce88459a9795fd55",
+    "com1_sha256": "f0e91efd0b71a506531187e505e9a0329c766473ee49690204da63a45fdb43fc",
+    "stderr_sha256": "90072a64807c2ddeb50cfb05ff1378cf2d1587f20877e8318209459fc656a54b",
+    "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "retired": 11823551668,
+    "cpl3": [
+      2080412582,
+      2080458176,
+      2080465255,
+      2080519171
+    ],
+    "stop": "Shutdown",
+    "cpu0_excerpts": [
+      "turbo profile: host 7.83 s = in runs 2.25 s (28.7 %) + after slow exits 5.35 s (68.4 %) + after other exits 0.22 s (2.9 %); runs by exit: budget 313267 slow 12624553 rdtsc 0 rep-partial 12663 device-error 0 kick 112870 revocation-timeout 0 port-io 0 port-boundary 52926 privileged-boundary 48048; general steps 12624559",
+      "turbo profile: forms by host time after the exit (top 40): time% count% count ns/exit form",
+      "   86.4  97.9    12353739     374 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   26.0     3706657 0x0000000001b67444 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   25.9     3706667 0x0000000001b67465 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   25.8     3706662 0x0000000001b67483 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.6      370069 0x0000000001b68496 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.6      370067 0x0000000001b684b8 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.6      370068 0x0000000001b684ee no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23051 0x0000000001b6c202 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23051 0x0000000001b6c22d no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23050 0x0000000001b6c258 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23050 0x0000000001b6c284 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.1       14850 0x0000000001b6c307 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.1       14745 0x0000000001b6c386 no-template cpl0 Bmi reg 8 [0f38 f5]"
+    ],
+    "sites": [
+      {
+        "rip": "0x1b67444",
+        "count": 3706657,
+        "vmlinuz_offset": "0xb67444",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b67465",
+        "count": 3706667,
+        "vmlinuz_offset": "0xb67465",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b67483",
+        "count": 3706662,
+        "vmlinuz_offset": "0xb67483",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b68496",
+        "count": 370069,
+        "vmlinuz_offset": "0xb68496",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b684b8",
+        "count": 370067,
+        "vmlinuz_offset": "0xb684b8",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b684ee",
+        "count": 370068,
+        "vmlinuz_offset": "0xb684ee",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c202",
+        "count": 23051,
+        "vmlinuz_offset": "0xb6c202",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c22d",
+        "count": 23051,
+        "vmlinuz_offset": "0xb6c22d",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c258",
+        "count": 23050,
+        "vmlinuz_offset": "0xb6c258",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c284",
+        "count": 23050,
+        "vmlinuz_offset": "0xb6c284",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c307",
+        "count": 14850,
+        "vmlinuz_offset": "0xb6c307",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c386",
+        "count": 14745,
+        "vmlinuz_offset": "0xb6c386",
+        "vex_pp": 0
+      }
+    ]
+  },
+  {
+    "run": "A",
+    "runner_sha256": "392923fb99fd36bbf04fde8aa802ec5e13cf2ab9bb2712ad4b44231b0a43c896",
+    "pid": 79141,
+    "uid": 501,
+    "nice": -5,
+    "report_sha256": "a6a0123ae8ebd688e0417ad4f510a298601ae9304c444b0c003d1762605b5837",
+    "com1_sha256": "fea023a4b314d1948828ff9105f7d65b660190e2ff7572d4392fa934e293ac88",
+    "stderr_sha256": "5e3060a5c12b332c2df73d26fb33155407f18419c71a2427cf62298225704c2b",
+    "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "retired": 11854559157,
+    "cpl3": [
+      2080552331,
+      2080412597,
+      2080568237,
+      2080568691
+    ],
+    "stop": "Shutdown",
+    "cpu0_excerpts": [
+      "turbo profile: host 7.70 s = in runs 2.15 s (28.0 %) + after slow exits 5.33 s (69.3 %) + after other exits 0.21 s (2.8 %); runs by exit: budget 313305 slow 12633830 rdtsc 0 rep-partial 12663 device-error 0 kick 108421 revocation-timeout 0 port-io 0 port-boundary 54286 privileged-boundary 104185; general steps 12633836",
+      "turbo profile: forms by host time after the exit (top 40): time% count% count ns/exit form",
+      "   85.4  97.8    12353739     368 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   25.7     3706657 0x0000000001b67444 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   25.6     3706667 0x0000000001b67465 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "   25.6     3706662 0x0000000001b67483 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.6      370069 0x0000000001b68496 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.6      370067 0x0000000001b684b8 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    2.5      370068 0x0000000001b684ee no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23051 0x0000000001b6c202 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23050 0x0000000001b6c284 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23051 0x0000000001b6c22d no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.2       23050 0x0000000001b6c258 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.1       14850 0x0000000001b6c307 no-template cpl0 Bmi reg 8 [0f38 f5]",
+      "    0.1       14745 0x0000000001b6c386 no-template cpl0 Bmi reg 8 [0f38 f5]"
+    ],
+    "sites": [
+      {
+        "rip": "0x1b67444",
+        "count": 3706657,
+        "vmlinuz_offset": "0xb67444",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b67465",
+        "count": 3706667,
+        "vmlinuz_offset": "0xb67465",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b67483",
+        "count": 3706662,
+        "vmlinuz_offset": "0xb67483",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b68496",
+        "count": 370069,
+        "vmlinuz_offset": "0xb68496",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b684b8",
+        "count": 370067,
+        "vmlinuz_offset": "0xb684b8",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b684ee",
+        "count": 370068,
+        "vmlinuz_offset": "0xb684ee",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c202",
+        "count": 23051,
+        "vmlinuz_offset": "0xb6c202",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c284",
+        "count": 23050,
+        "vmlinuz_offset": "0xb6c284",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c22d",
+        "count": 23051,
+        "vmlinuz_offset": "0xb6c22d",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c258",
+        "count": 23050,
+        "vmlinuz_offset": "0xb6c258",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c307",
+        "count": 14850,
+        "vmlinuz_offset": "0xb6c307",
+        "vex_pp": 0
+      },
+      {
+        "rip": "0x1b6c386",
+        "count": 14745,
+        "vmlinuz_offset": "0xb6c386",
+        "vex_pp": 0
+      }
+    ]
+  },
+  {
+    "run": "B",
+    "runner_sha256": "9ac1d7124a55c9ad4cf0a8b4c23205b048b000b164abb58017cc4628e547dbc1",
+    "pid": 96004,
+    "uid": 501,
+    "nice": -5,
+    "report_sha256": "2f29e135b6f3fc551b1cd2da242f4d70d1b3bbd7e8236ad6ff1030416d775e83",
+    "com1_sha256": "973078b6b9b4ec5a373ec5c8bf73681b1b4630bfc1c42bb1ad25346a24eb64bb",
+    "stderr_sha256": "58534556c069c880d2454c3b58484244684ae033488344d1e748b5ea1f3bbc70",
+    "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "retired": 11986112901,
+    "cpl3": [
+      2080491776,
+      2080412582,
+      2080509085,
+      2080477120
+    ],
+    "stop": "Shutdown",
+    "cpu0_excerpts": [
+      "turbo profile: host 2.37 s = in runs 1.51 s (63.9 %) + after slow exits 0.59 s (25.1 %) + after other exits 0.26 s (11.0 %); runs by exit: budget 314013 slow 277276 rdtsc 0 rep-partial 12666 device-error 0 kick 107295 revocation-timeout 0 port-io 0 port-boundary 67169 privileged-boundary 80079; general steps 277284",
+      "turbo profile: forms by host time after the exit (top 40): time% count% count ns/exit form"
+    ],
+    "sites": []
+  }
+]

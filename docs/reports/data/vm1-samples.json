@@ -1,0 +1,312 @@
+[
+  {
+    "name": "profile-S1",
+    "pid": 60662,
+    "uid": 501,
+    "nice": -5,
+    "sample_sha256": "6453a24b7ce61597d3e1d51105b60026350557985a3524715f5053608ca31e08",
+    "runner_status": "completed",
+    "stop_reason": "Shutdown",
+    "retired": 24378901142,
+    "workers": 1,
+    "vcpus": [
+      {
+        "cpu": 0,
+        "total": 765,
+        "exclusive": {
+          "Worker": 7,
+          "other": 59,
+          "memmove": 4,
+          "run_with_boundary": 4,
+          "decode": 2,
+          "acquire_exclusive": 1,
+          "psynch_mutexwait": 3,
+          "run_cpl0_set_loop_impl": 11,
+          "step_configured_with_profile_mode": 3,
+          "quantum_loop": 4,
+          "barrier": 1,
+          "anonymous": 666
+        },
+        "pc_counts": [
+          126,
+          108,
+          105,
+          91,
+          36,
+          30
+        ],
+        "cpl3": 20803813659,
+        "retired": 22415500735
+      },
+      {
+        "cpu": 1,
+        "total": 765,
+        "exclusive": {
+          "Worker": 1,
+          "semaphore_wait_trap": 666,
+          "sleep": 62,
+          "other": 28,
+          "barrier": 1,
+          "psynch_mutexwait": 1,
+          "anonymous": 6
+        },
+        "pc_counts": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "cpl3": 75,
+        "retired": 491805037
+      },
+      {
+        "cpu": 2,
+        "total": 765,
+        "exclusive": {
+          "sleep": 53,
+          "semaphore_wait_trap": 671,
+          "other": 34,
+          "psynch_mutexwait": 3,
+          "barrier": 1,
+          "anonymous": 3
+        },
+        "pc_counts": [
+          1,
+          1,
+          1
+        ],
+        "cpl3": 0,
+        "retired": 809306507
+      },
+      {
+        "cpu": 3,
+        "total": 765,
+        "exclusive": {
+          "Worker": 1,
+          "semaphore_wait_trap": 670,
+          "sleep": 55,
+          "other": 27,
+          "decode": 1,
+          "memmove": 1,
+          "psynch_mutexwait": 2,
+          "barrier": 1,
+          "anonymous": 7
+        },
+        "pc_counts": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "cpl3": 11,
+        "retired": 662288863
+      }
+    ]
+  },
+  {
+    "name": "profile-P1",
+    "pid": 61184,
+    "uid": 501,
+    "nice": -5,
+    "sample_sha256": "347d250713603b6a2c3fc6583128fc780b59828521288ca90376e7e6a1c6b562",
+    "runner_status": "completed",
+    "stop_reason": "Shutdown",
+    "retired": 86985294572,
+    "workers": 4,
+    "vcpus": [
+      {
+        "cpu": 0,
+        "total": 768,
+        "exclusive": {
+          "Worker": 22,
+          "other": 86,
+          "quantum_loop": 1,
+          "psynch_mutexwait": 24,
+          "run_cpl0_set_loop_impl": 16,
+          "run_with_boundary": 4,
+          "decode": 1,
+          "acquire_exclusive": 19,
+          "memmove": 11,
+          "quiet_until_gate_released": 38,
+          "step_configured_with_profile_mode": 4,
+          "barrier": 9,
+          "anonymous": 533
+        },
+        "pc_counts": [
+          99,
+          86,
+          81,
+          64,
+          30,
+          22
+        ],
+        "cpl3": 20803939211,
+        "retired": 22282671779
+      },
+      {
+        "cpu": 1,
+        "total": 768,
+        "exclusive": {
+          "Worker": 27,
+          "other": 95,
+          "psynch_mutexwait": 25,
+          "run_with_boundary": 4,
+          "compile": 1,
+          "acquire_exclusive": 9,
+          "quiet_until_gate_released": 41,
+          "run_cpl0_set_loop_impl": 10,
+          "run_configured_with_profile_mode": 1,
+          "step_configured_with_profile_mode": 2,
+          "memmove": 6,
+          "quantum_loop": 5,
+          "barrier": 13,
+          "anonymous": 529
+        },
+        "pc_counts": [
+          109,
+          93,
+          76,
+          55,
+          27,
+          26
+        ],
+        "cpl3": 20803976478,
+        "retired": 21597568130
+      },
+      {
+        "cpu": 2,
+        "total": 768,
+        "exclusive": {
+          "Worker": 28,
+          "quantum_loop": 1,
+          "other": 82,
+          "psynch_mutexwait": 18,
+          "run_cpl0_set_loop_impl": 16,
+          "run_with_boundary": 4,
+          "acquire_exclusive": 18,
+          "quiet_until_gate_released": 39,
+          "step_configured_with_profile_mode": 3,
+          "memmove": 10,
+          "barrier": 11,
+          "anonymous": 538
+        },
+        "pc_counts": [
+          90,
+          87,
+          81,
+          74,
+          32,
+          27
+        ],
+        "cpl3": 20803860248,
+        "retired": 21375800896
+      },
+      {
+        "cpu": 3,
+        "total": 768,
+        "exclusive": {
+          "Worker": 16,
+          "quantum_loop": 1,
+          "other": 78,
+          "psynch_mutexwait": 21,
+          "memmove": 7,
+          "run_with_boundary": 6,
+          "decode": 2,
+          "acquire_exclusive": 19,
+          "quiet_until_gate_released": 43,
+          "run_cpl0_set_loop_impl": 16,
+          "step_configured_with_profile_mode": 5,
+          "barrier": 11,
+          "anonymous": 543
+        },
+        "pc_counts": [
+          91,
+          85,
+          80,
+          73,
+          28,
+          28
+        ],
+        "cpl3": 20803792478,
+        "retired": 21729253767
+      }
+    ]
+  },
+  {
+    "name": "boot-2",
+    "pid": 62677,
+    "uid": 501,
+    "nice": -5,
+    "sample_sha256": "053495bb0c50d2bd733cd1910b11ad934082a0a044c5b4f6585da0393960d793",
+    "runner_status": "completed",
+    "stop_reason": "Shutdown",
+    "retired": 11889078037,
+    "workers": 4,
+    "vcpus": [
+      {
+        "cpu": 0,
+        "total": 844,
+        "exclusive": {
+          "step_configured_with_profile_mode": 317,
+          "decode": 24,
+          "other": 123,
+          "run_configured_with_profile_mode": 43,
+          "memmove": 37,
+          "run_cpl0_set_loop_impl": 182,
+          "run_with_boundary": 58,
+          "quantum_loop": 5,
+          "Worker": 2,
+          "barrier": 1,
+          "anonymous": 52
+        },
+        "pc_counts": [
+          3,
+          3,
+          2,
+          2,
+          2,
+          2
+        ],
+        "cpl3": 2080412597,
+        "retired": 4045581244
+      },
+      {
+        "cpu": 1,
+        "total": 844,
+        "exclusive": {
+          "semaphore_wait_trap": 844,
+          "anonymous": 0
+        },
+        "pc_counts": [],
+        "cpl3": 2080581304,
+        "retired": 2572527576
+      },
+      {
+        "cpu": 2,
+        "total": 844,
+        "exclusive": {
+          "semaphore_wait_trap": 844,
+          "anonymous": 0
+        },
+        "pc_counts": [],
+        "cpl3": 2080579182,
+        "retired": 2501680603
+      },
+      {
+        "cpu": 3,
+        "total": 844,
+        "exclusive": {
+          "semaphore_wait_trap": 844,
+          "anonymous": 0
+        },
+        "pc_counts": [],
+        "cpl3": 2080521084,
+        "retired": 2769288614
+      }
+    ]
+  }
+]

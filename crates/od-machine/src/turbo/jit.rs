@@ -1172,7 +1172,26 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
-        // VEX BMI direct subset; BZHI, PDEP and PEXT ride the general step.
+        // Register BZHI defines CF/ZF/SF/OF; PF/AF are undefined. Memory BZHI remains on the
+        // general step so this path cannot bypass its fault/replay behavior.
+        Operation::Bmi {
+            kind: od_isa::long_decode::BmiKind::Bzhi,
+            dst,
+            aux: Some(aux),
+            src,
+            ..
+        } if insn.prefixes.segment.is_none()
+            && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
+            && aux.size() == dst.size() =>
+        {
+            match src {
+                Operand::Register(view) if view.size() == dst.size() => {
+                    p(Role::Straight, 0, F_CF | F_ZF | F_SF | F_OF, false)
+                }
+                _ => None,
+            }
+        }
+        // Other VEX BMI direct forms; PDEP and PEXT stay on the general step.
         // Flag definedness per SDM below.
         Operation::Bmi {
             kind,
@@ -1190,7 +1209,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             && aux.is_none_or(|view| view.size() == dst.size()) =>
         {
             // SDM definedness: BLS*/ANDN write CF/ZF/SF/OF, BEXTR writes CF/ZF/OF,
-            // the directly admitted BMI2 forms write no flags (BZHI uses the general step).
+            // the directly admitted BMI2 forms write no flags.
             let flags = match kind {
                 od_isa::long_decode::BmiKind::Blsi
                 | od_isa::long_decode::BmiKind::Blsmsk
@@ -18087,6 +18106,33 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::rmif(14, 0, mask));
                         self.store_reg(13, dst, true);
                     }
+                    BK::Bzhi => {
+                        // The index is only its low byte. Keep the source intact until
+                        // both result and CF are derived, including dst/source aliases.
+                        let width = if x64 { 64 } else { 32 };
+                        asm.emit(a64::and_imm(false, T0, T0, 0xff).unwrap());
+                        // NZCV from index-width identifies the valid-index case (LO).
+                        // Non-flag-setting mask arithmetic and CSEL preserve that compare.
+                        asm.emit(a64::subs_imm(false, 31, T0, width, false));
+                        asm.emit(a64::movz(true, 13, 1, 0));
+                        asm.emit(a64::lslv(true, 13, 13, T0));
+                        asm.emit(a64::sub_imm(true, 13, 13, 1, false));
+                        asm.emit(a64::and_reg(x64, T2, T1, 13));
+                        asm.emit(a64::csel(x64, T2, T2, T1, Cond::Lo));
+                        // Preserve the compare result before TST replaces NZCV.
+                        asm.emit(a64::cset(false, 14, Cond::Lo));
+                        // Z/N follow the selected result; TST clears host C/V. BZHI
+                        // leaves PF/AF undefined, represented by the same neutral
+                        // backing values as the direct ANDN template.
+                        asm.emit(a64::tst_reg(x64, T2, T2));
+                        asm.emit(a64::movz(false, 26, 1, 0));
+                        asm.emit(a64::movz(true, 27, 0, 0));
+                        // Guest CF is the inverse of host C in flags_image. BZHI sets
+                        // guest CF for an out-of-range index, so host C is index < width.
+                        asm.emit(a64::lsl_imm(false, 14, 14, 1));
+                        asm.emit(a64::rmif(14, 0, 0b0010));
+                        self.store_reg(T2, dst, true);
+                    }
                     BK::Bextr => {
                         // Out-of-range control (idx >= width, len > width, len == 64) bails
                         // to the general step before the instruction. The checks use only
@@ -18130,7 +18176,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::rmif(14, 0, 0b0011));
                         self.store_reg(T1, dst, true);
                     }
-                    BK::Pdep | BK::Pext | BK::Bzhi => {
+                    BK::Pdep | BK::Pext => {
                         unreachable!("general-step BMI forms are not admitted")
                     }
                 }

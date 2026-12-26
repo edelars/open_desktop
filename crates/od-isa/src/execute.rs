@@ -78109,12 +78109,12 @@ fn step_popcnt_crc32(
     Ok(StepOutcome::Advanced)
 }
 
-/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). The
-/// OSXSAVE gate is the only `#UD` gate (CR4.OSXSAVE=0); the forms touch no vector state.
+/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). These
+/// forms touch no vector state and do not require CR4.OSXSAVE.
 /// The source operand and `aux` are read completely before any write, so a memory fault
 /// leaves the state untouched and an aliased MULX destination pair sees the old values in
-/// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR; the
-/// BZHI also writes flags; definedness is in `flag_effects`).
+/// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR and BZHI;
+/// definedness is in `flag_effects`).
 fn step_bmi(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,

@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Run paired, fresh-boot Debian INT/FP/REG S/P screens with validated JSONL results."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[3]
+FIRMWARE = ROOT / "work/debian-bench/firmware.bin"
+KERNEL = ROOT / "work/debian-bench/out/vmlinuz"
+QUANTUM = 65_536
+BUDGET = 20_000_000_000
+ITERATIONS = 16_777_216
+TIMEOUT = 360.0
+CPL3_MULTIPLIERS = {"INT": (31, 4), "FP": (15, 4), "REG": (5, 8)}
+BAD_MARKERS = ("general protection fault", "segfault", "od-smp fail", "bug:", "oops:")
+
+
+class ValidationError(RuntimeError):
+    pass
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_report(path: Path) -> dict[str, Any]:
+    reports = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and "activity" in value and "status" in value:
+            reports.append(value)
+    if len(reports) != 1:
+        raise ValidationError(f"expected one final runner report; found {len(reports)}")
+    return reports[0]
+
+
+def validate(raw: bytes, markers: list[list[Any]], report: dict[str, Any],
+             workload: str, workers: int) -> dict[str, Any]:
+    if workload not in CPL3_MULTIPLIERS:
+        raise ValidationError(f"unsupported workload {workload!r}")
+    loop_multiplier, cpl3_factor = CPL3_MULTIPLIERS[workload]
+    cpl3_threshold = loop_multiplier * ITERATIONS * cpl3_factor
+    retired_threshold = loop_multiplier * ITERATIONS * workers * cpl3_factor
+    if report.get("status") != "completed" or report.get("stop_reason") != "Shutdown":
+        raise ValidationError("runner did not report completed guest Shutdown")
+    if report.get("cpu_loop") != "unified" or report.get("guest") != "windows":
+        raise ValidationError("unexpected CPU loop or guest profile")
+    vcpus = report.get("vcpus")
+    if not isinstance(vcpus, list) or len(vcpus) != 4 or report.get("quantum_instructions") != QUANTUM:
+        raise ValidationError("vCPU count or quantum differs from expected configuration")
+
+    console = raw.decode("utf-8", "replace")
+    cpus = re.findall(r"smp: Brought up\s+\d+\s+nodes?,\s+(\d+)\s+CPUs?\b", console)
+    if len(cpus) != 1 or int(cpus[0]) != 4:
+        raise ValidationError(f"guest online CPU count mismatch: {cpus!r}")
+    if any(marker in console.lower() for marker in BAD_MARKERS):
+        raise ValidationError("guest console contains a failure marker")
+    lines = [line.strip() for line in console.splitlines() if "OD-SMP" in line]
+    observed = [str(item[1]) for item in markers]
+    if lines != observed:
+        raise ValidationError("streamed markers do not match final COM1 transcript")
+    expected_count = 4 + 3 * workers
+    if (len(lines) != expected_count or lines[:2] != ["OD-SMP boot", "OD-SMP start"]
+            or lines[-1] != "OD-SMP PASS"):
+        raise ValidationError(f"unexpected marker count or endpoints: {lines!r}")
+
+    def phase(letter: str, start: int) -> bool:
+        return sorted(lines[start:start + workers]) == [
+            f"OD-SMP worker={i} phase={letter} status=0" for i in range(workers)
+        ]
+
+    warm_index = 2 + 2 * workers
+    if (not phase("S", 2) or not phase("F", 2 + workers)
+            or lines[warm_index] != "OD-SMP warm-start"
+            or not phase("D", warm_index + 1)):
+        raise ValidationError("worker phase markers are incomplete or out of order")
+    boot_times = [float(item[0]) for item in markers if item[1] == "OD-SMP boot"]
+    warm_times = [float(item[0]) for item in markers if item[1] == "OD-SMP warm-start"]
+    d_times = [float(item[0]) for item in markers if "phase=D status=0" in str(item[1])]
+    if len(boot_times) != 1 or len(warm_times) != 1 or len(d_times) != workers:
+        raise ValidationError("boot / warm-start / D timing markers are incomplete")
+
+    unified = report.get("unified")
+    if not isinstance(unified, dict):
+        raise ValidationError("unified counters missing")
+    faults = unified.get("page_faults_delivered")
+    exceptions = unified.get("exceptions_delivered")
+    if (not isinstance(faults, int) or not isinstance(exceptions, int)
+            or faults < 8192 * workers or exceptions < faults):
+        raise ValidationError(f"invalid page-fault/exception counters: {faults!r}/{exceptions!r}")
+    retired = report.get("retired")
+    if type(retired) is not int or retired < retired_threshold:
+        raise ValidationError(f"retired counter too small: {retired!r}")
+    by_id = {v.get("vcpu"): v for v in vcpus}
+    if set(by_id) != set(range(4)):
+        raise ValidationError("invalid vCPU ids")
+    cpl3 = {}
+    for cpu in range(4):
+        value = by_id[cpu].get("cpl3_retired")
+        if type(value) is not int or value < 0 or (value >= cpl3_threshold) != (cpu < workers):
+            raise ValidationError(f"vCPU {cpu} CPL3 retired mismatch: {value!r}")
+        cpl3[str(cpu)] = value
+
+    return {
+        "status": "completed",
+        "stop_reason": "Shutdown",
+        "retired": retired,
+        "cpl3_retired": cpl3,
+        "page_faults_delivered": faults,
+        "exceptions_delivered": exceptions,
+        "online_cpus": int(cpus[0]),
+        "boot_marker_seconds": boot_times[0],
+        "warm_start_seconds": warm_times[0],
+        "last_d_seconds": max(d_times),
+        "warm_to_last_d_seconds": max(d_times) - warm_times[0],
+    }
+
+
+def child_identity(pid: int) -> tuple[int, int, int, int]:
+    raw = subprocess.check_output(["ps", "-o", "ruid=,uid=,ni=,rss=", "-p", str(pid)], text=True)
+    fields = tuple(map(int, raw.split()))
+    if len(fields) != 4:
+        raise ValidationError(f"could not read child UID/nice/RSS: {raw!r}")
+    return fields  # type: ignore[return-value]
+
+
+def rss_bytes(ru_maxrss: int) -> int:
+    # Darwin reports bytes; Linux and the other supported Unix targets report KiB.
+    return ru_maxrss if sys.platform == "darwin" else ru_maxrss * 1024
+
+
+def copy_clone(source: Path, target: Path) -> None:
+    try:
+        result = subprocess.run(["cp", "-c", str(source), str(target)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    except OSError as error:
+        target.unlink(missing_ok=True)
+        raise ValidationError(f"could not clone {source} with cp -c; no full-copy fallback: {error}") from error
+    if result.returncode != 0:
+        target.unlink(missing_ok=True)
+        raise ValidationError(
+            f"could not clone {source} with cp -c; no full-copy fallback: {result.stderr.strip()}"
+        )
+
+
+def guest_fingerprints(guest: Path, hash_working: bool = True) -> dict[str, str | int]:
+    names = ("esp.raw", "working.raw", "seed.nv", "init", "init.c", "initrd.img")
+    source = (guest / "init.c").read_text()
+    expected_workers = {"longonepage": 1, "longpages": 4}.get(guest.name)
+    if expected_workers is None or f"#define N {expected_workers}" not in source:
+        raise ValidationError(f"unexpected guest repeat count in {guest / 'init.c'}")
+    if "#define PAGES 8192UL" not in source or "#define ITERATIONS 16777216UL" not in source:
+        raise ValidationError(f"unexpected guest input size in {guest / 'init.c'}")
+    result: dict[str, str | int] = {}
+    for name in names:
+        path = guest / name
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        result[name] = file_stat(path) if name == "working.raw" and not hash_working else sha256(path)
+    return result
+
+
+def file_stat(path: Path) -> dict[str, int]:
+    stat = path.stat()
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+
+
+def check_launcher_identity() -> tuple[int, int]:
+    uid, euid = os.getuid(), os.geteuid()
+    try:
+        nice = os.getpriority(os.PRIO_PROCESS, 0)
+    except AttributeError as error:
+        raise ValidationError("process priority inspection is unavailable") from error
+    if (uid, euid, nice) != (501, 501, -5):
+        raise ValidationError(f"wrapper must be UID/EUID 501 at nice -5; got {uid}/{euid}/{nice}")
+    return uid, nice
+
+
+def load_point(runner: Path, guest: Path, output: Path, label: str,
+               mode: str, run_index: int, common_hashes: dict[str, Any],
+               expected_working_stat: dict[str, int]) -> dict[str, Any]:
+    workers = 1 if mode == "S" else 4
+    output.mkdir(parents=True, exist_ok=False)
+    esp_clone = output / "esp-clone.raw"
+    working_clone = output / "working-clone.raw"
+    nvram_out = output / "nvram.out"
+    log_path = output / "runner.log"
+    com1_live = output / "com1-live.txt"
+    com1_out = output / "com1.bin"
+    started_wall_ns = time.monotonic_ns()
+    markers: list[list[Any]] = []
+    pending = b""
+    position = 0
+    child_pid: int | None = None
+    child_reaped = False
+    runner_status: int | None = None
+    usage = None
+    record: dict[str, Any] = {
+        "run_index": run_index,
+        "variant": label,
+        "mode": mode,
+        "vcpus": 4,
+        "workers": workers,
+        "quantum_instructions": QUANTUM,
+        "budget_instructions": BUDGET,
+        "runner": str(runner),
+        "guest": str(guest),
+        "output": str(output),
+        "input_sha256": common_hashes,
+        "started_monotonic_ns": started_wall_ns,
+    }
+
+    def collect(started: float) -> None:
+        nonlocal position, pending
+        if not com1_live.exists():
+            return
+        with com1_live.open("rb") as stream:
+            stream.seek(position)
+            new_data = stream.read()
+            position += len(new_data)
+        pending += new_data
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            if b"OD-SMP" in line:
+                now = time.monotonic()
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([now - started, marker])
+
+    try:
+        working_source = guest / "working.raw"
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw stat changed before clone")
+        copy_clone(guest / "esp.raw", esp_clone)
+        copy_clone(working_source, working_clone)
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw changed while cloning")
+        command = [
+            str(runner), "boot-firmware", "--image", str(FIRMWARE),
+            "--disk", str(esp_clone), "--disk", str(working_clone),
+            "--disk-write-cache", str(working_clone), "--nvme-pci",
+            "--nvram-in", str(guest / "seed.nv"), "--nvram-out", str(nvram_out),
+            "--com1-out", str(com1_out), "--com1-live", str(com1_live),
+            "--budget", str(BUDGET), "--ram-mib", "2048",
+            "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
+            "--parallel", "--vcpus", "4",
+        ]
+        record["command"] = command
+        runner_started = time.monotonic()
+        record["runner_started_monotonic_ns"] = time.monotonic_ns()
+        runner_env = {
+            "HOME": "/Users/senya",
+            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "OD_WINDOWS_2P_QUANTUM": str(QUANTUM),
+        }
+        child_pid = os.fork()
+        if child_pid == 0:
+            try:
+                os.chdir(ROOT)
+                output_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                os.dup2(output_fd, 1)
+                os.dup2(output_fd, 2)
+                if output_fd > 2:
+                    os.close(output_fd)
+                os.execve(str(runner), command, runner_env)
+            except BaseException as error:
+                os.write(2, f"runner exec failed: {error!r}\n".encode())
+                os._exit(127)
+
+        identity = child_identity(child_pid)
+        record["runner_uid_nice_rss_kib_at_start"] = identity
+        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")
+
+        while True:
+            collect(runner_started)
+            waited_pid, status, child_usage = os.wait4(child_pid, os.WNOHANG)
+            if waited_pid == child_pid:
+                child_reaped = True
+                runner_status = status
+                usage = child_usage
+                break
+            if time.monotonic() - runner_started > TIMEOUT:
+                raise TimeoutError(f"runner exceeded {TIMEOUT}s")
+            time.sleep(0.002)
+        collect(runner_started)
+        runner_wall_seconds = time.monotonic() - runner_started
+        returncode = os.waitstatus_to_exitcode(runner_status)
+        record["runner_returncode"] = returncode
+        if returncode != 0:
+            raise ValidationError(f"runner exited {returncode}")
+        raw = com1_out.read_bytes()
+        if raw != com1_live.read_bytes():
+            raise ValidationError("live and final serial transcripts differ")
+        report = parse_report(log_path)
+        metrics = validate(raw, markers, report, guest.parent.name, workers)
+        record["metrics"] = metrics
+        record["report"] = {
+            "status": report.get("status"),
+            "stop_reason": report.get("stop_reason"),
+            "retired": report.get("retired"),
+            "vcpus": report.get("vcpus"),
+        }
+        record["validation"] = "passed"
+        record["wall_seconds"] = runner_wall_seconds
+    except BaseException as error:
+        record["validation"] = "failed"
+        record["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        if child_pid is not None and not child_reaped:
+            try:
+                os.kill(child_pid, 15)
+            except ProcessLookupError:
+                pass
+            try:
+                _, runner_status, usage = os.wait4(child_pid, 0)
+                child_reaped = True
+                record["runner_returncode"] = os.waitstatus_to_exitcode(runner_status)
+            except ChildProcessError:
+                pass
+        if usage is not None:
+            record["host_cpu_seconds"] = usage.ru_utime + usage.ru_stime
+            record["peak_rss_bytes"] = rss_bytes(usage.ru_maxrss)
+        record["orchestration_seconds"] = (time.monotonic_ns() - started_wall_ns) / 1e9
+        record["markers"] = markers
+        for clone in (esp_clone, working_clone):
+            clone.unlink(missing_ok=True)
+    return record
+
+
+def validate_saved(run_dir: Path, workload: str, mode: str) -> dict[str, Any]:
+    if run_dir.parent.name != workload:
+        raise ValidationError(f"saved point parent must be workload {workload}: {run_dir.parent}")
+    workers = 1 if mode == "S" else 4
+    raw = (run_dir / "com1.bin").read_bytes()
+    data = json.loads((run_dir / "data.json").read_text())
+    report = parse_report(run_dir / "log")
+    result = validate(raw, data.get("markers", []), report, workload, workers)
+    return {"path": str(run_dir), "workload": workload, "validation": "passed", "metrics": result}
+
+
+def parse_sequence(value: str) -> list[tuple[str, str]]:
+    tokens = value.split()
+    if not tokens:
+        raise argparse.ArgumentTypeError("sequence cannot be empty")
+    result = []
+    for token in tokens:
+        if not re.fullmatch(r"[AB][SP]", token):
+            raise argparse.ArgumentTypeError(f"invalid sequence token {token!r}; use AS/AP/BS/BP")
+        result.append((token[0], token[1]))
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workload", choices=tuple(CPL3_MULTIPLIERS), required=True,
+                        help="guest input family and CPL3 validation formula")
+    parser.add_argument("--a", type=Path, help="absolute path to baseline runner")
+    parser.add_argument("--b", type=Path, help="absolute path to candidate runner")
+    parser.add_argument("--guest-root", type=Path, help="absolute path containing longpages/ and longonepage/")
+    parser.add_argument("--results", type=Path, help="absolute new output root for JSONL and per-run logs")
+    parser.add_argument("--sequence", type=parse_sequence, help="quoted sequence, e.g. 'AS BP BS AP'")
+    parser.add_argument("--validate-saved", type=Path, help="read-only validate a saved scale-* directory")
+    parser.add_argument("--validate-mode", choices=("S", "P"), help="mode for --validate-saved")
+    args = parser.parse_args()
+    if args.validate_saved:
+        if not args.validate_mode:
+            parser.error("--validate-mode is required with --validate-saved")
+        print(json.dumps(validate_saved(args.validate_saved.resolve(), args.workload, args.validate_mode), sort_keys=True))
+        return 0
+    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):
+        parser.error("--a, --b, --guest-root, --results, and --sequence are required")
+    paths = (args.a, args.b, args.guest_root, args.results)
+    if any(not path.is_absolute() for path in paths):
+        parser.error("binary, guest-root, and results paths must be absolute")
+    runner_a, runner_b, guest_root, results_root = (path.resolve() for path in paths)
+    if runner_a == runner_b:
+        parser.error("A and B runner paths must differ")
+    if not all(path.is_file() and os.access(path, os.X_OK) for path in (runner_a, runner_b)):
+        parser.error("both runner binaries must exist and be executable")
+    if guest_root.name != args.workload:
+        parser.error(f"guest-root directory name must match --workload {args.workload}")
+    if not guest_root.is_dir() or not FIRMWARE.is_file() or not KERNEL.is_file():
+        parser.error("guest-root, project firmware, and kernel must exist")
+    if not results_root.is_absolute():
+        parser.error("results root must be absolute")
+    uid, nice = check_launcher_identity()
+    results_root.mkdir(parents=True, exist_ok=True)
+    jsonl_path = results_root / "results.jsonl"
+    if jsonl_path.exists():
+        parser.error(f"refusing to overwrite {jsonl_path}")
+
+    guest_dirs = {mode: guest_root / ("longonepage" if mode == "S" else "longpages") for mode in ("S", "P")}
+    for guest in guest_dirs.values():
+        if not guest.is_dir():
+            parser.error(f"missing guest input directory {guest}")
+    input_hashes = {mode: guest_fingerprints(guest) for mode, guest in guest_dirs.items()}
+    working_stats = {mode: file_stat(guest / "working.raw") for mode, guest in guest_dirs.items()}
+    global_hashes = {"firmware": sha256(FIRMWARE), "kernel": sha256(KERNEL),
+                     "runner_a": sha256(runner_a), "runner_b": sha256(runner_b)}
+
+    rows = []
+    for run_index, (variant, mode) in enumerate(args.sequence, 1):
+        runner = runner_a if variant == "A" else runner_b
+        guest = guest_dirs[mode]
+        point_name = f"run-{run_index:03d}-{variant}{mode}"
+        point_root = results_root / point_name
+        hashes = {**global_hashes, "guest_inputs": input_hashes[mode]}
+        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes,
+                         working_stats[mode])
+        row["wrapper_uid"] = uid
+        row["wrapper_nice"] = nice
+        rows.append(row)
+        with jsonl_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        print(json.dumps({"run": run_index, "variant": variant, "mode": mode,
+                          "validation": row["validation"], "metrics": row.get("metrics")}, sort_keys=True), flush=True)
+
+    for mode, guest in guest_dirs.items():
+        after_hashes = guest_fingerprints(guest, hash_working=False)
+        expected_hashes = {name: value for name, value in input_hashes[mode].items()
+                           if name != "working.raw"}
+        after_hashes = {name: value for name, value in after_hashes.items()
+                        if name != "working.raw"}
+        if after_hashes != expected_hashes:
+            raise ValidationError(f"{mode} guest input files changed during the sequence")
+        if file_stat(guest / "working.raw") != working_stats[mode]:
+            raise ValidationError(f"{mode} working.raw stat changed during the sequence")
+    if sha256(FIRMWARE) != global_hashes["firmware"] or sha256(KERNEL) != global_hashes["kernel"]:
+        raise ValidationError("firmware or kernel changed during the sequence")
+    if sha256(runner_a) != global_hashes["runner_a"] or sha256(runner_b) != global_hashes["runner_b"]:
+        raise ValidationError("A/B runner changed during the sequence")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1)

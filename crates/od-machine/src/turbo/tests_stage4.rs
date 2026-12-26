@@ -314,9 +314,107 @@ fn bmi_forms_match_the_general_step() {
     check_templates(&["bmi_slow"], 8);
 }
 
-/// BZHI exits Turbo before execution, then retires through the general step at CPL0 and CPL3.
+/// Direct register BZHI covers both widths, byte-index boundaries and destination aliases.
 #[test]
-fn bzhi_general_step_fallback_at_both_privileges() {
+fn bzhi_register_forms_run_directly() {
+    for wide in [false, true] {
+        for index in [0u64, 1, 31, 32, 63, 64, 255, 256] {
+            for (dst, aux, src) in [
+                (R15, R14, R13),
+                (R13, R14, R13),
+                (R14, R14, R13),
+                (R14, R14, R14),
+            ] {
+                let mut asm = Asm::new(CODE);
+                asm.enc_vex3w(2, 0, wide, 0xf5, dst, aux, Rm::R(src), &[]);
+                asm.hlt();
+                let program = asm.bytes;
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+                    machine.state.gpr[R14 as usize] = index;
+                    machine.state.gpr[R13 as usize] = 0xfedc_ba98_f654_3211;
+                    machine.state.gpr[R15 as usize] = 0xdead_beef_dead_beef;
+                };
+                let (relaxed, tso) = Case::new("register BZHI", 0xb271, &prepare)
+                    .program(&program)
+                    .budget(1)
+                    .calls(1)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+                }
+            }
+        }
+    }
+}
+
+/// BZHI writes defined flags consumed by SETcc; BMI2 PDEP and PEXT retain one general step.
+#[test]
+fn bzhi_flag_consumers_and_bmi2_fallbacks() {
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex3w(2, 0, true, 0xf5, R15, R14, Rm::R(R13), &[]);
+    for (cc, dst) in [(0x92, R11), (0x94, R12), (0x98, R8), (0x90, R9)] {
+        asm.op(&[], 1, &[0x0f, cc], 0, Rm::R(dst), &[]);
+    }
+    asm.hlt();
+    let program = asm.bytes;
+    for (source, expected_zf) in [(0x1234_5678, 0), (0, 1)] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+            machine.state.rflags = CF | ZF | OF | 2;
+            machine.state.gpr[R14 as usize] = 64;
+            machine.state.gpr[R13 as usize] = source;
+        };
+        let (relaxed, tso) = Case::new("BZHI flags and consumers", 0xb273, &prepare)
+            .program(&program)
+            .budget(5)
+            .calls(1)
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+            assert_eq!(outcome.state.gpr[R11 as usize] & 0xff, 1); // CF
+            assert_eq!(
+                outcome.state.gpr[R12 as usize] & 0xff,
+                expected_zf,
+                "ZF from result"
+            );
+            assert_eq!(outcome.state.gpr[R8 as usize] & 0xff, 0); // SF from result
+            assert_eq!(outcome.state.gpr[R9 as usize] & 0xff, 0); // OF cleared
+            assert_eq!(outcome.report.rflags_defined & (PF | AF), 0);
+        }
+    }
+
+    for (name, pp, wide) in [("PDEP", 3, false), ("PEXT", 2, true)] {
+        let mut asm = Asm::new(CODE);
+        asm.enc_vex3w(2, pp, wide, 0xf5, R15, R14, Rm::R(R13), &[]);
+        asm.hlt();
+        let program = asm.bytes;
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+            machine.state.gpr[R14 as usize] = 0x55aa;
+            machine.state.gpr[R13 as usize] = 0x0f0f;
+        };
+        let (relaxed, tso) = Case::new(name, 0xb274, &prepare)
+            .program(&program)
+            .budget(1)
+            .calls(1)
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(
+                outcome.stats.general_steps, 1,
+                "{name}: {:?}",
+                outcome.stats
+            );
+        }
+    }
+}
+
+/// Register BZHI is direct; memory BZHI remains general at both privileges and memory orders.
+#[test]
+fn bzhi_register_and_memory_dispatch_at_both_privileges() {
     for user in [false, true] {
         for memory_source in [false, true] {
             let code = [
@@ -334,7 +432,7 @@ fn bzhi_general_step_fallback_at_both_privileges() {
                 machine.state.gpr[2] = if memory_source { DATA_PTR } else { u64::MAX };
                 put_qword(&machine.bus, DATA_PTR, u64::MAX);
             };
-            let case = Case::new("BZHI general step", 1, &prepare)
+            let case = Case::new("BZHI", 1, &prepare)
                 .program(&code)
                 .budget(1)
                 .calls(1)
@@ -343,7 +441,12 @@ fn bzhi_general_step_fallback_at_both_privileges() {
             let (relaxed, tso) = case.check_both_orders();
             for outcome in [&relaxed, &tso] {
                 assert_eq!(outcome.state.gpr[0], 31);
-                assert_eq!(outcome.stats.general_steps, 1);
+                assert_eq!(
+                    outcome.stats.general_steps,
+                    u64::from(memory_source),
+                    "memory_source={memory_source}: {:?}",
+                    outcome.stats
+                );
                 assert_eq!(outcome.state.rflags & (CF | ZF | SF | OF), 0);
             }
         }
