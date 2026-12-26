@@ -161,6 +161,71 @@ nice -n 10 "$out/test_bus" --test-threads=1
 контроль интервала опроса и испытания при потере устройства. Установку
 или показ кадра нельзя выводить из успешной кросс-сборки.
 
+<a id="s10-22-delivery"></a>
+### S10-22. Локальный носитель тестового драйвера
+
+Для macOS нужны [OpenSSL и osslsigncode](../policies/DEPENDENCIES.md#подпись-тестового-драйвера-дисплея-s10-22).
+Входом служит каталог из сборки с `--with-resize`. Для каждой подписи
+и диска нужны новые пути. Держать пакет и образ только локально,
+вне Git, отдельно от системных дисков.
+
+```sh
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_CODEGEN_UNITS=1 RAYON_NUM_THREADS=1
+out=work/vms/s10-display-test
+nice -n 10 cargo build --offline --jobs 1 -p od-image-tool
+nice -n 10 python3 -B -m unittest discover -s tools/build -p test_build_display_package.py
+nice -n 10 python3 -B -m unittest discover -s tools/build -p test_make_display_delivery_disk.py
+nice -n 10 python3 -B tools/build/build_display_package.py \
+    --source-root work/s10-23/oddisplay-x64 --output-dir "$out/package"
+nice -n 10 python3 -B tools/build/build_display_package.py --verify-package "$out/package"
+nice -n 10 python3 -B tools/build/make_display_delivery_disk.py \
+    --package-dir "$out/package" --image-tool target/debug/od-image-tool \
+    --disk "$out/oddisplay.raw"
+export OD_NVME_PAYLOAD_IMAGE="$PWD/$out/oddisplay.raw"
+export RUST_TEST_THREADS=1 CARGO_PROFILE_TEST_CODEGEN_UNITS=1
+nice -n 10 cargo test --offline --jobs 1 -p od-machine --lib \
+    read_only_payload_image_round_trips_through_guest_queues -- --ignored --test-threads=1
+```
+
+Проверить, что выбран один тест NVMe. Тест работает с копией образа в
+памяти, которую контроллер предоставляет только для чтения. Требуются
+отказ на запись и совпадение всех секторов после передачи через очереди
+в гостевую RAM. Отдельно проверить метку `OD8PAYLOAD`, каталог
+`OD8/Display`, совпадение всех шести файлов с пакетом и отсутствие ключей. Для независимого чтения
+можно извлечь диск в пустой каталог `nice -n 10 7zz x -mmt=1 -o"$out/readback" "$out/oddisplay.raw"`
+и повторить `--verify-package "$out/readback/OD8/Display"`. На копии
+изменить байт секции SYS, обновить его SHA-256 в манифесте, повторить
+проверку и убедиться, что проверка подписи отклоняет файл.
+Указанный на самом диске сертификат позволяет сверить подпись, но для
+подтверждения происхождения требуется отдельно известный отпечаток.
+Сопоставить с [результатом конкретной сборки](../reports/STAGE_10_REPORT.md#s10-22-delivery).
+
+Образ подключается отдельно от установочных носителей. На лабораторном
+стенде с поддержкой нескольких NVMe в `boot-firmware` добавить к уже
+заданному системному диску второй аргумент `--disk <путь-к-oddisplay.raw>,ro`
+в профиле `s8-20-nvme-fixture`, с `--cpu-loop unified --nvme-pci --guest windows`.
+Не подменять им установочный payload и не совмещать с другим томом
+`OD8PAYLOAD`. В этой проверке ОС не загружалась.
+
+**Отдельная проверка WDK в разрешённом тестовом окружении Windows.**
+В Windows PowerShell 5.1 с доступными WDK, OpenSSL и SignTool вызвать
+`tools/build/build_display_package_wdk.ps1 -SourceRoot <исходная-сборка> -OutputDir <новый-каталог>`.
+Сначала подписываются SYS, EXE и сценарий установки. Inf2Cat формирует
+каталог по INF и подписанному SYS, затем SignTool подписывает CAT.
+Для сборки диска из этого пакета нужны Windows, заранее проверенное
+доверие тестовому сертификату и доступные SignTool и PowerShell.
+Вызвать тот же `make_display_delivery_disk.py` с проверяемым пакетом WDK.
+
+При наличии подготовленного гостевого тестового окружения с разрешённой
+загрузкой тестового драйвера проверить отдельно известный отпечаток,
+доверие к сертификату и подпись сценария перед запуском. Запускать
+`OD8\Display\install-display.ps1` с правами установки драйвера и доступным
+SignTool только с проверенного носителя. Скрипт сверяет подписанта
+сценария, SYS, EXE и CAT, проверяет членство INF и SYS в каталоге и только
+потом вызывает PnPUtil. Установщик не меняет BCD и хранилище доверия.
+Для пакета macOS без CAT требуется отказ до установки. Успешный код
+PnPUtil требует отдельной проверки привязки устройства и режима экрана.
+
 <a id="s10-23-driver"></a>
 ### S10-23. Изменение разрешения и второй выход KMDOD
 
@@ -226,6 +291,34 @@ nice -n 10 "$out/resize_test"
 порядка двух мониторов. Понадобится проверить обновление кэша режимов
 Windows, раскладку рабочего стола, масштаб, программный курсор и питание.
 Запуск приложения не входит в процедуру установки INF.
+
+<a id="s10-23-host"></a>
+### S10-23. Проверка окна и PCI без Windows
+
+Из корня worktree на macOS с доступом к оконному сеансу запустить
+последовательно. Для SwiftPM предварительно собрать библиотеку в
+`target/debug`. Использовать один и тот же каталог SwiftPM при повторе.
+
+```sh
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1
+export CARGO_PROFILE_DEV_CODEGEN_UNITS=1 CARGO_PROFILE_TEST_CODEGEN_UNITS=1
+nice -n 10 cargo test --offline --jobs 1 -p od-machine --lib -- display_bar display_pci two_screen_pci display_device::tests pci_ecam::tests stage10_display_probe::tests second_screen second_framebuffer --test-threads=1
+nice -n 10 cargo test --offline --jobs 1 -p od-runner --bin od-runner -- input_channel:: input_fd --test-threads=1
+nice -n 10 cargo build --offline --jobs 1 -p od-host --lib
+export OD_S10_11_NATIVE_RESIZE=1 OD_S10_23_NATIVE_RESIZE=1
+nice -n 10 swift test --package-path apps --scratch-path "target/swift-resize" --build-system native --jobs 1 -Xswiftc -j1 -Xswiftc -disable-batch-mode -Xswiftc -num-threads -Xswiftc 1 \
+    --no-parallel --filter 'MachineWindowOverlayXCTests|MachineWindowTextXCTests|MachineWindowCloseXCTests|WindowsRunnerXCTests/test(?!Seqlock)|WindowsExecutorXCTests|WindowScalingXCTests|MachineWindowDisplayModeGateXCTests|WindowModeRequest|WindowResize|MachineWindowResize|ViewportXCTests|DisplayModeRequest|ResizeXCTests'
+nice -n 10 python3 -B tests/system/vmhost_windows_install_smoke.py --vmhost "target/swift-resize/debug/od-vmhost" --runner "$PWD/tests/system/windows_install_stub_runner.py" --only manual unattended
+```
+
+В `MachineWindowResizeXCTests` требуется исполнение проверки настоящего
+окна без пропуска. При двух изменениях размера получить последний
+размер в физических пикселях, исключить повтор после перерисовки.
+Проверить запрет отправки из второго окна и в старом сеансе, фрагменты
+записей, переполнение канала и отбрасывание запросов прежней платы.
+В тестах платы сверить раздельные кадры при перемещении BAR1 и BAR2.
+Самостоятельно проверить в гостевой ОС установку режима по запросу и
+двухэкранную конфигурацию при доступности штатной PCI-платы.
 
 <a id="s10-26-reproduction"></a>
 ### S10-26: единая команда проверки G1–G3
@@ -376,6 +469,97 @@ MSL из проверенных токенов, скомпилировать с�
 внутри квадрата должна покрывать только вторая половина. Для обратного
 обхода и нулевой площади при той же лицевой стороне требовать неизменный
 фон. Любое отличие байтов или отсутствие завершения Metal считать ошибкой.
+
+<a id="s10b-ddi"></a>
+#### Direct3D 11. Проверка UMD и KMD через Metal
+
+Этот стенд работает на Apple Silicon. Установить `WDK_ROOT` и `SDK_ROOT`
+по [методике S10-22](#s10-22-driver). Используются заголовки Windows
+и штатный компилятор macOS. Все команды ниже выполняются по порядку
+из корня worktree в zsh.
+
+```zsh
+set -e
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1
+export CARGO_PROFILE_TEST_CODEGEN_UNITS=1 CARGO_PROFILE_DEV_CODEGEN_UNITS=1
+out="$PWD/work/s10b-d3d11"
+mkdir -p "$out"
+s=guest/windows/drivers/display/src
+t=guest/windows/tests
+for unit in odgx od3d11; do
+    nice -n 10 clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        "$s/$unit.c" "$t/${unit}_test.c" -o "$out/${unit}_test"
+    nice -n 10 "$out/${unit}_test"
+done
+wi="$WDK_ROOT/c/Include/10.0.26100.0"
+si="$SDK_ROOT/c/Include/10.0.26100.0"
+flags=(-std=c11 -ffreestanding -fms-extensions -fms-compatibility-version=19.40
+       -D_WIN32_WINNT=0x0a00 -DNTDDI_VERSION=0x0A000008 -DWIN32_LEAN_AND_MEAN
+       -isystem "$si/shared" -isystem "$si/um" -isystem "$wi/um" -isystem "$wi/shared"
+       -isystem "$wi/km/crt" -isystem "$si/ucrt" -I"$s" -I"$t" -Werror -Wall -Wextra
+       -Wno-pragma-pack -Wno-ignored-attributes -Wno-nonportable-include-path -O2 -fno-builtin)
+for src in "$s/od3d11.c" "$s/od3d11_ddi.c" "$t/od3d11_ddi_test.c"; do
+    nice -n 10 clang --target=x86_64-pc-windows-msvc -D_AMD64_ "${flags[@]}" \
+        -c "$src" -o "$out/${src:t:r}.obj"
+done
+lld="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+nice -n 10 "$lld" -flavor link /threads:1 /dll /noentry /nodefaultlib /machine:x64 \
+    /release /timestamp:0 /opt:ref /opt:icf "/out:$out/od3d11_lab.dll" \
+    "$out/od3d11.obj" "$out/od3d11_ddi.obj"
+```
+
+В DLL два тестовых экспорта. Файл теста не линкуется с ней. Для
+проверки переносимого слоя на Mac использовать локальную библиотеку
+из своих исходников. В переменной окружения указывать абсолютный путь
+к только что собранной библиотеке. Тест загружает и исполняет её.
+
+```zsh
+bridge=(-dynamiclib -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g
+        -I"$s" -I"$t" "$s/odgx.c" "$s/od3d11.c" tests/system/odgx_bus.c)
+nice -n 10 clang "${bridge[@]}" -o "$out/libodgx_bus.dylib"
+export OD_D3D11_LAB_LIBRARY="$out/libodgx_bus.dylib"
+nice -n 10 cargo test --offline --jobs 1 -p od-host --features graphics-lab --lib \
+    portable_umd_kmd_mmio_metal_and_display_round_trip -- --ignored --test-threads=1
+```
+
+На каждом проходе должен выполниться ровно один тест. Проверить
+поколения 1 и 2 и все байты BGRX на обоих участках, от IMAGE до копии
+в KMD и после передачи этой копии дисплею. Эталон первого кадра
+однородный. Эталон второго рассчитывает независимая целочисленная
+проверка покрытия треугольника. После отклонённой команды не должно
+быть третьей публикации.
+
+Для прямых вызовов через таблицы DDI повторить тест с другой
+библиотекой. Здесь используется только компилятор Clang. Для двух
+C-файлов с WDK фронтенд строит промежуточное представление для Windows
+ARM64, включая описания типов и полей. Ключ `-include` объединяет два файла
+в одну единицу трансляции, чтобы дважды не определять константы WDK. Из промежуточного
+представления Clang выпускает
+объекты для Apple Silicon, что даёт ожидаемое предупреждение о смене
+целевой платформы. Между этими файлами и остальным стендом передаются
+только указатели и данные фиксированной ширины. Это опыт на хосте,
+проверяющий обработчики и их взаимодействие при одинаковой разрядности.
+Он не воспроизводит загрузку PE, ABI AMD64 или системные вызовы Windows.
+
+```zsh
+nice -n 10 clang --target=arm64-pc-windows-msvc -D_ARM64_ "${flags[@]}" \
+    -S -emit-llvm -include "$s/od3d11_ddi.c" "$t/od3d11_ddi_test.c" \
+    -o "$out/od3d11_hosted.ll"
+nice -n 10 clang -O2 -c "$out/od3d11_hosted.ll" -o "$out/od3d11_hosted.o"
+nice -n 10 clang "${bridge[@]}" -DOD_D3D11_TEST_DDI \
+    "$out/od3d11_hosted.o" -o "$out/libodgx_ddi_bus.dylib"
+export OD_D3D11_LAB_LIBRARY="$out/libodgx_ddi_bus.dylib"
+nice -n 10 cargo test --offline --jobs 1 -p od-host --features graphics-lab --lib \
+    portable_umd_kmd_mmio_metal_and_display_round_trip -- --ignored --test-threads=1
+```
+
+[Прямой клиент](../../guest/windows/tests/od3d11_ddi_test.c) должен
+использовать таблицы D3D11 и DXGI. Проверить отказы при попытке задать
+начальные данные поверхности, выбрать другой mip или срез, выполнить
+DRAW без выбора топологии, после выбора линий и с четырьмя вершинами.
+Проверяются вызовы обработчика ошибки и отсутствие новых обращений к
+KMD для каждого такого случая. [Результаты и ограничения](../reports/STAGE_10_REPORT.md#s10b-ddi).
 
 #### Проверка очереди с входами из RAM
 
