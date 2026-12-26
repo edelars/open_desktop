@@ -522,6 +522,20 @@ mod tests {
         a: u32,
         b: u32,
     ) -> GraphicsWork {
+        write_submit_fields(lab, fence, operation, object, a, b);
+        write_queue(lab, 0x14, 1);
+        write_queue(lab, 0x18, 2);
+        lab.graphics.take_work().unwrap()
+    }
+
+    fn write_submit_fields(
+        lab: &mut DisplayGraphicsLab,
+        fence: u32,
+        operation: u32,
+        object: u32,
+        a: u32,
+        b: u32,
+    ) {
         for (offset, value) in [
             (0x40, fence),
             (0x44, operation),
@@ -535,9 +549,6 @@ mod tests {
         ] {
             write_queue(lab, offset, value);
         }
-        write_queue(lab, 0x14, 1);
-        write_queue(lab, 0x18, 2);
-        lab.graphics.take_work().unwrap()
     }
 
     fn ack(lab: &mut DisplayGraphicsLab, fence: u32) {
@@ -545,6 +556,18 @@ mod tests {
         write_queue(lab, 0x34, fence);
         write_queue(lab, 0x18, 3);
         assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1C), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_on_metal(
+        lab: &mut DisplayGraphicsLab,
+        work: &GraphicsWork,
+        context: *mut super::super::MetalContext,
+    ) -> super::super::MetalFacts {
+        let (completion, facts) =
+            super::super::process_work(work, context, std::time::Instant::now()).unwrap();
+        assert!(lab.graphics.complete(work.key, completion));
+        facts
     }
 
     #[test]
@@ -646,7 +669,6 @@ mod tests {
     #[test]
     fn metal_present_copies_800_by_600_through_x86_to_display() {
         use std::ptr;
-        use std::time::Instant;
 
         let mut context = ptr::null_mut();
         assert_eq!(
@@ -668,30 +690,73 @@ mod tests {
             write_queue(&mut lab, 0x18, 1);
             assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x1C), 0);
 
-            let started = Instant::now();
             let target = submit_work(&mut lab, 1, 1, 1, 800, 600);
-            let (completion, _) = super::super::process_work(&target, context, started).unwrap();
-            assert!(lab.graphics.complete(target.key, completion));
+            finish_on_metal(&mut lab, &target, context);
             ack(&mut lab, 1);
 
             let clear = submit_work(&mut lab, 2, 5, 1, 0xff70_1919, 0);
-            let (completion, _) = super::super::process_work(&clear, context, started).unwrap();
-            assert!(lab.graphics.complete(clear.key, completion));
+            finish_on_metal(&mut lab, &clear, context);
             ack(&mut lab, 2);
 
             let present = submit_work(&mut lab, 3, 7, 1, 0, 0);
-            let (completion, facts) =
-                super::super::process_work(&present, context, started).unwrap();
-            assert!(lab.graphics.complete(present.key, completion));
+            let facts = finish_on_metal(&mut lab, &present, context);
             assert_eq!(facts.event_value, 3);
             let frame = lab.publish_present(&present, mode, revision).unwrap();
             assert_eq!(frame.generation, 1);
             assert_eq!(frame.mode_change_count, revision);
+            let expected_first = super::super::expected_bgrx(800, 600, 0xff70_1919).unwrap();
             let mut pixels = vec![0; mode.frame_bytes() as usize];
             let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
             assert_eq!(readback.generation, 1);
-            let expected = super::super::expected_bgrx(800, 600, 0xff70_1919).unwrap();
-            assert_eq!(pixels, expected);
+            assert_eq!(pixels, expected_first);
+
+            ack(&mut lab, 3);
+            let repeat = submit_work(&mut lab, 4, 7, 1, 0, 0);
+            let facts = finish_on_metal(&mut lab, &repeat, context);
+            assert_eq!(facts.event_value, 4);
+            let frame = lab.publish_present(&repeat, mode, revision).unwrap();
+            assert_eq!(frame.generation, 2);
+            pixels.fill(0);
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 2);
+            assert_eq!(pixels, expected_first);
+
+            ack(&mut lab, 4);
+            let second_clear = submit_work(&mut lab, 5, 5, 1, 0xffe4_a721, 0);
+            let facts = finish_on_metal(&mut lab, &second_clear, context);
+            assert_eq!(facts.event_value, 5);
+            ack(&mut lab, 5);
+
+            let second_present = submit_work(&mut lab, 6, 7, 1, 0, 0);
+            let facts = finish_on_metal(&mut lab, &second_present, context);
+            assert_eq!(facts.event_value, 6);
+            let frame = lab
+                .publish_present(&second_present, mode, revision)
+                .unwrap();
+            assert_eq!(frame.generation, 3);
+            let expected_second = super::super::expected_bgrx(800, 600, 0xffe4_a721).unwrap();
+            pixels.fill(0);
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 3);
+            assert_eq!(pixels, expected_second);
+
+            // PRESENT with a nonzero reserved A field is rejected synchronously.
+            // It must leave both the completed generation and its bytes untouched.
+            ack(&mut lab, 6);
+            write_submit_fields(&mut lab, 7, 7, 1, 1, 0);
+            write_queue(&mut lab, 0x14, 1);
+            write_queue(&mut lab, 0x18, 2);
+            assert_eq!(
+                read_reg(&mut lab.bus, LAB_BASE + 0x1c),
+                GraphicsStatus::BadArgument as u32
+            );
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x20), 0);
+            assert_eq!(read_reg(&mut lab.bus, LAB_BASE + 0x30), 6);
+            assert_eq!(lab.display.frame_generation(), 3);
+            pixels.fill(0);
+            let readback = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+            assert_eq!(readback.generation, 3);
+            assert_eq!(pixels, expected_second);
         })();
         unsafe { super::super::od_graphics_lab_metal_destroy(context) };
         result
