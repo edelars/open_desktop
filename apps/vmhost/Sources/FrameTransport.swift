@@ -67,6 +67,7 @@ enum DisplaySmokeProfile {
     case graphicsX86AAlt
     case graphicsX86BRed
     case graphicsX86BReversed
+    case graphicsX86DDI
 
     var graphicsScene: UInt32? {
         switch self {
@@ -77,6 +78,7 @@ enum DisplaySmokeProfile {
         case .graphicsX86AAlt: 5
         case .graphicsX86BRed: 6
         case .graphicsX86BReversed: 7
+        case .graphicsX86DDI: 8
         default: nil
         }
     }
@@ -150,6 +152,7 @@ struct DisplaySmokeOptions {
                 case "graphics-x86-a-alt": profile = .graphicsX86AAlt
                 case "graphics-x86-b-red": profile = .graphicsX86BRed
                 case "graphics-x86-b-reversed": profile = .graphicsX86BReversed
+                case "graphics-x86-ddi": profile = .graphicsX86DDI
 #endif
                 default: throw FrameTransportError.usage
                 }
@@ -1293,7 +1296,7 @@ enum DisplaySmoke {
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
 #if OD_GRAPHICS_LAB
         case .graphicsA, .graphicsB, .graphicsX86A, .graphicsX86B,
-             .graphicsX86AAlt, .graphicsX86BRed, .graphicsX86BReversed:
+             .graphicsX86AAlt, .graphicsX86BRed, .graphicsX86BReversed, .graphicsX86DDI:
             throw FrameTransportError.usage
 #endif
         }
@@ -1476,11 +1479,13 @@ enum DisplaySmoke {
         }
         defer { od_graphics_lab_display_destroy_v1(owner) }
         let sceneUsesA = scene == 1 || scene == 3 || scene == 5
-        let expectedDrawFence: UInt32 = sceneUsesA ? 0 : 6
-        let expectedPresentFence: UInt32 = sceneUsesA ? 3 : 7
-        let expectedEvent: UInt64 = sceneUsesA ? 3 : 7
-        let isX86 = scene == 3 || scene == 4 || scene == 5 || scene == 6 || scene == 7
+        let expectedDrawFence: UInt32 = scene == 8 ? 7 : (sceneUsesA ? 0 : 6)
+        let expectedPresentFence: UInt32 = scene == 8 ? 8 : (sceneUsesA ? 3 : 7)
+        let expectedEvent: UInt64 = scene == 8 ? 8 : (sceneUsesA ? 3 : 7)
+        let expectedGeneration: UInt64 = scene == 8 ? 2 : 1
+        let isX86 = scene == 3 || scene == 4 || scene == 5 || scene == 6 || scene == 7 || scene == 8
         guard trace.scene == scene, mode.width == 800, mode.height == 600, mode.stride == 3200,
+              mode.format == Layout.pixelFormatBGRX8888,
               (isX86 ? mode.mode_change_count == 1 : mode.mode_change_count > 0),
               mode.flags & vmhost_display_mode_flag_active() != 0,
               mode.flags & vmhost_display_mode_flag_has_frame() != 0,
@@ -1495,7 +1500,7 @@ enum DisplaySmoke {
         }
         defer { stream.close() }
         guard readStatus == OD_DISPLAY_STATUS_OK.rawValue,
-              stream.writer.lastPublishedGeneration == 1 else {
+              stream.writer.lastPublishedGeneration == expectedGeneration else {
             throw FrameTransportError.hostRefusal("graphics-lab frame was not published")
         }
         fputs("OD_GRAPHICS_LAB scene=\(scene) epoch=\(trace.epoch) draw_fence=\(trace.draw_fence) present_fence=\(trace.present_fence) event_value=\(trace.event_value) generation=\(stream.writer.lastPublishedGeneration) mode_change_count=\(mode.mode_change_count) publish_status=0 read_status=\(readStatus)\n", stderr)

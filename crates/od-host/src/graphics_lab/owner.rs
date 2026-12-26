@@ -99,7 +99,107 @@ impl Owner {
     }
 
     fn begin_inner(scene: u32, gate_fd: Option<i32>) -> Result<Self, i32> {
+        #[cfg(od_graphics_lab_ddi)]
+        if scene == 8 {
+            if gate_fd.is_some() {
+                return Err(STATUS_INVALID_ARGUMENT_I32);
+            }
+            let report = super::display::d3d11_guest::execute(
+                include_bytes!(concat!(env!("OUT_DIR"), "/od3d11_guest.bin")),
+                false,
+                false,
+            )
+            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+            let frame = report.frame.ok_or(STATUS_INTERNAL_ERROR_I32)?;
+            let expected_work = [
+                super::display::d3d11_guest::WorkKind::Target,
+                super::display::d3d11_guest::WorkKind::Vertices,
+                super::display::d3d11_guest::WorkKind::VertexShader,
+                super::display::d3d11_guest::WorkKind::PixelShader,
+                super::display::d3d11_guest::WorkKind::Clear,
+                super::display::d3d11_guest::WorkKind::Present,
+                super::display::d3d11_guest::WorkKind::Draw,
+                super::display::d3d11_guest::WorkKind::Present,
+                super::display::d3d11_guest::WorkKind::Destroy,
+                super::display::d3d11_guest::WorkKind::DestroyInput,
+                super::display::d3d11_guest::WorkKind::DestroyInput,
+                super::display::d3d11_guest::WorkKind::DestroyInput,
+                super::display::d3d11_guest::WorkKind::Reset,
+            ];
+            if report.hlt_status != 0
+                || report.mode.width != 800
+                || report.mode.height != 600
+                || report.mode.stride != 3200
+                || report.mode.format != DISPLAY_FORMAT_BGRX8888
+                || report.mode_revision != 1
+                || frame.generation != 2
+                || frame.mode_change_count != 1
+                || report.present_epoch != 1
+                || report.draw_fence != 7
+                || report.present_fence != 8
+                || report.event_value != 8
+                || report.reset_epoch != 2
+                || report.display_doorbells != 2
+                || report.frame_generation != 2
+                || report.work.len() != 13
+                || report.work.iter().any(|work| work.status != 0)
+                || report.work.iter().any(|work| {
+                    matches!(
+                        work.kind,
+                        super::display::d3d11_guest::WorkKind::Target
+                            | super::display::d3d11_guest::WorkKind::Clear
+                            | super::display::d3d11_guest::WorkKind::Draw
+                            | super::display::d3d11_guest::WorkKind::Present
+                    ) && work.event_value != u64::from(work.fence)
+                })
+                || report
+                    .work
+                    .iter()
+                    .take(12)
+                    .enumerate()
+                    .any(|(index, work)| work.fence != index as u32 + 1)
+                || report.work.iter().map(|work| work.kind).ne(expected_work)
+            {
+                return Err(STATUS_INTERNAL_ERROR_I32);
+            }
+            use std::io::Write as _;
+            writeln!(
+                std::io::stderr().lock(),
+                "OD_GRAPHICS_DDI scene=8 epoch={} draw_fence={} present_fence={} event_value={} generation={} mode_change_count={} hlt_status={} steps={} commands={} publications={} reset_epoch={}",
+                report.present_epoch,
+                report.draw_fence,
+                report.present_fence,
+                report.event_value,
+                report.frame_generation,
+                report.mode_revision,
+                report.hlt_status,
+                report.steps,
+                report.work.len() - 1,
+                report.display_doorbells,
+                report.reset_epoch
+            )
+            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+            return Ok(Self {
+                lab: report.lab,
+                mode: report.mode,
+                mode_revision: report.mode_revision,
+                trace: OdGraphicsLabTraceV1 {
+                    scene: 8,
+                    epoch: report.present_epoch,
+                    draw_fence: report.draw_fence,
+                    present_fence: report.present_fence,
+                    event_value: report.event_value,
+                },
+                frame,
+                read_done: false,
+            });
+        }
+        #[cfg(not(od_graphics_lab_ddi))]
         if !(1..=7).contains(&scene) {
+            return Err(STATUS_INVALID_ARGUMENT_I32);
+        }
+        #[cfg(od_graphics_lab_ddi)]
+        if !(1..=8).contains(&scene) {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
         let clock_origin = Instant::now();
@@ -744,7 +844,12 @@ unsafe fn begin_entry(
         return STATUS_INVALID_ARGUMENT_I32;
     }
     unsafe { out_owner.write(ptr::null_mut()) };
-    if !(1..=7).contains(&scene)
+    let scene_valid = if cfg!(od_graphics_lab_ddi) {
+        (1..=8).contains(&scene)
+    } else {
+        (1..=7).contains(&scene)
+    };
+    if !scene_valid
         || gate_fd.is_some_and(|fd| !(scene == 3 || scene == 4) || fd < 4 || !valid_gate_socket(fd))
     {
         return STATUS_INVALID_ARGUMENT_I32;
@@ -871,6 +976,18 @@ mod tests {
             owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
             assert_eq!(
                 od_graphics_lab_display_begin_gated_v1(
+                    8,
+                    valid_fd,
+                    &mut owner,
+                    mode.as_mut_ptr(),
+                    trace.as_mut_ptr(),
+                ),
+                STATUS_INVALID_ARGUMENT_I32,
+            );
+            assert!(owner.is_null());
+            owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
+            assert_eq!(
+                od_graphics_lab_display_begin_gated_v1(
                     3,
                     -1,
                     &mut owner,
@@ -936,9 +1053,10 @@ mod tests {
                 STATUS_INVALID_ARGUMENT as i32
             );
             assert!(owner.is_null());
+            let invalid_scene = if cfg!(od_graphics_lab_ddi) { 9 } else { 8 };
             assert_eq!(
                 od_graphics_lab_display_begin_v1(
-                    8,
+                    invalid_scene,
                     &mut owner,
                     mode.as_mut_ptr(),
                     trace.as_mut_ptr()

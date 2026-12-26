@@ -5,6 +5,8 @@ Usage:
   python3 tests/system/graphics_lab_smoke.py [--vmhost PATH]
   python3 tests/system/graphics_lab_smoke.py --build
   python3 tests/system/graphics_lab_smoke.py --build --window
+  python3 tests/system/graphics_lab_smoke.py --ddi-only --build --window
+  python3 tests/system/graphics_lab_smoke.py --ddi-only --vmhost VMHOST --viewer VIEWER --window
   python3 tests/system/graphics_lab_smoke.py --vmhost ORDINARY_VMHOST --expect-unsupported
 
 The runner signs a temporary copy of the selected executable with the project's
@@ -34,6 +36,7 @@ DEFAULT_VMHOST = ROOT / "apps" / ".build" / "debug" / "od-vmhost"
 ENTITLEMENTS = ROOT / "apps" / "vmhost" / "Configuration" / "vmhost.entitlements"
 TIMEOUT = 90
 BUILD_TIMEOUT = 600
+DDI_TIMEOUT = 180
 CASES = (
     (1, 1, "191970"),  # RGB navy; B and R deliberately differ.
     (799, 599, "d83a21"),
@@ -76,13 +79,21 @@ def run(argv: list[str], *, timeout: int = TIMEOUT, env: dict[str, str] | None =
         raise Failure(f"{argv!r}: {error}") from error
 
 
-def build_vmhost(scratch: Path) -> tuple[Path, Path]:
+def build_vmhost(scratch: Path, *, ddi_only: bool = False) -> tuple[Path, Path]:
     """Build od-host, the opt-in VMHost, and the viewer into isolated scratch directories."""
     cargo_target = scratch / "cargo-target"
     swift_scratch = scratch / "swift"
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(cargo_target)
-    cargo = run(["cargo", "build", "--offline", "-p", "od-host", "--features", "graphics-lab"],
+    cargo_args = ["cargo", "build", "--offline", "-p", "od-host", "--features", "graphics-lab"]
+    swift_args = ["swift", "build", "--package-path", str(ROOT / "apps"), "--scratch-path", str(swift_scratch)]
+    if ddi_only:
+        image_path = env.get("OD_GRAPHICS_LAB_DDI_IMAGE")
+        check(image_path is not None and Path(image_path).is_absolute(),
+              "--build --ddi-only requires absolute OD_GRAPHICS_LAB_DDI_IMAGE in the build environment")
+        cargo_args.extend(["--jobs", "1"])
+        swift_args.extend(["--jobs", "1", "-Xswiftc", "-num-threads", "-Xswiftc", "1"])
+    cargo = run(cargo_args,
                 timeout=BUILD_TIMEOUT, env=env, cwd=ROOT)
     check(cargo.returncode == 0, f"cargo build failed: {(cargo.stderr or cargo.stdout).strip()[-2000:]}")
     host_library = cargo_target / "debug" / "libod_host.a"
@@ -90,16 +101,14 @@ def build_vmhost(scratch: Path) -> tuple[Path, Path]:
 
     env["OD_GRAPHICS_LAB_LIBRARY"] = str(host_library)
     swift = run(
-        ["swift", "build", "--package-path", str(ROOT / "apps"), "--scratch-path", str(swift_scratch),
-         "--product", "od-vmhost"],
+        [*swift_args, "--product", "od-vmhost"],
         timeout=BUILD_TIMEOUT, env=env, cwd=ROOT,
     )
     check(swift.returncode == 0, f"Swift build failed: {(swift.stderr or swift.stdout).strip()[-3000:]}")
     binary = swift_scratch / "debug" / "od-vmhost"
     check(binary.is_file(), f"build did not produce {binary}")
     viewer_build = run(
-        ["swift", "build", "--package-path", str(ROOT / "apps"), "--scratch-path", str(swift_scratch),
-         "--product", "open-desktop-display-viewer"],
+        [*swift_args, "--product", "open-desktop-display-viewer"],
         timeout=BUILD_TIMEOUT, env=env, cwd=ROOT,
     )
     check(viewer_build.returncode == 0,
@@ -233,13 +242,15 @@ def parse_fields(line: str, prefix: str, label: str) -> dict[str, int]:
 
 
 def expected_graphics_frame(scene: int, width: int = 800, height: int = 600) -> bytes:
-    check(scene in (1, 2, 3, 4, 5, 6, 7), f"unknown graphics scene {scene}")
+    check(scene in (1, 2, 3, 4, 5, 6, 7, 8), f"unknown graphics scene {scene}")
     output = bytearray(width * height * 4)
     inside_count = 0
     alternate_a = scene == 5
-    draws_triangle = scene in (2, 4, 6)
-    background = bytes((0xD0, 0x7A, 0x28, 0)) if alternate_a else bytes((112, 25, 25, 0))
-    foreground = bytes((0, 0, 255, 0)) if scene == 6 else bytes((0, 255, 255, 0))
+    draws_triangle = scene in (2, 4, 6, 8)
+    background = (bytes((112, 25, 25, 0)) if scene == 8 else
+                  bytes((0xD0, 0x7A, 0x28, 0)) if alternate_a else bytes((112, 25, 25, 0)))
+    foreground = bytes((0, 255, 255, 0)) if scene == 8 else (
+        bytes((0, 0, 255, 0)) if scene == 6 else bytes((0, 255, 255, 0)))
     for y in range(height):
         row = y * width * 4
         for x in range(width):
@@ -269,6 +280,117 @@ def compare_graphics_dump(output: Path, scene: int, profile: str) -> int:
         raise Failure(f"{profile}: {differences} differing bytes; first pixel x={pixel % 800} y={pixel // 800}, "
                       f"got {actual[pixel * 4:pixel * 4 + 4].hex()}, expected {expected[pixel * 4:pixel * 4 + 4].hex()}")
     return len(actual)
+
+
+def check_ddi_trace(lines: list[str], profile: str) -> dict[str, int]:
+    old_traces = [line for line in lines if line.startswith("OD_GRAPHICS_X86 ")]
+    check(not old_traces, f"{profile}: DDI scenario emitted obsolete x86 trace: {old_traces!r}")
+    traces = [line for line in lines if line.startswith("OD_GRAPHICS_DDI ")]
+    check(len(traces) == 1, f"{profile}: expected exactly one DDI owner trace, got {traces!r}")
+    trace = parse_fields(traces[0], "OD_GRAPHICS_DDI", profile)
+    expected = {"scene": 8, "epoch": 1, "draw_fence": 7, "present_fence": 8, "event_value": 8,
+                "generation": 2, "mode_change_count": 1, "hlt_status": 0, "commands": 12,
+                "publications": 2, "reset_epoch": 2}
+    check(set(trace) == set(expected) | {"steps"} and
+          all(trace.get(key) == value for key, value in expected.items()) and
+          type(trace.get("steps")) is int and trace["steps"] > 0,
+          f"{profile}: DDI owner trace mismatch: {trace}")
+    return trace
+
+
+def check_ddi_lab_trace(lines: list[str], profile: str) -> dict[str, int]:
+    traces = [line for line in lines if line.startswith("OD_GRAPHICS_LAB ")]
+    check(len(traces) == 1, f"{profile}: expected exactly one graphics-lab owner trace, got {traces!r}")
+    trace = parse_fields(traces[0], "OD_GRAPHICS_LAB", profile)
+    expected = {"scene": 8, "epoch": 1, "draw_fence": 7, "present_fence": 8, "event_value": 8,
+                "generation": 2, "mode_change_count": 1, "publish_status": 0, "read_status": 0}
+    check(trace == expected, f"{profile}: graphics-lab owner trace mismatch: {trace}")
+    return trace
+
+
+def ddi_runtime_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("OD_GRAPHICS_LAB_DDI_IMAGE", None)
+    return env
+
+
+def run_odft_ddi(viewer: Path, vmhost: Path, workdir: Path, *, window: bool) -> None:
+    profile = "graphics-x86-ddi"
+    runtime_env = ddi_runtime_env()
+    output = workdir / f"{profile}.bgrx"
+    result = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
+                  "--dump-frame", str(output)], timeout=DDI_TIMEOUT, env=runtime_env)
+    check(result.returncode == 0,
+          f"{profile}: viewer exit {result.returncode}: {(result.stderr or result.stdout).strip()[-2000:]}")
+    lines = result.stderr.splitlines()
+    owner = check_ddi_trace(lines, profile)
+    lab_owner = check_ddi_lab_trace(lines, profile)
+    viewer_lines = [line for line in lines if line.startswith("OD_GRAPHICS_VIEWER ")]
+    check(len(viewer_lines) == 1, f"{profile}: expected one viewer trace line, got {viewer_lines!r}")
+    observed = parse_fields(viewer_lines[0], "OD_GRAPHICS_VIEWER", profile)
+    check(observed == {"scene": 8, "generation": 2, "mode_change_count": 1, "vmhost_status": 0},
+          f"{profile}: viewer trace mismatch: {observed}")
+    check(observed["generation"] == lab_owner["generation"] and
+          observed["mode_change_count"] == lab_owner["mode_change_count"],
+          f"{profile}: viewer trace does not match graphics-lab owner")
+    actual_length = compare_graphics_dump(output, 8, profile)
+    print(f"{profile}: ODFT frame ok generation=2 mode_change_count=1 fence=8 bytes={actual_length}")
+
+    if window:
+        drawable = workdir / f"{profile}.drawable.bgrx"
+        visible = run([str(viewer), "--vmhost", str(vmhost), "--profile", profile,
+                       "--dump-drawable", str(drawable)], timeout=DDI_TIMEOUT, env=runtime_env)
+        check(visible.returncode == 0,
+              f"{profile}: drawable viewer exit {visible.returncode}: "
+              f"{(visible.stderr or visible.stdout).strip()[-2000:]}")
+        drawable_lines = [line for line in visible.stderr.splitlines()
+                          if line.startswith("OD_GRAPHICS_DRAWABLE ")]
+        check(len(drawable_lines) == 1,
+              f"{profile}: expected one drawable trace line, got {drawable_lines!r}")
+        drawable_lines_log = visible.stderr.splitlines()
+        check_ddi_trace(drawable_lines_log, f"{profile} drawable")
+        drawable_lab_owner = check_ddi_lab_trace(drawable_lines_log, f"{profile} drawable")
+        check(drawable_lab_owner == lab_owner,
+              f"{profile}: drawable graphics-lab owner trace differs from headless run")
+        drawable_trace = parse_fields(drawable_lines[0], "OD_GRAPHICS_DRAWABLE", profile)
+        check(drawable_trace == {"scene": 8, "generation": 2, "mode_change_count": 1,
+                                 "vmhost_status": 0, "width": 800, "height": 600, "presented": 1},
+              f"{profile}: drawable trace mismatch: {drawable_trace}")
+        drawable_length = compare_graphics_dump(drawable, 8, f"{profile} drawable")
+        print(f"{profile}: visible drawable ok generation=2 mode_change_count=1 presented=1 bytes={drawable_length}")
+
+
+def expect_ddi_unsupported(source: Path, viewer: Path, workdir: Path) -> None:
+    signed = workdir / "od-vmhost-ddi-negative"
+    identity = copy_and_sign(source, signed)
+    runtime_env = ddi_runtime_env()
+    parent, child = socket.socketpair()
+    try:
+        process = subprocess.Popen(
+            [str(signed), "--socket-fd", str(child.fileno()), "--display-smoke", "graphics-x86-ddi"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(child.fileno(),), env=runtime_env,
+        )
+        child.close()
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            process.communicate()
+            raise Failure("ordinary VMHost did not reject graphics-x86-ddi within 20 seconds") from error
+        check(process.returncode == 1 and "usage:" in stderr,
+              f"ordinary VMHost did not reject graphics-x86-ddi at profile validation: "
+              f"exit={process.returncode}, stderr={stderr!r}")
+        check(not stdout.strip(), "ordinary VMHost emitted output for unsupported DDI profile")
+    finally:
+        parent.close()
+        child.close()
+    for dump_option, suffix in (("--dump-frame", "frame"), ("--dump-drawable", "drawable")):
+        output = workdir / f"unsupported-ddi-{suffix}.bgrx"
+        result = run([str(viewer), "--vmhost", str(signed), "--profile", "graphics-x86-ddi",
+                      dump_option, str(output)], timeout=DDI_TIMEOUT, env=runtime_env)
+        check(result.returncode != 0, f"ordinary VMHost accepted graphics-x86-ddi {suffix} request")
+        check(not output.exists(), f"ordinary VMHost created DDI {suffix} dump")
+    print(f"ordinary VMHost rejection of graphics-x86-ddi: ok identity={identity['identifier']}")
 
 
 def check_x86_trace(lines: list[str], scene: int, guest_scene: int, present_fence: int, mode_change_count: int,
@@ -470,6 +592,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--build", action="store_true", help="build opt-in od-vmhost in an isolated temporary target")
     parser.add_argument("--expect-unsupported", action="store_true",
                         help="positive control: verify an ordinary VMHost rejects --graphics-lab")
+    parser.add_argument("--ddi-only", action="store_true",
+                        help="run only the opt-in scene-8 DDI viewer scenario")
     parser.add_argument("--window", action="store_true",
                         help="also run the visible drawable readback smoke (requires --build or --vmhost and --viewer)")
     args = parser.parse_args(argv)
@@ -480,18 +604,30 @@ def main(argv: list[str]) -> int:
               "--window is incompatible with --expect-unsupported")
         check(not args.window or args.build or (args.vmhost is not None and args.viewer is not None),
               "--window requires --build or both --vmhost and --viewer")
+        if args.ddi_only:
+            check(not args.expect_unsupported or not args.build,
+                  "--ddi-only --expect-unsupported requires a prebuilt ordinary VMHost")
+            check(not args.expect_unsupported or args.vmhost is not None,
+                  "--ddi-only --expect-unsupported requires --vmhost")
+            check(not args.expect_unsupported or args.viewer is not None,
+                  "--ddi-only --expect-unsupported requires --viewer")
+            check(args.expect_unsupported or args.build or (args.vmhost is not None and args.viewer is not None),
+                  "--ddi-only requires --build or both --vmhost and --viewer")
         with tempfile.TemporaryDirectory(prefix="graphics_lab_smoke_") as tmp:
             workdir = Path(tmp)
             if args.build:
-                source, viewer = build_vmhost(workdir / "build")
+                source, viewer = build_vmhost(workdir / "build", ddi_only=args.ddi_only)
             else:
                 source = args.vmhost or DEFAULT_VMHOST
                 viewer = args.viewer
                 check(viewer is None or args.vmhost is not None,
                       "--viewer requires an explicit --vmhost path")
             if args.expect_unsupported:
-                expect_unsupported(source, workdir)
-                if args.viewer is not None:
+                if args.ddi_only:
+                    expect_ddi_unsupported(source, args.viewer, workdir)
+                else:
+                    expect_unsupported(source, workdir)
+                if args.viewer is not None and not args.ddi_only:
                     expect_graphics_profile_unsupported(source, args.viewer, workdir)
                 return 0
 
@@ -499,6 +635,10 @@ def main(argv: list[str]) -> int:
             identity = copy_and_sign(source, signed)
             print(f"signature ok identifier={identity['identifier']} signature={identity['signature']} "
                   f"flags={identity['flags']}")
+            if args.ddi_only:
+                run_odft_ddi(viewer, signed, workdir, window=args.window)
+                print("graphics DDI smoke ok")
+                return 0
             run_partial_hello_timeout(signed)
             run_cli_rejections(signed, workdir)
             run_positive(signed, workdir)

@@ -6,6 +6,8 @@
 //! display or WDDM path.
 
 pub(super) mod client;
+#[cfg(all(target_os = "macos", any(test, od_graphics_lab_ddi)))]
+pub(super) mod d3d11_guest;
 
 use od_isa::{
     AccessContext, AccessOrigin, GuestMemory, InstructionMode, LongModeState, MemoryError,
