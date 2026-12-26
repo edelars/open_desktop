@@ -1,0 +1,284 @@
+#include "../drivers/display/src/odgx.h"
+
+#define TEST_MAGIC 0x00u
+#define TEST_VERSION 0x04u
+#define TEST_STATE 0x08u
+#define TEST_EPOCH 0x0cu
+#define TEST_SELECT 0x10u
+#define TEST_ACTION 0x18u
+#define TEST_RESULT 0x1cu
+#define TEST_SLOT 0x20u
+#define TEST_FENCE 0x24u
+#define TEST_STATUS 0x28u
+#define TEST_ID 0x40u
+#define TEST_OP 0x44u
+#define TEST_OBJECT 0x48u
+#define TEST_IMAGE 0x200000u
+#define TEST_WORDS 8u
+
+typedef struct {
+    uint32_t regs[TEST_WORDS * 16u];
+    uint32_t image[TEST_WORDS];
+    uint32_t submitted_id;
+    uint32_t submitted_op;
+    uint32_t submitted_object;
+    uint32_t ack_count;
+    uint32_t image_count;
+    uint32_t staged_bytes;
+    uint32_t hold_submit;
+    uint32_t reset_stuck;
+    uint32_t reset_action_count;
+    uint64_t ticks;
+} TEST_BUS;
+
+static uint32_t test_read32(void *opaque, uint32_t offset)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    if (offset >= TEST_IMAGE && offset < TEST_IMAGE + sizeof(bus->image)) {
+        return bus->image[(offset - TEST_IMAGE) / 4u];
+    }
+    return bus->regs[offset / 4u];
+}
+
+static void test_write32(void *opaque, uint32_t offset, uint32_t value)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    bus->regs[offset / 4u] = value;
+    if (offset != TEST_ACTION) {
+        return;
+    }
+    if (value == 1u) {
+        bus->regs[TEST_STATE / 4u] = 1u;
+        bus->regs[TEST_RESULT / 4u] = ODGX_OK;
+    } else if (value == 2u) {
+        bus->submitted_id = bus->regs[TEST_ID / 4u];
+        bus->submitted_op = bus->regs[TEST_OP / 4u];
+        bus->submitted_object = bus->regs[TEST_OBJECT / 4u];
+        bus->regs[TEST_FENCE / 4u] = bus->submitted_id;
+        bus->regs[TEST_SLOT / 4u] = bus->hold_submit != 0u ? 1u : 2u;
+        bus->regs[TEST_STATUS / 4u] = ODGX_OK;
+        bus->regs[TEST_RESULT / 4u] = ODGX_OK;
+    } else if (value == 3u) {
+        ++bus->ack_count;
+        bus->regs[TEST_SLOT / 4u] = 0u;
+        bus->regs[TEST_RESULT / 4u] = ODGX_OK;
+    } else if (value == 4u) {
+        ++bus->reset_action_count;
+        ++bus->regs[TEST_EPOCH / 4u];
+        bus->regs[TEST_STATE / 4u] = bus->reset_stuck != 0u ? 3u : 0u;
+        bus->regs[TEST_SLOT / 4u] = 0u;
+        bus->regs[TEST_RESULT / 4u] = ODGX_OK;
+    }
+}
+
+static void test_barrier(void *opaque)
+{
+    (void)opaque;
+}
+
+static int test_stage_copy(void *opaque, uint64_t gpa, const void *source,
+                           uint32_t bytes)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    (void)gpa;
+    (void)source;
+    bus->staged_bytes = bytes;
+    return 1;
+}
+
+static uint64_t test_ticks(void *opaque)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    return bus->ticks++;
+}
+
+static void test_wait(void *opaque)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    ++bus->ticks;
+}
+
+static void test_image_ready(void *opaque, const uint32_t *pixels,
+                             uint32_t width, uint32_t height, uint32_t stride)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    if (pixels[0] == 0x00191970u && width == 2u && height == 2u && stride == 8u) {
+        ++bus->image_count;
+    }
+}
+
+int main(void)
+{
+    TEST_BUS bus = {0};
+    ODGX_CONTEXT context;
+    ODGX_IO io = {0};
+    ODGX_REQUEST request = {0};
+    uint32_t scratch[4] = {0};
+    int result;
+
+    bus.regs[TEST_MAGIC / 4u] = 0x5847444fu;
+    bus.regs[TEST_VERSION / 4u] = ODGX_VERSION;
+    bus.regs[TEST_EPOCH / 4u] = 1u;
+    bus.image[0] = 0x00191970u;
+    bus.image[1] = 0x00191970u;
+    bus.image[2] = 0x00191970u;
+    bus.image[3] = 0x00191970u;
+    io.context = &bus;
+    io.read32 = test_read32;
+    io.write32 = test_write32;
+    io.barrier = test_barrier;
+    io.stage_copy = test_stage_copy;
+    io.staging_gpa = 0x100000u;
+    io.staging_bytes = ODGX_MAX_SHADER_BYTES;
+    io.ticks = test_ticks;
+    io.wait = test_wait;
+    io.timeout_ticks = 100u;
+    io.image_ready = test_image_ready;
+    if (!OdGxInit(&context, &io, 0x1234u)) {
+        return 1;
+    }
+
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 1u;
+    result = OdGxExecute(&context, 0x9999u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_NOT_OWNER) {
+        return 2;
+    }
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK || request.result_epoch != 1u) {
+        return 3;
+    }
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_BAD_STATE) {
+        return 8;
+    }
+
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_TARGET;
+    request.epoch = 1u;
+    request.a = 2u;
+    request.b = 2u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK || request.result_handle.id != 1u ||
+        request.result_handle.epoch != 1u || bus.submitted_object != 1u ||
+        bus.ack_count != 1u) {
+        return 4;
+    }
+
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_PRESENT;
+    request.epoch = 1u;
+    request.object = (ODGX_HANDLE){1u, 1u};
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, scratch, 4u);
+    if (!result || request.status != ODGX_OK || request.result_bytes != 16u ||
+        request.result_stride != 8u || bus.image_count != 1u ||
+        bus.ack_count != 2u) {
+        return 5;
+    }
+
+    bus.hold_submit = 1u;
+    io.timeout_ticks = 2u;
+    context.io.timeout_ticks = 2u;
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_CLEAR;
+    request.epoch = 1u;
+    request.object = (ODGX_HANDLE){1u, 1u};
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_TIMEOUT || context.pending_active == 0u ||
+        bus.ack_count != 2u) {
+        return 6;
+    }
+    request.operation = ODGX_OP_PRESENT;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, scratch, 4u);
+    if (result || request.status != ODGX_BUSY) {
+        return 9;
+    }
+
+    bus.regs[TEST_SLOT / 4u] = 2u;
+    bus.reset_stuck = 1u;
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_RESET;
+    request.epoch = 1u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_TIMEOUT || context.pending_active != 0u ||
+        context.reset_inflight == 0u || context.epoch != 2u ||
+        bus.ack_count != 3u || bus.reset_action_count != 1u) {
+        return 10;
+    }
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 2u;
+    bus.regs[TEST_STATE / 4u] = 0u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_BAD_STATE ||
+        bus.regs[TEST_STATE / 4u] != 0u || bus.reset_action_count != 1u) {
+        return 16;
+    }
+    request.operation = ODGX_OP_RESET;
+    request.epoch = 1u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK || request.result_epoch != 2u ||
+        request.fence != 0u || bus.reset_action_count != 1u) {
+        return 11;
+    }
+
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 2u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK || request.result_epoch != 2u) {
+        return 12;
+    }
+    bus.reset_stuck = 0u;
+    if (OdGxStop(&context, 0x9999u)) {
+        return 13;
+    }
+    if (!OdGxStop(&context, 0x1234u) || context.owner_token != 0x1234u ||
+        context.opened != 0u || bus.regs[TEST_STATE / 4u] != 0u) {
+        return 14;
+    }
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 3u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK || request.result_epoch != 3u) {
+        return 15;
+    }
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_CLEAR;
+    request.epoch = 3u;
+    request.object = (ODGX_HANDLE){1u, 1u};
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_BAD_OBJECT || context.opened == 0u) {
+        return 17;
+    }
+    {
+        uint32_t actions_before_external_reset = bus.reset_action_count;
+        bus.regs[TEST_EPOCH / 4u] = 4u;
+        bus.regs[TEST_STATE / 4u] = 0u;
+        if (!OdGxStop(&context, 0x1234u) || context.opened != 0u ||
+            context.pending_active != 0u || bus.reset_action_count != actions_before_external_reset) {
+            return 18;
+        }
+    }
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 4u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (!result || request.status != ODGX_OK) {
+        return 19;
+    }
+    bus.regs[TEST_EPOCH / 4u] = 5u;
+    bus.regs[TEST_STATE / 4u] = 0u;
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_RESET;
+    request.epoch = 4u;
+    result = OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u);
+    if (result || request.status != ODGX_STALE_EPOCH || context.opened != 0u ||
+        context.target_id != 0u || context.epoch != 5u) {
+        return 20;
+    }
+    if (!OdGxStop(&context, 0x1234u)) {
+        return 7;
+    }
+    return 0;
+}

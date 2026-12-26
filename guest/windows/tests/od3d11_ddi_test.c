@@ -1,0 +1,296 @@
+#include <stdint.h>
+#include "../drivers/display/src/od3d11_ddi.h"
+#include "od3d11_ddi_test.h"
+
+typedef struct {
+    OD3D11_DISPATCH dispatch;
+    void *context;
+    uint32_t dispatch_calls;
+    uint32_t error_calls;
+    HRESULT last_error;
+} OD3D11_DDI_TEST_CONTEXT;
+
+static int APIENTRY od3d11_test_dispatch(void *opaque, ODGX_REQUEST *request,
+                                         const void *payload)
+{
+    OD3D11_DDI_TEST_CONTEXT *test = (OD3D11_DDI_TEST_CONTEXT *)opaque;
+    ++test->dispatch_calls;
+    return test->dispatch(test->context, request, payload);
+}
+
+static VOID APIENTRY od3d11_test_set_error(D3D10DDI_HRTCORELAYER handle,
+                                           HRESULT error)
+{
+    OD3D11_DDI_TEST_CONTEXT *test =
+        (OD3D11_DDI_TEST_CONTEXT *)handle.handle;
+    ++test->error_calls;
+    test->last_error = error;
+}
+
+static int od3d11_test_rejected(OD3D11_DDI_TEST_CONTEXT *test,
+                                uint32_t calls_before,
+                                uint32_t errors_before)
+{
+    return test->dispatch_calls == calls_before &&
+           test->error_calls == errors_before + 1u &&
+           test->last_error != S_OK;
+}
+
+static void od3d11_test_zero(void *memory, SIZE_T bytes)
+{
+    BYTE *out = (BYTE *)memory;
+    SIZE_T i;
+    for (i = 0; i < bytes; ++i) out[i] = 0;
+}
+
+int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
+                     uint32_t initial_epoch, const void *vertices,
+                     uint32_t vertex_bytes, const void *vertex_tokens,
+                     uint32_t vertex_token_bytes, const void *pixel_tokens,
+                     uint32_t pixel_token_bytes,
+                     OD3D11_DDI_TEST_RESULT *result)
+{
+    D3D11DDI_DEVICEFUNCS funcs = {0};
+    DXGI_DDI_BASE_FUNCTIONS dxgi_funcs = {0};
+    DXGI_DDI_BASE_ARGS dxgi_args = {0};
+    D3D11DDI_CORELAYER_DEVICECALLBACKS callbacks = {0};
+    D3D10DDIARG_CREATEDEVICE create_device = {0};
+    D3D10DDI_HDEVICE device_handle = {0};
+    D3D10DDI_HRESOURCE target_handle = {0};
+    D3D10DDI_HRESOURCE vertex_handle = {0};
+    D3D10DDI_HRENDERTARGETVIEW view_handle = {0};
+    D3D10DDI_HSHADER vs_handle = {0};
+    D3D10DDI_HSHADER ps_handle = {0};
+    D3D11DDIARG_CREATERESOURCE resource_args = {0};
+    D3D10DDI_MIPINFO mip = {0};
+    D3D10_DDIARG_SUBRESOURCE_UP initial = {0};
+    D3D10DDIARG_CREATERENDERTARGETVIEW view_args = {0};
+    DXGI_DDI_ARG_PRESENT present = {0};
+    D3D11DDI_DEVICEFUNCS *device_funcs;
+    OD3D11_DDI_TEST_CONTEXT test = {0};
+    union { uintptr_t alignment; BYTE bytes[4096]; } device_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } rejected_target_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } target_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } vertex_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } view_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } vs_storage;
+    union { uintptr_t alignment; BYTE bytes[64]; } ps_storage;
+    UINT vs_copy[ODGX_MAX_SHADER_BYTES / sizeof(UINT)];
+    UINT ps_copy[ODGX_MAX_SHADER_BYTES / sizeof(UINT)];
+    UINT token_index;
+    const BYTE *token_bytes;
+    UINT calls_before;
+    UINT errors_before;
+    FLOAT clear_color[4] = {25.0f / 255.0f, 25.0f / 255.0f,
+                            112.0f / 255.0f, 1.0f};
+    HRESULT status;
+    SIZE_T device_bytes;
+    uint32_t device_destroyed = 0u;
+
+    if (result == NULL || dispatch == NULL || vertices == NULL ||
+        vertex_bytes != 36u || vertex_tokens == NULL ||
+        vertex_token_bytes == 0u || vertex_token_bytes % sizeof(UINT) != 0u ||
+        pixel_tokens == NULL || pixel_token_bytes < 3u * sizeof(UINT) ||
+        pixel_token_bytes > ODGX_MAX_SHADER_BYTES ||
+        pixel_token_bytes % sizeof(UINT) != 0u || initial_epoch == 0u ||
+        vertex_token_bytes < 3u * sizeof(UINT) ||
+        vertex_token_bytes > ODGX_MAX_SHADER_BYTES ||
+        vertex_token_bytes % sizeof(UINT) != 0u) {
+        return -1;
+    }
+    result->status = (uint32_t)E_INVALIDARG;
+    result->rejected_status = (uint32_t)S_OK;
+    test.dispatch = dispatch;
+    test.context = context;
+    test.dispatch_calls = 0u;
+    test.error_calls = 0u;
+    test.last_error = S_OK;
+
+    device_bytes = Od3D11TestCalcPrivateDeviceSize();
+    if (device_bytes == 0 || device_bytes > sizeof(device_storage.bytes)) return -2;
+    callbacks.pfnSetErrorCb = od3d11_test_set_error;
+    device_handle.pDrvPrivate = device_storage.bytes;
+    dxgi_args.pDXGIDDIBaseFunctions = &dxgi_funcs;
+    create_device.Interface = D3D11_0_DDI_INTERFACE_VERSION;
+    create_device.p11DeviceFuncs = &funcs;
+    create_device.DXGIBaseDDI = dxgi_args;
+    create_device.hDrvDevice = device_handle;
+    create_device.hRTCoreLayer.handle = &test;
+    create_device.p11UMCallbacks = &callbacks;
+    status = Od3D11TestCreateDevice(&create_device, &test,
+                                    od3d11_test_dispatch, initial_epoch);
+    if (status != S_OK) {
+        result->status = (uint32_t)status;
+        return -3;
+    }
+    device_funcs = create_device.p11DeviceFuncs;
+    token_bytes = (const BYTE *)vertex_tokens;
+    for (token_index = 0; token_index < vertex_token_bytes; ++token_index)
+        ((BYTE *)vs_copy)[token_index] = token_bytes[token_index];
+    token_bytes = (const BYTE *)pixel_tokens;
+    for (token_index = 0; token_index < pixel_token_bytes; ++token_index)
+        ((BYTE *)ps_copy)[token_index] = token_bytes[token_index];
+    if (vs_copy[1] != vertex_token_bytes / sizeof(UINT) ||
+        ps_copy[1] != pixel_token_bytes / sizeof(UINT)) goto failed;
+
+    /* Initial data on a render target is unsupported and must not reach KMD. */
+    od3d11_test_zero(&resource_args, sizeof(resource_args));
+    mip.TexelWidth = 800u;
+    mip.TexelHeight = 600u;
+    mip.TexelDepth = 1u;
+    resource_args.pMipInfoList = &mip;
+    resource_args.pInitialDataUP = &initial;
+    resource_args.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+    resource_args.Usage = D3D10_DDI_USAGE_DEFAULT;
+    resource_args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+    resource_args.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    resource_args.SampleDesc.Count = 1u;
+    resource_args.MipLevels = 1u;
+    resource_args.ArraySize = 1u;
+    target_handle.pDrvPrivate = rejected_target_storage.bytes;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnCreateResource(device_handle, &resource_args,
+                                    target_handle, (D3D10DDI_HRTRESOURCE){0});
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    test.last_error = S_OK;
+
+    resource_args.pInitialDataUP = NULL;
+    target_handle.pDrvPrivate = target_storage.bytes;
+    device_funcs->pfnCreateResource(device_handle, &resource_args,
+                                    target_handle, (D3D10DDI_HRTRESOURCE){0});
+    if (test.last_error != S_OK) goto failed;
+
+    od3d11_test_zero(&resource_args, sizeof(resource_args));
+    mip.TexelWidth = 36u;
+    mip.TexelHeight = 1u;
+    mip.TexelDepth = 1u;
+    initial.pSysMem = (void *)vertices;
+    initial.SysMemPitch = 36u;
+    resource_args.pMipInfoList = &mip;
+    resource_args.pInitialDataUP = &initial;
+    resource_args.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+    resource_args.Usage = D3D10_DDI_USAGE_IMMUTABLE;
+    resource_args.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
+    resource_args.Format = DXGI_FORMAT_UNKNOWN;
+    resource_args.MipLevels = 1u;
+    resource_args.ArraySize = 1u;
+    resource_args.ByteStride = 0u;
+    vertex_handle.pDrvPrivate = vertex_storage.bytes;
+    device_funcs->pfnCreateResource(device_handle, &resource_args,
+                                    vertex_handle, (D3D10DDI_HRTRESOURCE){0});
+    if (test.last_error != S_OK) goto failed;
+
+    vs_handle.pDrvPrivate = vs_storage.bytes;
+    ps_handle.pDrvPrivate = ps_storage.bytes;
+    device_funcs->pfnCreateVertexShader(device_handle, vs_copy,
+                                        vs_handle, (D3D10DDI_HRTSHADER){0}, NULL);
+    if (test.last_error != S_OK) goto failed;
+    device_funcs->pfnCreatePixelShader(device_handle, ps_copy,
+                                       ps_handle, (D3D10DDI_HRTSHADER){0}, NULL);
+    if (test.last_error != S_OK) goto failed;
+
+    view_args.hDrvResource = target_handle;
+    view_args.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    view_args.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+    view_args.Tex2D.MipSlice = 1u;
+    view_args.Tex2D.FirstArraySlice = 0u;
+    view_args.Tex2D.ArraySize = 1u;
+    view_handle.pDrvPrivate = view_storage.bytes;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnCreateRenderTargetView(device_handle, &view_args,
+                                            view_handle,
+                                            (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    test.last_error = S_OK;
+    view_args.Tex2D.MipSlice = 0u;
+    view_args.Tex2D.FirstArraySlice = 1u;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnCreateRenderTargetView(device_handle, &view_args,
+                                            view_handle,
+                                            (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    test.last_error = S_OK;
+    view_args.Tex2D.FirstArraySlice = 0u;
+    view_args.Tex2D.ArraySize = 2u;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnCreateRenderTargetView(device_handle, &view_args,
+                                            view_handle,
+                                            (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    test.last_error = S_OK;
+    view_args.Tex2D.ArraySize = 1u;
+    device_funcs->pfnCreateRenderTargetView(device_handle, &view_args,
+                                            view_handle,
+                                            (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    if (test.last_error != S_OK) goto failed;
+
+    device_funcs->pfnClearRenderTargetView(device_handle, view_handle, clear_color);
+    if (test.last_error != S_OK) goto failed;
+    present.hDevice = (UINT_PTR)device_handle.pDrvPrivate;
+    present.hSurfaceToPresent = (UINT_PTR)target_handle.pDrvPrivate;
+    if (create_device.DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnPresent(&present) != S_OK)
+        goto failed;
+
+    device_funcs->pfnIaSetVertexBuffers(device_handle, 0u, 1u, &vertex_handle,
+                                        (const UINT[]){12u}, (const UINT[]){0u});
+    device_funcs->pfnVsSetShader(device_handle, vs_handle);
+    device_funcs->pfnPsSetShader(device_handle, ps_handle);
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnDraw(device_handle, 3u, 0u);
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_FAIL) goto failed;
+    test.last_error = S_OK;
+
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnIaSetTopology(
+        device_handle, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINELIST);
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    test.last_error = S_OK;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnDraw(device_handle, 3u, 0u);
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_FAIL) goto failed;
+    test.last_error = S_OK;
+
+    device_funcs->pfnIaSetTopology(
+        device_handle, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (test.last_error != S_OK) goto failed;
+    calls_before = test.dispatch_calls;
+    errors_before = test.error_calls;
+    device_funcs->pfnDraw(device_handle, 4u, 0u);
+    if (!od3d11_test_rejected(&test, calls_before, errors_before) ||
+        test.last_error != E_NOTIMPL) goto failed;
+    result->rejected_status = (uint32_t)ODGX_UNSUPPORTED;
+    test.last_error = S_OK;
+    device_funcs->pfnDraw(device_handle, 3u, 0u);
+    if (test.last_error != S_OK) goto failed;
+    if (create_device.DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnPresent(&present) != S_OK)
+        goto failed;
+
+    test.last_error = S_OK;
+    errors_before = test.error_calls;
+    device_funcs->pfnDestroyDevice(device_handle);
+    device_destroyed = 1u;
+    if (test.error_calls != errors_before || test.last_error != S_OK) goto failed;
+    result->status = (uint32_t)S_OK;
+    return 0;
+
+failed:
+    result->status = (uint32_t)E_FAIL;
+    result->rejected_status = (uint32_t)test.last_error;
+    if (device_destroyed == 0u && funcs.pfnDestroyDevice != NULL)
+        funcs.pfnDestroyDevice(device_handle);
+    return -4;
+}

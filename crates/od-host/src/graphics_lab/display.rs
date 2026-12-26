@@ -1169,6 +1169,8 @@ mod tests {
     }
 
     mod allocations;
+    #[cfg(target_os = "macos")]
+    mod d3d11;
     mod lifetime;
     mod recovery;
 }
