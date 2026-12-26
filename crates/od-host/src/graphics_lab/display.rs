@@ -1169,5 +1169,6 @@ mod tests {
     }
 
     mod allocations;
+    mod lifetime;
     mod recovery;
 }

@@ -4,7 +4,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+@class ODGraphicsLabMetalProbe;
+
 @interface ODGraphicsLabMetalShaderEntry : NSObject
+@property(nonatomic, strong) ODGraphicsLabMetalProbe *probe;
 @property(nonatomic, strong) NSData *tokenBytes;
 @property(nonatomic, strong) NSData *mslBytes;
 @property(nonatomic) uint64_t keyHint;
@@ -14,6 +17,7 @@
 @end
 
 @interface ODGraphicsLabMetalPipelineEntry : NSObject
+@property(nonatomic, strong) ODGraphicsLabMetalProbe *probe;
 @property(nonatomic, strong) NSData *vertexTokenBytes;
 @property(nonatomic, strong) NSData *fragmentTokenBytes;
 @property(nonatomic, strong) NSData *vertexMslBytes;

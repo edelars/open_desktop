@@ -1,5 +1,6 @@
 //! S10B-07 recovery checks: one real Metal context per independent display lab.
 
+use super::lifetime::{Probe, Snapshot};
 use super::*;
 use od_machine::graphics_lab::{
     GraphicsCompletion, GraphicsOperation, GraphicsState, GraphicsStatus, GraphicsWork,
@@ -34,22 +35,20 @@ unsafe extern "C" {
     fn od_graphics_lab_metal_fail_next_command_for_test(context: *mut NativeContext);
 }
 
-struct Context(*mut NativeContext);
+struct Context(*mut NativeContext, Probe);
 
 impl Context {
     fn new() -> Self {
+        let probe = Probe::new();
         let mut context = ptr::null_mut();
-        assert_eq!(
-            unsafe { super::super::super::od_graphics_lab_metal_create(&mut context) },
-            0
-        );
+        assert_eq!(probe.create_context(0, &mut context), 0);
         assert!(!context.is_null());
         assert_eq!(unsafe { od_graphics_lab_metal_retired(context) }, 1);
         assert_eq!(
             unsafe { od_graphics_lab_metal_event_value_for_test(context) },
             0
         );
-        Self(context)
+        Self(context, probe)
     }
 
     fn retired(&self) -> bool {
@@ -87,10 +86,34 @@ impl Drop for Context {
     }
 }
 
+fn assert_probe_released(label: &str, snapshot: Snapshot) {
+    assert_eq!(
+        snapshot.created, snapshot.released,
+        "{label}: resource counts"
+    );
+    assert_eq!(snapshot.alive, 0, "{label}: live Metal handles");
+    assert_eq!(snapshot.created[0], 1, "{label}: context was observed");
+    assert_eq!(snapshot.released[0], 1, "{label}: context was released");
+    assert_eq!(
+        snapshot.commits, snapshot.callbacks,
+        "{label}: callbacks retired"
+    );
+    eprintln!(
+        "probe {label}: created={:?} released={:?} seen={:#x} alive={:#x} commits={} callbacks={}",
+        snapshot.created,
+        snapshot.released,
+        snapshot.seen,
+        snapshot.alive,
+        snapshot.commits,
+        snapshot.callbacks,
+    );
+}
+
 struct RecoveryOwner {
     lab: DisplayGraphicsLab,
     context: Option<Context>,
     created_contexts: u32,
+    retired_probes: Vec<Probe>,
 }
 
 impl RecoveryOwner {
@@ -103,6 +126,7 @@ impl RecoveryOwner {
             lab,
             context: Some(context),
             created_contexts: 1,
+            retired_probes: Vec::new(),
         }
     }
 
@@ -113,6 +137,7 @@ impl RecoveryOwner {
             lab,
             context: Some(context),
             created_contexts: 1,
+            retired_probes: Vec::new(),
         }
     }
 
@@ -131,11 +156,13 @@ impl RecoveryOwner {
         {
             return false;
         }
+        self.retired_probes.push(self.context().1.clone());
         drop(self.context.take());
         let context = Context::new();
         self.created_contexts += 1;
         self.lab.graphics.tick_to(now_ms(&self.lab)).unwrap();
         if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08) != GraphicsState::Resetting as u32 {
+            self.retired_probes.push(context.1.clone());
             drop(context);
             return false;
         }
@@ -144,6 +171,7 @@ impl RecoveryOwner {
         self.lab.graphics.set_backend_ready(true);
         self.lab.graphics.tick_to(now_ms(&self.lab)).unwrap();
         if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08) != GraphicsState::Resetting as u32 {
+            self.retired_probes.push(self.context().1.clone());
             drop(self.context.take());
             return false;
         }
@@ -153,6 +181,39 @@ impl RecoveryOwner {
                 .complete(reset.key, GraphicsCompletion::ok())
         );
         true
+    }
+
+    fn release_disabled_context_if_retired(&mut self) -> bool {
+        if super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08) != GraphicsState::Disabled as u32 {
+            return false;
+        }
+        let Some(context) = self.context.as_ref() else {
+            return false;
+        };
+        if !context.retired() {
+            return false;
+        }
+        self.retired_probes.push(self.context().1.clone());
+        drop(self.context.take());
+        true
+    }
+
+    fn assert_retired_probes(&mut self, label: &str) {
+        for (index, probe) in self.retired_probes.drain(..).enumerate() {
+            let snapshot = probe.wait_released();
+            assert_probe_released(&format!("{label} context {index}"), snapshot);
+            eprintln!(
+                "queue {label}: state={} epoch={} result={} slot={} fence={} status={} fault={} last={}",
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x08),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x0c),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x1c),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x20),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x24),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x28),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x2c),
+                super::read_reg(&mut self.lab.bus, LAB_BASE + 0x30),
+            );
+        }
     }
 
     fn wait_and_finish_reset(&mut self, reset: &GraphicsWork) -> bool {
@@ -542,6 +603,7 @@ fn run_signal_loss_case(scene: u32, loss_state: u32) {
     assert!(elapsed_ms(&owner.lab) >= reset_started_ms);
     assert_eq!(owner.created_contexts, 2);
     assert_eq!(owner.context().event_value(), 0);
+    owner.assert_retired_probes("guest signal-loss reset");
     assert_eq!(
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
         GraphicsState::Off as u32
@@ -646,6 +708,7 @@ fn lost_commit_retires_before_recreate_and_keeps_other_machine_live() {
     assert!(first.wait_and_finish_reset(&reset));
     assert_eq!(first.created_contexts, 2);
     assert_eq!(first.context().event_value(), 0);
+    first.assert_retired_probes("two-machine recovery");
     assert_frame_b(&mut first.lab, 2);
 
     super::open(&mut first.lab);
@@ -684,7 +747,12 @@ fn lost_commit_retires_before_recreate_and_keeps_other_machine_live() {
     );
     super::ack(&mut first.lab, 9);
 
+    let first_current_probe = first.context().1.clone();
     drop(first);
+    assert_probe_released(
+        "first machine final context",
+        first_current_probe.wait_released(),
+    );
     assert_eq!(second.created_contexts, 1);
     super::write_submit_full(&mut second.lab, 9, 6, 1, [4, 5, 6], 0, 0);
     let repeat_draw = super::submit_prepared_work(&mut second.lab);
@@ -698,6 +766,9 @@ fn lost_commit_retires_before_recreate_and_keeps_other_machine_live() {
     super::ack(&mut second.lab, 9);
     publish_b(&mut second.lab, second.context.as_ref().unwrap(), 10);
     assert_eq!(second.created_contexts, 1);
+    let neighbor_snapshot = second.context().1.snapshot();
+    assert_eq!(neighbor_snapshot.created[0], 1);
+    assert_eq!(neighbor_snapshot.released[0], 0);
 }
 
 #[test]
@@ -779,6 +850,7 @@ fn committed_command_failure_retires_and_recovers_guest_frame_without_publicatio
     assert!(owner.wait_and_finish_reset(&reset));
     assert_eq!(owner.created_contexts, 2);
     assert_eq!(owner.context().event_value(), 0);
+    owner.assert_retired_probes("command failure reset");
     assert!(
         !owner
             .lab
@@ -825,6 +897,7 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
     assert!(owner.finish_reset_after_cpu_delay(&reset, start_ms, RESET_TIMEOUT_MS - 1));
     assert_eq!(owner.created_contexts, 2);
     assert_eq!(owner.context().event_value(), 0);
+    owner.assert_retired_probes("1999 ms reset");
     assert_eq!(
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
         GraphicsState::Off as u32
@@ -841,9 +914,25 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
         B_MODE.height,
     );
     assert_eq!(owner.context().event_value(), 1);
+    let target_probe = owner.context().1.snapshot();
+    assert_eq!(
+        target_probe.created[4], 1,
+        "one TARGET creates one retirement ticket"
+    );
+    assert_eq!(target_probe.commits, 1);
+    assert_eq!(target_probe.callbacks, 1);
     wait_context_retired(owner.context.as_ref().unwrap());
     owner.context().hold_retirement(true);
     let held_context = owner.context.as_ref().unwrap().0;
+    let held_snapshot = owner.context().1.snapshot();
+    assert_eq!(held_snapshot.created[0], 1);
+    assert_eq!(held_snapshot.released[0], 0);
+    assert_eq!(
+        held_snapshot.alive & 1,
+        1,
+        "held TARGET texture is retained"
+    );
+    let frame_before_disabled_reset = owner.lab.display.frame_generation();
     let (disabled_reset, disabled_start) = begin_reset(&mut owner.lab);
     owner.lab.graphics.external_reset(); // must not restart the 2000 ms timer
     assert!(!owner.finish_reset_after_cpu_delay(
@@ -854,6 +943,17 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
     assert_eq!(owner.context.as_ref().unwrap().0, held_context);
     assert_eq!(owner.context().event_value(), 1);
     assert_eq!(owner.created_contexts, 2);
+    let held_after_1999 = owner.context().1.snapshot();
+    assert_eq!(held_after_1999.created, held_snapshot.created);
+    assert_eq!(held_after_1999.commits, held_snapshot.commits);
+    assert_eq!(held_after_1999.seen, held_snapshot.seen);
+    assert_eq!(held_after_1999.released[0], 0);
+    assert_eq!(held_after_1999.released[4], 0);
+    assert_eq!(
+        held_after_1999.alive & 1,
+        1,
+        "held TARGET texture remains live"
+    );
     assert_eq!(
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
         GraphicsState::Resetting as u32
@@ -864,6 +964,7 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
         super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
         GraphicsState::Disabled as u32
     );
+    assert!(!owner.release_disabled_context_if_retired());
     owner.context().hold_retirement(false);
     assert!(!owner.finish_reset_after_cpu_delay(&disabled_reset, disabled_start, RESET_TIMEOUT_MS));
     assert!(
@@ -875,5 +976,31 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
     assert_eq!(owner.context.as_ref().unwrap().0, held_context);
     assert_eq!(owner.context().event_value(), 1);
     assert_eq!(owner.created_contexts, 2);
+    let held_after_2000 = owner.context().1.snapshot();
+    assert_eq!(held_after_2000.created, held_snapshot.created);
+    assert_eq!(held_after_2000.commits, held_snapshot.commits);
+    assert_eq!(held_after_2000.seen, held_snapshot.seen);
+    assert_eq!(held_after_2000.released[0], 0);
+    assert_eq!(held_after_2000.released[4], 0);
+    assert_eq!(
+        held_after_2000.alive & 1,
+        1,
+        "held TARGET texture remains live"
+    );
+    wait_context_retired(owner.context());
+    assert!(owner.release_disabled_context_if_retired());
+    assert!(!owner.release_disabled_context_if_retired());
+    owner.assert_retired_probes("disabled after retirement");
+    assert!(owner.context.is_none());
+    owner.lab.graphics.external_reset();
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+        GraphicsState::Disabled as u32
+    );
+    assert_eq!(owner.created_contexts, 2);
+    assert_eq!(
+        owner.lab.display.frame_generation(),
+        frame_before_disabled_reset
+    );
     assert_frame_color(&mut owner.lab, 1, 0xff70_1919);
 }
