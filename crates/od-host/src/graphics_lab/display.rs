@@ -22,7 +22,6 @@ use od_machine::{
     FrameInfo, GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap,
     MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
 };
-#[cfg(test)]
 use std::time::{Duration, Instant};
 
 const IMAGE_BASE: u64 = 0x0020_0000;
@@ -88,9 +87,7 @@ pub struct DisplayGraphicsLab {
     pub bus: MachineBus,
     pub display: DisplayHandle,
     pub graphics: GraphicsHandle,
-    #[cfg(test)]
     clock_start: Instant,
-    #[cfg(test)]
     clock_offset: Duration,
     #[cfg(test)]
     submitted_at: Option<(od_machine::graphics_lab::GraphicsWorkKey, Instant)>,
@@ -159,9 +156,7 @@ impl DisplayGraphicsLab {
             bus,
             display,
             graphics,
-            #[cfg(test)]
             clock_start: Instant::now(),
-            #[cfg(test)]
             clock_offset: Duration::ZERO,
             #[cfg(test)]
             submitted_at: None,
@@ -1173,5 +1168,6 @@ mod tests {
         result
     }
 
+    mod allocations;
     mod recovery;
 }

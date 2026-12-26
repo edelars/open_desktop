@@ -101,6 +101,16 @@ impl RecoveryOwner {
         }
     }
 
+    fn from_guest_open_lab(lab: DisplayGraphicsLab) -> Self {
+        let context = Context::new();
+        lab.graphics.set_backend_ready(true);
+        Self {
+            lab,
+            context: Some(context),
+            created_contexts: 1,
+        }
+    }
+
     fn context(&self) -> &Context {
         self.context.as_ref().unwrap()
     }
@@ -302,6 +312,272 @@ fn assert_frame_color(lab: &mut DisplayGraphicsLab, generation: u64, rgba: u32) 
     super::super::super::triangle::assert_frame(&pixels, &expected);
 }
 
+fn assert_guest_frame(lab: &mut DisplayGraphicsLab, scene: u32, generation: u64, clear: u32) {
+    if scene == 1 {
+        assert_frame_color(lab, generation, clear);
+    } else {
+        let background = clear.to_le_bytes();
+        let (expected, covered) = super::super::super::triangle::integer_oracle(
+            [[400, 150], [600, 450], [200, 450]],
+            true,
+            [255, 255, 0, 255],
+            background,
+        );
+        assert_eq!(covered, 60_000);
+        let mut pixels = vec![0; B_MODE.frame_bytes() as usize];
+        let frame = lab.display.read_frame_into(&lab.bus, &mut pixels).unwrap();
+        assert_eq!(frame.generation, generation);
+        super::super::super::triangle::assert_frame(&pixels, &expected);
+    }
+}
+
+fn prepare_target_and_clear(
+    lab: &mut DisplayGraphicsLab,
+    context: &Context,
+    first_fence: u32,
+    clear: u32,
+) {
+    for (fence, operation, object, a, b) in [
+        (first_fence, 1, first_fence, B_MODE.width, B_MODE.height),
+        (first_fence + 1, 5, first_fence, clear, 0),
+    ] {
+        let work = super::submit_work(lab, fence, operation, object, a, b);
+        super::finish_on_metal(lab, &work, context.0);
+        super::assert_completed(lab, fence, GraphicsStatus::Ok);
+        super::ack(lab, fence);
+    }
+}
+
+fn guest_run(owner: &mut RecoveryOwner, scene: u32, clear: u32) -> super::client::ClientReport {
+    let context = owner.context().0;
+    super::client::run(&mut owner.lab, context, scene, clear)
+        .unwrap_or_else(|error| panic!("guest scene {scene} failed: {error:?}"))
+}
+
+fn assert_queue(
+    lab: &mut DisplayGraphicsLab,
+    result: GraphicsStatus,
+    state: GraphicsState,
+    slot: u32,
+    fence: u32,
+    status: GraphicsStatus,
+    fault: GraphicsStatus,
+    last: u32,
+) {
+    for (offset, expected) in [
+        (0x1c, result as u32),
+        (0x08, state as u32),
+        (0x20, slot),
+        (0x24, fence),
+        (0x28, status as u32),
+        (0x2c, fault as u32),
+        (0x30, last),
+    ] {
+        assert_eq!(
+            super::read_reg(&mut lab.bus, LAB_BASE + offset),
+            expected,
+            "register {offset:#x}"
+        );
+    }
+}
+
+fn read_image(lab: &mut DisplayGraphicsLab, byte_len: usize) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(byte_len);
+    for offset in (0..byte_len).step_by(4) {
+        pixels.extend_from_slice(
+            &super::read_reg(&mut lab.bus, LAB_BASE + IMAGE_BASE + offset as u64).to_le_bytes(),
+        );
+    }
+    pixels
+}
+
+fn run_signal_loss_case(scene: u32, loss_state: u32) {
+    const FIRST_CLEAR: u32 = 0xff70_1919;
+    const INTERMEDIATE_CLEAR: u32 = 0xffa7_21e4;
+    const REPEAT_CLEAR: u32 = 0xffd0_7a28;
+
+    let lab = DisplayGraphicsLab::new_programmable(0x10_0000).unwrap();
+    let mut owner = RecoveryOwner::from_guest_open_lab(lab);
+    let first = guest_run(&mut owner, scene, FIRST_CLEAR);
+    assert_eq!(
+        (first.epoch, first.mode_revision, first.frame.generation),
+        (1, 1, 1)
+    );
+    assert_eq!(first.scene, scene);
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+        GraphicsState::Ready as u32
+    );
+    assert_guest_frame(&mut owner.lab, scene, 1, FIRST_CLEAR);
+
+    let last = super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x30);
+    assert_eq!(last, if scene == 1 { 4 } else { 11 });
+    let first_fence = last.checked_add(1).expect("queue fence has room");
+    prepare_target_and_clear(
+        &mut owner.lab,
+        owner.context.as_ref().unwrap(),
+        first_fence,
+        INTERMEDIATE_CLEAR,
+    );
+    let present_fence = first_fence + 2;
+    let pending = (loss_state != 0)
+        .then(|| super::submit_work(&mut owner.lab, present_fence, 7, first_fence, 0, 0));
+
+    if loss_state == 2 {
+        let pixels =
+            super::super::super::expected_bgrx(B_MODE.width, B_MODE.height, INTERMEDIATE_CLEAR)
+                .unwrap();
+        let context = owner.context().0;
+        let facts = super::finish_on_metal(&mut owner.lab, pending.as_ref().unwrap(), context);
+        super::assert_completed(&mut owner.lab, present_fence, GraphicsStatus::Ok);
+        assert_eq!(facts.event_value, u64::from(present_fence));
+        assert_eq!(pixels.len(), B_MODE.frame_bytes() as usize);
+        assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x20), 2);
+        assert_eq!(read_image(&mut owner.lab, pixels.len()), pixels);
+    }
+
+    owner.lab.graphics.signal_loss();
+    let (expected_slot, expected_fence, expected_status) = match loss_state {
+        0 => (0, 0, GraphicsStatus::Ok),
+        1 => (2, present_fence, GraphicsStatus::DeviceLost),
+        _ => (2, present_fence, GraphicsStatus::Ok),
+    };
+    assert_queue(
+        &mut owner.lab,
+        GraphicsStatus::Ok,
+        GraphicsState::Lost,
+        expected_slot,
+        expected_fence,
+        expected_status,
+        GraphicsStatus::DeviceLost,
+        if loss_state == 0 {
+            first_fence + 1
+        } else {
+            present_fence
+        },
+    );
+    assert_eq!(owner.lab.display.frame_generation(), 1);
+    assert_guest_frame(&mut owner.lab, scene, 1, FIRST_CLEAR);
+
+    if loss_state == 1 {
+        assert!(
+            !owner
+                .lab
+                .graphics
+                .complete(pending.as_ref().unwrap().key, GraphicsCompletion::ok())
+        );
+    }
+    if loss_state != 0 {
+        let epoch = super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x0c);
+        super::write_queue(&mut owner.lab, 0x14, epoch);
+        super::write_queue(&mut owner.lab, 0x18, RESET_ACTION);
+        assert_eq!(
+            super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x1c),
+            GraphicsStatus::Busy as u32
+        );
+        assert_eq!(
+            super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x24),
+            present_fence
+        );
+    }
+    if loss_state == 2 {
+        assert_eq!(
+            read_image(&mut owner.lab, B_MODE.frame_bytes() as usize),
+            super::super::super::expected_bgrx(B_MODE.width, B_MODE.height, INTERMEDIATE_CLEAR,)
+                .unwrap()
+        );
+    }
+    if loss_state != 0 {
+        super::ack(&mut owner.lab, present_fence);
+    }
+    if loss_state == 2 {
+        assert!(
+            read_image(&mut owner.lab, B_MODE.frame_bytes() as usize)
+                .into_iter()
+                .all(|byte| byte == 0)
+        );
+    }
+
+    assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x20), 0);
+    assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x24), 0);
+    let last_before_reset = if loss_state == 0 {
+        first_fence + 1
+    } else {
+        present_fence
+    };
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x30),
+        last_before_reset
+    );
+    super::write_submit_full(
+        &mut owner.lab,
+        last_before_reset + 1,
+        7,
+        first_fence,
+        [0; 3],
+        0,
+        0,
+    );
+    super::write_queue(&mut owner.lab, 0x14, first.epoch);
+    super::write_queue(&mut owner.lab, 0x18, 2);
+    assert_queue(
+        &mut owner.lab,
+        GraphicsStatus::DeviceLost,
+        GraphicsState::Lost,
+        0,
+        0,
+        GraphicsStatus::Ok,
+        GraphicsStatus::DeviceLost,
+        last_before_reset,
+    );
+    let (reset, _) = begin_reset(&mut owner.lab);
+    assert!(owner.wait_and_finish_reset(&reset));
+    assert_eq!(owner.created_contexts, 2);
+    assert_eq!(owner.context().event_value(), 0);
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+        GraphicsState::Off as u32
+    );
+    assert_eq!(super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x0c), 2);
+    if let Some(pending) = pending {
+        assert!(
+            !owner
+                .lab
+                .graphics
+                .complete(pending.key, GraphicsCompletion::ok())
+        );
+    }
+
+    super::write_submit_full(
+        &mut owner.lab,
+        1,
+        1,
+        1,
+        [B_MODE.width, B_MODE.height, 0],
+        0,
+        0,
+    );
+    super::write_queue(&mut owner.lab, 0x14, 1);
+    super::write_queue(&mut owner.lab, 0x18, 2);
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x1c),
+        GraphicsStatus::StaleEpoch as u32
+    );
+    assert_eq!(
+        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
+        GraphicsState::Off as u32
+    );
+    let second = guest_run(&mut owner, scene, REPEAT_CLEAR);
+    assert_eq!(
+        (second.epoch, second.mode_revision, second.frame.generation),
+        (2, 2, 2)
+    );
+    assert_eq!(second.draw_fence, first.draw_fence);
+    assert_eq!(second.present_fence, first.present_fence);
+    assert_eq!(second.event_value, u64::from(second.present_fence));
+    assert_guest_frame(&mut owner.lab, scene, 2, REPEAT_CLEAR);
+}
+
 fn wait_event_value(context: &Context, value: u64) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while context.event_value() < value && Instant::now() < deadline {
@@ -316,6 +592,15 @@ fn wait_context_retired(context: &Context) {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(context.retired());
+}
+
+#[test]
+fn guest_client_recovers_after_signal_loss_at_empty_pending_and_done() {
+    for scene in [1, 2] {
+        for loss_state in [0, 1, 2] {
+            run_signal_loss_case(scene, loss_state);
+        }
+    }
 }
 
 #[test]

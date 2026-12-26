@@ -76,6 +76,8 @@ struct PresentSnapshot {
 
 struct RunState {
     started: Instant,
+    clock_start: Instant,
+    clock_offset: Duration,
     step_limit: u64,
     submitted_at: Option<(GraphicsWorkKey, Instant)>,
     present_snapshot: Option<PresentSnapshot>,
@@ -206,6 +208,8 @@ where
     };
     let mut run = RunState {
         started: Instant::now(),
+        clock_start: lab.clock_start,
+        clock_offset: lab.clock_offset,
         step_limit,
         submitted_at: None,
         present_snapshot: None,
@@ -220,7 +224,7 @@ where
         pending_image_word: None,
         rep_continuations: 0,
     };
-    tick(&lab.graphics, run.started)?;
+    tick(&lab.graphics, run.clock_start, run.clock_offset)?;
 
     loop {
         if run.started.elapsed() >= WALL_TIMEOUT {
@@ -302,9 +306,9 @@ where
                     "SUBMIT key changed before take_work".into(),
                 ));
             }
-            tick(&lab.graphics, run.started)?;
+            tick(&lab.graphics, run.clock_start, run.clock_offset)?;
             let (completion, facts) = process(lab, &work, submitted_at)?;
-            tick(&lab.graphics, run.started)?;
+            tick(&lab.graphics, run.clock_start, run.clock_offset)?;
             if work.key.fence == 0 {
                 return Err(ClientError::Display("guest submitted fence zero".into()));
             }
@@ -373,7 +377,11 @@ fn finish(
     if mode != snapshot.mode || mode_revision != snapshot.revision {
         return Err(ClientError::DisplayChanged);
     }
-    if mode != DISPLAY_MODE || lab.display.frame_generation() != snapshot.generation + 1 {
+    let expected_generation = snapshot
+        .generation
+        .checked_add(1)
+        .ok_or(ClientError::DisplayChanged)?;
+    if mode != DISPLAY_MODE || lab.display.frame_generation() != expected_generation {
         return Err(ClientError::DisplayChanged);
     }
     let last_image_word = read_reg(
@@ -391,7 +399,7 @@ fn finish(
         .display
         .read_frame_into(&lab.bus, &mut output)
         .map_err(|error| ClientError::FrameRead(format!("{error:?}")))?;
-    if frame.generation != snapshot.generation + 1
+    if frame.generation != expected_generation
         || frame.mode != mode
         || frame.mode_change_count != mode_revision
     {
@@ -500,7 +508,8 @@ impl GuestMemory for ClientMemory<'_> {
                     ));
                 }
             }
-            tick(self.graphics, self.run.started).map_err(memory_error)?;
+            tick(self.graphics, self.run.clock_start, self.run.clock_offset)
+                .map_err(memory_error)?;
             if action == ACTION_SUBMIT {
                 let submitted_at = Instant::now();
                 self.run.submitted_at = Some((
@@ -514,7 +523,8 @@ impl GuestMemory for ClientMemory<'_> {
             }
         }
         if address == DISPLAY_BASE + 0x080 && source.len() == 4 {
-            tick(self.graphics, self.run.started).map_err(memory_error)?;
+            tick(self.graphics, self.run.clock_start, self.run.clock_offset)
+                .map_err(memory_error)?;
             let snapshot = self.run.present_snapshot.ok_or_else(|| {
                 MemoryError::Backend("display doorbell has no successful PRESENT".into())
             })?;
@@ -580,9 +590,19 @@ impl GuestMemory for ClientMemory<'_> {
     }
 }
 
-fn tick(graphics: &GraphicsHandle, started: Instant) -> Result<(), ClientError> {
+fn tick(
+    graphics: &GraphicsHandle,
+    clock_start: Instant,
+    clock_offset: Duration,
+) -> Result<(), ClientError> {
     graphics
-        .tick_to(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+        .tick_to(
+            clock_start
+                .elapsed()
+                .saturating_add(clock_offset)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
+        )
         .map_err(|error| ClientError::Display(format!("graphics clock: {error:?}")))
 }
 

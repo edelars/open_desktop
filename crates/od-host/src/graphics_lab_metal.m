@@ -25,6 +25,8 @@
 @property(nonatomic) uint32_t width;
 @property(nonatomic) uint32_t height;
 @property(nonatomic) BOOL failNextTargetAllocationForTest;
+@property(nonatomic) BOOL failNextPresentStagingAllocationForTest;
+@property(nonatomic) BOOL failNextVerticesAllocationForTest;
 @property(nonatomic, strong) NSLock *lifecycleLock;
 @property(nonatomic, strong) id latestCommitRetirement;
 // Test-only: mask retirement visibility without affecting the command buffer,
@@ -451,9 +453,17 @@ int32_t od_graphics_lab_metal_present(
     size_t expectedLen = visibleRowBytes * (size_t)height;
     if (outLen != expectedLen) return ODMetalBufferTooSmall;
 
-    id<MTLBuffer> staging = [context.device newBufferWithLength:stagingLen options:MTLResourceStorageModeShared];
+    BOOL failStagingAllocation = context.failNextPresentStagingAllocationForTest;
+    if (failStagingAllocation) {
+        context.failNextPresentStagingAllocationForTest = NO;
+    }
+    id<MTLBuffer> staging = failStagingAllocation ? nil :
+        [context.device newBufferWithLength:stagingLen options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> commandBuffer = ODCommandBuffer(context);
-    if (staging == nil || commandBuffer == nil) return ODMetalAllocation;
+    if (staging == nil || commandBuffer == nil) {
+        ODSetFacts(facts, context.event.signaledValue, ODMetalAllocation);
+        return ODMetalAllocation;
+    }
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
     if (blit == nil) return ODMetalEncoding;
     [blit copyFromTexture:context.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -501,8 +511,12 @@ int32_t od_graphics_lab_metal_create_vertices(
     if (context != nil && context.lost) return ODMetalCommandFailed;
     if (context == nil || objectId == 0 || bytes == NULL || length != 36 || context.vertices != nil ||
         objectId == context.vertexShaderId || objectId == context.pixelShaderId) return ODMetalInvalidArgument;
-    id<MTLBuffer> buffer = [context.device newBufferWithBytes:bytes length:length
-                                                    options:MTLResourceStorageModeShared];
+    BOOL failVerticesAllocation = context.failNextVerticesAllocationForTest;
+    if (failVerticesAllocation) {
+        context.failNextVerticesAllocationForTest = NO;
+    }
+    id<MTLBuffer> buffer = failVerticesAllocation ? nil :
+        [context.device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
     if (buffer == nil) return ODMetalAllocation;
     context.vertices = buffer;
     context.verticesId = objectId;
@@ -637,4 +651,14 @@ int32_t od_graphics_lab_metal_draw(
 void od_graphics_lab_metal_fail_next_target_allocation_for_test(od_graphics_lab_metal *handle) {
     ODGraphicsLabMetalContext *context = ODContext(handle);
     if (context != nil) context.failNextTargetAllocationForTest = YES;
+}
+
+void od_graphics_lab_metal_fail_next_present_staging_allocation_for_test(od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil) context.failNextPresentStagingAllocationForTest = YES;
+}
+
+void od_graphics_lab_metal_fail_next_vertices_allocation_for_test(od_graphics_lab_metal *handle) {
+    ODGraphicsLabMetalContext *context = ODContext(handle);
+    if (context != nil) context.failNextVerticesAllocationForTest = YES;
 }
