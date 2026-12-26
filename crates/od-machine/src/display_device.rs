@@ -361,6 +361,7 @@ struct QueuedEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DisplayState {
     framebuffer_base: u64,
+    secondary_framebuffer_base: u64,
     registers_base: u64,
     pci_decode_enabled: bool,
     requested_width: u32,
@@ -421,6 +422,7 @@ impl DisplayState {
         debug_assert!(active.len() == DISPLAY_CURSOR_IMAGE_WORDS);
         Self {
             framebuffer_base: DISPLAY_FRAMEBUFFER_BASE,
+            secondary_framebuffer_base: DISPLAY_SECOND_FRAMEBUFFER_BASE,
             registers_base: DISPLAY_REGISTERS_BASE,
             pci_decode_enabled: true,
             requested_width: 0,
@@ -482,6 +484,10 @@ impl DisplayState {
     /// last request stays visible to the host.
     fn reset(&mut self) {
         let was_active = self.mode.is_active();
+        let framebuffer_base = self.framebuffer_base;
+        let secondary_framebuffer_base = self.secondary_framebuffer_base;
+        let registers_base = self.registers_base;
+        let pci_decode_enabled = self.pci_decode_enabled;
         self.cancel_open_request();
         // Cursor (section 15.9): the shown state changes if a shape existed,
         // the cursor was enabled or the position was not (0, 0). At the
@@ -499,6 +505,10 @@ impl DisplayState {
         staging.fill(0);
         active.fill(0);
         *self = Self {
+            framebuffer_base,
+            secondary_framebuffer_base,
+            registers_base,
+            pci_decode_enabled,
             generation: self.generation,
             mode_change_count: self.mode_change_count,
             frame_mode_epoch: self.frame_mode_epoch,
@@ -1132,11 +1142,13 @@ impl DisplayDevice {
         &self,
         registers_base: u64,
         framebuffer_base: u64,
+        secondary_framebuffer_base: u64,
         decode_enabled: bool,
     ) {
         let mut state = lock(&self.state);
         state.registers_base = registers_base;
         state.framebuffer_base = framebuffer_base;
+        state.secondary_framebuffer_base = secondary_framebuffer_base;
         state.pci_decode_enabled = decode_enabled;
     }
 }
@@ -1164,8 +1176,9 @@ impl BusDevice for DisplayDevice {
     }
 
     fn secondary_framebuffer_binding(&self) -> Option<FramebufferBinding> {
-        lock(&self.state).screen1.map(|_| FramebufferBinding {
-            base: GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
+        let state = lock(&self.state);
+        state.screen1.map(|_| FramebufferBinding {
+            base: GuestPhysicalAddress::new(state.secondary_framebuffer_base),
             size: DISPLAY_FRAMEBUFFER_BYTES,
         })
     }
@@ -1242,11 +1255,8 @@ impl DisplayHandle {
                 actual: output.len(),
             });
         }
-        bus.read_framebuffer_bytes(
-            GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
-            output,
-        )
-        .map_err(DisplayReadError::Memory)?;
+        bus.read_display_framebuffer_slot(1, output)
+            .map_err(DisplayReadError::Memory)?;
         let after = lock(&self.state)
             .screen1
             .map(|screen1| screen1.mode_change_count);
@@ -1316,11 +1326,8 @@ impl DisplayHandle {
         output: &mut [u8],
     ) -> Result<FrameInfo, DisplayReadError> {
         self.read_frame_with(output, |destination| {
-            bus.read_framebuffer_bytes(
-                GuestPhysicalAddress::new(DISPLAY_FRAMEBUFFER_BASE),
-                destination,
-            )
-            .map_err(DisplayReadError::Memory)
+            bus.read_display_framebuffer_slot(0, destination)
+                .map_err(DisplayReadError::Memory)
         })
     }
 
@@ -1437,8 +1444,8 @@ impl DisplayState {
             0x30C => DISPLAY_MAX_WIDTH,
             0x310 => DISPLAY_MAX_HEIGHT,
             0x314 => FORMATS,
-            0x318 => DISPLAY_SECOND_FRAMEBUFFER_BASE as u32,
-            0x31C => (DISPLAY_SECOND_FRAMEBUFFER_BASE >> 32) as u32,
+            0x318 => self.secondary_framebuffer_base as u32,
+            0x31C => (self.secondary_framebuffer_base >> 32) as u32,
             0x320 => DISPLAY_FRAMEBUFFER_BYTES as u32,
             0x340 => screen1.requested_width,
             0x344 => screen1.requested_height,

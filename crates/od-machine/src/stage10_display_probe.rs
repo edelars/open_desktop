@@ -480,7 +480,6 @@ mod tests {
 
     #[test]
     fn guest_reinitializes_both_screens_after_host_reset() {
-        use crate::physical_memory::GuestPhysicalAddress;
         let manifest: Value = serde_json::from_str(RESET_MANIFEST).unwrap();
         assert_eq!(manifest["image_sha256"], hex(&sha256(RESET_IMAGE)));
         let mut probe = load_stage10_display_probe_with_second_screen(RESET_IMAGE, true).unwrap();
@@ -516,11 +515,11 @@ mod tests {
         let mut backing1 = vec![0; pixels1.len()];
         probe
             .bus()
-            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF800_0000), &mut backing0)
+            .read_display_framebuffer_slot(0, &mut backing0)
             .unwrap();
         probe
             .bus()
-            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing1)
+            .read_display_framebuffer_slot(1, &mut backing1)
             .unwrap();
         assert_eq!(backing0, pixels0);
         assert_eq!(backing1, pixels1);
@@ -580,7 +579,6 @@ mod tests {
 
     #[test]
     fn guest_preserves_disabled_second_screen_after_host_reset() {
-        use crate::physical_memory::GuestPhysicalAddress;
         let manifest: Value = serde_json::from_str(RESET_DISABLED_MANIFEST).unwrap();
         assert_eq!(manifest["image_sha256"], hex(&sha256(RESET_DISABLED_IMAGE)));
         let mut probe =
@@ -618,7 +616,7 @@ mod tests {
         let mut backing = vec![0; pixels1.len()];
         probe
             .bus()
-            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing)
+            .read_display_framebuffer_slot(1, &mut backing)
             .unwrap();
         assert_eq!(backing, pixels1);
         probe.step(13).unwrap();
@@ -653,7 +651,7 @@ mod tests {
         );
         probe
             .bus()
-            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing)
+            .read_display_framebuffer_slot(1, &mut backing)
             .unwrap();
         assert_eq!(backing, pixels1);
         let (second0, pixels0_after) = probe.read_frame().unwrap();

@@ -2108,25 +2108,32 @@ impl MachineBus {
         self.memory.load_bytes(address, output)
     }
 
-    /// Copies frame bytes out of the `Framebuffer` region at `base`. Used only
-    /// by the display handle between guest quanta.
-    pub(crate) fn read_framebuffer_bytes(
+    /// Copies frame bytes from the stable backing slot for one screen.
+    pub(crate) fn read_display_framebuffer_slot(
         &self,
-        base: GuestPhysicalAddress,
+        screen: u32,
         output: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
-        let slots = self
-            .display_bar_slots
-            .ok_or(MemoryAccessError::Unmapped(base))?;
-        if base.get() == crate::display_device::DISPLAY_SECOND_FRAMEBUFFER_BASE {
-            let slot = slots
-                .secondary_framebuffer_region
-                .ok_or(MemoryAccessError::Unmapped(base))?;
-            self.memory.read_framebuffer_slot(slot, output)
-        } else {
-            self.memory
-                .read_framebuffer_slot(slots.framebuffer_region, output)
-        }
+        let missing_base = match screen {
+            0 => crate::display_device::DISPLAY_FRAMEBUFFER_BASE,
+            1 => crate::display_device::DISPLAY_SECOND_FRAMEBUFFER_BASE,
+            _ => 0,
+        };
+        let slots = self.display_bar_slots.ok_or(MemoryAccessError::Unmapped(
+            GuestPhysicalAddress::new(missing_base),
+        ))?;
+        let slot = match screen {
+            0 => slots.framebuffer_region,
+            1 => slots.secondary_framebuffer_region.ok_or_else(|| {
+                MemoryAccessError::Unmapped(GuestPhysicalAddress::new(missing_base))
+            })?,
+            _ => {
+                return Err(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(
+                    missing_base,
+                )));
+            }
+        };
+        self.memory.read_framebuffer_slot(slot, output)
     }
 
     /// Consume the dirty mark for framebuffer `screen` (0 or 1). Guest framebuffer stores set it
@@ -2149,11 +2156,13 @@ impl MachineBus {
         &mut self,
         bar0: u32,
         bar1: u32,
+        bar2: u32,
         memory_enabled: bool,
     ) -> Result<bool, DisplayBarMapError> {
         const BAR0_BYTES: u64 = 0x1000;
         const BAR1_APERTURE_BYTES: u64 = 0x0400_0000;
         const BAR1_BACKING_BYTES: u64 = crate::display_device::DISPLAY_FRAMEBUFFER_BYTES;
+        const BAR2_APERTURE_BYTES: u64 = 0x0400_0000;
         let slots = self
             .display_bar_slots
             .ok_or(DisplayBarMapError::NoDisplay)?;
@@ -2170,14 +2179,37 @@ impl MachineBus {
         let framebuffer_aperture =
             GuestPhysicalRange::new(framebuffer_range.start(), BAR1_APERTURE_BYTES)
                 .map_err(|_| DisplayBarMapError::InvalidRange)?;
-        let slots_to_ignore = [slots.framebuffer_region, slots.registers_region];
+        let secondary_range = slots
+            .secondary_framebuffer_region
+            .map(|_| {
+                GuestPhysicalRange::new(
+                    GuestPhysicalAddress::new(u64::from(bar2 & 0xFC00_0000)),
+                    BAR1_BACKING_BYTES,
+                )
+                .map_err(|_| DisplayBarMapError::InvalidRange)
+            })
+            .transpose()?;
+        let secondary_aperture = secondary_range
+            .map(|range| {
+                GuestPhysicalRange::new(range.start(), BAR2_APERTURE_BYTES)
+                    .map_err(|_| DisplayBarMapError::InvalidRange)
+            })
+            .transpose()?;
         let conflict = !self.memory.range_fits_physical_width(registers_range)
             || !self.memory.range_fits_physical_width(framebuffer_aperture)
+            || secondary_aperture
+                .is_some_and(|range| !self.memory.range_fits_physical_width(range))
             || overlaps(registers_range, framebuffer_aperture)
+            || secondary_aperture.is_some_and(|range| {
+                overlaps(registers_range, range) || overlaps(framebuffer_aperture, range)
+            })
             || self.memory.region_specs_with_slots().any(|(slot, region)| {
-                !slots_to_ignore.contains(&slot)
+                slot != slots.framebuffer_region
+                    && slot != slots.registers_region
+                    && Some(slot) != slots.secondary_framebuffer_region
                     && (overlaps(registers_range, region.range)
-                        || overlaps(framebuffer_aperture, region.range))
+                        || overlaps(framebuffer_aperture, region.range)
+                        || secondary_aperture.is_some_and(|range| overlaps(range, region.range)))
             });
         let decode_enabled = memory_enabled && !conflict;
         // Prepare the firmware's next served-window list before publishing any decode state.
@@ -2209,10 +2241,20 @@ impl MachineBus {
         };
 
         // From here to publication all operations are in-place and non-allocating.
-        self.memory.replace_region_decodes(&[
+        let mut updates = [
             (slots.framebuffer_region, framebuffer_range, decode_enabled),
             (slots.registers_region, registers_range, decode_enabled),
-        ]);
+            (slots.framebuffer_region, framebuffer_range, decode_enabled),
+        ];
+        let update_len = if let (Some(slot), Some(range)) =
+            (slots.secondary_framebuffer_region, secondary_range)
+        {
+            updates[2] = (slot, range, decode_enabled);
+            3
+        } else {
+            2
+        };
+        self.memory.replace_region_decodes(&updates[..update_len]);
         if decode_enabled {
             self.mmio[slots.mmio_binding].region_start = registers_range.start();
         }
@@ -3429,7 +3471,7 @@ mod tests {
         let (mut bus, display) = display_bus();
         bus.serve_firmware_set_windows(&[(DISPLAY_REGISTERS_BASE, 0x1000)]);
         assert_eq!(
-            bus.update_display_bar_decode(0xFC00_0000, 0xF800_0000, true),
+            bus.update_display_bar_decode(0xFC00_0000, 0xF800_0000, 0xF400_0000, true),
             Ok(true)
         );
         assert_eq!(
@@ -3461,7 +3503,7 @@ mod tests {
         assert_eq!(frame_before, frame_pixel);
 
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, 0xE000_0000, true),
+            bus.update_display_bar_decode(0xFD00_0000, 0xE000_0000, 0xF400_0000, true),
             Ok(true)
         );
         assert!(
@@ -3500,7 +3542,7 @@ mod tests {
         // A conflict anywhere in BAR1's 64 MiB aperture disables both decodes. The candidate
         // starts in RAM; a stale framebuffer alias at the old GPA would be visible here.
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, 0x0400_0000, true),
+            bus.update_display_bar_decode(0xFD00_0000, 0x0400_0000, 0xF400_0000, true),
             Ok(false)
         );
         assert!(
@@ -3539,7 +3581,7 @@ mod tests {
             (COLLIDING_MMIO_BASE, 0x1000),
         ]);
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, FRAMEBUFFER_BAR, true),
+            bus.update_display_bar_decode(0xFD00_0000, FRAMEBUFFER_BAR, 0xF400_0000, true),
             Ok(false),
             "BAR collision fails closed"
         );
@@ -3566,7 +3608,12 @@ mod tests {
             (COLLIDING_MMIO_BASE, 0x1000),
         ]);
         assert_eq!(
-            bus.update_display_bar_decode(RECOVERED_DISPLAY_BASE as u32, FRAMEBUFFER_BAR, true),
+            bus.update_display_bar_decode(
+                RECOVERED_DISPLAY_BASE as u32,
+                FRAMEBUFFER_BAR,
+                0xF400_0000,
+                true
+            ),
             Ok(true)
         );
         bus.serve_firmware_set_windows(&[

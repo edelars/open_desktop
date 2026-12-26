@@ -2336,12 +2336,18 @@ impl LoadedFirmwareBoard {
         };
         let enabled = self
             .bus
-            .update_display_bar_decode(snapshot.bar0, snapshot.bar1, snapshot.memory_enabled)
+            .update_display_bar_decode(
+                snapshot.bar0,
+                snapshot.bar1,
+                snapshot.bar2,
+                snapshot.memory_enabled,
+            )
             .map_err(|_| FirmwareBoardError::Config("display PCI BAR decode update failed"))?;
         if let Some(display) = &self.display_mmio {
             display.set_pci_bases(
                 u64::from(snapshot.bar0 & 0xFFFF_F000),
                 u64::from(snapshot.bar1 & 0xFC00_0000),
+                u64::from(snapshot.bar2 & 0xFC00_0000),
                 enabled,
             );
         }
@@ -7047,13 +7053,10 @@ fn assemble_board_with_layout(
         ));
     }
     if display_pci_test_profile
-        && (!config.pci_ecam
-            || !config.display_enabled
-            || config.second_screen
-            || config.vcpu_count != 1)
+        && (!config.pci_ecam || !config.display_enabled || config.vcpu_count != 1)
     {
         return Err(FirmwareBoardError::Config(
-            "test PCI display requires ECAM, one display, and one vCPU",
+            "test PCI display requires ECAM, display, and one vCPU",
         ));
     }
     let FirmwareLayout {
@@ -7096,7 +7099,7 @@ fn assemble_board_with_layout(
     };
     let display_mmio = config.display_enabled.then(|| display_device.clone());
     let display_pci = if display_pci_test_profile {
-        let (handle, function) = crate::pci_ecam::DisplayPciHandle::new();
+        let (handle, function) = crate::pci_ecam::DisplayPciHandle::new(config.second_screen);
         pci.add_function(0, 3, 0, function)
             .map_err(|_| FirmwareBoardError::Config("test display PCI slot is occupied"))?;
         Some(handle)
@@ -7403,10 +7406,10 @@ fn assemble_board_with_layout(
     }
     if display_pci_test_profile {
         let enabled = bus
-            .update_display_bar_decode(0xFC00_0000, 0xF800_0000, false)
+            .update_display_bar_decode(0xFC00_0000, 0xF800_0000, 0xF400_0000, false)
             .map_err(|_| FirmwareBoardError::Config("test display BAR map is unavailable"))?;
         if let Some(display_device) = &display_mmio {
-            display_device.set_pci_bases(0xFC00_0000, 0xF800_0000, enabled);
+            display_device.set_pci_bases(0xFC00_0000, 0xF800_0000, 0xF400_0000, enabled);
         }
     }
     if config.nvme_pci {
@@ -18461,6 +18464,20 @@ mod tests {
         code.extend([0x89, 0x08]); // mov [rax], ecx
     }
 
+    fn guest_config_write_and_commit(board: &mut LoadedFirmwareBoard, register: u64, value: u32) {
+        let config_address = crate::pci_ecam::PCI_ECAM_BASE + 0x1_8000 + register;
+        board
+            .bus_mut()
+            .write_physical(
+                GuestPhysicalAddress::new(config_address),
+                AccessWidth::Dword,
+                u64::from(value),
+                |_| {},
+            )
+            .unwrap();
+        board.apply_pending_display_pci_update().unwrap();
+    }
+
     fn map_test_identity_page(board: &mut LoadedFirmwareBoard, address: u64) {
         fn entry(board: &mut LoadedFirmwareBoard, at: u64) -> u64 {
             let mut bytes = [0; 8];
@@ -18544,13 +18561,217 @@ mod tests {
     }
 
     #[test]
+    fn two_screen_pci_bars_permute_and_keep_distinct_backing_during_mse_disable() {
+        const REGISTERS: u32 = 0xFD00_0000;
+        const FRAME0: u32 = 0xE000_0000;
+        const FRAME1: u32 = 0xD000_0000;
+        let mut config = display_pci_test_profile_config();
+        config.second_screen = true;
+        let mut code = Vec::new();
+        guest_store_ecam_dword(&mut code, 0x10, REGISTERS);
+        guest_store_ecam_dword(&mut code, 0x14, FRAME0);
+        guest_store_ecam_dword(&mut code, 0x18, FRAME1);
+        guest_store_ecam_dword(&mut code, 0x04, 0x0000_0002);
+        code.push(0xBB); // mov ebx, BAR0 + S1_FB_BASE_LO
+        code.extend_from_slice(&(REGISTERS + 0x318).to_le_bytes());
+        code.extend([0x8B, 0x13, 0xF4]); // mov edx, [rbx]; hlt
+        let image = test_image(&code, &[]);
+        let mut board = load_firmware_image_with_display_pci_test_profile(&image, &config).unwrap();
+        map_test_identity_page(&mut board, u64::from(REGISTERS));
+        let report = board.run_boot(64).unwrap();
+        assert!(
+            matches!(report.exit, PagedProbeExit::Halted),
+            "unexpected exit: {:?}",
+            report.exit
+        );
+        assert_eq!(board.state().gpr[Register::Rdx as usize], u64::from(FRAME1));
+
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, 1),
+            (0x48, 1),
+            (0x4C, 1),
+            (0x340, 1),
+            (0x344, 1),
+            (0x348, 1),
+            (0x34C, 1),
+        ] {
+            board
+                .bus_mut()
+                .write_physical(
+                    GuestPhysicalAddress::new(u64::from(REGISTERS) + offset),
+                    AccessWidth::Dword,
+                    value,
+                    |_| {},
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(REGISTERS) + 0x318),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            u64::from(FRAME1)
+        );
+        board
+            .bus_mut()
+            .write_flat_bytes(
+                GuestPhysicalAddress::new(u64::from(FRAME0)),
+                &[0x10, 0x20, 0x30, 0xFF],
+                |_| {},
+            )
+            .unwrap();
+        board
+            .bus_mut()
+            .write_flat_bytes(
+                GuestPhysicalAddress::new(u64::from(FRAME1)),
+                &[0xA0, 0xB0, 0xC0, 0xFF],
+                |_| {},
+            )
+            .unwrap();
+        for offset in [0x80, 0x380] {
+            board
+                .bus_mut()
+                .write_physical(
+                    GuestPhysicalAddress::new(u64::from(REGISTERS) + offset),
+                    AccessWidth::Dword,
+                    1,
+                    |_| {},
+                )
+                .unwrap();
+        }
+        let mut frame0 = [0; 4];
+        let mut frame1 = [0; 4];
+        let display = board.display();
+        display.read_frame_into(board.bus(), &mut frame0).unwrap();
+        display
+            .read_second_frame_into(board.bus(), &mut frame1)
+            .unwrap();
+        assert_eq!(frame0, [0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(frame1, [0xA0, 0xB0, 0xC0, 0xFF]);
+        assert_eq!(display.frame_generation(), 1);
+        assert_eq!(display.second_screen_state().unwrap().generation, 1);
+
+        // BAR1 and BAR2 may not decode the same full aperture. The conflict disables all
+        // display decodes; stable backing slots still identify their own screens for host reads.
+        guest_config_write_and_commit(&mut board, 0x14, FRAME1);
+        for address in [REGISTERS, FRAME1, FRAME0] {
+            assert!(
+                board
+                    .bus_mut()
+                    .read_physical(
+                        GuestPhysicalAddress::new(u64::from(address)),
+                        AccessWidth::Dword
+                    )
+                    .is_err(),
+                "BAR1/BAR2 conflict must disable all three display resources"
+            );
+        }
+        display.read_frame_into(board.bus(), &mut frame0).unwrap();
+        display
+            .read_second_frame_into(board.bus(), &mut frame1)
+            .unwrap();
+        assert_eq!(frame0, [0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(frame1, [0xA0, 0xB0, 0xC0, 0xFF]);
+
+        // Swapping the framebuffer BARs moves decode only; it does not swap backing bytes.
+        guest_config_write_and_commit(&mut board, 0x14, FRAME0);
+        guest_config_write_and_commit(&mut board, 0x14, FRAME1);
+        guest_config_write_and_commit(&mut board, 0x18, FRAME0);
+        display.read_frame_into(board.bus(), &mut frame0).unwrap();
+        display
+            .read_second_frame_into(board.bus(), &mut frame1)
+            .unwrap();
+        assert_eq!(frame0, [0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(frame1, [0xA0, 0xB0, 0xC0, 0xFF]);
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(FRAME1)),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            0xFF30_2010,
+            "guest read at the swapped BAR1 address sees screen 0 pixels"
+        );
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(FRAME0)),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            0xFFC0_B0A0,
+            "guest read at the swapped BAR2 address sees screen 1 pixels"
+        );
+        assert_eq!(display.frame_generation(), 1);
+        assert_eq!(display.second_screen_state().unwrap().generation, 1);
+
+        // Reset leaves programmed BARs, screen bases and both generations intact.
+        display.reset();
+        assert_eq!(display.frame_generation(), 1);
+        assert_eq!(display.second_screen_state().unwrap().generation, 1);
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(REGISTERS) + 0x318),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            u64::from(FRAME0)
+        );
+        let pci_function = crate::pci_ecam::PCI_ECAM_BASE + 0x1_8000;
+        for (offset, expected) in [(0x10, REGISTERS), (0x14, FRAME1), (0x18, FRAME0)] {
+            assert_eq!(
+                board
+                    .bus_mut()
+                    .read_physical(
+                        GuestPhysicalAddress::new(pci_function + offset),
+                        AccessWidth::Dword
+                    )
+                    .unwrap(),
+                u64::from(expected)
+            );
+        }
+
+        // BAR0 placed in BAR2's reserved 28 MiB padding conflicts with the complete aperture.
+        const BAR0_IN_BAR2_PADDING: u32 = FRAME0 + 0x03F0_0000;
+        guest_config_write_and_commit(&mut board, 0x10, BAR0_IN_BAR2_PADDING);
+        for address in [BAR0_IN_BAR2_PADDING, FRAME1, FRAME0] {
+            assert!(
+                board
+                    .bus_mut()
+                    .read_physical(
+                        GuestPhysicalAddress::new(u64::from(address)),
+                        AccessWidth::Dword
+                    )
+                    .is_err(),
+                "conflict must disable guest decode at {address:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn display_pci_test_profile_disables_turbo_and_refuses_parallel_parts() {
         let image = test_image(&[0xF4], &[]);
-        let mut board = load_firmware_image_with_display_pci_test_profile(
-            &image,
-            &display_pci_test_profile_config(),
-        )
-        .unwrap();
+        let mut config = display_pci_test_profile_config();
+        config.second_screen = true;
+        let mut board = load_firmware_image_with_display_pci_test_profile(&image, &config).unwrap();
+        for address in [0xFC00_0000, 0xF800_0000, 0xF400_0000] {
+            assert!(
+                board
+                    .bus_mut()
+                    .read_physical(GuestPhysicalAddress::new(address), AccessWidth::Dword)
+                    .is_err(),
+                "Command.MSE=0 must disable BAR decode at {address:#x}"
+            );
+        }
         assert!(!board.can_use_turbo_quantum());
         board.set_execution_mode(crate::ExecutionMode::Parallel);
         assert_eq!(
