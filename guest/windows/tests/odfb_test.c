@@ -96,6 +96,7 @@ typedef struct {
     uint32_t responses[16];
     uint64_t response_sequences[16];
     uint32_t stale_next_response;
+    uint32_t fail_next_response;
     uint32_t queue_empty_on_next_pop;
     uint32_t fail_commit;
     uint32_t cursor_disable_fail;
@@ -230,6 +231,9 @@ static void test_write(void *context, uint32_t offset, uint32_t value)
         if (device->stale_next_response != 0u) {
             device->stale_next_response = 0u;
             device->regs[TEST_EVENT_STATUS / 4u] = TEST_EVENT_STALE_REQUEST << 8;
+        } else if (device->fail_next_response != 0u) {
+            device->fail_next_response = 0u;
+            device->regs[TEST_EVENT_STATUS / 4u] = 1u << 8;
         } else {
             device->last_response = value;
             device->last_response_sequence =
@@ -467,6 +471,27 @@ static int test_poll_drains_stale_and_mode_requests(void)
     return 0;
 }
 
+static int test_current_mode_accept_retries_transient_failure(void)
+{
+    TEST_DEVICE fake;
+    OD_DEVICE device = {0};
+    OD_IO io;
+    test_device_init(&fake, 3u);
+    io = test_io(&fake, 1u);
+    CHECK(OdStart(&device, &io) != 0);
+    test_queue_event(&fake, 51u, 640u, 480u);
+    fake.fail_next_response = 1u;
+    CHECK(OdPoll(&device) == 0);
+    CHECK(device.pending_seq == 51u);
+    CHECK(fake.response_count == 0u);
+    CHECK(OdPoll(&device) != 0);
+    CHECK(device.pending_seq == 0u);
+    CHECK(fake.response_count == 1u);
+    CHECK(fake.response_sequences[0] == 51u);
+    CHECK(fake.responses[0] == TEST_REPLY_ACCEPT);
+    return 0;
+}
+
 static int test_poll_retries_queue_empty(void)
 {
     TEST_DEVICE fake;
@@ -570,6 +595,9 @@ static int test_pending_dynamic_mode_and_completion(void)
     CHECK(device.pending_seq == 41u);
     CHECK(device.pending_mode.width == 901u && device.pending_mode.height == 611u);
     CHECK(fake.response_count == 0u);
+    CHECK(OdPoll(&device) != 0);
+    CHECK(device.pending_seq == 41u);
+    CHECK(fake.response_count == 0u);
     CHECK(OdCompleteModeRequest(&device, 41u, 0u) == 0);
     CHECK(OdSetMode(&device, 901u, 611u) != 0);
     CHECK(OdCompleteModeRequest(&device, 41u, 0u) != 0);
@@ -580,8 +608,13 @@ static int test_pending_dynamic_mode_and_completion(void)
     CHECK(OdPoll(&device) != 0);
     CHECK(device.pending_seq == 43u);
     CHECK(OdCompleteModeRequest(&device, 42u, 2u) == 0);
-    CHECK(OdCompleteModeRequest(&device, 43u, 3u) != 0);
+    CHECK(OdCompleteModeRequest(&device, 43u, 3u) == 1);
     CHECK(fake.last_response == 0x302u);
+    test_queue_event(&fake, 44u, 1200u, 720u);
+    CHECK(OdPoll(&device) != 0);
+    CHECK(device.pending_seq == 44u);
+    CHECK(OdCompleteModeRequest(&device, 44u, 1u) == 1);
+    CHECK(fake.last_response == 0x102u);
     return 0;
 }
 
@@ -692,6 +725,8 @@ int main(void)
     result = test_present_stride_x_and_guard_bytes();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
     result = test_poll_drains_stale_and_mode_requests();
+    if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
+    result = test_current_mode_accept_retries_transient_failure();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }
     result = test_poll_retries_queue_empty();
     if (result != 0) { fprintf(stderr, "odfb_test failed at line %d\n", result); return 1; }

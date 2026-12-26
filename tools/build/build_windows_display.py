@@ -21,7 +21,7 @@ def run(command: list[str], env: dict[str, str]) -> int:
     return subprocess.run(command, env=env, check=False).returncode
 
 
-def check_driver_image(path: Path) -> None:
+def check_pe_image(path: Path, expected_subsystem: int) -> None:
     data = path.read_bytes()
     if len(data) < 64 or data[:2] != b"MZ":
         raise ValueError("linker output is not a valid PE image")
@@ -32,15 +32,15 @@ def check_driver_image(path: Path) -> None:
     optional_size = int.from_bytes(data[pe_offset + 20 : pe_offset + 22], "little")
     optional = pe_offset + 24
     if machine != 0x8664 or optional_size < 70 or optional + optional_size > len(data):
-        raise ValueError("driver must be an x64 PE32+ image")
+        raise ValueError("image must be an x64 PE32+ image")
     if int.from_bytes(data[optional : optional + 2], "little") != 0x20B:
-        raise ValueError("driver must be a PE32+ image")
+        raise ValueError("image must be a PE32+ image")
     entry = int.from_bytes(data[optional + 16 : optional + 20], "little")
     subsystem = int.from_bytes(data[optional + 68 : optional + 70], "little")
     if entry == 0:
-        raise ValueError("driver PE entry point is zero")
-    if subsystem != 1:
-        raise ValueError("driver PE subsystem is not Native")
+        raise ValueError("PE entry point is zero")
+    if subsystem != expected_subsystem:
+        raise ValueError(f"PE subsystem does not match expected value {expected_subsystem}")
 
 
 def main() -> int:
@@ -53,6 +53,8 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path,
                         help="output directory (default: work/s10-22/oddisplay-x64)")
     parser.add_argument("--lld", help="path to rust-lld or lld-link")
+    parser.add_argument("--with-resize", action="store_true",
+                        help="also build the independent Windows display resize helper")
     args = parser.parse_args()
 
     source_dir = root / "guest/windows/drivers/display/src"
@@ -67,7 +69,9 @@ def main() -> int:
 
     output_dir = args.output_dir or root / "work/s10-22/oddisplay-x64"
     output_dir = output_dir.expanduser().absolute()
-    output_files = (output_dir / "oddisplay.sys", output_dir / "oddisplay.inf")
+    output_files = [output_dir / "oddisplay.sys", output_dir / "oddisplay.inf"]
+    if args.with_resize:
+        output_files.append(output_dir / "odresize.exe")
     input_files = [*(source_dir / f"{module}.c" for module in MODULES), inf_source]
     protected = {path.resolve() for path in input_files}
     if any(path.resolve() in protected for path in output_files):
@@ -101,6 +105,15 @@ def main() -> int:
     if linker_path is None:
         parser.error(f"linker not found: {linker}")
     linker = str(Path(linker_path).absolute())
+    clangxx = None
+    mingw_cxx = None
+    if args.with_resize:
+        clangxx = shutil.which("clang++")
+        mingw_cxx = shutil.which("x86_64-w64-mingw32-g++")
+        if clangxx is None:
+            parser.error("clang++ not found on PATH (required by --with-resize)")
+        if mingw_cxx is None:
+            parser.error("x86_64-w64-mingw32-g++ not found on PATH (required by --with-resize)")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -142,7 +155,33 @@ def main() -> int:
         if status:
             return status
         try:
-            check_driver_image(build_dir / "oddisplay.sys")
+            check_pe_image(build_dir / "oddisplay.sys", 1)
+            if args.with_resize:
+                resize_source = root / "guest/windows/agent/src/display_resize_main.cpp"
+                resize_obj = build_dir / "display_resize.obj"
+                resize_exe = build_dir / "odresize.exe"
+                compile_resize = [
+                    clangxx, "--target=x86_64-pc-windows-msvc", "-std=c++20",
+                    "-fms-extensions", "-fms-compatibility-version=19.40", "-ffreestanding",
+                    "-fno-exceptions", "-fno-rtti", "-D_AMD64_", "-DAMD64", "-DNOMINMAX",
+                    "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0a00",
+                    "-DNTDDI_VERSION=0x0A000008", "-DUNICODE", "-D_UNICODE",
+                    "-isystem", str(sdk_include / "shared"), "-isystem", str(sdk_include / "um"),
+                    "-isystem", str(wdk_include / "km/crt"), "-isystem", str(sdk_include / "ucrt"),
+                    "-isystem", str(wdk_include / "shared"), "-Wall", "-Wextra", "-Werror",
+                    "-O1", "-c", str(resize_source), "-o", str(resize_obj),
+                ]
+                status = run(compile_resize, env)
+                if status:
+                    return status
+                link_resize = [
+                    mingw_cxx, str(resize_obj), "-static", "-Wl,--no-insert-timestamp",
+                    "-lgdi32", "-luser32", "-o", str(resize_exe),
+                ]
+                status = run(link_resize, env)
+                if status:
+                    return status
+                check_pe_image(resize_exe, 3)
             inf_text = inf_source.read_text(encoding="ascii")
             inf_bytes = (inf_text.replace("\r\n", "\n").replace("\r", "\n")
                          .replace("\n", "\r\n").encode("ascii"))
@@ -153,6 +192,8 @@ def main() -> int:
         try:
             os.replace(build_dir / "oddisplay.sys", output_files[0])
             os.replace(inf_staged, output_files[1])
+            if args.with_resize:
+                os.replace(build_dir / "odresize.exe", output_files[2])
         except OSError as error:
             parser.exit(1, f"build_windows_display: cannot install outputs: {error}\n")
     return 0

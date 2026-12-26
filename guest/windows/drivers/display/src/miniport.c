@@ -1124,8 +1124,10 @@ NTSTATUS APIENTRY OdEscape(CONST PVOID MiniportDeviceContext,
             Request.result = OD_RESIZE_RESULT_NONE;
         }
     } else if (Request.operation == OD_RESIZE_DECLINE ||
-               Request.operation == OD_RESIZE_FAIL) {
-        uint32_t Reason = Request.operation == OD_RESIZE_DECLINE ? 2u : 3u;
+               Request.operation == OD_RESIZE_FAIL ||
+               Request.operation == OD_RESIZE_UNSUPPORTED) {
+        uint32_t Reason = Request.operation == OD_RESIZE_DECLINE ? 2u :
+                          (Request.operation == OD_RESIZE_FAIL ? 3u : 1u);
         if (Request.result != 0 || Request.sequence == 0 ||
             Request.width != 0 || Request.height != 0) {
             Status = STATUS_INVALID_PARAMETER;

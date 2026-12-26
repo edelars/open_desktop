@@ -559,6 +559,14 @@ int OdPoll(OD_DEVICE *device)
         uint32_t status;
         uint32_t type;
         if (pending == 0u) {
+            if (device->pending_seq != 0u && device->active_valid != 0u &&
+                device->active.width == device->pending_mode.width &&
+                device->active.height == device->pending_mode.height) {
+                int completion = OdCompleteModeRequest(device, device->pending_seq, 0u);
+                if (completion == 0) {
+                    return 0;
+                }
+            }
             return 1;
         }
         od_write(device, OD_EVENT_POP, 1u);
@@ -597,20 +605,15 @@ int OdPoll(OD_DEVICE *device)
                 if (reply == 0) return 0;
                 continue;
             }
-            if (device->active_valid != 0u && device->active.width == width &&
-                device->active.height == height &&
-                od_active_mode_matches(device, width, height)) {
-                int reply = od_respond(device, sequence, OD_RESPONSE_ACCEPT);
-                if (reply == 0) return 0;
-                if (device->pending_seq == sequence) {
-                    device->pending_seq = 0u;
-                    device->pending_mode = (OD_MODE){0};
-                }
-                continue;
-            }
             device->pending_seq = sequence;
             device->pending_mode.width = width;
             device->pending_mode.height = height;
+            if (device->active_valid != 0u && device->active.width == width &&
+                device->active.height == height &&
+                od_active_mode_matches(device, width, height)) {
+                int completion = OdCompleteModeRequest(device, sequence, 0u);
+                if (completion == 0) return 0;
+            }
         }
     }
     return 1;
@@ -622,7 +625,7 @@ int OdCompleteModeRequest(OD_DEVICE *device, uint64_t sequence, uint32_t reason)
     int reply;
     if (device == NULL || device->started == 0u || device->secondary != 0u ||
         sequence == 0u || sequence != device->pending_seq ||
-        (reason != 0u && reason != 2u && reason != 3u)) {
+        (reason != 0u && reason != 1u && reason != 2u && reason != 3u)) {
         return 0;
     }
     if (reason == 0u &&
