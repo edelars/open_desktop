@@ -15,7 +15,7 @@ import ODShared
 // the frames of FRAME_TRANSPORT_V1.md in a Metal window, or, with `--dump-frame PATH`, renders offscreen
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
-// usage: display-viewer --vmhost PATH [--profile pattern|probe|graphics-a|graphics-b|graphics-x86-a|graphics-x86-b|graphics-x86-a-alt|graphics-x86-b-red|graphics-x86-b-reversed|graphics-x86-ddi]
+// usage: display-viewer --vmhost PATH [--profile pattern|probe|graphics-a|graphics-b|graphics-x86-a|graphics-x86-b|graphics-x86-a-alt|graphics-x86-b-red|graphics-x86-b-reversed|graphics-x86-ddi|graphics-x86-ddi-recovery]
 //   [--dump-frame PATH | --dump-drawable PATH] [--dump-size WxH] [--backing-scale S]
 //   [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
 // S10-15 `--window-lifecycle-smoke` (test-only): profile-4 two-screen AppKit window creation, frame, close and teardown assertions.
@@ -71,6 +71,7 @@ private struct ViewerConfig {
         "graphics-x86-b-red": 6,
         "graphics-x86-b-reversed": 7,
         "graphics-x86-ddi": 8,
+        "graphics-x86-ddi-recovery": 9,
     ]
 
     var vmhost: String
@@ -102,6 +103,7 @@ private struct ViewerConfig {
     var cursorTest: (x: Int, y: Int, hotX: Int, hotY: Int, enabled: Bool, translucent: Bool)?
 
     var mode: PresentMode { pixelExact ? .pixelExact : .fit }
+    var isDDIProfile: Bool { profile == "graphics-x86-ddi" || profile == "graphics-x86-ddi-recovery" }
     var graphicsScene: Int? { Self.graphicsProfileScenes[profile] }
 
     static func parse(_ args: [String]) throws -> ViewerConfig {
@@ -176,7 +178,7 @@ private struct ViewerConfig {
                 throw ViewerError.usage("--profile \(profile) does not support the requested screen count")
             }
             config.profile = profile
-            if profile == "graphics-x86-ddi" {
+            if config.isDDIProfile {
                 config.timeoutMs = 180_000
             }
         }
@@ -297,8 +299,8 @@ private struct ViewerConfig {
         }
         if let text = values["timeout-ms"] {
             guard let value = UInt64(text), value > 0,
-                  config.profile != "graphics-x86-ddi" || value <= 180_000 else {
-                throw ViewerError.usage("bad --timeout-ms (graphics-x86-ddi maximum 180000)")
+                  !config.isDDIProfile || value <= 180_000 else {
+                throw ViewerError.usage("bad --timeout-ms (graphics-x86-ddi profiles maximum 180000)")
             }
             config.timeoutMs = value
         }
@@ -717,7 +719,7 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
     guard let rendered, let frameSize else { throw ViewerError.metal("offscreen render failed") }
 #if OD_GRAPHICS_LAB
     if let scene = config.graphicsScene {
-        let expectedGeneration: UInt64 = scene == 8 ? 2 : 1
+        let expectedGeneration: UInt64 = config.isDDIProfile ? 2 : 1
         guard frameSize.width == 800, frameSize.height == 600, rendered.width == 800,
               rendered.height == 600, generation == expectedGeneration, let accepted,
               accepted.modeChangeCount > 0, (scene < 3 || accepted.modeChangeCount == 1), status == 0 else {
@@ -1549,7 +1551,7 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
         }
         firstFrameAccepted = true
         acceptedFrame = frame
-        let expectedGeneration: UInt64 = config.graphicsScene == 8 ? 2 : 1
+        let expectedGeneration: UInt64 = config.isDDIProfile ? 2 : 1
         guard frame.width == 800, frame.height == 600, frame.generation == expectedGeneration,
               frame.modeChangeCount == 1, let window else {
             finish(error: "unexpected first frame metadata")
@@ -1557,7 +1559,7 @@ private final class GraphicsDrawableDelegate: NSObject, NSApplicationDelegate {
         }
         // The DDI interpreter may need up to three minutes before its first frame.
         // Drawable acquisition and readback keep the ordinary ten-second limit.
-        if config.graphicsScene == 8 {
+        if config.isDDIProfile {
             deadline = min(deadline, DispatchTime.now().uptimeNanoseconds + 10_000_000_000)
         }
         drawableAttempts = DrawableReadbackAttempts(deadline: deadline)

@@ -232,6 +232,8 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
     let recovered = d3d11_guest::execute_pci_recovery(
         &image,
         od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+        [1, 1, 0, 1],
+        true,
     )
     .unwrap_or_else(|error| panic!("recovery guest execution failed: {error}"));
     assert_eq!(

@@ -9,7 +9,6 @@ const GUEST_STACK: u64 = 0x7f_ffd8;
 const VERTICES_GPA: u64 = 0x20_000;
 const VERTEX_SHADER_GPA: u64 = 0x21_000;
 const PIXEL_SHADER_GPA: u64 = 0x22_000;
-#[cfg(test)]
 const PCI_RECOVERY_CONTROL_GPA: u64 = 0x23_000;
 const SCRATCH_GPA: u64 = 0x30_0000;
 const DISPLAY_BASE: u64 = od_machine::DISPLAY_REGISTERS_BASE;
@@ -27,7 +26,6 @@ const MODE: DisplayMode = DisplayMode {
 enum GuestRunMode {
     Normal,
     InjectStale,
-    #[cfg(test)]
     RecoverAfterReset,
 }
 
@@ -87,7 +85,6 @@ pub(in crate::graphics_lab) struct GuestReport {
     pub queue_action_addresses: Vec<u64>,
     #[cfg(test)]
     pub pci_accesses: Vec<PciAccess>,
-    #[cfg(test)]
     pub stale_present_rejected: bool,
 }
 
@@ -121,14 +118,11 @@ struct Run<'a> {
     queue_action_addresses: Vec<u64>,
     #[cfg(test)]
     pci_accesses: Vec<PciAccess>,
-    #[cfg(test)]
     old_present: Option<(
         od_machine::graphics_lab::GraphicsWorkKey,
         GraphicsCompletion,
     )>,
-    #[cfg(test)]
     recover_after_reset: bool,
-    #[cfg(test)]
     stale_present_rejected: bool,
 }
 
@@ -165,20 +159,23 @@ pub(in crate::graphics_lab) fn execute_pci(
         observe_frames,
         initial_bar,
         pci_present,
+        [1, 1, 0, 1],
     )
 }
 
-#[cfg(test)]
 pub(in crate::graphics_lab) fn execute_pci_recovery(
     image: &[u8],
     initial_bar: u32,
+    pixel: [u8; 4],
+    observe_frames: bool,
 ) -> Result<GuestReport, String> {
     execute_pci_mode(
         image,
         GuestRunMode::RecoverAfterReset,
-        true,
+        observe_frames,
         initial_bar,
         true,
+        pixel,
     )
 }
 
@@ -188,6 +185,7 @@ fn execute_pci_mode(
     observe_frames: bool,
     initial_bar: u32,
     pci_present: bool,
+    pixel: [u8; 4],
 ) -> Result<GuestReport, String> {
     if image.len() < 8 || image.len() > 1024 * 1024 {
         return Err(format!(
@@ -230,9 +228,8 @@ fn execute_pci_mode(
     write_ram(
         &mut lab.bus,
         PIXEL_SHADER_GPA,
-        &super::super::shader::fragment_program([1, 1, 0, 1]),
+        &super::super::shader::fragment_program(pixel),
     )?;
-    #[cfg(test)]
     if matches!(mode, GuestRunMode::RecoverAfterReset) {
         write_ram(&mut lab.bus, PCI_RECOVERY_CONTROL_GPA, &1u32.to_le_bytes())?;
     }
@@ -257,11 +254,8 @@ fn execute_pci_mode(
         queue_action_addresses: Vec::new(),
         #[cfg(test)]
         pci_accesses: Vec::new(),
-        #[cfg(test)]
         old_present: None,
-        #[cfg(test)]
         recover_after_reset: matches!(mode, GuestRunMode::RecoverAfterReset),
-        #[cfg(test)]
         stale_present_rejected: false,
     };
     let mut cpu = LongModeState::default();
@@ -364,7 +358,6 @@ fn execute_pci_mode(
     let queue_action_addresses = std::mem::take(&mut run.queue_action_addresses);
     #[cfg(test)]
     let pci_accesses = std::mem::take(&mut run.pci_accesses);
-    #[cfg(test)]
     let stale_present_rejected = run.stale_present_rejected;
     drop(run);
     let mode = lab.display.current_mode();
@@ -406,7 +399,6 @@ fn execute_pci_mode(
         queue_action_addresses,
         #[cfg(test)]
         pci_accesses,
-        #[cfg(test)]
         stale_present_rejected,
     })
 }
@@ -569,7 +561,6 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
 
 fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> Result<(), String> {
     let kind = kind(&work.operation);
-    #[cfg(test)]
     if kind == WorkKind::Present && work.key.epoch == 2 && work.key.fence == 6 {
         let (stale_key, stale_completion) = run
             .old_present
@@ -605,7 +596,6 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
         }
         let (completion, facts) = super::super::process_work(&work, run.metal.0, submitted_at)
             .map_err(|status| format!("Metal work {:?} failed: {status}", kind))?;
-        #[cfg(test)]
         if run.recover_after_reset
             && kind == WorkKind::Present
             && work.key.epoch == 1

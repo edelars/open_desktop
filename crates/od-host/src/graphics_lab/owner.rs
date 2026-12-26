@@ -83,6 +83,84 @@ struct SubmittedWork {
     submitted_at: Instant,
 }
 
+#[cfg(od_graphics_lab_ddi)]
+fn valid_guest_ddi_report(
+    report: &super::display::d3d11_guest::GuestReport,
+    recovered: bool,
+) -> bool {
+    use super::display::d3d11_guest::WorkKind as K;
+    const NORMAL: [K; 12] = [
+        K::Target,
+        K::Vertices,
+        K::VertexShader,
+        K::PixelShader,
+        K::Clear,
+        K::Present,
+        K::Draw,
+        K::Present,
+        K::Destroy,
+        K::DestroyInput,
+        K::DestroyInput,
+        K::DestroyInput,
+    ];
+    if report.work.len() != if recovered { 20 } else { 13 } {
+        return false;
+    }
+    let Some(frame) = report.frame.as_ref() else {
+        return false;
+    };
+    let valid_segment = |segment: &[super::display::d3d11_guest::WorkResult], expected: &[K]| {
+        segment.len() == expected.len()
+            && segment
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .all(|(i, (work, kind))| {
+                    work.kind == *kind
+                        && work.status == 0
+                        && work.fence == i as u32 + 1
+                        && (!matches!(work.kind, K::Target | K::Clear | K::Draw | K::Present)
+                            || work.event_value == u64::from(work.fence))
+                })
+    };
+    let normal_start = if recovered { 7 } else { 0 };
+    let normal = &report.work[normal_start..normal_start + 12];
+    let pre_reset_ok = valid_segment(normal, &NORMAL);
+    let reset = if recovered {
+        &report.work[19]
+    } else {
+        &report.work[12]
+    };
+    let reset_ok = reset.kind == K::Reset && reset.status == 0 && reset.fence == 0;
+    let recovery_prefix_ok = if recovered {
+        valid_segment(&report.work[..6], &NORMAL[..6])
+            && report.work[6].kind == K::Reset
+            && report.work[6].status == 0
+            && report.work[6].fence == 0
+    } else {
+        true
+    };
+    report.hlt_status == 0
+        && report.mode.width == 800
+        && report.mode.height == 600
+        && report.mode.stride == 3200
+        && report.mode.format == DISPLAY_FORMAT_BGRX8888
+        && report.mode_revision == 1
+        && frame.generation == 2
+        && frame.mode_change_count == 1
+        && report.present_epoch == if recovered { 2 } else { 1 }
+        && report.draw_fence == 7
+        && report.present_fence == 8
+        && report.event_value == 8
+        && report.reset_epoch == if recovered { 3 } else { 2 }
+        && report.display_doorbells == 2
+        && report.frame_generation == 2
+        && report.stale_present_rejected == recovered
+        && pre_reset_ok
+        && reset_ok
+        && recovery_prefix_ok
+}
+
 /// Opaque owner returned to the private Swift ODFT caller.
 #[repr(C)]
 pub struct OdGraphicsLabDisplay {
@@ -100,91 +178,44 @@ impl Owner {
 
     fn begin_inner(scene: u32, gate_fd: Option<i32>) -> Result<Self, i32> {
         #[cfg(od_graphics_lab_ddi)]
-        if scene == 8 {
+        if matches!(scene, 8 | 9) {
             if gate_fd.is_some() {
                 return Err(STATUS_INVALID_ARGUMENT_I32);
             }
-            let report = super::display::d3d11_guest::execute(
-                include_bytes!(concat!(env!("OUT_DIR"), "/od3d11_guest.bin")),
-                false,
-                false,
-            )
+            let recovered = scene == 9;
+            let image = include_bytes!(concat!(env!("OUT_DIR"), "/od3d11_guest.bin"));
+            let report = if recovered {
+                super::display::d3d11_guest::execute_pci_recovery(
+                    image,
+                    od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+                    [1, 0, 1, 1],
+                    false,
+                )
+            } else {
+                super::display::d3d11_guest::execute(image, false, false)
+            }
             .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
-            let frame = report.frame.ok_or(STATUS_INTERNAL_ERROR_I32)?;
-            let expected_work = [
-                super::display::d3d11_guest::WorkKind::Target,
-                super::display::d3d11_guest::WorkKind::Vertices,
-                super::display::d3d11_guest::WorkKind::VertexShader,
-                super::display::d3d11_guest::WorkKind::PixelShader,
-                super::display::d3d11_guest::WorkKind::Clear,
-                super::display::d3d11_guest::WorkKind::Present,
-                super::display::d3d11_guest::WorkKind::Draw,
-                super::display::d3d11_guest::WorkKind::Present,
-                super::display::d3d11_guest::WorkKind::Destroy,
-                super::display::d3d11_guest::WorkKind::DestroyInput,
-                super::display::d3d11_guest::WorkKind::DestroyInput,
-                super::display::d3d11_guest::WorkKind::DestroyInput,
-                super::display::d3d11_guest::WorkKind::Reset,
-            ];
-            if report.hlt_status != 0
-                || report.mode.width != 800
-                || report.mode.height != 600
-                || report.mode.stride != 3200
-                || report.mode.format != DISPLAY_FORMAT_BGRX8888
-                || report.mode_revision != 1
-                || frame.generation != 2
-                || frame.mode_change_count != 1
-                || report.present_epoch != 1
-                || report.draw_fence != 7
-                || report.present_fence != 8
-                || report.event_value != 8
-                || report.reset_epoch != 2
-                || report.display_doorbells != 2
-                || report.frame_generation != 2
-                || report.work.len() != 13
-                || report.work.iter().any(|work| work.status != 0)
-                || report.work.iter().any(|work| {
-                    matches!(
-                        work.kind,
-                        super::display::d3d11_guest::WorkKind::Target
-                            | super::display::d3d11_guest::WorkKind::Clear
-                            | super::display::d3d11_guest::WorkKind::Draw
-                            | super::display::d3d11_guest::WorkKind::Present
-                    ) && work.event_value != u64::from(work.fence)
-                })
-                || report
-                    .work
-                    .iter()
-                    .take(12)
-                    .enumerate()
-                    .any(|(index, work)| work.fence != index as u32 + 1)
-                || report.work.iter().map(|work| work.kind).ne(expected_work)
-            {
+            if !valid_guest_ddi_report(&report, recovered) {
                 return Err(STATUS_INTERNAL_ERROR_I32);
             }
+            let frame = report.frame.ok_or(STATUS_INTERNAL_ERROR_I32)?;
             use std::io::Write as _;
             writeln!(
                 std::io::stderr().lock(),
-                "OD_GRAPHICS_DDI scene=8 epoch={} draw_fence={} present_fence={} event_value={} generation={} mode_change_count={} hlt_status={} steps={} commands={} publications={} reset_epoch={}",
-                report.present_epoch,
-                report.draw_fence,
-                report.present_fence,
-                report.event_value,
-                report.frame_generation,
-                report.mode_revision,
-                report.hlt_status,
-                report.steps,
-                report.work.len() - 1,
-                report.display_doorbells,
-                report.reset_epoch
-            )
-            .map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
+                "OD_GRAPHICS_DDI scene={} epoch={} draw_fence={} present_fence={} event_value={} generation={} mode_change_count={} hlt_status={} steps={} commands={} publications={} reset_epoch={}{}",
+                scene, report.present_epoch, report.draw_fence, report.present_fence,
+                report.event_value, report.frame_generation, report.mode_revision,
+                report.hlt_status, report.steps,
+                report.work.iter().filter(|work| work.kind != super::display::d3d11_guest::WorkKind::Reset).count(),
+                report.display_doorbells, report.reset_epoch,
+                if recovered { format!(" stale_present_rejected={}", u8::from(report.stale_present_rejected)) } else { String::new() }
+            ).map_err(|_| STATUS_INTERNAL_ERROR_I32)?;
             return Ok(Self {
                 lab: report.lab,
                 mode: report.mode,
                 mode_revision: report.mode_revision,
                 trace: OdGraphicsLabTraceV1 {
-                    scene: 8,
+                    scene,
                     epoch: report.present_epoch,
                     draw_fence: report.draw_fence,
                     present_fence: report.present_fence,
@@ -199,7 +230,7 @@ impl Owner {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
         #[cfg(od_graphics_lab_ddi)]
-        if !(1..=8).contains(&scene) {
+        if !(1..=9).contains(&scene) {
             return Err(STATUS_INVALID_ARGUMENT_I32);
         }
         let clock_origin = Instant::now();
@@ -845,7 +876,7 @@ unsafe fn begin_entry(
     }
     unsafe { out_owner.write(ptr::null_mut()) };
     let scene_valid = if cfg!(od_graphics_lab_ddi) {
-        (1..=8).contains(&scene)
+        (1..=9).contains(&scene)
     } else {
         (1..=7).contains(&scene)
     };
@@ -985,6 +1016,21 @@ mod tests {
                 STATUS_INVALID_ARGUMENT_I32,
             );
             assert!(owner.is_null());
+            #[cfg(od_graphics_lab_ddi)]
+            {
+                owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
+                assert_eq!(
+                    od_graphics_lab_display_begin_gated_v1(
+                        9,
+                        valid_fd,
+                        &mut owner,
+                        mode.as_mut_ptr(),
+                        trace.as_mut_ptr(),
+                    ),
+                    STATUS_INVALID_ARGUMENT_I32,
+                );
+                assert!(owner.is_null());
+            }
             owner = ptr::dangling_mut::<OdGraphicsLabDisplay>();
             assert_eq!(
                 od_graphics_lab_display_begin_gated_v1(
@@ -1053,7 +1099,7 @@ mod tests {
                 STATUS_INVALID_ARGUMENT as i32
             );
             assert!(owner.is_null());
-            let invalid_scene = if cfg!(od_graphics_lab_ddi) { 9 } else { 8 };
+            let invalid_scene = if cfg!(od_graphics_lab_ddi) { 10 } else { 8 };
             assert_eq!(
                 od_graphics_lab_display_begin_v1(
                     invalid_scene,
@@ -1252,5 +1298,28 @@ mod tests {
             assert_eq!(info.mode_change_count, 1);
             unsafe { od_graphics_lab_display_destroy_v1(raw_owner) };
         }
+    }
+
+    #[cfg(od_graphics_lab_ddi)]
+    #[test]
+    fn ddi_recovery_scene_returns_recovered_trace() {
+        let mut owner = ptr::null_mut();
+        let mut mode = std::mem::MaybeUninit::<OdDisplayMode>::uninit();
+        let mut trace = std::mem::MaybeUninit::<OdGraphicsLabTraceV1>::uninit();
+        let status = unsafe {
+            od_graphics_lab_display_begin_v1(9, &mut owner, mode.as_mut_ptr(), trace.as_mut_ptr())
+        };
+        assert_eq!(status, 0);
+        assert!(!owner.is_null());
+        let mode = unsafe { mode.assume_init() };
+        let trace = unsafe { trace.assume_init() };
+        assert_eq!(trace.scene, 9);
+        assert_eq!(trace.epoch, 2);
+        assert_eq!(trace.draw_fence, 7);
+        assert_eq!(trace.present_fence, 8);
+        assert_eq!(trace.event_value, 8);
+        assert_eq!(mode.generation, 2);
+        assert_eq!(mode.mode_change_count, 1);
+        unsafe { od_graphics_lab_display_destroy_v1(owner) };
     }
 }

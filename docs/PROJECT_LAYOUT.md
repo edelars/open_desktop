@@ -138,7 +138,9 @@ SUBMIT используется тот же контроль диапазона 
 `apps/vmhost/Sources/GraphicsLabCLI.swift`, закрытые объявления —
 `apps/vmhost/Sources/ODHostABI/include/VMHostABI.h`. Управление сборкой
 остаётся в `apps/Package.swift`. Подпись и проверку результатов выполняет
-`tests/system/graphics_lab_smoke.py`. Перенос IMAGE через x86 на обычный дисплей
+[системный сценарий](../tests/system/graphics_lab_smoke.py). Для сцен DDI
+[отдельные проверки](../tests/system/test_graphics_lab_smoke.py) сверяют
+эталоны кадров и правила разбора трасс. Перенос IMAGE через x86 на обычный дисплей
 реализован в `crates/od-host/src/graphics_lab/display.rs`.
 В том же каталоге `shader.rs` проверяет токены, строит IR и MSL,
 а `triangle.rs` сопоставляет вывод с независимым эталоном. Выделенная для
