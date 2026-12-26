@@ -50,6 +50,14 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
     assert_eq!(pass.present_fence, 8);
     assert_eq!(pass.event_value, 8);
     assert_eq!(pass.reset_epoch, 2);
+    assert_eq!(pass.queue_base, od_machine::graphics_lab::pci::DEFAULT_BAR);
+    assert_eq!(pass.queue_action_addresses.len(), 12);
+    assert!(
+        pass.queue_action_addresses
+            .iter()
+            .all(|address| *address == pass.queue_base + 0x18)
+    );
+    assert_pci_lifecycle(&pass.pci_accesses, pass.queue_base as u32);
     assert_eq!(pass.work.len(), 13);
     for (index, expected_kind) in [
         WorkKind::Target,
@@ -107,6 +115,57 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
         pass.work.iter().map(|work| work.fence).collect::<Vec<_>>()
     );
 
+    let lower_bar = d3d11_guest::execute_pci(
+        &image,
+        false,
+        true,
+        od_machine::graphics_lab::LAB_BASE as u32,
+        true,
+    )
+    .unwrap_or_else(|error| panic!("lower BAR guest execution failed: {error}"));
+    assert_eq!(lower_bar.hlt_status, 0);
+    assert_eq!(lower_bar.queue_base, od_machine::graphics_lab::LAB_BASE);
+    assert_eq!(lower_bar.queue_action_addresses.len(), 12);
+    assert!(
+        lower_bar
+            .queue_action_addresses
+            .iter()
+            .all(|address| *address == lower_bar.queue_base + 0x18)
+    );
+    assert_pci_lifecycle(&lower_bar.pci_accesses, lower_bar.queue_base as u32);
+    assert_eq!(lower_bar.frames, pass.frames);
+
+    for invalid_bar in [0xFCC0_0000, 0] {
+        let bad_bar = d3d11_guest::execute_pci(&image, false, true, invalid_bar, true)
+            .unwrap_or_else(|error| {
+                panic!("bad BAR preflight did not return guest report: {error}")
+            });
+        assert_eq!(bad_bar.hlt_status, 0xd311_000b);
+        assert_eq!(bad_bar.mode.width, 0);
+        assert_eq!(bad_bar.mode_revision, 0);
+        assert_eq!(bad_bar.frame_generation, 0);
+        assert_eq!(bad_bar.display_doorbells, 0);
+        assert!(bad_bar.work.is_empty());
+        assert!(bad_bar.queue_action_addresses.is_empty());
+        assert_preflight_rejected(&bad_bar.pci_accesses, Some(invalid_bar));
+    }
+
+    let absent = d3d11_guest::execute_pci(
+        &image,
+        false,
+        true,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+        false,
+    )
+    .unwrap_or_else(|error| panic!("absent PCI preflight did not return guest report: {error}"));
+    assert_eq!(absent.hlt_status, 0xd311_000b);
+    assert_eq!(absent.mode_revision, 0);
+    assert_eq!(absent.frame_generation, 0);
+    assert_eq!(absent.display_doorbells, 0);
+    assert!(absent.work.is_empty());
+    assert!(absent.queue_action_addresses.is_empty());
+    assert_preflight_rejected(&absent.pci_accesses, None);
+
     let stale = d3d11_guest::execute(&image, true, false)
         .unwrap_or_else(|error| panic!("stale guest execution failed: {error}"));
     assert_eq!(
@@ -161,6 +220,81 @@ fn x64_guest_d3d11_ddi_draws_on_metal() {
         }
     }
     assert!(stale.scratch_frames.is_empty());
+    assert_eq!(stale.queue_base, od_machine::graphics_lab::pci::DEFAULT_BAR);
+    assert!(
+        stale
+            .queue_action_addresses
+            .iter()
+            .all(|address| *address == stale.queue_base + 0x18)
+    );
+    assert_pci_lifecycle(&stale.pci_accesses, stale.queue_base as u32);
+}
+
+fn assert_pci_lifecycle(accesses: &[d3d11_guest::PciAccess], bar: u32) {
+    let function =
+        od_machine::PCI_ECAM_BASE + (u64::from(od_machine::graphics_lab::pci::SLOT) << 15);
+    let expected = [
+        (false, 0x00, 0x0002_4f44),
+        (false, 0x08, 0x0302_0001),
+        (false, 0x0c, 0),
+        (false, 0x04, 0),
+        (false, 0x10, bar),
+        (true, 0x10, u32::MAX),
+        (false, 0x10, 0xffc0_0000),
+        (true, 0x10, bar),
+        (false, 0x10, bar),
+        (true, 0x04, 6),
+        (false, 0x04, 6),
+        (true, 0x04, 0),
+        (false, 0x04, 0),
+    ];
+    let actual = accesses
+        .iter()
+        .map(|access| {
+            assert_eq!(
+                access.width, 4,
+                "all PCI config accesses must be dword-sized"
+            );
+            (
+                access.is_write,
+                (access.address - function) as u16,
+                access.value,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+fn assert_preflight_rejected(accesses: &[d3d11_guest::PciAccess], initial_bar: Option<u32>) {
+    let function =
+        od_machine::PCI_ECAM_BASE + (u64::from(od_machine::graphics_lab::pci::SLOT) << 15);
+    let expected = if let Some(bar) = initial_bar {
+        vec![
+            (false, 0x00, 0x0002_4f44),
+            (false, 0x08, 0x0302_0001),
+            (false, 0x0c, 0),
+            (false, 0x04, 0),
+            (false, 0x10, bar),
+        ]
+    } else {
+        vec![(false, 0x00, u32::MAX)]
+    };
+    let actual = accesses
+        .iter()
+        .map(|access| {
+            assert_eq!(
+                access.width, 4,
+                "all PCI config accesses must be dword-sized"
+            );
+            assert!(!access.is_write, "preflight must not write PCI config");
+            (
+                access.is_write,
+                (access.address - function) as u16,
+                access.value,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
 }
 
 fn expected_frames() -> [Vec<u8>; 2] {

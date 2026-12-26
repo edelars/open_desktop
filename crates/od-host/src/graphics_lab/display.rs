@@ -22,7 +22,7 @@ use od_machine::graphics_lab::{
 use od_machine::{
     AccessWidth, BusBuildError, DisplayDevice, DisplayHandle, DisplayMode, DisplayReadError,
     FrameInfo, GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap,
-    MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
+    MemoryRegionKind, MemoryRegionSpec, MmioBinding, PciEcam, RamLimits,
 };
 use std::time::{Duration, Instant};
 
@@ -108,18 +108,49 @@ impl DisplayGraphicsLab {
     }
 
     fn build(ram_bytes: u64, programmable: bool) -> Result<Self, BusBuildError> {
-        let (display_device, display) = DisplayDevice::new_with_handle();
         let (graphics_device, graphics) = if programmable {
             GraphicsDevice::new_programmable()
         } else {
             GraphicsDevice::new()
         };
+        Self::assemble(ram_bytes, Box::new(graphics_device), graphics, None)
+    }
+
+    /// Creates the programmable guest DDI profile behind its isolated PCI function.
+    /// The absent-function case is used only by the guest preflight integration test.
+    #[cfg(all(target_os = "macos", any(test, od_graphics_lab_ddi)))]
+    pub(super) fn new_programmable_pci(
+        ram_bytes: u64,
+        initial_bar: u32,
+        pci_present: bool,
+    ) -> Result<Self, BusBuildError> {
+        let (function, aperture, graphics) = od_machine::graphics_lab::pci::new(initial_bar);
+        let mut ecam = PciEcam::new();
+        if pci_present {
+            ecam.add_function(
+                0,
+                od_machine::graphics_lab::pci::SLOT,
+                0,
+                Box::new(function),
+            )
+            .expect("isolated graphics PCI slot is available");
+        }
+        Self::assemble(ram_bytes, Box::new(aperture), graphics, Some(ecam))
+    }
+
+    fn assemble(
+        ram_bytes: u64,
+        graphics_device: Box<dyn od_machine::BusDevice>,
+        graphics: GraphicsHandle,
+        ecam: Option<PciEcam>,
+    ) -> Result<Self, BusBuildError> {
+        let (display_device, display) = DisplayDevice::new_with_handle();
         let framebuffer = GuestPhysicalRange::new(
             GuestPhysicalAddress::new(od_machine::DISPLAY_FRAMEBUFFER_BASE),
             od_machine::DISPLAY_FRAMEBUFFER_BYTES,
         )
         .expect("display framebuffer range is valid");
-        let regions = vec![
+        let mut regions = vec![
             MemoryRegionSpec::new(
                 GuestPhysicalRange::new(GuestPhysicalAddress::new(0), ram_bytes)
                     .expect("lab RAM range is valid"),
@@ -132,28 +163,45 @@ impl DisplayGraphicsLab {
                 MemoryRegionKind::Mmio,
             ),
             MemoryRegionSpec::new(
-                GuestPhysicalRange::new(GuestPhysicalAddress::new(LAB_BASE), LAB_SIZE)
-                    .expect("graphics queue range is valid"),
+                GuestPhysicalRange::new(
+                    GuestPhysicalAddress::new(LAB_BASE),
+                    ecam.as_ref().map_or(LAB_SIZE, |_| 2 * LAB_SIZE),
+                )
+                .expect("graphics queue range is valid"),
                 MemoryRegionKind::Mmio,
             ),
         ];
+        let mut devices = vec![
+            Box::new(display_device) as Box<dyn od_machine::BusDevice>,
+            graphics_device,
+        ];
+        let mut bindings = vec![
+            MmioBinding {
+                region_start: GuestPhysicalAddress::new(DISPLAY_BASE),
+                device_index: 0,
+            },
+            MmioBinding {
+                region_start: GuestPhysicalAddress::new(LAB_BASE),
+                device_index: 1,
+            },
+        ];
+        if let Some(ecam) = ecam {
+            regions.push(MemoryRegionSpec::new(
+                GuestPhysicalRange::new(
+                    GuestPhysicalAddress::new(od_machine::PCI_ECAM_BASE),
+                    od_machine::PCI_ECAM_BYTES,
+                )
+                .expect("PCI ECAM range is valid"),
+                MemoryRegionKind::Mmio,
+            ));
+            bindings.push(MmioBinding {
+                region_start: GuestPhysicalAddress::new(od_machine::PCI_ECAM_BASE),
+                device_index: 2,
+            });
+            devices.push(Box::new(ecam));
+        }
         let map = MachineMemoryMap::new(36, regions).expect("S10B lab map is valid");
-        let bus = MachineBus::new(
-            map,
-            RamLimits::new(ram_bytes),
-            vec![Box::new(display_device), Box::new(graphics_device)],
-            vec![
-                MmioBinding {
-                    region_start: GuestPhysicalAddress::new(DISPLAY_BASE),
-                    device_index: 0,
-                },
-                MmioBinding {
-                    region_start: GuestPhysicalAddress::new(LAB_BASE),
-                    device_index: 1,
-                },
-            ],
-            vec![],
-        )?;
+        let bus = MachineBus::new(map, RamLimits::new(ram_bytes), devices, bindings, vec![])?;
         Ok(Self {
             bus,
             display,

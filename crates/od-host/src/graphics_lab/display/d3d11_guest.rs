@@ -43,6 +43,15 @@ pub(in crate::graphics_lab) struct WorkResult {
     pub event_value: u64,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::graphics_lab) struct PciAccess {
+    pub address: u64,
+    pub width: u8,
+    pub value: u32,
+    pub is_write: bool,
+}
+
 pub(in crate::graphics_lab) struct GuestReport {
     pub lab: DisplayGraphicsLab,
     pub mode: DisplayMode,
@@ -62,6 +71,12 @@ pub(in crate::graphics_lab) struct GuestReport {
     pub draw_fence: u32,
     pub present_fence: u32,
     pub event_value: u64,
+    #[cfg(test)]
+    pub queue_base: u64,
+    #[cfg(test)]
+    pub queue_action_addresses: Vec<u64>,
+    #[cfg(test)]
+    pub pci_accesses: Vec<PciAccess>,
 }
 
 struct MetalOwner(*mut super::super::MetalContext);
@@ -89,6 +104,11 @@ struct Run<'a> {
     last_present_fence: u32,
     last_present_event: u64,
     present_epoch: u32,
+    queue_base: u64,
+    #[cfg(test)]
+    queue_action_addresses: Vec<u64>,
+    #[cfg(test)]
+    pci_accesses: Vec<PciAccess>,
 }
 
 struct GuestMemory<'a, 'b>(&'a mut Run<'b>);
@@ -97,6 +117,22 @@ pub(in crate::graphics_lab) fn execute(
     image: &[u8],
     inject_stale: bool,
     observe_frames: bool,
+) -> Result<GuestReport, String> {
+    execute_pci(
+        image,
+        inject_stale,
+        observe_frames,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+        true,
+    )
+}
+
+pub(in crate::graphics_lab) fn execute_pci(
+    image: &[u8],
+    inject_stale: bool,
+    observe_frames: bool,
+    initial_bar: u32,
+    pci_present: bool,
 ) -> Result<GuestReport, String> {
     if image.len() < 8 || image.len() > 1024 * 1024 {
         return Err(format!(
@@ -117,8 +153,9 @@ pub(in crate::graphics_lab) fn execute(
         return Err(format!("create Metal context failed: {status}"));
     }
     let mut metal = MetalOwner(context);
-    let mut lab = DisplayGraphicsLab::new_programmable(8 * 1024 * 1024)
-        .map_err(|error| format!("create graphics lab: {error:?}"))?;
+    let mut lab =
+        DisplayGraphicsLab::new_programmable_pci(8 * 1024 * 1024, initial_bar, pci_present)
+            .map_err(|error| format!("create graphics lab: {error:?}"))?;
     lab.graphics.set_backend_ready(true);
     write_ram(&mut lab.bus, IMAGE_LOAD_GPA, image)?;
     write_ram(
@@ -156,6 +193,11 @@ pub(in crate::graphics_lab) fn execute(
         last_present_fence: 0,
         last_present_event: 0,
         present_epoch: 0,
+        queue_base: u64::from(initial_bar),
+        #[cfg(test)]
+        queue_action_addresses: Vec::new(),
+        #[cfg(test)]
+        pci_accesses: Vec::new(),
     };
     let mut cpu = LongModeState::default();
     cpu.rip = entry;
@@ -251,6 +293,12 @@ pub(in crate::graphics_lab) fn execute(
     let present_fence = run.last_present_fence;
     let event_value = run.last_present_event;
     let present_epoch = run.present_epoch;
+    #[cfg(test)]
+    let queue_base = run.queue_base;
+    #[cfg(test)]
+    let queue_action_addresses = std::mem::take(&mut run.queue_action_addresses);
+    #[cfg(test)]
+    let pci_accesses = std::mem::take(&mut run.pci_accesses);
     drop(run);
     let mode = lab.display.current_mode();
     let mode_revision = lab.display.mode_change_count();
@@ -285,6 +333,12 @@ pub(in crate::graphics_lab) fn execute(
         draw_fence,
         present_fence,
         event_value,
+        #[cfg(test)]
+        queue_base,
+        #[cfg(test)]
+        queue_action_addresses,
+        #[cfg(test)]
+        pci_accesses,
     })
 }
 
@@ -329,6 +383,8 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
             .bus
             .read_physical(GuestPhysicalAddress::new(address), width)
             .map_err(|error| MemoryError::Backend(format!("read {address:#x}: {error:?}")))?;
+        #[cfg(test)]
+        record_pci_access(self.0, address, width, value as u32, false);
         output.copy_from_slice(&value.to_le_bytes()[..output.len()]);
         Ok(())
     }
@@ -361,11 +417,12 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
             }
             return Ok(());
         }
-        let action_time = if address == LAB_BASE + 0x18 && input == 2u32.to_le_bytes() {
+        let queue_action = queue_action_base(address);
+        let action_time = if queue_action.is_some() && input == 2u32.to_le_bytes() {
             tick_lab_clock(self.0.lab).map_err(MemoryError::Backend)?;
             Some(Instant::now())
         } else {
-            if address == LAB_BASE + 0x18 && input == 4u32.to_le_bytes() {
+            if queue_action.is_some() && input == 4u32.to_le_bytes() {
                 tick_lab_clock(self.0.lab).map_err(MemoryError::Backend)?;
             }
             None
@@ -383,6 +440,14 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
                 |_| {},
             )
             .map_err(|error| MemoryError::Backend(format!("write {address:#x}: {error:?}")))?;
+        #[cfg(test)]
+        record_pci_access(
+            self.0,
+            address,
+            width,
+            u64::from_le_bytes(bytes) as u32,
+            true,
+        );
         if address == DISPLAY_BASE + DISPLAY_FRAME_GENERATION && input.len() == 4 {
             self.0.doorbells += 1;
             if self.0.observe_frames {
@@ -414,8 +479,13 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
                 self.0.scratch_frames.push((frame.generation, scratch));
             }
         }
-        if address == LAB_BASE + 0x18 && input.len() == 4 {
+        if queue_action.is_some() && input.len() == 4 {
             if let Some(work) = self.0.lab.graphics.take_work() {
+                self.0.queue_base = queue_action.expect("queue action was identified");
+                #[cfg(test)]
+                if input == 2u32.to_le_bytes() {
+                    self.0.queue_action_addresses.push(address);
+                }
                 let started = action_time.unwrap_or_else(Instant::now);
                 finish_work(self.0, work, started).map_err(MemoryError::Backend)?;
             }
@@ -434,8 +504,8 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
         finish_reset_work(run, &work, reset_metal)?
     } else {
         tick_lab_clock(run.lab)?;
-        if read_reg(&mut run.lab.bus, LAB_BASE + 0x20)? == 2 {
-            let status = read_reg(&mut run.lab.bus, LAB_BASE + 0x28)?;
+        if read_reg(&mut run.lab.bus, run.queue_base + 0x20)? == 2 {
+            let status = read_reg(&mut run.lab.bus, run.queue_base + 0x28)?;
             if status != GraphicsStatus::Timeout as u32 {
                 return Err(format!(
                     "unexpected completed graphics status {status} for fence {}",
@@ -453,7 +523,7 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
         let (completion, facts) = super::super::process_work(&work, run.metal.0, submitted_at)
             .map_err(|status| format!("Metal work {:?} failed: {status}", kind))?;
         tick_lab_clock(run.lab)?;
-        if read_reg(&mut run.lab.bus, LAB_BASE + 0x20)? != 1 {
+        if read_reg(&mut run.lab.bus, run.queue_base + 0x20)? != 1 {
             return Err(format!(
                 "graphics slot changed before completion for fence {}",
                 work.key.fence
@@ -465,7 +535,7 @@ fn finish_work(run: &mut Run<'_>, work: GraphicsWork, submitted_at: Instant) -> 
                 work.key.fence
             ));
         }
-        let status = read_reg(&mut run.lab.bus, LAB_BASE + 0x28)?;
+        let status = read_reg(&mut run.lab.bus, run.queue_base + 0x28)?;
         if kind == WorkKind::Draw {
             run.last_draw_fence = work.key.fence;
         }
@@ -510,16 +580,16 @@ fn finish_reset_work(
             work.key.epoch
         ));
     }
-    run.reset_epoch = read_reg(&mut run.lab.bus, LAB_BASE + 0x0c)?;
-    Ok((read_reg(&mut run.lab.bus, LAB_BASE + 0x28)?, 0))
+    run.reset_epoch = read_reg(&mut run.lab.bus, run.queue_base + 0x0c)?;
+    Ok((read_reg(&mut run.lab.bus, run.queue_base + 0x28)?, 0))
 }
 
 fn ensure_reset_pending(run: &mut Run<'_>, expected_epoch: u32) -> Result<(), String> {
-    let epoch = read_reg(&mut run.lab.bus, LAB_BASE + 0x0c)?;
-    let state = read_reg(&mut run.lab.bus, LAB_BASE + 0x08)?;
+    let epoch = read_reg(&mut run.lab.bus, run.queue_base + 0x0c)?;
+    let state = read_reg(&mut run.lab.bus, run.queue_base + 0x08)?;
     if epoch != expected_epoch || state != od_machine::graphics_lab::GraphicsState::Resetting as u32
     {
-        let status = read_reg(&mut run.lab.bus, LAB_BASE + 0x28)?;
+        let status = read_reg(&mut run.lab.bus, run.queue_base + 0x28)?;
         return Err(format!(
             "graphics RESET epoch {expected_epoch} expired before completion: current_epoch={epoch} state={state} status={status}"
         ));
@@ -529,9 +599,9 @@ fn ensure_reset_pending(run: &mut Run<'_>, expected_epoch: u32) -> Result<(), St
 
 fn reset_backend(run: &mut Run<'_>) -> Result<u32, String> {
     tick_lab_clock(run.lab)?;
-    let old = read_reg(&mut run.lab.bus, LAB_BASE + 0x0c)?;
+    let old = read_reg(&mut run.lab.bus, run.queue_base + 0x0c)?;
     run.lab.graphics.external_reset();
-    let new = read_reg(&mut run.lab.bus, LAB_BASE + 0x0c)?;
+    let new = read_reg(&mut run.lab.bus, run.queue_base + 0x0c)?;
     if old == new {
         return Err("external graphics reset did not advance epoch".into());
     }
@@ -565,6 +635,34 @@ fn tick_lab_clock(lab: &mut DisplayGraphicsLab) -> Result<(), String> {
     lab.graphics
         .tick_to(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
         .map_err(|status| format!("graphics clock tick failed: {status:?}"))
+}
+
+fn queue_action_base(address: u64) -> Option<u64> {
+    [
+        od_machine::graphics_lab::LAB_BASE,
+        od_machine::graphics_lab::pci::DEFAULT_BAR,
+    ]
+    .into_iter()
+    .find(|base| address == base + 0x18)
+}
+
+#[cfg(test)]
+fn record_pci_access(
+    run: &mut Run<'_>,
+    address: u64,
+    width: AccessWidth,
+    value: u32,
+    is_write: bool,
+) {
+    let ecam = od_machine::PCI_ECAM_BASE..od_machine::PCI_ECAM_BASE + od_machine::PCI_ECAM_BYTES;
+    if ecam.contains(&address) {
+        run.pci_accesses.push(PciAccess {
+            address,
+            width: width.bytes(),
+            value,
+            is_write,
+        });
+    }
 }
 
 fn read_reg(bus: &mut MachineBus, address: u64) -> Result<u32, String> {
@@ -682,6 +780,9 @@ mod tests {
             last_present_fence: 0,
             last_present_event: 0,
             present_epoch: 0,
+            queue_base: LAB_BASE,
+            queue_action_addresses: Vec::new(),
+            pci_accesses: Vec::new(),
         };
         let result = finish_reset_work(&mut run, &reset, |run| {
             recreated = true;
@@ -690,7 +791,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!recreated);
         assert_eq!(
-            read_reg(&mut run.lab.bus, LAB_BASE + 0x08).unwrap(),
+            read_reg(&mut run.lab.bus, run.queue_base + 0x08).unwrap(),
             od_machine::graphics_lab::GraphicsState::Disabled as u32
         );
         drop(run);
@@ -716,6 +817,9 @@ mod tests {
             last_present_fence: 0,
             last_present_event: 0,
             present_epoch: 0,
+            queue_base: LAB_BASE,
+            queue_action_addresses: Vec::new(),
+            pci_accesses: Vec::new(),
         };
         let result = finish_reset_work(&mut run, &reset, |run| {
             reset_metal(run)?;
@@ -724,11 +828,11 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("expired before completion"));
         assert_eq!(
-            read_reg(&mut run.lab.bus, LAB_BASE + 0x08).unwrap(),
+            read_reg(&mut run.lab.bus, run.queue_base + 0x08).unwrap(),
             od_machine::graphics_lab::GraphicsState::Disabled as u32
         );
         assert_eq!(
-            read_reg(&mut run.lab.bus, LAB_BASE + 0x2c).unwrap(),
+            read_reg(&mut run.lab.bus, run.queue_base + 0x2c).unwrap(),
             GraphicsStatus::DeviceLost as u32
         );
         assert!(run.work.is_empty());

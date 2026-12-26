@@ -13,7 +13,12 @@
 #define OD_GUEST_SCRATCH UINT64_C(0x00300000)
 #define OD_GUEST_SCRATCH_END UINT64_C(0x00500000)
 #define OD_GUEST_DISPLAY UINT64_C(0xfc000000)
-#define OD_GUEST_GRAPHICS UINT64_C(0xfc400000)
+#define OD_GUEST_ECAM UINT64_C(0xfc158000)
+#define OD_GUEST_PCI_VENDOR_DEVICE 0x00024f44u
+#define OD_GUEST_PCI_REVISION_CLASS 0x03020001u
+#define OD_GUEST_PCI_BAR_MASK 0xffc00000u
+#define OD_GUEST_PCI_COMMAND_ENABLE 0x0006u
+#define OD_GUEST_GX_MAGIC 0x5847444fu
 #define OD_GUEST_FRAMEBUFFER UINT64_C(0xf8000000)
 
 #define OD_DISPLAY_WIDTH 0x040u
@@ -42,12 +47,14 @@
 
 typedef struct {
     ODGX_CONTEXT *kmd;
+    uint64_t mmio_base;
     uint64_t owner;
     uint64_t ticks;
     uint32_t expected_epoch;
     uint64_t expected_generation;
     uint32_t publications;
     uint32_t error;
+    uint32_t pci_enabled;
 } OD_GUEST_CONTEXT;
 
 static ODGX_CONTEXT g_kmd;
@@ -60,14 +67,69 @@ static uint32_t *od_mmio32(uint64_t base, uint32_t offset)
 
 static uint32_t od_read32(void *opaque, uint32_t offset)
 {
-    (void)opaque;
-    return *(volatile uint32_t *)od_mmio32(OD_GUEST_GRAPHICS, offset);
+    OD_GUEST_CONTEXT *context = (OD_GUEST_CONTEXT *)opaque;
+    return *(volatile uint32_t *)od_mmio32(context->mmio_base, offset);
 }
 
 static void od_write32(void *opaque, uint32_t offset, uint32_t value)
 {
-    (void)opaque;
-    *(volatile uint32_t *)od_mmio32(OD_GUEST_GRAPHICS, offset) = value;
+    OD_GUEST_CONTEXT *context = (OD_GUEST_CONTEXT *)opaque;
+    *(volatile uint32_t *)od_mmio32(context->mmio_base, offset) = value;
+}
+
+static uint32_t od_pci_read32(uint32_t offset)
+{
+    return *(volatile uint32_t *)(uintptr_t)(OD_GUEST_ECAM + offset);
+}
+
+static void od_pci_write32(uint32_t offset, uint32_t value)
+{
+    *(volatile uint32_t *)(uintptr_t)(OD_GUEST_ECAM + offset) = value;
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+static int od_pci_enable_graphics(OD_GUEST_CONTEXT *context)
+{
+    uint32_t bar;
+    uint32_t mask;
+    uint32_t restored;
+    if (od_pci_read32(0x00u) != OD_GUEST_PCI_VENDOR_DEVICE ||
+        od_pci_read32(0x08u) != OD_GUEST_PCI_REVISION_CLASS ||
+        ((od_pci_read32(0x0cu) >> 16) & 0xffu) != 0u ||
+        (od_pci_read32(0x04u) & 0xffffu) != 0u) {
+        return 0;
+    }
+    bar = od_pci_read32(0x10u);
+    if (bar != 0xfc400000u && bar != 0xfc800000u) {
+        return 0;
+    }
+    od_pci_write32(0x10u, 0xffffffffu);
+    mask = od_pci_read32(0x10u);
+    od_pci_write32(0x10u, bar);
+    restored = od_pci_read32(0x10u);
+    if (mask != OD_GUEST_PCI_BAR_MASK || restored != bar) {
+        return 0;
+    }
+    context->mmio_base = (uint64_t)bar;
+    context->pci_enabled = 1u;
+    od_pci_write32(0x04u, OD_GUEST_PCI_COMMAND_ENABLE);
+    return (od_pci_read32(0x04u) & 0xffffu) ==
+           OD_GUEST_PCI_COMMAND_ENABLE;
+}
+
+static int od_pci_disable_graphics(OD_GUEST_CONTEXT *context)
+{
+    uint32_t command;
+    if (context->pci_enabled == 0u) {
+        return 1;
+    }
+    od_pci_write32(0x04u, 0u);
+    command = od_pci_read32(0x04u) & 0xffffu;
+    if (command != 0u) {
+        return 0;
+    }
+    context->pci_enabled = 0u;
+    return 1;
 }
 
 static void od_barrier(void *opaque)
@@ -153,9 +215,9 @@ static void od_image_ready(void *opaque, const uint32_t *scratch,
     uint32_t status;
 
     current_epoch = *(volatile uint32_t *)od_mmio32(
-        OD_GUEST_GRAPHICS, OD_GX_EPOCH);
+        context->mmio_base, OD_GX_EPOCH);
     current_slot = *(volatile uint32_t *)od_mmio32(
-        OD_GUEST_GRAPHICS, OD_GX_SLOT);
+        context->mmio_base, OD_GX_SLOT);
     before = od_display_generation();
     if (width != OD_WIDTH || height != OD_HEIGHT || stride != OD_STRIDE ||
         scratch != (const uint32_t *)(uintptr_t)OD_GUEST_SCRATCH ||
@@ -163,7 +225,7 @@ static void od_image_ready(void *opaque, const uint32_t *scratch,
         current_epoch != context->expected_epoch ||
         current_slot != OD_GX_SLOT_EMPTY ||
         *(volatile uint32_t *)od_mmio32(
-            OD_GUEST_GRAPHICS, OD_GX_STATE) != OD_GX_STATE_READY ||
+            context->mmio_base, OD_GX_STATE) != OD_GX_STATE_READY ||
         !od_display_mode_is_ready() || before != context->expected_generation ||
         before == UINT64_MAX) {
         context->error = 1u;
@@ -175,11 +237,11 @@ static void od_image_ready(void *opaque, const uint32_t *scratch,
     __asm__ volatile("mfence" ::: "memory");
 
     copied_epoch = *(volatile uint32_t *)od_mmio32(
-        OD_GUEST_GRAPHICS, OD_GX_EPOCH);
+        context->mmio_base, OD_GX_EPOCH);
     copied_state = *(volatile uint32_t *)od_mmio32(
-        OD_GUEST_GRAPHICS, OD_GX_STATE);
+        context->mmio_base, OD_GX_STATE);
     copied_slot = *(volatile uint32_t *)od_mmio32(
-        OD_GUEST_GRAPHICS, OD_GX_SLOT);
+        context->mmio_base, OD_GX_SLOT);
     copied_generation = od_display_generation();
     if (copied_epoch != current_epoch || copied_epoch != context->expected_epoch ||
         copied_state != OD_GX_STATE_READY || copied_slot != OD_GX_SLOT_EMPTY) {
@@ -233,6 +295,9 @@ static uint32_t od_shader_bytes(uint64_t address)
 
 static void od_halt(uint32_t status)
 {
+    if (!od_pci_disable_graphics(&g_guest) && status == 0u) {
+        status = 0xd311000cu;
+    }
     __asm__ volatile("hlt" : : "a"(status) : "memory");
     for (;;) {
         __asm__ volatile("pause" ::: "memory");
@@ -250,17 +315,40 @@ void __cdecl OdGuestEntry(void)
     uint32_t pixel_shader_bytes = od_shader_bytes(OD_GUEST_PIXEL_SHADER);
     uint32_t initial_epoch;
     uint32_t display_status;
-    uint32_t failure_status;
+    uint32_t failure_status = 0u;
     int ddi_status;
+    int stop_ok;
 
     if (vertex_shader_bytes == 0u || pixel_shader_bytes == 0u ||
         OD_GUEST_SCRATCH + OD_FRAME_BYTES > OD_GUEST_SCRATCH_END) {
         od_halt(0xd3110001u);
     }
 
-    *(volatile uint32_t *)od_mmio32(OD_GUEST_DISPLAY, OD_DISPLAY_WIDTH) = OD_WIDTH;
-    *(volatile uint32_t *)od_mmio32(OD_GUEST_DISPLAY, OD_DISPLAY_HEIGHT) = OD_HEIGHT;
-    *(volatile uint32_t *)od_mmio32(OD_GUEST_DISPLAY, OD_DISPLAY_FORMAT) = 1u;
+    g_guest.kmd = &g_kmd;
+    g_guest.owner = OD_OWNER;
+    g_guest.ticks = 0u;
+    g_guest.expected_epoch = 0u;
+    g_guest.expected_generation = 0u;
+    g_guest.publications = 0u;
+    g_guest.error = 0u;
+    g_guest.pci_enabled = 0u;
+    if (!od_pci_enable_graphics(&g_guest) ||
+        od_read32(&g_guest, 0x00u) != OD_GUEST_GX_MAGIC ||
+        od_read32(&g_guest, 0x04u) != ODGX_VERSION) {
+        od_halt(0xd311000bu);
+    }
+    initial_epoch = od_read32(&g_guest, OD_GX_EPOCH);
+    if (initial_epoch == 0u) {
+        od_halt(0xd311000bu);
+    }
+    g_guest.expected_epoch = initial_epoch;
+
+    *(volatile uint32_t *)od_mmio32(
+        OD_GUEST_DISPLAY, OD_DISPLAY_WIDTH) = OD_WIDTH;
+    *(volatile uint32_t *)od_mmio32(
+        OD_GUEST_DISPLAY, OD_DISPLAY_HEIGHT) = OD_HEIGHT;
+    *(volatile uint32_t *)od_mmio32(
+        OD_GUEST_DISPLAY, OD_DISPLAY_FORMAT) = 1u;
     __asm__ volatile("mfence" ::: "memory");
     *(volatile uint32_t *)od_mmio32(
         OD_GUEST_DISPLAY, OD_DISPLAY_MODE_COMMIT) = 1u;
@@ -270,15 +358,7 @@ void __cdecl OdGuestEntry(void)
     if (!od_display_mode_is_ready() || ((display_status >> 8) & 0xffu) != 0u) {
         od_halt(0xd3110002u);
     }
-
-    initial_epoch = od_read32(&g_guest, OD_GX_EPOCH);
-    g_guest.kmd = &g_kmd;
-    g_guest.owner = OD_OWNER;
-    g_guest.ticks = 0u;
-    g_guest.expected_epoch = initial_epoch;
     g_guest.expected_generation = od_display_generation();
-    g_guest.publications = 0u;
-    g_guest.error = 0u;
 
     io.context = &g_guest;
     io.read32 = od_read32;
@@ -299,12 +379,12 @@ void __cdecl OdGuestEntry(void)
         od_dispatch, &g_guest, initial_epoch, vertices, 36u,
         vertex_shader, vertex_shader_bytes, pixel_shader,
         pixel_shader_bytes, &result);
+    stop_ok = OdGxStop(&g_kmd, OD_OWNER);
     if (ddi_status != 0 || result.status != 0u || g_guest.error != 0u ||
         g_guest.publications != 2u || result.rejected_status != ODGX_UNSUPPORTED) {
-        if (!OdGxStop(&g_kmd, OD_OWNER) && g_guest.error != 3u) {
-            od_halt(0xd3110006u);
-        }
-        if (g_guest.error == 1u) {
+        if (!stop_ok && g_guest.error != 3u) {
+            failure_status = 0xd3110006u;
+        } else if (g_guest.error == 1u) {
             failure_status = 0xd3110009u;
         } else if (g_guest.error == 2u) {
             failure_status = 0xd311000au;
@@ -319,12 +399,10 @@ void __cdecl OdGuestEntry(void)
         } else {
             failure_status = 0xd3110004u;
         }
-        od_halt(failure_status);
+    } else if (!stop_ok) {
+        failure_status = 0xd3110005u;
     }
-    if (!OdGxStop(&g_kmd, OD_OWNER)) {
-        od_halt(0xd3110005u);
-    }
-    od_halt(0u);
+    od_halt(failure_status);
 }
 
 void *memcpy(void *destination, const void *source, SIZE_T bytes)
