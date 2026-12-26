@@ -280,6 +280,98 @@ Hardware ID `PCI\VEN_4F44&DEV_0001&CC_038000` независимо от реги
 Для пакета macOS без CAT требуется отказ до установки. Успешный код
 PnPUtil требует отдельной проверки привязки устройства и режима экрана.
 
+<a id="s10-22-pci-boot"></a>
+### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС
+
+В прямом запуске `boot-firmware` можно совместить
+[проверенный образ](#s10-22-delivery) с лабораторной функцией
+[дисплея](../specs/DISPLAY_DEVICE.md#31-pci-profile-дисплея-s10-12-test-only).
+Задать абсолютный путь `OD_NVME_PAYLOAD_IMAGE` и его
+`OD_NVME_PAYLOAD_SHA256` из записи о сборке. Использовать новую рабочую
+папку. Содержимое системного диска создаётся только из `ebs.efi`.
+Параметр `--guest windows` нужен для выбора модели исполнения.
+Установочный образ и пользовательские диски здесь не нужны.
+
+Команды из корня репозитория выполняются последовательно. Для повтора
+на четырёх vCPU заменить `--vcpus 2` на `--vcpus 4 --xhci` и использовать
+новый рабочий каталог. Первый запуск загружает приложение с тестового
+диска. Во втором запуске `--fv-app gop` выбирает тест из ROM.
+
+```zsh
+set -eu
+: "${OD_NVME_PAYLOAD_IMAGE:?}" "${OD_NVME_PAYLOAD_SHA256:?}"
+work="$(mktemp -d)"
+export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 RAYON_NUM_THREADS=1
+nice -n 10 cargo build --release --jobs 1 --locked --offline \
+    --config profile.release.lto=false --config profile.release.opt-level=1 \
+    -p od-runner --features s8-20-nvme-fixture --bin od-runner
+nice -n 10 python3 tools/build/build_firmware.py --s8-20-nvme-fixture \
+    --target-dir "$work/fwtarget" --out "$work/firmware.bin"
+nice -n 10 python3 tools/build/build_firmware.py --s8-20-nvme-fixture --with-test-apps \
+    --target-dir "$work/fwtarget" --out "$work/firmware-gop.bin"
+(cd firmware/uefi/tests/apps && nice -n 10 cargo build --release --jobs 1 \
+    --target x86_64-unknown-uefi --locked --offline --bin ebs --target-dir "$work/uefi-apps")
+nice -n 10 python3 tools/build/make_test_disk.py --esp-fat32 \
+    --bootx64 "$work/uefi-apps/x86_64-unknown-uefi/release/ebs.efi" --out "$work/system.raw"
+for app in ebs gop; do
+    dir="$work/$app"
+    mkdir "$dir"
+    cp "$work/system.raw" "$dir/system.raw"
+    rom="$work/firmware.bin"
+    opts=()
+    if [[ "$app" == gop ]]; then
+        rom="$work/firmware-gop.bin"
+        opts=(--fv-app gop)
+    fi
+    rc=0
+    nice -n 10 "$CARGO_TARGET_DIR/release/od-runner" boot-firmware \
+        --image "$rom" --budget 60000000 --cpu-loop unified --guest windows \
+        --vcpus 2 --no-turbo --nvme-pci --disk "$dir/system.raw" \
+        --disk-write-cache "$dir/system.raw" \
+        --display-test-disk "$OD_NVME_PAYLOAD_IMAGE" \
+        --display-test-sha256 "$OD_NVME_PAYLOAD_SHA256" --display-test-pci \
+        --stop-snapshot "$dir/stop.json" --com1-out "$dir/com1.bin" \
+        --com1-live "$dir/com1.live" --framebuffer-out "$dir/frame.bgrx" \
+        "${opts[@]}" > "$dir/run.json" || rc=$?
+    [[ "$app" == ebs && "$rc" == 0 || "$app" == gop && "$rc" == 6 ]] || exit 1
+done
+nice -n 10 python3 tools/build/display_pattern.py --width 640 --height 480 \
+    --pattern bars --seed 0 --output "$work/bars.raw"
+nice -n 10 python3 tests/system/display_compare.py "$work/bars.raw" \
+    "$work/gop/frame.bgrx" --width 640 --height 480 --tolerance 0
+```
+
+В `ebs/com1.bin` обязательны строка `OD-UEFI ebs checking GOP framebuffer`
+и последний байт `!`. Проверить `completed`, `halted`, размер
+3 145 728 байт и пиксель `56 34 12 00` в начале BGRX. Для `gop`
+обязательны `EFI_SUCCESS`, `firmware_stop`, код прошивки `0x21` и
+нулевой `detail`. Статус процесса 6 допустим только для этого результата.
+Сверить метаданные и SHA-256 дампов с [отчётом](../reports/STAGE_10_REPORT.md#s10-22-pci-boot).
+Для контроля повторить без `--display-test-pci`. В обоих случаях
+GOP выводит только экран 0.
+
+Отдельные проверки регистров PCI, границ инструкций, памяти экранов
+и переноса дисков через сброс выполняются так.
+
+```zsh
+nice -n 10 cargo test --offline --jobs 1 -p od-machine --features s8-20-nvme-fixture \
+    --lib -- display_pci display_bar windows_interleaved --test-threads=1
+nice -n 10 cargo test --offline --jobs 1 -p od-runner --features s8-20-nvme-fixture \
+    --bin od-runner -- display_test_ input_channel:: --test-threads=1
+```
+
+В `display_test_pci_delivers_odei_mode_request_and_guest_commits_it`
+тестовая ROM на плате с двумя vCPU и xHCI должна увидеть в BAR0
+запрос 1280×720, применить режим, ответить с тем же номером события
+и завершиться с `P` в COM1. Проверяются `Accepted`, активные 1280×720
+и одна корректная запись канала. Тест записывает ODEI v2 в настоящий
+канал до запуска. Интервал опроса в тесте равен нулю, штатный интервал
+остаётся прежним. Окно и KMDOD в этой проверке не участвуют.
+
+Повторить и [отдельный тест с реальным образом](#s10-22-delivery),
+который по умолчанию пропускается.
+
 <a id="s10-23-driver"></a>
 ### S10-23. Изменение разрешения и второй выход KMDOD
 
