@@ -378,6 +378,39 @@ fn assert_frame_color(lab: &mut DisplayGraphicsLab, generation: u64, rgba: u32) 
     super::super::super::triangle::assert_frame(&pixels, &expected);
 }
 
+fn publish_ordinary_display_frame(
+    lab: &mut DisplayGraphicsLab,
+    raw_bgrx: u32,
+    expected_rgba: u32,
+    mode_revision: u64,
+    generation: u64,
+) {
+    for offset in (0..B_MODE.frame_bytes()).step_by(4) {
+        super::write_reg(
+            &mut lab.bus,
+            od_machine::DISPLAY_FRAMEBUFFER_BASE + offset,
+            raw_bgrx,
+        );
+    }
+    super::write_reg(
+        &mut lab.bus,
+        super::super::DISPLAY_BASE + super::super::DISPLAY_FRAME_GENERATION,
+        1,
+    );
+    assert_eq!(lab.display.current_mode(), B_MODE);
+    assert_eq!(lab.display.mode_change_count(), mode_revision);
+    assert_eq!(lab.display.frame_generation(), generation);
+    assert_eq!(
+        (super::read_reg(
+            &mut lab.bus,
+            super::super::DISPLAY_BASE + super::super::DISPLAY_STATUS
+        ) >> 16)
+            & 0xff,
+        0
+    );
+    assert_frame_color(lab, generation, expected_rgba);
+}
+
 fn assert_guest_frame(lab: &mut DisplayGraphicsLab, scene: u32, generation: u64, clear: u32) {
     if scene == 1 {
         assert_frame_color(lab, generation, clear);
@@ -445,6 +478,20 @@ fn assert_queue(
             "register {offset:#x}"
         );
     }
+}
+
+fn assert_disabled_queue(lab: &mut DisplayGraphicsLab, epoch: u32, result: GraphicsStatus) {
+    assert_eq!(super::read_reg(&mut lab.bus, LAB_BASE + 0x0c), epoch);
+    assert_queue(
+        lab,
+        result,
+        GraphicsState::Disabled,
+        0,
+        0,
+        GraphicsStatus::Ok,
+        GraphicsStatus::DeviceLost,
+        0,
+    );
 }
 
 fn read_image(lab: &mut DisplayGraphicsLab, byte_len: usize) -> Vec<u8> {
@@ -865,8 +912,7 @@ fn committed_command_failure_retires_and_recovers_guest_frame_without_publicatio
     assert_guest_frame(&mut owner.lab, 1, 2, RECOVERED_CLEAR);
 }
 
-#[test]
-fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
+fn event_suppression_and_reset_deadline_scenario(ordinary_display: bool) {
     let mut owner = RecoveryOwner::new();
     publish_a(&mut owner.lab, owner.context.as_ref().unwrap(), 1);
     owner.context().suppress_event(50);
@@ -960,10 +1006,33 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
     );
     owner.lab.graphics.external_reset();
     assert!(!owner.finish_reset_after_cpu_delay(&disabled_reset, disabled_start, RESET_TIMEOUT_MS));
-    assert_eq!(
-        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
-        GraphicsState::Disabled as u32
-    );
+    let disabled_epoch = super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x0c);
+    assert_eq!(disabled_epoch, 3);
+    assert_disabled_queue(&mut owner.lab, disabled_epoch, GraphicsStatus::Ok);
+    let mode_revision = owner.lab.display.mode_change_count();
+    const SECOND_DISPLAY_RGBA: u32 = 0xff32_78d4;
+    if ordinary_display {
+        assert_frame_color(&mut owner.lab, frame_before_disabled_reset, 0xff70_1919);
+        assert_eq!(owner.lab.display.current_mode(), B_MODE);
+        let before = owner.context().1.snapshot();
+        const SECOND_DISPLAY_RAW_BGRX: u32 = 0x00d4_7832;
+        publish_ordinary_display_frame(
+            &mut owner.lab,
+            SECOND_DISPLAY_RAW_BGRX,
+            SECOND_DISPLAY_RGBA,
+            mode_revision,
+            2,
+        );
+        let after = owner.context().1.snapshot();
+        assert_eq!(after.commits, before.commits);
+        assert_eq!(after.callbacks, before.callbacks);
+        assert_eq!(after.created, before.created);
+        assert_eq!(owner.context().event_value(), 1);
+        eprintln!(
+            "disabled ordinary display: epoch={disabled_epoch} generation=2 revision={mode_revision} rgba={SECOND_DISPLAY_RGBA:#010x} metal_commits={}",
+            before.commits,
+        );
+    }
     assert!(!owner.release_disabled_context_if_retired());
     owner.context().hold_retirement(false);
     assert!(!owner.finish_reset_after_cpu_delay(&disabled_reset, disabled_start, RESET_TIMEOUT_MS));
@@ -993,14 +1062,48 @@ fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
     owner.assert_retired_probes("disabled after retirement");
     assert!(owner.context.is_none());
     owner.lab.graphics.external_reset();
-    assert_eq!(
-        super::read_reg(&mut owner.lab.bus, LAB_BASE + 0x08),
-        GraphicsState::Disabled as u32
-    );
+    assert_disabled_queue(&mut owner.lab, disabled_epoch, GraphicsStatus::Ok);
     assert_eq!(owner.created_contexts, 2);
-    assert_eq!(
-        owner.lab.display.frame_generation(),
-        frame_before_disabled_reset
+    assert!(
+        !owner
+            .lab
+            .graphics
+            .complete(disabled_reset.key, GraphicsCompletion::ok())
     );
-    assert_frame_color(&mut owner.lab, 1, 0xff70_1919);
+    if ordinary_display {
+        assert_eq!(owner.lab.display.frame_generation(), 2);
+        assert_frame_color(&mut owner.lab, 2, SECOND_DISPLAY_RGBA);
+        const THIRD_DISPLAY_RAW_BGRX: u32 = 0x002b_51c4;
+        const THIRD_DISPLAY_RGBA: u32 = 0xffc4_512b;
+        publish_ordinary_display_frame(
+            &mut owner.lab,
+            THIRD_DISPLAY_RAW_BGRX,
+            THIRD_DISPLAY_RGBA,
+            mode_revision,
+            3,
+        );
+        assert!(owner.context.is_none());
+        assert_eq!(owner.created_contexts, 2);
+        assert_disabled_queue(&mut owner.lab, disabled_epoch, GraphicsStatus::Ok);
+        eprintln!(
+            "disabled ordinary display after retirement: epoch={disabled_epoch} generation=3 rgba={THIRD_DISPLAY_RGBA:#010x} contexts={}",
+            owner.created_contexts,
+        );
+    } else {
+        assert_eq!(
+            owner.lab.display.frame_generation(),
+            frame_before_disabled_reset
+        );
+        assert_frame_color(&mut owner.lab, 1, 0xff70_1919);
+    }
+}
+
+#[test]
+fn event_suppression_and_reset_deadline_do_not_create_after_disabled() {
+    event_suppression_and_reset_deadline_scenario(false);
+}
+
+#[test]
+fn ordinary_display_remains_available_while_acceleration_is_disabled() {
+    event_suppression_and_reset_deadline_scenario(true);
 }
