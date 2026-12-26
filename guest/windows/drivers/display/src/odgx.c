@@ -1,4 +1,5 @@
 #include "odgx.h"
+#include "odgx_packet.h"
 
 #define GX_MAGIC 0x00u
 #define GX_VERSION 0x04u
@@ -332,6 +333,8 @@ static void gx_commit_resource(ODGX_CONTEXT *context, ODGX_REQUEST *request,
 
 int OdGxInit(ODGX_CONTEXT *context, const ODGX_IO *io, uint64_t owner_token)
 {
+    uint32_t i;
+    volatile uint8_t *context_bytes;
     if (context == NULL || io == NULL || owner_token == 0u ||
         io->read32 == NULL || io->write32 == NULL || io->barrier == NULL ||
         io->stage_copy == NULL || io->ticks == NULL || io->wait == NULL ||
@@ -341,7 +344,10 @@ int OdGxInit(ODGX_CONTEXT *context, const ODGX_IO *io, uint64_t owner_token)
         (io->staging_gpa & 3u) != 0u) {
         return 0;
     }
-    *context = (ODGX_CONTEXT){0};
+    context_bytes = (volatile uint8_t *)context;
+    for (i = 0u; i < (uint32_t)sizeof(*context); ++i) {
+        context_bytes[i] = 0u;
+    }
     context->io = *io;
     context->owner_token = owner_token;
     context->initialized = 1u;
@@ -501,9 +507,10 @@ int OdGxStop(ODGX_CONTEXT *context, uint64_t owner_token)
     }
 }
 
-int OdGxExecute(ODGX_CONTEXT *context, uint64_t owner_token,
-                ODGX_REQUEST *request, const void *payload,
-                uint32_t *image_scratch, uint32_t image_scratch_words)
+static int gx_execute_locked(ODGX_CONTEXT *context, ODGX_REQUEST *request,
+                             const void *payload,
+                             uint32_t *image_scratch,
+                             uint32_t image_scratch_words)
 {
     uint32_t result = ODGX_INVALID_CONTEXT;
     uint32_t wire_op = 0u;
@@ -521,17 +528,6 @@ int OdGxExecute(ODGX_CONTEXT *context, uint64_t owner_token,
         return 0;
     }
     gx_clear_result(request, ODGX_INVALID_CONTEXT);
-    if (!gx_owner_ok(context, owner_token)) {
-        gx_clear_result(request, context != NULL && context->initialized != 0u
-                                    ? ODGX_NOT_OWNER
-                                    : ODGX_INVALID_CONTEXT);
-        return 0;
-    }
-    if (context->in_call != 0u) {
-        gx_clear_result(request, ODGX_BUSY);
-        return 0;
-    }
-    context->in_call = 1u;
     if (request->operation == ODGX_OP_OPEN) {
         if (context->reset_inflight != 0u) {
             result = ODGX_BAD_STATE;
@@ -785,6 +781,197 @@ done:
             request->result_bytes = context->target_width * context->target_height * 4u;
         }
     }
-    context->in_call = 0u;
     return result == ODGX_OK;
+}
+
+int OdGxExecute(ODGX_CONTEXT *context, uint64_t owner_token,
+                ODGX_REQUEST *request, const void *payload,
+                uint32_t *image_scratch, uint32_t image_scratch_words)
+{
+    int result;
+    if (request == NULL) {
+        return 0;
+    }
+    gx_clear_result(request, ODGX_INVALID_CONTEXT);
+    if (!gx_owner_ok(context, owner_token)) {
+        gx_clear_result(request, context != NULL && context->initialized != 0u
+                                    ? ODGX_NOT_OWNER
+                                    : ODGX_INVALID_CONTEXT);
+        return 0;
+    }
+    if (context->in_call != 0u) {
+        gx_clear_result(request, ODGX_BUSY);
+        return 0;
+    }
+    context->in_call = 1u;
+    result = gx_execute_locked(context, request, payload, image_scratch,
+                               image_scratch_words);
+    context->in_call = 0u;
+    return result;
+}
+
+static void gx_packet_decode_request(const uint8_t *packet,
+                                     ODGX_REQUEST *request)
+{
+    request->operation = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_OPERATION);
+    request->status = ODGX_OK;
+    request->epoch = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_EPOCH);
+    request->object.epoch = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_OBJECT_EPOCH);
+    request->object.id = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_OBJECT_ID);
+    request->a_handle.epoch =
+        OdGxPacketGetU32(packet, ODGX_PACKET_REQ_A_HANDLE_EPOCH);
+    request->a_handle.id = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_A_HANDLE_ID);
+    request->b_handle.epoch =
+        OdGxPacketGetU32(packet, ODGX_PACKET_REQ_B_HANDLE_EPOCH);
+    request->b_handle.id = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_B_HANDLE_ID);
+    request->c_handle.epoch =
+        OdGxPacketGetU32(packet, ODGX_PACKET_REQ_C_HANDLE_EPOCH);
+    request->c_handle.id = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_C_HANDLE_ID);
+    request->a = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_A);
+    request->b = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_B);
+    request->c = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_C);
+    request->data_bytes = OdGxPacketGetU32(packet, ODGX_PACKET_REQ_DATA_BYTES);
+    request->result_epoch = 0u;
+    request->fence = 0u;
+    request->result_handle = (ODGX_HANDLE){0u, 0u};
+    request->result_width = 0u;
+    request->result_height = 0u;
+    request->result_stride = 0u;
+    request->result_bytes = 0u;
+}
+
+static int gx_packet_shape_valid(const ODGX_REQUEST *request)
+{
+    int zero_handles = gx_handle_is_zero(request->object) &&
+                       gx_handle_is_zero(request->a_handle) &&
+                       gx_handle_is_zero(request->b_handle) &&
+                       gx_handle_is_zero(request->c_handle);
+    int zero_tail_handles = gx_handle_is_zero(request->a_handle) &&
+                            gx_handle_is_zero(request->b_handle) &&
+                            gx_handle_is_zero(request->c_handle);
+    if (request->epoch == 0u) {
+        return 0;
+    }
+    switch (request->operation) {
+    case ODGX_OP_OPEN:
+    case ODGX_OP_RESET:
+        return zero_handles && request->a == 0u &&
+               request->b == 0u && request->c == 0u &&
+               request->data_bytes == 0u;
+    case ODGX_OP_TARGET:
+        return zero_handles && request->c == 0u && request->data_bytes == 0u;
+    case ODGX_OP_VERTICES:
+        return zero_handles && request->a == 0u && request->b == 0u &&
+               request->c == 0u && request->data_bytes == 36u;
+    case ODGX_OP_VERTEX_SHADER:
+    case ODGX_OP_PIXEL_SHADER:
+        return zero_handles && request->a == 0u && request->b == 0u &&
+               request->c == 0u && request->data_bytes >= 12u &&
+               request->data_bytes <= ODGX_MAX_SHADER_BYTES &&
+               (request->data_bytes & 3u) == 0u;
+    case ODGX_OP_CLEAR:
+        return zero_tail_handles && request->b == 0u && request->c == 0u &&
+               request->data_bytes == 0u;
+    case ODGX_OP_DRAW:
+        return request->a == 0u && request->b == 0u && request->c == 0u &&
+               request->data_bytes == 0u;
+    case ODGX_OP_PRESENT:
+    case ODGX_OP_DESTROY:
+        return zero_tail_handles && request->a == 0u && request->b == 0u &&
+               request->c == 0u && request->data_bytes == 0u;
+    default:
+        return 0;
+    }
+}
+
+static void gx_packet_encode_reply(uint8_t *packet, uint32_t call_id,
+                                   const ODGX_REQUEST *request)
+{
+    uint32_t i;
+    for (i = 0u; i < ODGX_PACKET_REPLY_BYTES; ++i) {
+        packet[i] = 0u;
+    }
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_MAGIC, ODGX_PACKET_MAGIC_REPLY);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_VERSION, ODGX_PACKET_VERSION);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_TOTAL_BYTES,
+                     ODGX_PACKET_REPLY_BYTES);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_CALL_ID, call_id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_OPERATION, request->operation);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_STATUS, request->status);
+    if (request->status != ODGX_OK) {
+        return;
+    }
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_RESULT_EPOCH,
+                     request->result_epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_FENCE, request->fence);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_HANDLE_EPOCH,
+                     request->result_handle.epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_HANDLE_ID,
+                     request->result_handle.id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_WIDTH, request->result_width);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_HEIGHT, request->result_height);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_STRIDE, request->result_stride);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REPLY_DATA_BYTES, request->result_bytes);
+}
+
+uint32_t OdGxExecutePacket(ODGX_CONTEXT *context, uint64_t owner_token,
+                           const uint8_t *input, uint32_t input_bytes,
+                           uint8_t *output, uint32_t output_capacity,
+                           uint32_t *image_scratch,
+                           uint32_t image_scratch_words)
+{
+    ODGX_REQUEST request;
+    uint32_t call_id;
+    uint32_t data_bytes;
+    uint32_t i;
+    if (input == NULL || output == NULL ||
+        input_bytes < ODGX_PACKET_HEADER_BYTES ||
+        input_bytes > ODGX_PACKET_MAX_BYTES ||
+        output_capacity < ODGX_PACKET_REPLY_BYTES ||
+        !gx_owner_ok(context, owner_token) || context->in_call != 0u) {
+        return 0u;
+    }
+
+    /* Take a bounded kernel-owned snapshot before reading any request field. */
+    context->in_call = 1u;
+    for (i = 0u; i < input_bytes; ++i) {
+        context->packet_snapshot[i] = input[i];
+    }
+    if (OdGxPacketGetU32(context->packet_snapshot, ODGX_PACKET_REQ_MAGIC) !=
+            ODGX_PACKET_MAGIC_REQUEST ||
+        OdGxPacketGetU32(context->packet_snapshot, ODGX_PACKET_REQ_VERSION) !=
+            ODGX_PACKET_VERSION ||
+        OdGxPacketGetU32(context->packet_snapshot,
+                         ODGX_PACKET_REQ_TOTAL_BYTES) != input_bytes) {
+        context->in_call = 0u;
+        return 0u;
+    }
+    data_bytes = OdGxPacketGetU32(context->packet_snapshot,
+                                  ODGX_PACKET_REQ_DATA_BYTES);
+    if (data_bytes > ODGX_PACKET_MAX_PAYLOAD_BYTES ||
+        data_bytes != input_bytes - ODGX_PACKET_HEADER_BYTES) {
+        context->in_call = 0u;
+        return 0u;
+    }
+    call_id = OdGxPacketGetU32(context->packet_snapshot,
+                               ODGX_PACKET_REQ_CALL_ID);
+    if (context->packet_last_call_id == UINT32_MAX ||
+        call_id != context->packet_last_call_id + 1u) {
+        context->in_call = 0u;
+        return 0u;
+    }
+    gx_packet_decode_request(context->packet_snapshot, &request);
+    if (!gx_packet_shape_valid(&request)) {
+        context->in_call = 0u;
+        return 0u;
+    }
+    (void)gx_execute_locked(context, &request,
+                            data_bytes != 0u
+                                ? context->packet_snapshot + ODGX_PACKET_HEADER_BYTES
+                                : NULL,
+                            image_scratch, image_scratch_words);
+    context->packet_last_call_id = call_id;
+    gx_packet_encode_reply(output, call_id, &request);
+    context->in_call = 0u;
+    return ODGX_PACKET_REPLY_BYTES;
 }

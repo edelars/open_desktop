@@ -82,27 +82,14 @@ static void bus_image_ready(void *opaque, const uint32_t *scratch,
     context->result->image_count += 1u;
 }
 
-static int kmd_dispatch(void *opaque, ODGX_REQUEST *request,
-                        const void *payload)
+static uint32_t kmd_dispatch(void *opaque, const uint8_t *input,
+                             uint32_t input_bytes, uint8_t *output,
+                             uint32_t output_capacity)
 {
     ODGX_BUS_CONTEXT *context = (ODGX_BUS_CONTEXT *)opaque;
-    uint8_t kmd_payload[ODGX_MAX_SHADER_BYTES];
-    uint32_t *scratch = request->operation == ODGX_OP_PRESENT
-                            ? context->scratch
-                            : NULL;
-    uint32_t scratch_words = scratch != NULL ? ODGX_MAX_IMAGE_WORDS : 0u;
-    if (request->data_bytes > sizeof(kmd_payload) ||
-        (request->data_bytes != 0u && payload == NULL)) {
-        request->status = ODGX_LIMIT;
-        return 0;
-    }
-    if (request->data_bytes != 0u) {
-        memcpy(kmd_payload, payload, request->data_bytes);
-        payload = kmd_payload;
-    }
-    (void)OdGxExecute(context->kmd, context->owner, request, payload, scratch,
-                      scratch_words);
-    return request->status == ODGX_OK;
+    return OdGxExecutePacket(context->kmd, context->owner, input, input_bytes,
+                             output, output_capacity, context->scratch,
+                             ODGX_MAX_IMAGE_WORDS);
 }
 
 /*

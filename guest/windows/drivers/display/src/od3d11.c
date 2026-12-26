@@ -1,4 +1,5 @@
 #include "od3d11.h"
+#include "odgx_packet.h"
 
 #define OD3D11_VERTEX_BYTES 36u
 #define OD3D11_VERTEX_STRIDE 12u
@@ -13,11 +14,92 @@ static int od3d11_handle_zero(ODGX_HANDLE handle)
     return handle.epoch == 0u && handle.id == 0u;
 }
 
+static int od3d11_reply_zero_tail(const uint8_t *reply)
+{
+    uint32_t offset;
+    for (offset = ODGX_PACKET_REPLY_RESULT_EPOCH;
+         offset < ODGX_PACKET_REPLY_BYTES; offset += 4u) {
+        if (OdGxPacketGetU32(reply, offset) != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int od3d11_reply_consistent(const OD3D11_DEVICE *device,
+                                   const ODGX_REQUEST *request,
+                                   const uint8_t *reply)
+{
+    uint32_t result_epoch =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_RESULT_EPOCH);
+    uint32_t fence = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_FENCE);
+    uint32_t handle_epoch =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HANDLE_EPOCH);
+    uint32_t handle_id = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HANDLE_ID);
+    uint32_t width = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_WIDTH);
+    uint32_t height = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HEIGHT);
+    uint32_t stride = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_STRIDE);
+    uint32_t bytes = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_DATA_BYTES);
+    uint32_t op = request->operation;
+    if (OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_MAGIC) !=
+            ODGX_PACKET_MAGIC_REPLY ||
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_VERSION) !=
+            ODGX_PACKET_VERSION ||
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_TOTAL_BYTES) !=
+            ODGX_PACKET_REPLY_BYTES ||
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_CALL_ID) !=
+            device->next_call_id ||
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_OPERATION) != op) {
+        return 0;
+    }
+    if (request->status != ODGX_OK) {
+        return request->status <= ODGX_INVALID_CONTEXT &&
+               od3d11_reply_zero_tail(reply);
+    }
+    switch (op) {
+    case ODGX_OP_OPEN:
+        return result_epoch == request->epoch && fence == 0u &&
+               handle_epoch == 0u && handle_id == 0u && width == 0u &&
+               height == 0u && stride == 0u && bytes == 0u;
+    case ODGX_OP_RESET:
+        return request->epoch != UINT32_MAX &&
+               result_epoch == request->epoch + 1u && fence == 0u &&
+               handle_epoch == 0u && handle_id == 0u && width == 0u &&
+               height == 0u && stride == 0u && bytes == 0u;
+    case ODGX_OP_TARGET:
+    case ODGX_OP_VERTICES:
+    case ODGX_OP_VERTEX_SHADER:
+    case ODGX_OP_PIXEL_SHADER:
+        return result_epoch == device->epoch && fence > device->last_fence &&
+               handle_epoch == result_epoch && handle_id == fence &&
+               width == 0u && height == 0u && stride == 0u && bytes == 0u;
+    case ODGX_OP_PRESENT:
+        return result_epoch == device->epoch && fence > device->last_fence &&
+               handle_epoch == 0u && handle_id == 0u &&
+               width == device->width && height == device->height &&
+               stride == device->width * 4u &&
+               bytes == device->height * stride;
+    case ODGX_OP_CLEAR:
+    case ODGX_OP_DRAW:
+    case ODGX_OP_DESTROY:
+        return result_epoch == device->epoch && fence > device->last_fence &&
+               handle_epoch == 0u && handle_id == 0u && width == 0u &&
+               height == 0u && stride == 0u && bytes == 0u;
+    default:
+        return 0;
+    }
+}
+
 static ODGX_STATUS od3d11_call(OD3D11_DEVICE *device,
                                ODGX_REQUEST *request,
                                const void *payload)
 {
-    int ok;
+    uint8_t reply[ODGX_PACKET_REPLY_BYTES];
+    uint32_t call_id;
+    uint32_t input_bytes;
+    uint32_t transport_bytes;
+    uint32_t i;
+    uint8_t *packet;
     if (device == NULL || device->initialized == 0u ||
         device->dispatch == NULL || request == NULL) {
         return ODGX_INVALID_CONTEXT;
@@ -25,14 +107,84 @@ static ODGX_STATUS od3d11_call(OD3D11_DEVICE *device,
     if (device->in_call != 0u) {
         return ODGX_BUSY;
     }
-    device->in_call = 1u;
-    ok = device->dispatch(device->context, request, payload);
-    device->in_call = 0u;
-    if (ok != 0) {
-        return ODGX_OK;
+    if (device->transport_failed != 0u) {
+        return ODGX_DEVICE_LOST;
     }
-    return request->status == ODGX_OK ? ODGX_DEVICE_LOST
-                                      : (ODGX_STATUS)request->status;
+    if (device->next_call_id == 0u) {
+        return ODGX_LIMIT;
+    }
+    if (request->data_bytes > ODGX_PACKET_MAX_PAYLOAD_BYTES) {
+        return ODGX_LIMIT;
+    }
+    if ((request->data_bytes != 0u && payload == NULL) ||
+        (request->data_bytes == 0u && payload != NULL)) {
+        return ODGX_BAD_ARGUMENT;
+    }
+    device->in_call = 1u;
+    call_id = device->next_call_id;
+    input_bytes = ODGX_PACKET_HEADER_BYTES + request->data_bytes;
+    packet = device->packet_buffer;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_MAGIC,
+                     ODGX_PACKET_MAGIC_REQUEST);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_VERSION, ODGX_PACKET_VERSION);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_TOTAL_BYTES, input_bytes);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_CALL_ID, call_id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OPERATION, request->operation);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_EPOCH, request->epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_EPOCH, request->object.epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_ID, request->object.id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A_HANDLE_EPOCH,
+                     request->a_handle.epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A_HANDLE_ID, request->a_handle.id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B_HANDLE_EPOCH,
+                     request->b_handle.epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B_HANDLE_ID, request->b_handle.id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_C_HANDLE_EPOCH,
+                     request->c_handle.epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_C_HANDLE_ID, request->c_handle.id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A, request->a);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B, request->b);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_C, request->c);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_DATA_BYTES, request->data_bytes);
+    for (i = 0u; i < request->data_bytes; ++i) {
+        packet[ODGX_PACKET_HEADER_BYTES + i] = ((const uint8_t *)payload)[i];
+    }
+    transport_bytes = device->dispatch(device->context, packet, input_bytes,
+                                       reply, ODGX_PACKET_REPLY_BYTES);
+    if (transport_bytes != ODGX_PACKET_REPLY_BYTES) {
+        device->transport_failed = 1u;
+        device->in_call = 0u;
+        return ODGX_DEVICE_LOST;
+    }
+    request->status = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_STATUS);
+    if (!od3d11_reply_consistent(device, request, reply)) {
+        device->transport_failed = 1u;
+        device->in_call = 0u;
+        return ODGX_MALFORMED;
+    }
+    device->next_call_id = call_id == UINT32_MAX ? 0u : call_id + 1u;
+    if (request->status == ODGX_OK) {
+        if (request->operation == ODGX_OP_RESET) {
+            device->last_fence = 0u;
+        } else {
+            device->last_fence =
+                OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_FENCE);
+        }
+    }
+    request->result_epoch =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_RESULT_EPOCH);
+    request->fence = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_FENCE);
+    request->result_handle.epoch =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HANDLE_EPOCH);
+    request->result_handle.id =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HANDLE_ID);
+    request->result_width = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_WIDTH);
+    request->result_height = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_HEIGHT);
+    request->result_stride = OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_STRIDE);
+    request->result_bytes =
+        OdGxPacketGetU32(reply, ODGX_PACKET_REPLY_DATA_BYTES);
+    device->in_call = 0u;
+    return (ODGX_STATUS)request->status;
 }
 
 static void od3d11_request(OD3D11_DEVICE *device, ODGX_REQUEST *request,
@@ -69,6 +221,9 @@ ODGX_STATUS Od3D11Init(OD3D11_DEVICE *device, OD3D11_DISPATCH dispatch,
     device->width = 0u;
     device->height = 0u;
     device->in_call = 0u;
+    device->next_call_id = 1u;
+    device->last_fence = 0u;
+    device->transport_failed = 0u;
     od3d11_request(device, &request, ODGX_OP_OPEN);
     status = od3d11_call(device, &request, NULL);
     if (status != ODGX_OK || request.result_epoch != device->epoch) {
@@ -255,6 +410,12 @@ ODGX_STATUS Od3D11CreateShader(OD3D11_DEVICE *device, uint32_t operation,
     if ((operation == ODGX_OP_VERTEX_SHADER && device->vertex_shader.id != 0u) ||
         (operation == ODGX_OP_PIXEL_SHADER && device->pixel_shader.id != 0u)) {
         return ODGX_BAD_STATE;
+    }
+    if (byte_count > ODGX_MAX_SHADER_BYTES) {
+        return ODGX_LIMIT;
+    }
+    if (byte_count < 12u || (byte_count & 3u) != 0u) {
+        return ODGX_BAD_ARGUMENT;
     }
     od3d11_request(device, &request, operation);
     request.data_bytes = byte_count;

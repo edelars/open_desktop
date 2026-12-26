@@ -1,21 +1,39 @@
 #include <stdint.h>
 #include "../drivers/display/src/od3d11_ddi.h"
+#include "../drivers/display/src/odgx_packet.h"
 #include "od3d11_ddi_test.h"
 
 typedef struct {
     OD3D11_DISPATCH dispatch;
     void *context;
     uint32_t dispatch_calls;
+    uint32_t completed_packets;
+    uint32_t failed_transports;
+    uint32_t invalid_transport_sizes;
+    uint32_t validation_checks;
     uint32_t error_calls;
     HRESULT last_error;
 } OD3D11_DDI_TEST_CONTEXT;
 
-static int APIENTRY od3d11_test_dispatch(void *opaque, ODGX_REQUEST *request,
-                                         const void *payload)
+static uint32_t APIENTRY od3d11_test_dispatch(void *opaque,
+                                              const uint8_t *input,
+                                              uint32_t input_bytes,
+                                              uint8_t *output,
+                                              uint32_t output_capacity)
 {
     OD3D11_DDI_TEST_CONTEXT *test = (OD3D11_DDI_TEST_CONTEXT *)opaque;
+    uint32_t reply_bytes;
     ++test->dispatch_calls;
-    return test->dispatch(test->context, request, payload);
+    reply_bytes = test->dispatch(test->context, input, input_bytes, output,
+                                 output_capacity);
+    if (reply_bytes == ODGX_PACKET_REPLY_BYTES) {
+        ++test->completed_packets;
+    } else if (reply_bytes == 0u) {
+        ++test->failed_transports;
+    } else {
+        ++test->invalid_transport_sizes;
+    }
+    return reply_bytes;
 }
 
 static VOID APIENTRY od3d11_test_set_error(D3D10DDI_HRTCORELAYER handle,
@@ -31,6 +49,7 @@ static int od3d11_test_rejected(OD3D11_DDI_TEST_CONTEXT *test,
                                 uint32_t calls_before,
                                 uint32_t errors_before)
 {
+    ++test->validation_checks;
     return test->dispatch_calls == calls_before &&
            test->error_calls == errors_before + 1u &&
            test->last_error != S_OK;
@@ -68,7 +87,7 @@ int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
     DXGI_DDI_ARG_PRESENT present = {0};
     D3D11DDI_DEVICEFUNCS *device_funcs;
     OD3D11_DDI_TEST_CONTEXT test = {0};
-    union { uintptr_t alignment; BYTE bytes[4096]; } device_storage;
+    union { uintptr_t alignment; BYTE bytes[8192]; } device_storage;
     union { uintptr_t alignment; BYTE bytes[64]; } rejected_target_storage;
     union { uintptr_t alignment; BYTE bytes[64]; } target_storage;
     union { uintptr_t alignment; BYTE bytes[64]; } vertex_storage;
@@ -103,6 +122,10 @@ int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
     test.dispatch = dispatch;
     test.context = context;
     test.dispatch_calls = 0u;
+    test.completed_packets = 0u;
+    test.failed_transports = 0u;
+    test.invalid_transport_sizes = 0u;
+    test.validation_checks = 0u;
     test.error_calls = 0u;
     test.last_error = S_OK;
 
@@ -284,6 +307,10 @@ int Od3D11DdiTestRun(OD3D11_DISPATCH dispatch, void *context,
     device_funcs->pfnDestroyDevice(device_handle);
     device_destroyed = 1u;
     if (test.error_calls != errors_before || test.last_error != S_OK) goto failed;
+    if (test.validation_checks != 8u || test.dispatch_calls != 13u ||
+        test.completed_packets != 13u || test.failed_transports != 0u ||
+        test.invalid_transport_sizes != 0u)
+        goto failed;
     result->status = (uint32_t)S_OK;
     return 0;
 

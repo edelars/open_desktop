@@ -136,6 +136,7 @@ def main() -> int:
     for required in (wdk_include / "shared", wdk_include / "um", wdk_include / "km/crt",
                      sdk_include / "shared", sdk_include / "um", sdk_include / "ucrt",
                      source_dir / "odgx.c", source_dir / "od3d11.c",
+                     source_dir / "odgx_packet.h",
                      source_dir / "od3d11_ddi.c", test_dir / "od3d11_ddi_test.c",
                      test_dir / "od3d11_ddi_test.h", test_dir / "od3d11_guest.c"):
         if not required.exists():

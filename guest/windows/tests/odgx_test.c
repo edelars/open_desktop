@@ -1,4 +1,6 @@
 #include "../drivers/display/src/odgx.h"
+#include "../drivers/display/src/odgx_packet.h"
+#include <string.h>
 
 #define TEST_MAGIC 0x00u
 #define TEST_VERSION 0x04u
@@ -28,12 +30,29 @@ typedef struct {
     uint32_t hold_submit;
     uint32_t reset_stuck;
     uint32_t reset_action_count;
+    uint32_t mmio_reads;
+    uint32_t mmio_writes;
+    uint8_t *mutation_packet;
+    uint32_t mutation_count;
+    uint8_t staged_copy[ODGX_MAX_SHADER_BYTES];
     uint64_t ticks;
 } TEST_BUS;
+
+static uint64_t test_ticks(void *opaque);
+static void test_wait(void *opaque);
+static void test_image_ready(void *opaque, const uint32_t *pixels,
+                             uint32_t width, uint32_t height, uint32_t stride);
 
 static uint32_t test_read32(void *opaque, uint32_t offset)
 {
     TEST_BUS *bus = (TEST_BUS *)opaque;
+    ++bus->mmio_reads;
+    if (bus->mutation_packet != NULL && bus->mutation_count == 0u) {
+        uint32_t i;
+        for (i = 0u; i < 36u; ++i)
+            bus->mutation_packet[ODGX_PACKET_HEADER_BYTES + i] = 0xffu;
+        ++bus->mutation_count;
+    }
     if (offset >= TEST_IMAGE && offset < TEST_IMAGE + sizeof(bus->image)) {
         return bus->image[(offset - TEST_IMAGE) / 4u];
     }
@@ -43,6 +62,7 @@ static uint32_t test_read32(void *opaque, uint32_t offset)
 static void test_write32(void *opaque, uint32_t offset, uint32_t value)
 {
     TEST_BUS *bus = (TEST_BUS *)opaque;
+    ++bus->mmio_writes;
     bus->regs[offset / 4u] = value;
     if (offset != TEST_ACTION) {
         return;
@@ -81,9 +101,269 @@ static int test_stage_copy(void *opaque, uint64_t gpa, const void *source,
 {
     TEST_BUS *bus = (TEST_BUS *)opaque;
     (void)gpa;
-    (void)source;
+    if (bytes > sizeof(bus->staged_copy)) return 0;
+    if (bytes != 0u) memcpy(bus->staged_copy, source, bytes);
     bus->staged_bytes = bytes;
     return 1;
+}
+
+static void test_put_le32(uint8_t *bytes, uint32_t offset, uint32_t value)
+{
+    bytes[offset] = (uint8_t)value;
+    bytes[offset + 1u] = (uint8_t)(value >> 8);
+    bytes[offset + 2u] = (uint8_t)(value >> 16);
+    bytes[offset + 3u] = (uint8_t)(value >> 24);
+}
+
+static uint32_t test_get_le32(const uint8_t *bytes, uint32_t offset)
+{
+    return (uint32_t)bytes[offset] |
+           ((uint32_t)bytes[offset + 1u] << 8) |
+           ((uint32_t)bytes[offset + 2u] << 16) |
+           ((uint32_t)bytes[offset + 3u] << 24);
+}
+
+static void test_packet_begin(uint8_t *packet, uint32_t call_id,
+                              uint32_t operation, uint32_t epoch,
+                              const uint8_t *payload, uint32_t payload_bytes)
+{
+    uint32_t total_bytes = ODGX_PACKET_HEADER_BYTES + payload_bytes;
+    memset(packet, 0, total_bytes);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_MAGIC, ODGX_PACKET_MAGIC_REQUEST);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_VERSION, ODGX_PACKET_VERSION);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_TOTAL_BYTES, total_bytes);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_CALL_ID, call_id);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OPERATION, operation);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_EPOCH, epoch);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_DATA_BYTES, payload_bytes);
+    if (payload_bytes != 0u) {
+        memcpy(packet + ODGX_PACKET_HEADER_BYTES, payload, payload_bytes);
+    }
+}
+
+static int test_packet_codec_bytes(void)
+{
+    static const uint32_t words[18] = {
+        ODGX_PACKET_MAGIC_REQUEST, 0x11223344u, 72u, 0x55667788u,
+        0x99aabbccu, 0xddeeff00u, 0x01020304u, 0x05060708u,
+        0x09101112u, 0x13141516u, 0x17181920u, 0x21222324u,
+        0x25262728u, 0x29303132u, 0x33343536u, 0x37383940u,
+        0x41424344u, 0u
+    };
+    uint8_t expected[ODGX_PACKET_HEADER_BYTES];
+    uint8_t encoded[ODGX_PACKET_HEADER_BYTES];
+    uint32_t index;
+    memset(expected, 0, sizeof(expected));
+    memset(encoded, 0, sizeof(encoded));
+    for (index = 0u; index < 18u; ++index) {
+        test_put_le32(expected, index * 4u, words[index]);
+        OdGxPacketPutU32(encoded, index * 4u, words[index]);
+    }
+    if (memcmp(encoded, expected, sizeof(expected)) != 0) return 1;
+    for (index = 0u; index < 18u; ++index) {
+        if (test_get_le32(expected, index * 4u) != words[index] ||
+            OdGxPacketGetU32(encoded, index * 4u) != words[index]) return 2;
+    }
+    return 0;
+}
+
+static int test_packet_transport(void)
+{
+    TEST_BUS bus = {0};
+    ODGX_CONTEXT context;
+    ODGX_IO io = {0};
+    uint8_t packet[ODGX_PACKET_MAX_BYTES];
+    uint8_t reply[ODGX_PACKET_REPLY_BYTES + 4u];
+    uint8_t expected_reply[ODGX_PACKET_REPLY_BYTES];
+    uint8_t vertex_payload[36] = {0};
+    static uint32_t scratch[ODGX_MAX_IMAGE_WORDS];
+    uint32_t reads_before;
+    uint32_t writes_before;
+    uint32_t index;
+    uint32_t result;
+
+    result = (uint32_t)test_packet_codec_bytes();
+    if (result != 0u) return 30u + result;
+    bus.regs[TEST_MAGIC / 4u] = 0x5847444fu;
+    bus.regs[TEST_VERSION / 4u] = ODGX_VERSION;
+    bus.regs[TEST_EPOCH / 4u] = 1u;
+    io.context = &bus;
+    io.read32 = test_read32;
+    io.write32 = test_write32;
+    io.barrier = test_barrier;
+    io.stage_copy = test_stage_copy;
+    io.staging_gpa = 0x100000u;
+    io.staging_bytes = ODGX_MAX_SHADER_BYTES;
+    io.ticks = test_ticks;
+    io.wait = test_wait;
+    io.timeout_ticks = 100u;
+    io.image_ready = test_image_ready;
+    if (!OdGxInit(&context, &io, 0x1234u)) return 33u;
+
+    test_packet_begin(packet, 1u, ODGX_OP_OPEN, 1u, NULL, 0u);
+    memset(reply, 0xa5, sizeof(reply));
+    reads_before = bus.mmio_reads;
+    writes_before = bus.mmio_writes;
+    if (OdGxExecutePacket(&context, 0x9999u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before ||
+        context.packet_last_call_id != 0u) return 34u;
+    for (index = 0u; index < sizeof(reply); ++index)
+        if (reply[index] != 0xa5u) return 35u;
+
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES - 1u, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before ||
+        context.packet_last_call_id != 0u) return 36u;
+    if (OdGxExecutePacket(&context, 0x1234u, packet,
+                          ODGX_PACKET_HEADER_BYTES - 1u, reply,
+                          ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 37u;
+    if (OdGxExecutePacket(&context, 0x1234u, packet,
+                          ODGX_PACKET_MAX_BYTES + 1u, reply,
+                          ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 50u;
+
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_VERSION, 2u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 38u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_VERSION, ODGX_PACKET_VERSION);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_C, 1u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 39u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_C, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_ID, 7u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 51u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_ID, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OPERATION, 0xffffu);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 40u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OPERATION, ODGX_OP_OPEN);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_TOTAL_BYTES, ODGX_PACKET_HEADER_BYTES + 1u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 41u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_TOTAL_BYTES, ODGX_PACKET_HEADER_BYTES);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_DATA_BYTES, 1u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before)
+        return 52u;
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_DATA_BYTES, 0u);
+
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != ODGX_PACKET_REPLY_BYTES ||
+        context.packet_last_call_id != 1u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_MAGIC) != ODGX_PACKET_MAGIC_REPLY ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_VERSION) != ODGX_PACKET_VERSION ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_TOTAL_BYTES) != ODGX_PACKET_REPLY_BYTES ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_CALL_ID) != 1u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_OPERATION) != ODGX_OP_OPEN ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_STATUS) != ODGX_OK ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_RESULT_EPOCH) != 1u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_FENCE) != 0u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_HANDLE_ID) != 0u ||
+        reply[ODGX_PACKET_REPLY_BYTES] != 0xa5u) return 42u;
+    memset(expected_reply, 0, sizeof(expected_reply));
+    test_put_le32(expected_reply, 0u, ODGX_PACKET_MAGIC_REPLY);
+    test_put_le32(expected_reply, 4u, ODGX_PACKET_VERSION);
+    test_put_le32(expected_reply, 8u, ODGX_PACKET_REPLY_BYTES);
+    test_put_le32(expected_reply, 12u, 1u);
+    test_put_le32(expected_reply, 16u, ODGX_OP_OPEN);
+    test_put_le32(expected_reply, 20u, ODGX_OK);
+    test_put_le32(expected_reply, 24u, 1u);
+    if (memcmp(reply, expected_reply, sizeof(expected_reply)) != 0) return 53u;
+
+    test_packet_begin(packet, 1u, ODGX_OP_OPEN, 1u, NULL, 0u);
+    reads_before = bus.mmio_reads;
+    writes_before = bus.mmio_writes;
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before ||
+        context.packet_last_call_id != 1u) return 43u;
+    test_packet_begin(packet, 3u, ODGX_OP_TARGET, 1u, NULL, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A, 2u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B, 2u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        context.packet_last_call_id != 1u) return 44u;
+
+    test_packet_begin(packet, 2u, ODGX_OP_TARGET, 2u, NULL, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A, 2u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B, 2u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != ODGX_PACKET_REPLY_BYTES ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_STATUS) != ODGX_STALE_EPOCH ||
+        context.packet_last_call_id != 2u) return 45u;
+    reads_before = bus.mmio_reads;
+    writes_before = bus.mmio_writes;
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != 0u ||
+        bus.mmio_reads != reads_before || bus.mmio_writes != writes_before ||
+        context.packet_last_call_id != 2u) return 46u;
+
+    test_packet_begin(packet, 3u, ODGX_OP_TARGET, 1u, NULL, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_A, 2u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_B, 2u);
+    memset(reply, 0xa5, sizeof(reply));
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != ODGX_PACKET_REPLY_BYTES ||
+        context.packet_last_call_id != 3u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_STATUS) != ODGX_OK ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_HANDLE_EPOCH) != 1u ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_HANDLE_ID) != 1u ||
+        reply[ODGX_PACKET_REPLY_BYTES] != 0xa5u) return 47u;
+
+    test_packet_begin(packet, 4u, ODGX_OP_VERTICES, 1u,
+                      vertex_payload, sizeof(vertex_payload));
+    bus.mutation_packet = packet;
+    bus.mutation_count = 0u;
+    if (OdGxExecutePacket(&context, 0x1234u, packet,
+                          ODGX_PACKET_HEADER_BYTES + sizeof(vertex_payload),
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != ODGX_PACKET_REPLY_BYTES ||
+        bus.mutation_count != 1u || bus.staged_bytes != sizeof(vertex_payload) ||
+        memcmp(bus.staged_copy, vertex_payload, sizeof(vertex_payload)) != 0 ||
+        context.packet_last_call_id != 4u) return 48u;
+    bus.mutation_packet = NULL;
+
+    test_packet_begin(packet, 5u, ODGX_OP_PRESENT, 1u, NULL, 0u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_EPOCH, 99u);
+    OdGxPacketPutU32(packet, ODGX_PACKET_REQ_OBJECT_ID, 1u);
+    if (OdGxExecutePacket(&context, 0x1234u, packet, ODGX_PACKET_HEADER_BYTES,
+                          reply, ODGX_PACKET_REPLY_BYTES, scratch,
+                          ODGX_MAX_IMAGE_WORDS) != ODGX_PACKET_REPLY_BYTES ||
+        test_get_le32(reply, ODGX_PACKET_REPLY_STATUS) != ODGX_BAD_OBJECT ||
+        context.packet_last_call_id != 5u) return 49u;
+    return 0;
 }
 
 static uint64_t test_ticks(void *opaque)
@@ -280,5 +560,7 @@ int main(void)
     if (!OdGxStop(&context, 0x1234u)) {
         return 7;
     }
+    result = (uint32_t)test_packet_transport();
+    if (result != 0u) return (int)result;
     return 0;
 }

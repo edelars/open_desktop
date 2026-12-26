@@ -7,12 +7,14 @@
 extern "C" {
 #endif
 
-/* UMD-to-KMD boundary. The callback owns transport and dispatches one
- * pointer-free ODGX_REQUEST plus an optional copied input payload. It must not
- * expose MMIO mappings or kernel pointers to the UMD. Payload is NULL for
- * scalar commands and PRESENT. */
-typedef int (*OD3D11_DISPATCH)(void *context, ODGX_REQUEST *request,
-                               const void *payload);
+/* UMD-to-KMD transport. A complete confirmed reply returns exactly
+ * ODGX_PACKET_REPLY_BYTES. Zero means there is no confirmed answer; the KMD may
+ * have processed the packet before reply publication failed. The result is
+ * unknown, so callers must not retry. Device status is carried in the reply.
+ * The opaque transport owns authorization and exposes no MMIO or kernel pointer. */
+typedef uint32_t (*OD3D11_DISPATCH)(void *opaque, const uint8_t *input,
+                                    uint32_t input_bytes, uint8_t *output,
+                                    uint32_t output_capacity);
 
 typedef struct {
     void *context;
@@ -29,6 +31,10 @@ typedef struct {
     ODGX_HANDLE bound_vertex_shader;
     ODGX_HANDLE bound_pixel_shader;
     uint32_t in_call;
+    uint32_t next_call_id;
+    uint32_t last_fence;
+    uint32_t transport_failed;
+    uint8_t packet_buffer[ODGX_PACKET_MAX_BYTES];
 } OD3D11_DEVICE;
 
 /* Init opens the KMD-owned session. Reset advances its epoch and invalidates

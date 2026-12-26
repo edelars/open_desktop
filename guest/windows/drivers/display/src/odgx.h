@@ -3,12 +3,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "odgx_packet.h"
 
 #define ODGX_VERSION 0x00010000u
 #define ODGX_MAX_WIDTH 800u
 #define ODGX_MAX_HEIGHT 600u
 #define ODGX_MAX_IMAGE_WORDS (ODGX_MAX_WIDTH * ODGX_MAX_HEIGHT)
-#define ODGX_MAX_SHADER_BYTES 4096u
+#define ODGX_MAX_SHADER_BYTES ODGX_PACKET_MAX_PAYLOAD_BYTES
+#define ODGX_PACKET_HEADER_BYTES 72u
+#define ODGX_PACKET_REPLY_BYTES 56u
+#define ODGX_PACKET_MAX_BYTES (ODGX_PACKET_HEADER_BYTES + ODGX_PACKET_MAX_PAYLOAD_BYTES)
 
 typedef struct {
     uint32_t epoch;
@@ -50,9 +54,8 @@ typedef enum {
     ODGX_INVALID_CONTEXT = 18
 } ODGX_STATUS;
 
-/* This pointer-free structure is the control record shared with a UMD adapter.
- * Inputs are in scalar fields and resources use epoch-tagged handles. The KMD
- * fills every result field on every call; result fields are zero on failure. */
+/* Internal decoded command and result used by the KMD semantics. This structure
+ * is never a wire representation; packet fields are read and written by offset. */
 typedef struct {
     uint32_t operation;
     uint32_t status;
@@ -117,12 +120,19 @@ typedef struct {
     uint32_t reset_old_epoch;
     uint32_t reset_epoch;
     uint32_t in_call;
+    uint32_t packet_last_call_id;
+    uint8_t packet_snapshot[ODGX_PACKET_MAX_BYTES];
 } ODGX_CONTEXT;
 
 int OdGxInit(ODGX_CONTEXT *context, const ODGX_IO *io, uint64_t owner_token);
 int OdGxStop(ODGX_CONTEXT *context, uint64_t owner_token);
-/* payload is a KMD-owned, already-probed copy. image_scratch is caller-owned
- * kernel memory, required only for PRESENT and sized in uint32_t words. */
+uint32_t OdGxExecutePacket(ODGX_CONTEXT *context, uint64_t owner_token,
+                           const uint8_t *input, uint32_t input_bytes,
+                           uint8_t *output, uint32_t output_capacity,
+                           uint32_t *image_scratch,
+                           uint32_t image_scratch_words);
+/* Internal KMD entry used by direct kernel tests. Packet transports use
+ * OdGxExecutePacket. payload is a KMD-owned copy. */
 int OdGxExecute(ODGX_CONTEXT *context, uint64_t owner_token,
                 ODGX_REQUEST *request, const void *payload,
                 uint32_t *image_scratch, uint32_t image_scratch_words);

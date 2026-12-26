@@ -2,6 +2,7 @@
 
 #include "../drivers/display/src/od3d11.h"
 #include "../drivers/display/src/odgx.h"
+#include "../drivers/display/src/odgx_packet.h"
 #include "od3d11_ddi_test.h"
 
 #define OD_GUEST_BASE UINT64_C(0x00100000)
@@ -206,25 +207,18 @@ static void od_image_ready(void *opaque, const uint32_t *scratch,
     ++context->publications;
 }
 
-static int od_dispatch(void *opaque, ODGX_REQUEST *request,
-                       const void *payload)
+static uint32_t od_dispatch(void *opaque, const uint8_t *input,
+                            uint32_t input_bytes, uint8_t *output,
+                            uint32_t output_capacity)
 {
     OD_GUEST_CONTEXT *context = (OD_GUEST_CONTEXT *)opaque;
-    uint8_t kmd_payload[ODGX_MAX_SHADER_BYTES];
-    uint32_t i;
-    if (request == (ODGX_REQUEST *)0 || request->data_bytes > sizeof(kmd_payload) ||
-        (request->data_bytes != 0u && payload == (const void *)0)) {
-        if (request != (ODGX_REQUEST *)0) request->status = ODGX_LIMIT;
-        return 0;
-    }
-    for (i = 0u; i < request->data_bytes; ++i) {
-        kmd_payload[i] = ((const uint8_t *)payload)[i];
-    }
-    (void)OdGxExecute(context->kmd, context->owner, request,
-                      request->data_bytes == 0u ? (const void *)0 : kmd_payload,
-                      (uint32_t *)(uintptr_t)OD_GUEST_SCRATCH,
-                      ODGX_MAX_IMAGE_WORDS);
-    return request->status == ODGX_OK && context->error == 0u;
+    uint32_t reply_bytes = OdGxExecutePacket(
+        context->kmd, context->owner, input, input_bytes, output,
+        output_capacity, (uint32_t *)(uintptr_t)OD_GUEST_SCRATCH,
+        ODGX_MAX_IMAGE_WORDS);
+    /* A failed display publication remains an end-to-end dispatch failure so the caller
+     * enters the existing RESET path even though the KMD produced a valid reply packet. */
+    return context->error == 0u ? reply_bytes : 0u;
 }
 
 static uint32_t od_shader_bytes(uint64_t address)
