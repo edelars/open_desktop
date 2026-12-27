@@ -13,6 +13,12 @@ final class SnapshotManagerTests: XCTestCase {
         XCTAssertEqual(SnapshotAction.create("café").arguments, ["--action", "create", "--name-hex", "636166c3a9"])
     }
 
+    func testInterruptedRestoreOnlyAllowsRetryOfSameSnapshot() {
+        XCTAssertTrue(SnapshotAction.canRestore(snapshotID: "snapshot-a", pendingRestore: nil))
+        XCTAssertTrue(SnapshotAction.canRestore(snapshotID: "snapshot-a", pendingRestore: "snapshot-a"))
+        XCTAssertFalse(SnapshotAction.canRestore(snapshotID: "snapshot-b", pendingRestore: "snapshot-a"))
+    }
+
     func testRealVMHostSnapshotRoundTripAndBusy() throws {
         guard let path = ProcessInfo.processInfo.environment["OD_SNAPSHOT_VMHOST"] else {
             throw XCTSkip("Set OD_SNAPSHOT_VMHOST to test the real VMHost and runner")

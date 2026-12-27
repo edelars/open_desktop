@@ -343,6 +343,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         display = DisplayWindow(
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel,
             localize: { AppLocalization.string($0, defaultValue: $1) })
+        display.avoidsHiddenRendering = true
         frames = MachineFrameSession(
             fd: displayFD, presenter: presenter, runID: runID,
             protocolVersion: Self.usesDynamicDisplayModeRequests(for: machine) ? 4 : 3,
@@ -376,8 +377,6 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             if !accepted { self.machine.showFileDropRejected() }
             return accepted
         }
-        display.onCancelFileTransfer = { [weak machine] in machine?.cancelFileTransfer() }
-        machine.onFileTransferChange = { [weak self] text, cancel in self?.display.showFileTransfer(text, canCancel: cancel) }
         let window = display.window
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -524,6 +523,13 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         applyCapture()
     }
 
+    /// Closing a tab removes only its window from the visible workspace. The frame reader and
+    /// VMHost remain alive so the same display can be reopened without replacing its channel.
+    func releaseInputForTabClose() {
+        capture.release()
+        applyCapture()
+    }
+
     func setScaling(_ scaling: WindowScaling) {
         display.mode = scaling.presentMode
         center?.changed()
@@ -563,6 +569,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     // MARK: NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if center?.tabWorkspace?.closeMachineWindowFromAppKit(sender) == true { return false }
         switch MachineWindowModel.closePolicy(run: runState, hasSession: machine.hasSession, canStop: machine.allows(.stop)) {
         case .closeNow:
             return true
@@ -678,6 +685,7 @@ private final class MachineAuxiliaryWindowController: NSObject, NSWindowDelegate
             title: AppLocalization.format("display.screen-title", defaultValue: "%@ — Display 1", arguments: [machine.displayName]),
             contentSize: NSSize(width: 800, height: 600), mode: .fit,
             localize: { AppLocalization.string($0, defaultValue: $1) })
+        display.avoidsHiddenRendering = true
         super.init()
         display.window.delegate = self
         display.window.tabbingMode = .disallowed
@@ -752,11 +760,17 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
 
     /// A machine window is a window that exists and has not ended its run.
     func window(for machine: MachineController) -> MachineWindowController? { windows[machine.id] }
+    func controller(for window: NSWindow) -> MachineWindowController? {
+        windows.values.first { $0.display.window === window }
+    }
 
     func machine(_ machine: MachineController, didChange state: MachineRunState) {
         let existing = windows[machine.id]
         if let existing, !existing.isEnded {
             existing.machineStateChanged(state)
+            if MachineWindowModel.shouldSelectTabAfterTransition(to: state, reason: machine.stateChangeReason) {
+                tabWorkspace?.activateMachineWindow(existing.display.window)
+            }
             return
         }
         guard state == .running else {
@@ -809,6 +823,9 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
             tabWorkspace?.attachDisplay(created, replacing: old)
             old?.closeWithoutQuestion()
             created.machineStateChanged(machine.runState)
+            if MachineWindowModel.shouldSelectTabAfterTransition(to: machine.runState, reason: machine.stateChangeReason) {
+                tabWorkspace?.activateMachineWindow(created.display.window)
+            }
         } catch {
             FileHandle.standardError.write(Data("OpenDesktop: окно машины не открыто: \(error)\n".utf8))
         }

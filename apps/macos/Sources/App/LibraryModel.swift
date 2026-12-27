@@ -131,6 +131,8 @@ final class LibraryModel: ObservableObject {
     @Published var selection: String?
     /// The machine whose deletion sheet is open ("Удалить машину…").
     @Published var pendingDelete: MachineController?
+    /// A supported stopped test machine to prefill the creation wizard with (never clones a bundle).
+    @Published var pendingDuplicate: MachineController?
     /// "Повторить установку": the machine whose installation the sheet repeats.
     @Published var pendingInstallRetry: MachineController?
     /// "Завершить установку" (manual mode): the machine whose installation the sheet finishes.
@@ -141,6 +143,8 @@ final class LibraryModel: ObservableObject {
     @Published var pendingUSBStorage: MachineController?
     @Published var pendingNetworkEdit: MachineController?
     @Published var pendingAdditionalDisks: MachineController?
+    @Published var infoMachine: MachineController?
+    @Published var showBannerDetails = false
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false
     /// A line about the library itself (a damaged or newer index, a failed add or delete), not about one machine.

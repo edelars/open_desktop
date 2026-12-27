@@ -20,39 +20,99 @@ struct USBStorageSheet: View {
 
     private func tr(_ key: String, _ fallback: String) -> String { AppLocalization.string(key, defaultValue: fallback) }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("\(tr("usb.title", "USB storage")) — \(machine.displayName)").font(.title3.bold())
-            Text(tr("usb.readonly", "Connect one USB disk or raw image to the running Windows machine. Read-only is the default."))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(status).foregroundColor(.secondary)
-            if let error { Text(error).foregroundColor(.red).textSelection(.enabled) }
-            if channel.state == .attached {
-                if channel.writable {
-                    Text(tr("usb.eject_warning", "First safely eject the device in Windows. Forcing a stop or disconnect during writes can lose or corrupt data."))
-                        .font(.callout).foregroundColor(.orange)
-                } else { Button(tr("usb.detach", "Disconnect")) { channel.detach() } }
-            } else {
-                Toggle(tr("usb.write_opt_in", "Allow Windows to write to the next image"), isOn: $writable)
-                    .disabled(channel.state != .ready || channel.acquisitionInFlight)
-                Button(tr("usb.image", "Choose raw image…")) { chooseImage() }
-                    .disabled(channel.state != .ready || channel.acquisitionInFlight || machine.runState != .running || machine.requestInFlight)
-                if disks.isEmpty {
-                    Text(tr("usb.no_disks", "No eligible external USB disks found.")).font(.caption).foregroundColor(.secondary)
-                } else {
-                    ForEach(disks) { disk in
-                        Button("\(disk.name) (\(disk.bsd)) — \(ByteCountFormatter.string(fromByteCount: Int64(clamping: disk.size), countStyle: .file))") {
-                            pendingGeneration = channel.bootGeneration
-                            pendingWrite = writable; writable = false; selectedDisk = disk
-                        }.disabled(channel.state != .ready || channel.acquisitionInFlight || machine.runState != .running || machine.requestInFlight)
-                    }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DesktopStyle.gap) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(tr("usb.title", "USB storage")).font(.title2.bold())
+                    Spacer(minLength: 8)
+                    MachineStatusBadge(state: machine.runState)
                 }
-                Button(tr("usb.refresh", "Refresh devices")) { refreshDisks() }
-                    .disabled(channel.state != .ready || channel.acquisitionInFlight)
+                Text(machine.displayName).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(tr("usb.readonly", "Connect one USB disk or raw image to the running Windows machine. Read-only is the default."))
+                    .font(.callout).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                Label(status, systemImage: channel.state == .attached ? "externaldrive.connected.to.line.below" : "cable.connector")
+                    .foregroundStyle(channel.state == .failed ? .red : DesktopStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("usb-channel-status")
+                if channel.state == .attaching || channel.state == .detaching || channel.acquisitionInFlight {
+                    ProgressView(tr("sheet.usb.working", "Working…")).controlSize(.small).accessibilityIdentifier("usb-working")
+                }
+                if machine.runState != .running && channel.state != .attached && channel.state != .failed {
+                    Label(tr("sheet.usb.not_running", "Start Windows to connect storage."), systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if let error { Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("usb-error") }
+                if channel.state == .attached {
+                    if channel.writable {
+                        Label(tr("usb.eject_warning", "First safely eject the device in Windows. Forcing a stop or disconnect during writes can lose or corrupt data."), systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("usb-safe-eject-warning")
+                    } else { Button(tr("usb.detach", "Disconnect")) { channel.detach() } }
+                } else {
+                    Toggle(tr("usb.write_opt_in", "Allow Windows to write to the next device"), isOn: $writable)
+                        .disabled(channel.state != .ready || channel.acquisitionInFlight)
+                    Button(tr("usb.image", "Choose raw image…")) { chooseImage() }
+                        .disabled(channel.state != .ready || channel.acquisitionInFlight || machine.runState != .running || machine.requestInFlight)
+                    if disks.isEmpty {
+                        VStack(spacing: DesktopStyle.gap * 0.5) {
+                            Image(systemName: "externaldrive")
+                                .font(.title2)
+                                .foregroundStyle(DesktopStyle.secondary)
+                                .accessibilityHidden(true)
+                            Text(tr("usb.no_disks", "No eligible external USB disks found."))
+                                .font(.callout.weight(.medium))
+                                .multilineTextAlignment(.center)
+                            Text(tr("sheet.usb.refresh_hint", "Connect an external USB drive, then refresh the list."))
+                                .font(.caption)
+                                .foregroundStyle(DesktopStyle.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 72)
+                    } else {
+                        ForEach(disks) { disk in
+                            Button {
+                                pendingGeneration = channel.bootGeneration
+                                pendingWrite = writable; writable = false; selectedDisk = disk
+                            } label: {
+                                HStack(alignment: .top, spacing: DesktopStyle.gap) {
+                                    Image(systemName: "externaldrive").foregroundStyle(DesktopStyle.blue).accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(disk.name).font(.body.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                                        Text("\(disk.bsd) · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: disk.size), countStyle: .file))")
+                                            .font(.caption).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(DesktopStyle.secondary).accessibilityHidden(true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(DesktopStyle.gap)
+                                .background(DesktopStyle.surface, in: RoundedRectangle(cornerRadius: DesktopStyle.radius))
+                                .overlay(RoundedRectangle(cornerRadius: DesktopStyle.radius).stroke(DesktopStyle.line, lineWidth: 1))
+                                .contentShape(RoundedRectangle(cornerRadius: DesktopStyle.radius))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(disk.name), BSD \(disk.bsd), \(ByteCountFormatter.string(fromByteCount: Int64(clamping: disk.size), countStyle: .file))")
+                            .disabled(channel.state != .ready || channel.acquisitionInFlight || machine.runState != .running || machine.requestInFlight)
+                        }
+                    }
+                    Button { refreshDisks() } label: { Label(tr("usb.refresh", "Refresh devices"), systemImage: "arrow.clockwise") }
+                        .disabled(channel.state != .ready || channel.acquisitionInFlight)
+                        .accessibilityIdentifier("usb-refresh")
+                }
+                }
+                .padding(DesktopStyle.gap * 1.5).frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Spacer(); Button(tr("usb.close", "Close")) { dismiss() }.keyboardShortcut(.cancelAction) }
+            .frame(maxHeight: .infinity)
+            Divider().overlay(DesktopStyle.line)
+            HStack { Spacer(); Button(tr("usb.close", "Close")) { dismiss() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("usb-close") }
+                .padding(.horizontal, DesktopStyle.gap * 1.5).padding(.vertical, DesktopStyle.gap * 0.75)
         }
-        .padding(20).frame(width: 520)
-        .onAppear { refreshDisks() }
+        .background(DesktopStyle.background)
+        .frame(minWidth: 320, idealWidth: 460, maxWidth: 520, minHeight: 240, idealHeight: 420, maxHeight: 620)
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            refreshDisks()
+        }
         .onChange(of: channel.bootGeneration) { _, _ in
             writable = false; pendingWrite = false; pendingGeneration = nil
             selectedDisk = nil; selectedImage = nil
@@ -85,7 +145,10 @@ struct USBStorageSheet: View {
             let mode = channel.writable ? tr("usb.mode_write", "read and write") : tr("usb.mode_read", "read-only")
             return "\(tr("usb.connected", "Connected")): \(channel.deviceName ?? "") · \(mode)"
         case .detaching: return tr("usb.detaching", "Disconnecting…")
-        case .failed: return tr("usb.channel_failed", "USB channel closed or failed. Stop the machine before retrying.")
+        case .failed:
+            return machine.runState == .stopped
+                ? tr("sheet.usb.not_running", "Start Windows to connect storage.")
+                : tr("usb.channel_failed", "USB channel closed or failed. Stop the machine before retrying.")
         }
     }
     private func refreshDisks() {

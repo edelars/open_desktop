@@ -251,6 +251,7 @@ protocol MachineSession: AnyObject {
     func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping ControlClientV2.Completion)
     func requestCancelFile(_ id: UInt32, completion: @escaping ControlClientV2.Completion)
     func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion)
+    func closeStoppedSession()
     func terminateSession()
     /// S11-10: the parent end of the frame socket (VMHost descriptor 5) and of the input socket (descriptor 4), once per session.
     func takeDisplaySocket() -> Int32?
@@ -269,6 +270,7 @@ extension MachineSession {
     func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion) {
         completion(.failure(.connectionClosed))
     }
+    func closeStoppedSession() {}
 }
 
 /// S11-10: whoever opens the machine window. The controller tells it every change of the row state; the host takes the sockets with
@@ -278,6 +280,7 @@ protocol MachineWindowHost: AnyObject {
 }
 
 extension ControlClientV2: MachineSession {
+    func closeStoppedSession() { closeConnection() }
     func requestConfigure(_ configure: ControlV2Configure, completion: @escaping Completion) { self.configure(configure, completion: completion) }
     func requestStart(completion: @escaping Completion) { start(completion: completion) }
     func requestPause(reason: ControlV2Reason, completion: @escaping Completion) { pause(reason: reason, completion: completion) }
@@ -311,6 +314,8 @@ final class MachineController: ObservableObject, Identifiable {
     @Published private(set) var runState: MachineRunState = .stopped
     @Published private(set) var requestInFlight = false
     @Published private(set) var usbStorage: USBStorageChannel?
+    @Published private(set) var fileTransferText: String?
+    @Published private(set) var fileTransferCanCancel = false
     @Published private(set) var notice: MachineNotice?
     /// What the VMHost answered to the last explicit "Обновить" (`QUERY`). Information only: it does not change `runState`.
     @Published private(set) var lastQueryText: String?
@@ -325,6 +330,9 @@ final class MachineController: ObservableObject, Identifiable {
     /// S11-12: the reason of the `STATE_CHANGED` that made the machine `paused` (`user`, `system_sleep`, `disk_space`); `nil` in every other
     /// state. It comes from the event, not from what the application asked: the VMHost says why it is paused.
     @Published private(set) var pauseReason: ControlV2Reason?
+    /// The reason from the most recent VMHost `STATE_CHANGED`. The window workspace uses it to distinguish
+    /// an explicit user resume (select the VM tab) from an automatic system-wake resume.
+    @Published private(set) var stateChangeReason: ControlV2Reason?
 
     /// Profile 128: the last `INSTALL_PHASE` of the running VMHost (a snapshot after `CONFIGURE`, then every change). `nil` without a session.
     @Published private(set) var installPhase: ControlV2InstallPhase?
@@ -371,12 +379,19 @@ final class MachineController: ObservableObject, Identifiable {
     weak var windowHost: MachineWindowHost?
     /// Events and completions of an earlier session (a process that is already gone) must not touch a newer one.
     private var generation = 0
+    private var auxiliaryRequestsInFlight: [Int: Int] = [:]
+    private var pendingNaturalStopCloseGeneration: Int?
+    private var gracefulCloseGeneration: Int?
     private var fileQueue: [(Int32, String)] = []
     private var fileID: UInt32?
     private var fileAttachPending = false
     private var fileAccepted = false
     var onFileTransferChange: ((String, Bool) -> Void)?
-    private func fileMessage(_ text: String, cancel: Bool = false) { onFileTransferChange?(text, cancel) }
+    private func fileMessage(_ text: String, cancel: Bool = false) {
+        fileTransferText = text.isEmpty ? nil : text
+        fileTransferCanCancel = cancel
+        onFileTransferChange?(text, cancel)
+    }
     var canAcceptFiles: Bool { session != nil && (runState == .running || runState == .paused) }
 
     func showFileDropRejected() {
@@ -445,6 +460,7 @@ final class MachineController: ObservableObject, Identifiable {
                 self.fileMessage(AppLocalization.format("display.file-send-failed", defaultValue: "Could not transfer: %@", arguments: [name]))
                 self.startNextFile()
             }
+            self.closeNaturallyStoppedSessionIfReady()
         })
     }
     func cancelFileTransfer() {
@@ -460,6 +476,7 @@ final class MachineController: ObservableObject, Identifiable {
                 } else { self.fileMessage(AppLocalization.string("display.file-cancel-requested", defaultValue: "Cancellation requested…")) }
             }
             self.startNextFile()
+            self.closeNaturallyStoppedSessionIfReady()
         }
     }
     private func interruptFiles() {
@@ -652,7 +669,13 @@ final class MachineController: ObservableObject, Identifiable {
             completion(.failure(.connectionClosed))
             return
         }
-        session.requestSetClipboard(clipboard, completion: completion)
+        let current = generation
+        auxiliaryRequestsInFlight[current, default: 0] += 1
+        session.requestSetClipboard(clipboard) { [weak self] result in
+            guard let self else { completion(result); return }
+            self.finishAuxiliaryRequest(generation: current)
+            completion(result)
+        }
     }
 
     private func showClipboardSizeWarning() {
@@ -944,8 +967,11 @@ final class MachineController: ObservableObject, Identifiable {
     func refresh() {
         guard let session else { return }
         let current = generation
+        auxiliaryRequestsInFlight[current, default: 0] += 1
         session.requestQuery { [weak self] result in
-            guard let self, self.generation == current else { return }
+            guard let self else { return }
+            self.finishAuxiliaryRequest(generation: current)
+            guard self.generation == current else { return }
             switch result {
             case .success(.state(let report)):
                 let name = ControlV2State(rawValue: report.state).map { String(describing: $0) }
@@ -959,6 +985,25 @@ final class MachineController: ObservableObject, Identifiable {
                 break // the connection ended: `exited` follows and says why
             }
         }
+    }
+
+    private func finishAuxiliaryRequest(generation requestGeneration: Int) {
+        let remaining = max(0, auxiliaryRequestsInFlight[requestGeneration, default: 0] - 1)
+        if remaining == 0 { auxiliaryRequestsInFlight.removeValue(forKey: requestGeneration) }
+        else { auxiliaryRequestsInFlight[requestGeneration] = remaining }
+        closeNaturallyStoppedSessionIfReady()
+    }
+
+    /// Send EOF after a natural stop only once every request already on the control channel has completed. An explicit stop is excluded
+    /// by `endRequested`; its request-scoped STATE_CHANGED/ACK path owns shutdown and VMHost exit.
+    private func closeNaturallyStoppedSessionIfReady() {
+        guard let pendingGeneration = pendingNaturalStopCloseGeneration,
+              pendingGeneration == generation, runState == .stopped, !requestInFlight,
+              auxiliaryRequestsInFlight[generation, default: 0] == 0,
+              !endRequested, gracefulCloseGeneration != pendingGeneration, let session else { return }
+        pendingNaturalStopCloseGeneration = nil
+        gracefulCloseGeneration = pendingGeneration
+        session.closeStoppedSession()
     }
 
     /// `onRefusal` (S11-12): a request of the system (the sleep, the wake) does not clear the line of the row and tells its refusal to
@@ -984,6 +1029,7 @@ final class MachineController: ObservableObject, Identifiable {
             self.startNextFile()
             self.flushSystemSleepPause()
             self.flushWakeResume()
+            self.closeNaturallyStoppedSessionIfReady()
         }
     }
 
@@ -1000,8 +1046,9 @@ final class MachineController: ObservableObject, Identifiable {
             // `busy` here: the pid of the holder is not known to this controller (the process that refused is the new one), so the line has
             // no pid and no button; a process of THIS machine that is still alive is met earlier, in `start()`.
             notice = .startFailed(ErrorPresentation.rejection(rejection, context: errorContext()))
-        case .stateChanged(_, let to, let reason, _):
+        case .stateChanged(let from, let to, let reason, let requestID):
             runState = MachineRunState(to)
+            stateChangeReason = ControlV2Reason(rawValue: reason)
             if to == .stopped || to == .failed { interruptFiles() }
             clipboardSync.machineStateChanged(runState)
             pauseReason = to == .paused ? ControlV2Reason(rawValue: reason) : nil
@@ -1024,6 +1071,11 @@ final class MachineController: ObservableObject, Identifiable {
                     line.actions = [.terminateProcess]
                 }
                 notice = line
+            }
+            if from == .running, to == .stopped, config?.machineProfile == .windowsX64, requestID == 0, !endRequested,
+               reason == ControlV2Reason.guestShutdown.rawValue || reason == ControlV2Reason.hostFailure.rawValue {
+                pendingNaturalStopCloseGeneration = eventGeneration
+                closeNaturallyStoppedSessionIfReady()
             }
         case .error(let report, let requestID):
             // An `ERROR` that answers a request is handled by the completion of that request; this one is not caused by a request.
@@ -1072,6 +1124,7 @@ final class MachineController: ObservableObject, Identifiable {
         interruptFiles()
         usbStorage = nil
         session = nil
+        pendingNaturalStopCloseGeneration = nil
         clipboardSync.machineStateChanged(.stopped)
         requestInFlight = false
         sleepPauseInFlight = false
@@ -1140,10 +1193,12 @@ final class MachineController: ObservableObject, Identifiable {
                     self.requestInFlight = false
                     if case .failure(let error) = result { self.startSequenceFailed(error, session: session) }
                     self.flushSystemSleepPause()
+                    self.closeNaturallyStoppedSessionIfReady()
                 }
             case .failure(let error):
                 self.requestInFlight = false
                 self.startSequenceFailed(error, session: session)
+                self.closeNaturallyStoppedSessionIfReady()
             }
         }
     }

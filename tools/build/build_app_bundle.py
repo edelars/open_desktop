@@ -53,6 +53,7 @@ APP_ENTITLEMENTS = APPS / "macos" / "Configuration" / "OpenDesktop.entitlements"
 VMHOST_ENTITLEMENTS = APPS / "vmhost" / "Configuration" / "vmhost.entitlements"
 UTF8PROC_LICENSE = APPS / "macos" / "Sources" / "ODUtf8proc" / "LICENSE.md"
 LOCALIZATION_RESOURCES = APPS / "macos" / "Resources"
+ARTWORK_RESOURCES = LOCALIZATION_RESOURCES / "assets"
 APP_EXECUTABLE = "OpenDesktop"
 HELPER_RELATIVE = Path("Contents") / "Helpers" / "od-vmhost"
 # The child of VMHost for profile 128: VMHost resolves `od-runner` next to its own executable (apps/vmhost/Sources/ControlV2Host.swift).
@@ -317,6 +318,9 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
             verify_runner_multi_nvme(runner_helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
     shutil.copy2(APP_ICON, app / "Contents" / "Resources" / APP_ICON.name)
+    if not (ARTWORK_RESOURCES / "windows-bloom.jpg").is_file() or not (ARTWORK_RESOURCES / "credits.json").is_file():
+        raise BuildError(f"missing Windows preview artwork or attribution: {ARTWORK_RESOURCES}")
+    shutil.copytree(ARTWORK_RESOURCES, app / "Contents" / "Resources" / "assets")
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
     for language in ("en", "es", "ru"):
         source = LOCALIZATION_RESOURCES / f"{language}.lproj"

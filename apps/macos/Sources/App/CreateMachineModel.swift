@@ -157,12 +157,15 @@ final class CreateMachineModel: ObservableObject {
     @Published private(set) var currentStep: CreateMachineStep = .name
     @Published private(set) var phase: Phase = .editing
 
-    init(environment: CreateMachineEnvironment, name: String = "") {
+    init(
+        environment: CreateMachineEnvironment, name: String = "", profile: MachineProfile = .displayTestPattern,
+        memoryMiB: Int = BundleConfigLimits.defaultMemoryMiB
+    ) {
         self.environment = environment
         self.name = name
-        self.profile = .displayTestPattern
-        self.vcpuCount = MachineProfile.displayTestPattern.vcpuCount
-        self.memoryMiB = BundleConfigLimits.defaultMemoryMiB
+        self.profile = profile
+        self.vcpuCount = profile.vcpuCount
+        self.memoryMiB = memoryMiB
         self.diskEnabled = false
         self.diskCapacityBytes = Self.defaultDiskCapacityBytes
     }
@@ -583,6 +586,17 @@ final class CreateMachineModel: ObservableObject {
         guard let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
               let available = values.volumeAvailableCapacityForImportantUsage, available >= 0 else { return nil }
         return UInt64(available)
+    }
+}
+
+extension MachineController {
+    /// Only a stopped, diskless, uncomplicated test-profile bundle can seed the creation wizard. The new bundle is built by the normal
+    /// executor and receives a fresh identity; this predicate does not imply that any source bundle data is copied.
+    var canDuplicate: Bool {
+        guard runState == .stopped, !hasSession, !requestInFlight, let config else { return false }
+        guard config.machineProfile == .displayTestPattern || config.machineProfile == .displayTwoScreensTest else { return false }
+        return config.disks.isEmpty && config.bootMedia == nil && config.sharedFolders.isEmpty && config.network == .none
+            && !config.audio && !config.clipboardSync && config.displayScreens == config.machineProfile.screens
     }
 }
 

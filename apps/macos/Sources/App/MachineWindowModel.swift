@@ -7,8 +7,8 @@ import ODLocalization
 // (MachineWindowTests.swift) run without a screen. `MachineWindowController.swift` applies these decisions to a real window.
 //
 // The rules (STAGE_11.md S11-10, INPUT_TRANSPORT_V1.md section 11, open decisions 2 and 3):
-// - "no signal", "pause", "stopped", "incompatible version" are text over a plain colour; the window never shows a frozen last frame
-//   under them (the presenter keeps its texture, the window does not draw it).
+// - "no signal", "stopped", "incompatible version" are text over a plain colour. A pause with a valid last frame keeps that frame
+//   visible without an overlay; a pause before the first frame still reports the lack of signal.
 // - Input is collected only in the explicit mode "captured". Outside it every key (Cmd-Q, Cmd-W, ...) belongs to the application,
 //   and the host cursor is visible. In "captured" every key belongs to the guest, except the release chord.
 // - Pause, stop, loss of the key window, loss of the input channel and closing the window release the capture.
@@ -134,7 +134,10 @@ enum MachineWindowModel {
             return overlay(AppLocalization.format(
                 "display.incompatible", defaultValue: "Incompatible version\n%@", arguments: [detail ?? reason]), amber)
         }
-        if run == .paused { return overlay(AppLocalization.string("display.paused", defaultValue: "Paused"), blue) }
+        if run == .paused {
+            if case .showing = frame { return nil }
+            return overlay(AppLocalization.string("display.paused", defaultValue: "Paused"), blue)
+        }
         if run == .shuttingDown { return overlay(AppLocalization.string("display.stopping", defaultValue: "Stopping…"), dark) }
         switch frame {
         case .showing: return nil
@@ -164,6 +167,16 @@ enum MachineWindowModel {
             ? AppLocalization.format("display.title-captured", defaultValue: "%@ — Input captured (%@ to release)", arguments: [name, CaptureChord.symbols])
             : AppLocalization.format("display.title-released", defaultValue: "%@ — Input not captured (%@ to capture)", arguments: [name, CaptureChord.symbols])
     }
+
+    /// A preview may show the retained frame while running or paused. Terminal and pre-start states
+    /// clear its layer so a previous machine's image cannot linger in Home.
+    static func previewAllowsFrame(run: MachineRunState) -> Bool { run == .running || run == .paused }
+
+    /// Start and user resume select the VM tab. Wake resumes preserve the user's current Home/tab choice.
+    static func shouldSelectTabAfterTransition(to state: MachineRunState, reason: ControlV2Reason?) -> Bool {
+        state == .running && reason != .systemWake
+    }
+
 
     /// Subtitle of the window: what the input channel does. While `GUEST_DELIVERY = 0` (the board has no input device yet) it says so.
     /// `profile` is the profile line of the machine ("... (test-only, без гостя)") and is appended.

@@ -40,6 +40,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Что добавляется | Единственное основное место |
 |---|---|
 | SwiftUI/AppKit, окна и библиотека VM | `apps/macos/Sources/` |
+| Главное окно и вкладки | [Библиотека и команды](../apps/macos/Sources/App/LibraryView.swift), [боковая панель](../apps/macos/Sources/App/LibrarySidebar.swift), [стили и обзор](../apps/macos/Sources/App/HomeDesign.swift), [группы окон](../apps/macos/Sources/App/MachineTabWorkspace.swift), [превью Metal](../apps/macos/Sources/App/MachineDisplayPreview.swift), [владение сеансом дисплея](../apps/macos/Sources/App/MachineWindowController.swift). [Методика проверки](testing/DESKTOP_APP.md#desktop-window-checks) |
 | Ресурсы и настройки подписи приложения | `apps/macos/Resources/`, `apps/macos/Configuration/` |
 | Выбор языка и чтение строк интерфейса (цель `ODLocalization`) | `apps/macos/Sources/Localization/`, каталоги переводов в `apps/macos/Resources/` |
 | Общая Swift-библиотека приложения и CLI (цель `ODShared`, без `libod_host.a`; решение [ADR-0006](decisions/ADR-0006-desktop-app-shell.md)) | `apps/macos/Sources/Shared/` |

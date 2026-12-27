@@ -32,6 +32,15 @@ public enum AppLocalization {
     /// Locale injected into SwiftUI so localized text follows the same primary-language policy.
     public static var locale: Locale { Locale(identifier: currentLanguage.rawValue) }
 
+    /// Locates an app resource without retaining a SwiftPM build path. `OpenDesktop.app` installs artwork directly in Contents/Resources;
+    /// command-line `swift run` uses the resource bundle generated for ODLocalization.
+    public static func resourceURL(named name: String, extension fileExtension: String) -> URL? {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return Bundle.main.url(forResource: name, withExtension: fileExtension, subdirectory: "assets")
+        }
+        return Bundle.module.url(forResource: name, withExtension: fileExtension, subdirectory: "assets")
+    }
+
     /// Looks up a key in the chosen `.lproj` catalog, falling back to the supplied English value.
     public static func string(_ key: String, defaultValue: String, language: AppLanguage = currentLanguage) -> String {
         let mainBundle = Bundle.main

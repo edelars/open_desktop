@@ -61,7 +61,7 @@ let package = Package(
                 "Sources/display_viewer_main.swift", "Sources/launcher.swift", "Resources/Info.plist", "Resources/OpenDesktop.icns",
             ],
             sources: ["Sources/Localization/AppLocalization.swift"],
-            resources: [.process("Resources/en.lproj"), .process("Resources/es.lproj"), .process("Resources/ru.lproj")]
+            resources: [.process("Resources/en.lproj"), .process("Resources/es.lproj"), .process("Resources/ru.lproj"), .copy("Resources/assets")]
         ),
         .target(name: "ODShared", dependencies: ["ODAtomics", "ODUtf8proc"], path: "macos/Sources/Shared"),
         // The only target that links the Rust engine.

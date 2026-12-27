@@ -24,6 +24,13 @@ final class USBStorageChannel: ObservableObject {
     private var ownershipKeepAlive: USBStorageChannel?
     private var resourceRelease: ((Bool) -> Void)?
 
+    /// A read-only identity for the currently claimed attachment. The USB channel object survives safe eject and
+    /// reconnect, so confirmation dialogs use this value to notice a different device on the same channel.
+    var attachmentIdentity: String? {
+        guard token != 0 else { return nil }
+        return "\(bootGeneration?.uuidString ?? "unknown"):\(token)"
+    }
+
     init(fd: Int32) {
         self.fd = fd
         var noSignal: Int32 = 1

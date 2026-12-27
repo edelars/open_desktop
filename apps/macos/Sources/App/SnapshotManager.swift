@@ -53,6 +53,9 @@ enum SnapshotAction {
         }
     }
     private static func hex(_ name: String) -> String { name.utf8.map { String(format: "%02x", $0) }.joined() }
+    static func canRestore(snapshotID: String, pendingRestore: String?) -> Bool {
+        pendingRestore == nil || pendingRestore == snapshotID
+    }
     static func validName(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...128).contains(value.utf8.count), value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
@@ -118,12 +121,14 @@ struct SnapshotSheet: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.dismiss) private var dismiss
     @State private var snapshots: [SnapshotItem] = []
+    @State private var selectedID: String?
     @State private var pending: String?
     @State private var warnings = false
     @State private var loaded = false
     @State private var waitingForPreviousOperation = false
     @State private var name = ""
     @State private var renameID: String?
+    @State private var showEditor = false
     @State private var confirmRestore: SnapshotItem?
     @State private var confirmDelete: SnapshotItem?
     @State private var failure: String?
@@ -131,68 +136,140 @@ struct SnapshotSheet: View {
 
     private func tr(_ key: String, _ fallback: String) -> String { AppLocalization.string(key, defaultValue: fallback) }
     var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("\(tr("snapshot.heading", "Snapshots")) — \(machine.displayName)").font(.title2.bold())
-            Text(tr("snapshot.explanation", "Cold snapshots capture disk, firmware, TPM and installation state. RAM and CPU state are excluded; VM configuration stays unchanged. APFS is required. Snapshots may contain sensitive TPM and installation media data, including passwords."))
-                .font(.callout).foregroundColor(.secondary)
-            if warnings { Text(tr("snapshot.incomplete", "Some snapshot entries are invalid or belong to another machine; this list may be incomplete.")).foregroundColor(.orange) }
-            if let pending {
-                Text(tr("snapshot.pending", "A restore was interrupted. Only retrying that restore is available; confirm it again."))
-                    .foregroundColor(.orange)
-                Text(pending).font(.caption).textSelection(.enabled)
-            }
-            if let notice { Text(notice).foregroundColor(.secondary) }
-            if let failure { Text(failure).foregroundColor(.red).textSelection(.enabled) }
-            if machine.requestInFlight { ProgressView().controlSize(.small) }
-            if loaded && snapshots.isEmpty {
-                Text(tr("snapshot.empty", "No snapshots yet."))
-                    .foregroundColor(.secondary).frame(maxWidth: .infinity, minHeight: 90, alignment: .center)
-            } else {
-                List(snapshots) { item in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(item.name).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        Text("\(Date(timeIntervalSince1970: Double(item.created)).formatted()) · \(tr("snapshot.logical_size", "Logical size")): \(ByteCountFormatter.string(fromByteCount: Int64(clamping: item.size), countStyle: .file))")
-                            .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DesktopStyle.gap) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(tr("snapshot.heading", "Snapshots")).font(.title2.bold())
+                        Spacer(minLength: 8)
+                        MachineStatusBadge(state: machine.runState)
+                    }
+                    Text(machine.displayName).font(.headline).fixedSize(horizontal: false, vertical: true)
+                    if let installStatus = machine.installStatus {
+                        Label(installStatus.text, systemImage: "shippingbox")
+                            .font(.caption).foregroundStyle(DesktopStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("snapshot-install-status")
+                    }
+                    Text(tr("snapshot.explanation", "Cold snapshots capture disk, firmware, TPM and installation state. RAM and CPU state are excluded; VM configuration stays unchanged. APFS is required. Snapshots may contain sensitive TPM and installation media data, including passwords."))
+                        .font(.callout).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                    if !machine.allowsSnapshots {
+                        Label(tr("sheet.snapshot.stopped", "Snapshots are available only for a stopped Windows machine with no operation in progress."), systemImage: "pause.circle")
+                            .font(.caption).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("snapshot-unavailable")
+                    }
+                    if warnings { Label(tr("snapshot.incomplete", "Some snapshot entries are invalid or belong to another machine; this list may be incomplete."), systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                    if let pending {
+                        Label(tr("snapshot.pending", "A restore was interrupted. Only retrying that restore is available; confirm it again."), systemImage: "arrow.uturn.backward.circle")
+                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Text(pending).font(.caption).textSelection(.enabled)
+                    }
+                    if let notice { Label(notice, systemImage: "checkmark.circle").foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true) }
+                    if let failure { Label(failure, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                    if machine.requestInFlight {
+                        ProgressView(tr("sheet.snapshot.working", "Working…")).controlSize(.small).accessibilityIdentifier("snapshot-working")
+                    }
+                    HStack {
+                        Text(loaded ? AppLocalization.format("sheet.snapshot.count", defaultValue: "%ld snapshots", arguments: [snapshots.count]) : tr("sheet.snapshot.loading", "Loading snapshots…"))
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(DesktopStyle.secondary)
+                        Spacer()
+                        Button { showEditor = true; renameID = nil; name = "" } label: {
+                            Label(tr("sheet.snapshot.new", "New snapshot"), systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent).tint(DesktopStyle.blue)
+                        .disabled(!loaded || !machine.allowsSnapshots || pending != nil || machine.requestInFlight)
+                        .accessibilityIdentifier("snapshot-new")
+                    }
+                    if loaded && snapshots.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "clock.arrow.circlepath").font(.title2).foregroundStyle(DesktopStyle.bright)
+                            Text(tr("snapshot.empty", "No snapshots yet.")).font(.body.weight(.semibold))
+                            Text(tr("sheet.snapshot.empty_hint", "Create a snapshot to save this machine’s current disk and firmware state."))
+                                .font(.caption).foregroundStyle(DesktopStyle.secondary).multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 100).padding(.vertical, 8)
+                    } else if !snapshots.isEmpty {
+                        ScrollView {
+                            VStack(spacing: 8) {
+                                ForEach(snapshots) { item in
+                                    Button { selectedID = item.id } label: {
+                                        HStack(alignment: .top, spacing: DesktopStyle.gap * 0.6) {
+                                            Image(systemName: selectedID == item.id ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                                                .foregroundStyle(selectedID == item.id ? DesktopStyle.blue : DesktopStyle.secondary).accessibilityHidden(true)
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(item.name).font(.body.weight(.semibold)).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                                                Text("\(Date(timeIntervalSince1970: Double(item.created)).formatted(date: .abbreviated, time: .shortened)) · \(tr("snapshot.logical_size", "Logical size")): \(ByteCountFormatter.string(fromByteCount: Int64(clamping: item.size), countStyle: .file))")
+                                                    .font(.caption).foregroundStyle(DesktopStyle.secondary).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(DesktopStyle.gap * 0.75)
+                                        .background(selectedID == item.id ? DesktopStyle.selection : DesktopStyle.surface, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                                        .overlay(RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius).stroke(DesktopStyle.line, lineWidth: 1))
+                                        .contentShape(RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("\(item.name), \(Date(timeIntervalSince1970: Double(item.created)).formatted()), \(ByteCountFormatter.string(fromByteCount: Int64(clamping: item.size), countStyle: .file))")
+                                    .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 220)
+                        .accessibilityIdentifier("snapshot-list")
+                    }
+                    if let item = snapshots.first(where: { $0.id == selectedID }) {
                         HStack {
                             Button(tr("snapshot.restore", "Restore…")) { confirmRestore = item }
-                                .disabled(!loaded || !machine.allowsSnapshots || (pending != nil && pending != item.id))
-                            Button(tr("snapshot.rename", "Rename")) { renameID = item.id; name = item.name }
+                                .disabled(!loaded || !machine.allowsSnapshots || !SnapshotAction.canRestore(snapshotID: item.id, pendingRestore: pending))
+                            Button(tr("snapshot.rename", "Rename")) { renameID = item.id; name = item.name; showEditor = true }
                                 .disabled(!loaded || !machine.allowsSnapshots || pending != nil)
-                            Button(tr("snapshot.delete", "Delete…")) { confirmDelete = item }
+                            Button(tr("snapshot.delete", "Delete…"), role: .destructive) { confirmDelete = item }
                                 .disabled(!loaded || !machine.allowsSnapshots || pending != nil)
-                        }.buttonStyle(.borderless)
-                    }.padding(.vertical, 4)
-                }.frame(height: 220)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                TextField(tr("snapshot.name", "Snapshot name"), text: $name)
-                    .disabled(machine.requestInFlight)
-                if SnapshotAction.validName(name) == nil {
-                    Text(tr("snapshot.name_hint", "Enter a name of 1–128 UTF-8 bytes without control characters."))
-                        .font(.caption).foregroundColor(.secondary)
+                        }.buttonStyle(.bordered)
+                    }
+                    if showEditor {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField(tr("snapshot.name", "Snapshot name"), text: $name)
+                                .accessibilityIdentifier("snapshot-name").disabled(machine.requestInFlight)
+                            if SnapshotAction.validName(name) == nil {
+                                Text(tr("snapshot.name_hint", "Enter a name of 1–128 UTF-8 bytes without control characters."))
+                                    .font(.caption).foregroundStyle(DesktopStyle.secondary)
+                            }
+                            HStack {
+                                Button(renameID == nil ? tr("snapshot.create", "Create") : tr("snapshot.save", "Save name")) {
+                                    guard let value = SnapshotAction.validName(name) else { return }
+                                    let action: SnapshotAction = renameID.map { .rename($0, value) } ?? .create(value)
+                                    perform(action)
+                                }
+                                .keyboardShortcut(.defaultAction)
+                                .disabled(!loaded || !machine.allowsSnapshots || pending != nil || SnapshotAction.validName(name) == nil)
+                                Button(tr("snapshot.cancel", "Cancel")) { showEditor = false; renameID = nil; name = "" }
+                                    .keyboardShortcut(.cancelAction)
+                            }
+                        }
+                        .padding(DesktopStyle.gap * 0.75)
+                        .background(DesktopStyle.surface, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                    }
                 }
-                HStack {
-                    Button(renameID == nil ? tr("snapshot.create", "Create") : tr("snapshot.save", "Save name")) {
-                        guard let value = SnapshotAction.validName(name) else { return }
-                        let action: SnapshotAction = renameID.map { .rename($0, value) } ?? .create(value)
-                        perform(action)
-                    }.disabled(!loaded || !machine.allowsSnapshots || pending != nil || SnapshotAction.validName(name) == nil)
-                    if renameID != nil { Button(tr("snapshot.cancel", "Cancel")) { renameID = nil; name = "" } }
-                }
+                .padding(DesktopStyle.gap * 1.5).frame(maxWidth: .infinity, alignment: .leading)
             }
+            Divider().overlay(DesktopStyle.line)
             HStack {
-                Button(tr("snapshot.refresh", "Refresh")) { perform(.list) }.disabled(!machine.allowsSnapshots)
+                Button(tr("snapshot.refresh", "Refresh")) { perform(.list) }.disabled(!machine.allowsSnapshots || machine.requestInFlight)
+                    .accessibilityIdentifier("snapshot-refresh")
                 Spacer()
                 Button(tr("snapshot.close", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
+            .padding(.horizontal, DesktopStyle.gap * 1.5).padding(.vertical, DesktopStyle.gap * 0.75)
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(width: 650).frame(minHeight: 450, idealHeight: 550, maxHeight: 700)
-        .onAppear {
+        .background(DesktopStyle.background)
+        .frame(minWidth: 320, idealWidth: 560, maxWidth: 640, minHeight: 300, idealHeight: 520, maxHeight: 680)
+        .task {
             if machine.requestInFlight { waitingForPreviousOperation = true }
-            else { perform(.list) }
+            else {
+                await Task.yield()
+                perform(.list)
+            }
         }
         .onChange(of: machine.requestInFlight) { _, inFlight in
             if !inFlight && waitingForPreviousOperation {
@@ -216,6 +293,9 @@ struct SnapshotSheet: View {
     private func apply(_ value: SnapshotResult) {
         snapshots = value.snapshots ?? []
         pending = value.pendingRestore
+        if let pending, snapshots.contains(where: { $0.id == pending }) { selectedID = pending }
+        if let selectedID, !snapshots.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
+        if self.selectedID == nil { self.selectedID = snapshots.first?.id }
         warnings = !(value.warnings ?? []).isEmpty
         loaded = true
         if let renameID, !snapshots.contains(where: { $0.id == renameID }) { self.renameID = nil }
@@ -229,7 +309,10 @@ struct SnapshotSheet: View {
                 apply(value)
                 failure = nil
                 switch action {
-                case .create, .rename: renameID = nil; name = ""
+                                case .create, .rename:
+                                    renameID = nil
+                                    name = ""
+                                    showEditor = false
                 default: break
                 }
                 if case .restore = action { notice = tr("snapshot.restored", "Snapshot restored.") } else { notice = nil }

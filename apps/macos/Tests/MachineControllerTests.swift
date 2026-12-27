@@ -11,13 +11,14 @@ import XCTest
 // Every machine here is test-only, without a guest. Run: `swift test --filter MachineController` from apps/.
 
 private final class FakeSession: MachineSession {
-    enum Call: Equatable { case configure, start, pause, resume, stop, query, terminate }
+    enum Call: Equatable { case configure, start, pause, resume, stop, query, close, terminate }
     var calls: [Call] = []
     /// The `reason` of every `PAUSE` and `RESUME` in order (S11-12).
     var reasons: [ControlV2Reason] = []
     var fileAttachCount = 0
     var fileAttachCompletion: ControlClientV2.Completion?
     var fileCancelCompletion: ControlClientV2.Completion?
+    var closeCount = 0
     func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping ControlClientV2.Completion) {
         Darwin.close(fd)
         fileAttachCount += 1
@@ -43,6 +44,7 @@ private final class FakeSession: MachineSession {
     }
     func requestStop(completion: @escaping ControlClientV2.Completion) { calls.append(.stop); pending[.stop] = completion }
     func requestQuery(completion: @escaping ControlClientV2.Completion) { calls.append(.query); pending[.query] = completion }
+    func closeStoppedSession() { calls.append(.close); closeCount += 1 }
     func terminateSession() { calls.append(.terminate) }
 
     func complete(_ call: Call, _ result: Result<ControlV2Reply, ControlClientError>) {
@@ -449,6 +451,64 @@ final class MachineControllerXCTests: XCTestCase {
         XCTAssertNil(machine.notice, "status 0 after a STOP is the normal end")
         XCTAssertEqual(machine.lastExit?.disposition, .stopped)
         XCTAssertEqual(machine.allowedActions, [.start, .delete])
+    }
+
+    func testNaturalWindowsShutdownClosesIdleStoppedSessionAndWaitsForExit() {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher, status: makeStatus { $0.machineProfile = .windowsX64 })
+        runToRunning(machine, launcher)
+
+        launcher.emit(.stateChanged(from: .running, to: .stopped, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 0))
+        XCTAssertEqual(launcher.session.closeCount, 1)
+        XCTAssertTrue(machine.hasSession, "the controller waits for the process exit event")
+        XCTAssertEqual(machine.runState, .stopped)
+        XCTAssertEqual(machine.allowedActions, [], "the machine remains busy until the VMHost exits")
+
+        launcher.emit(exitEvent(.exited(0)))
+        XCTAssertFalse(machine.hasSession)
+        XCTAssertEqual(machine.lastExit?.disposition, .stopped)
+        XCTAssertEqual(machine.allowedActions, [.start, .delete])
+    }
+
+    func testNaturalWindowsShutdownDefersEOFUntilParallelQueryCompletes() {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher, status: makeStatus { $0.machineProfile = .windowsX64 })
+        runToRunning(machine, launcher)
+        machine.refresh()
+        XCTAssertTrue(machine.requestInFlight == false, "QUERY does not occupy the action request slot")
+
+        launcher.emit(.stateChanged(from: .running, to: .stopped, reason: ControlV2Reason.hostFailure.rawValue, requestID: 0))
+        XCTAssertEqual(launcher.session.closeCount, 0)
+        launcher.session.ack(.query, kind: .query, state: .stopped)
+        XCTAssertEqual(launcher.session.closeCount, 1)
+    }
+
+    func testNaturalWindowsShutdownDefersEOFUntilFileCancelCompletes() throws {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher, status: makeStatus { $0.machineProfile = .windowsX64 })
+        runToRunning(machine, launcher)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("cancel-\(UUID().uuidString).txt")
+        try Data("fixture".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertTrue(machine.acceptFiles([file]))
+        launcher.session.fileAttachCompletion?(.success(.ack(ControlV2Ack(ackedKind: ControlV2Kind.attachResource.rawValue, state: ControlV2State.running.rawValue))))
+        machine.cancelFileTransfer()
+
+        launcher.emit(.stateChanged(from: .running, to: .stopped, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 0))
+        XCTAssertEqual(launcher.session.closeCount, 0)
+        launcher.session.fileCancelCompletion?(.failure(.connectionClosed))
+        XCTAssertEqual(launcher.session.closeCount, 1)
+    }
+
+    func testNaturalShutdownDoesNotCloseAfterExplicitStopTransition() {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher, status: makeStatus { $0.machineProfile = .windowsX64 })
+        runToRunning(machine, launcher)
+        machine.stop()
+        launcher.emit(.stateChanged(from: .running, to: .stopped, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 3))
+        XCTAssertEqual(launcher.session.closeCount, 0)
+        launcher.session.ack(.stop, kind: .stop, state: .stopped)
+        XCTAssertEqual(launcher.session.closeCount, 0, "the VMHost owns closure after STOP/ACK")
     }
 
     func testStartAgainAfterAnExit() {
@@ -1433,5 +1493,34 @@ final class MachineCrashXCTests: XCTestCase {
         XCTAssertEqual(launcher.session.calls.last, .terminate)
         launcher.emit(exitEvent(.signaled(SIGTERM)))
         XCTAssertNil(machine.crashText, "the application ended it at the quit")
+    }
+
+    func testCanDuplicateOnlyStoppedDisklessTestProfiles() {
+        let pattern = makeController(FakeLauncher())
+        XCTAssertTrue(pattern.canDuplicate)
+        let twoScreens = makeController(FakeLauncher(), status: makeStatus {
+            $0.machineProfile = .displayTwoScreensTest
+            $0.displayScreens = $0.machineProfile.screens
+        })
+        XCTAssertTrue(twoScreens.canDuplicate)
+
+        let mismatchedScreens = makeController(FakeLauncher(), status: makeStatus {
+            $0.machineProfile = .displayTwoScreensTest
+            $0.displayScreens = 1
+        })
+        XCTAssertFalse(mismatchedScreens.canDuplicate)
+
+        let windows = makeController(FakeLauncher(), status: makeStatus { $0.machineProfile = .windowsX64 })
+        XCTAssertFalse(windows.canDuplicate)
+        let withDisk = makeController(FakeLauncher(), status: makeStatus {
+            $0.disks = [BundleDisk(location: .inBundle(name: "disk0.img"))]
+        })
+        XCTAssertFalse(withDisk.canDuplicate)
+        let withBootMedia = makeController(FakeLauncher(), status: makeStatus { $0.bootMedia = Data([1]) })
+        XCTAssertFalse(withBootMedia.canDuplicate)
+
+        let active = makeController(FakeLauncher())
+        active.start()
+        XCTAssertFalse(active.canDuplicate)
     }
 }

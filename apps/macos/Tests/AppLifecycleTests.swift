@@ -71,6 +71,25 @@ final class QuitRulesXCTests: XCTestCase {
         XCTAssertEqual(QuitRules.localizedCancelButton(language: .spanish), "Cancelar")
     }
 
+    func testQuitWarningNamesWritableUSBStorage() {
+        let message = QuitRules.localizedMessage(names: ["Windows"], writableUSBNames: ["Archive SSD"], language: .english)
+        XCTAssertTrue(message.contains("Archive SSD"))
+        XCTAssertTrue(message.contains("write access"))
+        XCTAssertTrue(message.contains("Pending writes may be lost"))
+        XCTAssertFalse(QuitRules.localizedMessage(names: ["Windows"], language: .english).contains("Pending writes"))
+    }
+
+    func testNewWritableAttachmentOnSameChannelNeedsASecondWarning() {
+        let first = QuitRules.writableAttachmentKey(machineID: "vm-1", attachmentID: "boot-a:token-1")!
+        let second = QuitRules.writableAttachmentKey(machineID: "vm-1", attachmentID: "boot-a:token-2")!
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(
+            QuitRules.unacknowledgedWritableAttachments([(key: second, name: "Archive B")], warned: [first]).map(\.name),
+            ["Archive B"]
+        )
+        XCTAssertTrue(QuitRules.unacknowledgedWritableAttachments([(key: first, name: "Archive A")], warned: [first]).isEmpty)
+    }
+
     func testTimeLimits() {
         XCTAssertEqual(QuitRules.stopTimeout, 10)
         XCTAssertGreaterThan(QuitRules.forceGrace, 0.5, "room for SIGTERM, 500 ms and SIGKILL")
