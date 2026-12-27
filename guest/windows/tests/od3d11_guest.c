@@ -143,13 +143,23 @@ static void od_barrier(void *opaque)
     __asm__ volatile("mfence" ::: "memory");
 }
 
-static void od_copy_words(uint32_t *destination, const uint32_t *source,
+static void od_copy_words(uint32_t *destination,
+                          const volatile uint32_t *source,
                           uint32_t words)
 {
     __asm__ volatile("rep movsl"
                      : "+D"(destination), "+S"(source), "+c"(words)
                      :
                      : "memory");
+}
+
+static void od_read_image32(void *opaque, uint32_t offset,
+                            uint32_t *destination, uint32_t words)
+{
+    OD_GUEST_CONTEXT *context = (OD_GUEST_CONTEXT *)opaque;
+    const volatile uint32_t *source = (const volatile uint32_t *)
+        od_mmio32(context->mmio_base, offset);
+    od_copy_words(destination, source, words);
 }
 
 static int od_stage_copy(void *opaque, uint64_t gpa, const void *source,
@@ -163,7 +173,8 @@ static int od_stage_copy(void *opaque, uint64_t gpa, const void *source,
         return 0;
     }
     words = bytes / 4u;
-    od_copy_words((uint32_t *)(uintptr_t)gpa, (const uint32_t *)source, words);
+    od_copy_words((uint32_t *)(uintptr_t)gpa,
+                  (const volatile uint32_t *)source, words);
     return 1;
 }
 
@@ -384,6 +395,7 @@ void __cdecl OdGuestEntry(void)
     io.wait = od_wait;
     io.timeout_ticks = UINT64_C(100000);
     io.image_ready = od_image_ready;
+    io.read_image32 = od_read_image32;
     if (!OdGxInit(&g_kmd, &io, OD_OWNER)) {
         od_halt(0xd3110003u);
     }

@@ -1077,6 +1077,86 @@ DRAW и непрерывная последовательность fence до �
 и шейдера. Запись через Map и системный runtime Windows здесь не участвуют.
 [Результат опыта](../reports/STAGE_10_REPORT.md#s10b-ddi-inputs).
 
+<a id="s10b-ddi-present"></a>
+#### Стоимость чтения IMAGE в лабораторном госте AMD64
+
+В варианте B перед сравнением запустить два функциональных теста.
+В [опыте с четырьмя кадрами](#s10b-ddi-inputs) проверить ровно
+1 920 000 последовательных чтений DWORD. Во втором тесте прервать
+первую передачу IMAGE в буфер KMD после непустого префикса.
+
+```zsh
+nice -n 10 cargo test --offline --jobs 1 -p od-host --features graphics-lab --lib \
+    x64_guest_d3d11_ddi_reset_mid_image_copy_stops_before_ack_on_metal \
+    -- --ignored --test-threads=1 --nocapture
+```
+
+Требуется равное смещение указателей источника и приёмника внутри
+кадра. После сброса REP дочитывает оставшиеся слова. Проверить
+480 000 чтений, обнуление всей копии, отсутствие ACK для PRESENT
+и отсутствие публикаций дисплея. Ожидаемый диагностический код HLT
+равен `0xd3110104`. Сохранить [отдельную проверку](#s10b-ddi-recovery)
+сброса при копировании из KMD на дисплей после ACK.
+
+Сравниваются два подписанных VMHost со сценой 8. В каждом запуске viewer
+создаёт новый VMHost. Гость дважды выполняет PRESENT, а viewer получает
+итоговый кадр через ODFT. Сравнивать время от запуска viewer до выхода,
+включая старт процессов и получение дампа. Интервал не даёт раздельного
+времени GPU, KMD или показа на экране. Гостевой код работает в интерпретаторе.
+
+Подготовить две сборки из отдельных чистых каталогов исходников.
+Для A взять `a3a09c0` со скалярным чтением, для B взять вариант с
+`REP MOVSD`. В каждом каталоге сначала [собрать образ](#s10b-x64-ddi)
+соответствующей версии с теми же заголовками и компилятором.
+Сохранить `OD_D3D11_X64_IMAGE` и выполнить из корня каждого каталога
+в zsh со свежим выходным каталогом.
+
+```zsh
+set -e
+export OD_GRAPHICS_LAB_DDI_IMAGE="$OD_D3D11_X64_IMAGE"
+export CARGO_TARGET_DIR="$PWD/work/s10b-present-release"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export RAYON_NUM_THREADS=1 SWIFTPM_MAX_CONCURRENT_OPERATIONS=1
+nice -n 10 cargo build --release --locked --offline --jobs 1 -p od-host --features graphics-lab
+export OD_GRAPHICS_LAB_LIBRARY="$CARGO_TARGET_DIR/release/libod_host.a"
+swift_root="$CARGO_TARGET_DIR/swift"
+for product in od-vmhost open-desktop-display-viewer; do
+    nice -n 10 swift build --package-path apps -c release --build-system native \
+        --scratch-path "$swift_root" --jobs 1 -Xswiftc -j1 -Xswiftc -disable-batch-mode \
+        -Xswiftc -num-threads -Xswiftc 1 --product "$product"
+done
+unset OD_GRAPHICS_LAB_LIBRARY OD_GRAPHICS_LAB_DDI_IMAGE
+nice -n 10 python3 -B - "$swift_root/release/od-vmhost" "$CARGO_TARGET_DIR/od-vmhost" <<'SIGN'
+from pathlib import Path
+import sys
+sys.path.insert(0, "tests/system")
+from graphics_lab_smoke import copy_and_sign
+print(copy_and_sign(Path(sys.argv[1]), Path(sys.argv[2])))
+SIGN
+```
+
+В каталоге B задать `BASE` и `CANDIDATE` как абсолютные пути к двум
+`work/s10b-present-release`. Использовать один viewer из сборки A.
+Выбрать новое имя файла результатов. Запускать
+[бенчмарк](../../tools/bench/graphics_ddi_present.py) со значением nice −5.
+Если для установки приоритета нужны права администратора, вернуться к
+обычному пользователю до запуска Python. Сборки и проверки корректности
+выполнять отдельно с nice +10.
+
+```zsh
+sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" "$(command -v python3)" -B \
+    tools/bench/graphics_ddi_present.py --repeats 6 \
+    --baseline "$BASE/od-vmhost" --candidate "$CANDIDATE/od-vmhost" \
+    --viewer "$BASE/swift/release/open-desktop-display-viewer" \
+    --output "$CANDIDATE/present.json"
+```
+
+После одного прогрева каждого варианта порядок в парах чередуется.
+Проверяются пользователь и nice трёх процессов. После остановки таймера
+сверяются трассы DDI, владельца кадра и viewer, все 1 920 000 байт
+дампа. Сохранить сырые значения и сравнить медиану и разброс.
+[Отчёт об опыте](../reports/STAGE_10_REPORT.md#s10b-ddi-present).
+
 #### Проверка очереди с входами из RAM
 
 У отдельного программируемого профиля инициатор по-прежнему работает

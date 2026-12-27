@@ -16,6 +16,7 @@
 #define TEST_OP 0x44u
 #define TEST_OBJECT 0x48u
 #define TEST_IMAGE 0x200000u
+#define TEST_WIRE_PRESENT 7u
 #define TEST_WORDS 8u
 
 typedef struct {
@@ -32,6 +33,14 @@ typedef struct {
     uint32_t reset_action_count;
     uint32_t mmio_reads;
     uint32_t mmio_writes;
+    uint32_t image_word_reads;
+    uint32_t image_callback_calls;
+    uint32_t image_copy_offset;
+    uint32_t image_copy_words;
+    uint32_t image_offsets_valid;
+    uint32_t mutate_image_epoch;
+    uint32_t fail_image_ack;
+    uint32_t published_words[TEST_WORDS];
     uint8_t *mutation_packet;
     uint32_t mutation_count;
     uint8_t staged_copy[ODGX_MAX_SHADER_BYTES];
@@ -54,7 +63,15 @@ static uint32_t test_read32(void *opaque, uint32_t offset)
         ++bus->mutation_count;
     }
     if (offset >= TEST_IMAGE && offset < TEST_IMAGE + sizeof(bus->image)) {
-        return bus->image[(offset - TEST_IMAGE) / 4u];
+        uint32_t image_index = (offset - TEST_IMAGE) / 4u;
+        if (offset != TEST_IMAGE + bus->image_word_reads * 4u) {
+            bus->image_offsets_valid = 0u;
+        }
+        ++bus->image_word_reads;
+        if (bus->mutate_image_epoch != 0u && bus->image_word_reads == 2u) {
+            bus->regs[TEST_EPOCH / 4u] = 2u;
+        }
+        return bus->image[image_index];
     }
     return bus->regs[offset / 4u];
 }
@@ -81,7 +98,9 @@ static void test_write32(void *opaque, uint32_t offset, uint32_t value)
     } else if (value == 3u) {
         ++bus->ack_count;
         bus->regs[TEST_SLOT / 4u] = 0u;
-        bus->regs[TEST_RESULT / 4u] = ODGX_OK;
+        bus->regs[TEST_RESULT / 4u] =
+            bus->fail_image_ack != 0u && bus->submitted_op == TEST_WIRE_PRESENT
+                ? ODGX_DEVICE_LOST : ODGX_OK;
     } else if (value == 4u) {
         ++bus->reset_action_count;
         ++bus->regs[TEST_EPOCH / 4u];
@@ -94,6 +113,19 @@ static void test_write32(void *opaque, uint32_t offset, uint32_t value)
 static void test_barrier(void *opaque)
 {
     (void)opaque;
+}
+
+static void test_read_image32(void *opaque, uint32_t offset,
+                              uint32_t *destination, uint32_t words)
+{
+    TEST_BUS *bus = (TEST_BUS *)opaque;
+    uint32_t i;
+    ++bus->image_callback_calls;
+    bus->image_copy_offset = offset;
+    bus->image_copy_words = words;
+    for (i = 0u; i < words; ++i) {
+        destination[i] = test_read32(opaque, offset + i * 4u);
+    }
 }
 
 static int test_stage_copy(void *opaque, uint64_t gpa, const void *source,
@@ -382,9 +414,108 @@ static void test_image_ready(void *opaque, const uint32_t *pixels,
                              uint32_t width, uint32_t height, uint32_t stride)
 {
     TEST_BUS *bus = (TEST_BUS *)opaque;
-    if (pixels[0] == 0x00191970u && width == 2u && height == 2u && stride == 8u) {
+    if (width == 2u && height == 2u && stride == 8u) {
+        uint32_t i;
+        for (i = 0u; i < width * height; ++i) {
+            bus->published_words[i] = pixels[i];
+        }
         ++bus->image_count;
     }
+}
+
+static int test_image_copy_case(uint32_t use_callback, uint32_t mutate_epoch,
+                                uint32_t fail_ack)
+{
+    TEST_BUS bus = {0};
+    ODGX_CONTEXT context;
+    ODGX_IO io = {0};
+    ODGX_REQUEST request = {0};
+    uint32_t scratch[5] = {0xdead0001u, 0xdead0002u,
+                           0xdead0003u, 0xdead0004u, 0xfeedc0deu};
+    uint32_t i;
+    uint32_t should_succeed = mutate_epoch == 0u && fail_ack == 0u;
+    int execute_result;
+
+    bus.regs[TEST_MAGIC / 4u] = 0x5847444fu;
+    bus.regs[TEST_VERSION / 4u] = ODGX_VERSION;
+    bus.regs[TEST_EPOCH / 4u] = 1u;
+    bus.image[0] = 0x00191970u;
+    bus.image[1] = 0x10101010u;
+    bus.image[2] = 0x20202020u;
+    bus.image[3] = 0x30303030u;
+    bus.image_offsets_valid = 1u;
+    io.context = &bus;
+    io.read32 = test_read32;
+    io.write32 = test_write32;
+    io.barrier = test_barrier;
+    io.stage_copy = test_stage_copy;
+    io.staging_gpa = 0x100000u;
+    io.staging_bytes = ODGX_MAX_SHADER_BYTES;
+    io.ticks = test_ticks;
+    io.wait = test_wait;
+    io.timeout_ticks = 100u;
+    io.image_ready = test_image_ready;
+    io.read_image32 = use_callback != 0u ? test_read_image32 : NULL;
+    if (!OdGxInit(&context, &io, 0x1234u)) return 1;
+
+    request.operation = ODGX_OP_OPEN;
+    request.epoch = 1u;
+    if (!OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u) ||
+        request.status != ODGX_OK) return 2;
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_TARGET;
+    request.epoch = 1u;
+    request.a = 2u;
+    request.b = 2u;
+    if (!OdGxExecute(&context, 0x1234u, &request, NULL, NULL, 0u) ||
+        request.status != ODGX_OK || bus.ack_count != 1u) return 3;
+
+    if (mutate_epoch == 0u && fail_ack == 0u) {
+        request = (ODGX_REQUEST){0};
+        request.operation = ODGX_OP_PRESENT;
+        request.epoch = 1u;
+        request.object = (ODGX_HANDLE){1u, 1u};
+        if (OdGxExecute(&context, 0x1234u, &request, NULL, scratch, 3u) ||
+            request.status != ODGX_BAD_ARGUMENT || bus.ack_count != 1u ||
+            bus.image_word_reads != 0u || bus.image_callback_calls != 0u ||
+            bus.image_count != 0u) return 4;
+    }
+
+    bus.mutate_image_epoch = mutate_epoch;
+    bus.fail_image_ack = fail_ack;
+    request = (ODGX_REQUEST){0};
+    request.operation = ODGX_OP_PRESENT;
+    request.epoch = 1u;
+    request.object = (ODGX_HANDLE){1u, 1u};
+    execute_result = OdGxExecute(&context, 0x1234u, &request, NULL,
+                                 scratch, 4u);
+    if ((execute_result != 0) != (should_succeed != 0u) ||
+        request.status != (should_succeed != 0u ? ODGX_OK : ODGX_DEVICE_LOST))
+        return 5;
+    if (bus.image_word_reads != 4u || bus.image_offsets_valid == 0u ||
+        bus.image_count != (mutate_epoch == 0u && fail_ack == 0u ? 1u : 0u))
+        return 6;
+    if (use_callback != 0u &&
+        (bus.image_callback_calls != 1u || bus.image_copy_offset != TEST_IMAGE ||
+         bus.image_copy_words != 4u)) return 7;
+    if (use_callback == 0u && bus.image_callback_calls != 0u) return 8;
+    if (mutate_epoch == 0u && fail_ack == 0u) {
+        if (bus.ack_count != 2u || scratch[0] != bus.image[0] ||
+            scratch[1] != bus.image[1] || scratch[2] != bus.image[2] ||
+            scratch[3] != bus.image[3] || scratch[4] != 0xfeedc0deu)
+            return 9;
+        for (i = 0u; i < 4u; ++i) {
+            if (bus.published_words[i] != bus.image[i]) return 10;
+        }
+    } else {
+        if (bus.ack_count != (mutate_epoch != 0u ? 1u : 2u) ||
+            bus.image_count != 0u) return 11;
+        for (i = 0u; i < 4u; ++i) {
+            if (scratch[i] != 0u) return 12;
+        }
+        if (scratch[4] != 0xfeedc0deu) return 13;
+    }
+    return 0;
 }
 
 int main(void)
@@ -395,6 +526,19 @@ int main(void)
     ODGX_REQUEST request = {0};
     uint32_t scratch[4] = {0};
     int result;
+
+    result = test_image_copy_case(0u, 0u, 0u);
+    if (result != 0) return 40 + result;
+    result = test_image_copy_case(1u, 0u, 0u);
+    if (result != 0) return 60 + result;
+    result = test_image_copy_case(0u, 1u, 0u);
+    if (result != 0) return 80 + result;
+    result = test_image_copy_case(1u, 1u, 0u);
+    if (result != 0) return 100 + result;
+    result = test_image_copy_case(0u, 0u, 1u);
+    if (result != 0) return 120 + result;
+    result = test_image_copy_case(1u, 0u, 1u);
+    if (result != 0) return 140 + result;
 
     bus.regs[TEST_MAGIC / 4u] = 0x5847444fu;
     bus.regs[TEST_VERSION / 4u] = ODGX_VERSION;

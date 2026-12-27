@@ -94,6 +94,9 @@ typedef struct {
     /* Called only after IMAGE was validated, copied to scratch, and ACKed. */
     void (*image_ready)(void *context, const uint32_t *scratch,
                         uint32_t width, uint32_t height, uint32_t stride);
+    /* Optional exact sequential 32-bit reads from the IMAGE aperture. */
+    void (*read_image32)(void *context, uint32_t offset,
+                         uint32_t *destination, uint32_t words);
 } ODGX_IO;
 
 /* One context has one owner token and one synchronous caller at a time. The

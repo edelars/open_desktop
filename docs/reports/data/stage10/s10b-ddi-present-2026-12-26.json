@@ -1,0 +1,346 @@
+{
+  "binaries": {
+    "baseline": {
+      "sha256": "9575cac635b46348732d104be315e7813249f909ac0f64ae8405c2c51ef0fcb8",
+      "signature": {
+        "cdhash": "8be6fa9cdfa67719f6f82cc033b5a50038e4b5d0",
+        "identifier": "od-vmhost-55554944f5b4f2d4f31f3965a9a850aee108caa7",
+        "runtime_version": "27.3.0",
+        "signature": "adhoc",
+        "teamidentifier": "not set"
+      },
+      "size_bytes": 13332272
+    },
+    "candidate": {
+      "sha256": "2b0d82676134b1d16e2f575276ac2702acbb129cc6e8e95c267b1448de37a7ee",
+      "signature": {
+        "cdhash": "b0fbe2983f9dd5def7f187751156db0eb8384319",
+        "identifier": "od-vmhost-555549444648125e417d3dca8c68e28c623355e1",
+        "runtime_version": "27.3.0",
+        "signature": "adhoc",
+        "teamidentifier": "not set"
+      },
+      "size_bytes": 13332336
+    },
+    "viewer": {
+      "sha256": "f4d14980f2ee81ba5698c50719468641fa0580353679964abbbf0be52dcb236a",
+      "signature": {
+        "cdhash": "ce73c818b86bc3682b545773271b9066121d356f",
+        "identifier": "open-desktop-display-viewer",
+        "signature": "adhoc",
+        "teamidentifier": "not set"
+      },
+      "size_bytes": 2792824
+    }
+  },
+  "environment": {
+    "benchmark_sha256": "b52e743250268cb3a45b977c7f920c8dbfdfcccb8030231681b24f3736f77f77",
+    "cpu_model": "Apple M3 Max",
+    "machine": "arm64",
+    "macos_build": "25G429",
+    "macos_version": "26.7.4",
+    "nice": -5,
+    "python": "3.15.2",
+    "smoke_sha256": "b49811a2c5224cf27adb94a2f2301975d575d89c20cde387f9a50b2a469bd56a",
+    "uid": 501
+  },
+  "measurement_notes": "elapsed is viewer launch through exit; resource fields are the macOS wait4 usage record for viewer. VMHost is verified as a direct child at nice -5. Trace and frame validation run after elapsed timing.",
+  "metrics": {
+    "baseline": {
+      "median_elapsed_ns": 3516263438.0,
+      "sample_count": 6
+    },
+    "candidate": {
+      "median_elapsed_ns": 212862749.5,
+      "sample_count": 6
+    }
+  },
+  "samples": [
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3517635167,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 1,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:15.719176+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.037315,
+      "wait4_cpu_user_seconds": 3.423077,
+      "wait4_peak_rss_bytes": 70991872
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 212126041,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 2,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:16.051509+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.032322,
+      "wait4_cpu_user_seconds": 0.121726,
+      "wait4_peak_rss_bytes": 71303168
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 212568083,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 3,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:16.383334+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.032243,
+      "wait4_cpu_user_seconds": 0.12217099999999999,
+      "wait4_peak_rss_bytes": 73318400
+    },
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3531891375,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 4,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:20.036747+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.036652,
+      "wait4_cpu_user_seconds": 3.437995,
+      "wait4_peak_rss_bytes": 70991872
+    },
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3513301041,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 5,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:23.667216+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.038541,
+      "wait4_cpu_user_seconds": 3.417731,
+      "wait4_peak_rss_bytes": 70991872
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 213157416,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 6,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:24.000309+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.033361,
+      "wait4_cpu_user_seconds": 0.124015,
+      "wait4_peak_rss_bytes": 73269248
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 215579334,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 7,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:24.337008+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.032958,
+      "wait4_cpu_user_seconds": 0.12464199999999999,
+      "wait4_peak_rss_bytes": 73318400
+    },
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3530334000,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 8,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:27.991463+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.038752999999999996,
+      "wait4_cpu_user_seconds": 3.434548,
+      "wait4_peak_rss_bytes": 71008256
+    },
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3514891709,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 9,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:31.625169+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.041079,
+      "wait4_cpu_user_seconds": 3.420818,
+      "wait4_peak_rss_bytes": 70975488
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 209932667,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 10,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:31.954780+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.03306,
+      "wait4_cpu_user_seconds": 0.122537,
+      "wait4_peak_rss_bytes": 73302016
+    },
+    {
+      "ddi_steps": 81371,
+      "elapsed_ns": 213937250,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 11,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:32.289128+00:00",
+      "variant": "candidate",
+      "wait4_cpu_system_seconds": 0.032951,
+      "wait4_cpu_user_seconds": 0.123053,
+      "wait4_peak_rss_bytes": 73285632
+    },
+    {
+      "ddi_steps": 11600367,
+      "elapsed_ns": 3510440875,
+      "frame_bytes": 1920000,
+      "frame_sha256": "a07b22ac81d4d3592dc4ab673b1a766fc19d184482eb937f2483a2f743c6dfd5",
+      "order": 12,
+      "processes": {
+        "viewer": {
+          "nice": -5,
+          "uid": 501
+        },
+        "vmhost": {
+          "nice": -5,
+          "uid": 501
+        }
+      },
+      "timestamp_utc": "2026-12-26T23:50:35.920387+00:00",
+      "variant": "baseline",
+      "wait4_cpu_system_seconds": 0.040254,
+      "wait4_cpu_user_seconds": 3.415229,
+      "wait4_peak_rss_bytes": 70991872
+    }
+  ],
+  "scenario": {
+    "frame": "800x600 BGRX",
+    "measured_order": [
+      "baseline",
+      "candidate",
+      "candidate",
+      "baseline",
+      "baseline",
+      "candidate",
+      "candidate",
+      "baseline",
+      "baseline",
+      "candidate",
+      "candidate",
+      "baseline"
+    ],
+    "profile": "graphics-x86-ddi",
+    "repeats": 6,
+    "scene": 8,
+    "warmups_per_variant": 1
+  },
+  "schema": "open-desktop.graphics-ddi-present-bench.v1"
+}

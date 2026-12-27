@@ -3,8 +3,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const DDI_IMAGE_SIZE: usize = 33_088;
-const DDI_IMAGE_SHA256: &str = "e808a75993a66c572ed1cda9bae8ebc4d0c48f3ec032a06206842830f256758d";
+const DDI_IMAGE_SIZE: usize = 33_096;
+const DDI_IMAGE_SHA256: &str = "738cc0eebad0ddcbe6f432398c05e426620363a4a34279c89c1b0f2ec5c46207";
 
 fn embed_graphics_lab_ddi_image(out_dir: &Path) {
     println!("cargo:rerun-if-env-changed=OD_GRAPHICS_LAB_DDI_IMAGE");

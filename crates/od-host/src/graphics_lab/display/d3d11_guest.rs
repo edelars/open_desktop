@@ -15,6 +15,8 @@ const REPLACEMENT_VERTICES_GPA: u64 = 0x24_000;
 #[cfg(test)]
 const REPLACEMENT_PIXEL_SHADER_GPA: u64 = 0x25_000;
 const SCRATCH_GPA: u64 = 0x30_0000;
+#[cfg(test)]
+const PCI_IMAGE_OFFSET: u64 = 0x20_0000;
 const DISPLAY_BASE: u64 = od_machine::DISPLAY_REGISTERS_BASE;
 const DISPLAY_FRAME_GENERATION: u64 = 0x080;
 const STEP_LIMIT: u64 = 60_000_000;
@@ -33,6 +35,8 @@ enum GuestRunMode {
     RecoverAfterReset,
     #[cfg(test)]
     ReplaceInputs,
+    #[cfg(test)]
+    InjectStaleImage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +72,16 @@ pub(in crate::graphics_lab) struct PciAccess {
     pub is_write: bool,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::graphics_lab) struct GuestObservations {
+    pub queue_action_writes: Vec<(u64, u32)>,
+    pub rep_image_copy: Option<(u64, u64)>,
+    pub rep_image_prefix_matches: bool,
+    pub image_read_words: u64,
+    pub image_read_sequence_ok: bool,
+}
+
 pub(in crate::graphics_lab) struct GuestReport {
     pub lab: DisplayGraphicsLab,
     pub mode: DisplayMode,
@@ -91,6 +105,8 @@ pub(in crate::graphics_lab) struct GuestReport {
     pub queue_base: u64,
     #[cfg(test)]
     pub queue_action_addresses: Vec<u64>,
+    #[cfg(test)]
+    pub observations: GuestObservations,
     #[cfg(test)]
     pub pci_accesses: Vec<PciAccess>,
     pub stale_present_rejected: bool,
@@ -124,6 +140,10 @@ struct Run<'a> {
     queue_base: u64,
     #[cfg(test)]
     queue_action_addresses: Vec<u64>,
+    #[cfg(test)]
+    inject_stale_image: bool,
+    #[cfg(test)]
+    observations: GuestObservations,
     #[cfg(test)]
     pci_accesses: Vec<PciAccess>,
     old_present: Option<(
@@ -188,6 +208,21 @@ pub(in crate::graphics_lab) fn execute_pci_recovery(
 }
 
 #[cfg(test)]
+pub(in crate::graphics_lab) fn execute_pci_reset_during_image_copy(
+    image: &[u8],
+    initial_bar: u32,
+) -> Result<GuestReport, String> {
+    execute_pci_mode(
+        image,
+        GuestRunMode::InjectStaleImage,
+        false,
+        initial_bar,
+        true,
+        [1, 1, 0, 1],
+    )
+}
+
+#[cfg(test)]
 pub(in crate::graphics_lab) fn execute_pci_replace_inputs(
     image: &[u8],
     initial_bar: u32,
@@ -248,6 +283,11 @@ fn execute_pci_mode(
         write_ram(&mut lab.bus, PCI_RECOVERY_CONTROL_GPA, &1u32.to_le_bytes())?;
     }
     #[cfg(test)]
+    if matches!(mode, GuestRunMode::InjectStaleImage) {
+        let tail = MODE.frame_bytes() as usize - 16;
+        write_ram(&mut lab.bus, SCRATCH_GPA + tail as u64, &[0xa5; 16])?;
+    }
+    #[cfg(test)]
     if matches!(mode, GuestRunMode::ReplaceInputs) {
         let replacement_vertices = super::super::shader::packed_vertices([
             [0.25, 0.5, 0.0],
@@ -294,6 +334,13 @@ fn execute_pci_mode(
         queue_base: u64::from(initial_bar),
         #[cfg(test)]
         queue_action_addresses: Vec::new(),
+        #[cfg(test)]
+        inject_stale_image: matches!(mode, GuestRunMode::InjectStaleImage),
+        #[cfg(test)]
+        observations: GuestObservations {
+            image_read_sequence_ok: true,
+            ..GuestObservations::default()
+        },
         #[cfg(test)]
         pci_accesses: Vec::new(),
         old_present: None,
@@ -351,6 +398,35 @@ fn execute_pci_mode(
             Ok(od_isa::execute::StepOutcome::Advanced | od_isa::execute::StepOutcome::Branched) => {
             }
             Ok(od_isa::execute::StepOutcome::RepIterationBudgetExhausted) => {
+                #[cfg(test)]
+                if run.inject_stale_image && run.observations.rep_image_copy.is_none() {
+                    let image_base = run.queue_base + PCI_IMAGE_OFFSET;
+                    let image_end = image_base + MODE.frame_bytes();
+                    let scratch_end = SCRATCH_GPA + MODE.frame_bytes();
+                    if (image_base..image_end).contains(&cpu.gpr[6])
+                        && (SCRATCH_GPA..scratch_end).contains(&cpu.gpr[7])
+                    {
+                        let source_offset = cpu.gpr[6] - image_base;
+                        let scratch_offset = cpu.gpr[7] - SCRATCH_GPA;
+                        if source_offset == 0
+                            || source_offset != scratch_offset
+                            || source_offset % 4 != 0
+                        {
+                            return Err(step_error(
+                                &mut run,
+                                rip,
+                                &cpu,
+                                "REP IMAGE-to-scratch cursors diverged",
+                            ));
+                        }
+                        let source_first = read_reg(&mut run.lab.bus, image_base)?;
+                        let scratch_first = read_reg(&mut run.lab.bus, SCRATCH_GPA)?;
+                        run.observations.rep_image_prefix_matches =
+                            source_first != 0 && source_first == scratch_first;
+                        run.observations.rep_image_copy = Some((cpu.gpr[6], cpu.gpr[7]));
+                        run.reset_epoch = reset_backend(&mut run)?;
+                    }
+                }
                 if run.inject_stale
                     && run.reset_epoch == 0
                     && run.frames.is_empty()
@@ -399,6 +475,8 @@ fn execute_pci_mode(
     #[cfg(test)]
     let queue_action_addresses = std::mem::take(&mut run.queue_action_addresses);
     #[cfg(test)]
+    let observations = std::mem::take(&mut run.observations);
+    #[cfg(test)]
     let pci_accesses = std::mem::take(&mut run.pci_accesses);
     let stale_present_rejected = run.stale_present_rejected;
     drop(run);
@@ -439,6 +517,8 @@ fn execute_pci_mode(
         queue_base,
         #[cfg(test)]
         queue_action_addresses,
+        #[cfg(test)]
+        observations,
         #[cfg(test)]
         pci_accesses,
         stale_present_rejected,
@@ -487,7 +567,10 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
             .read_physical(GuestPhysicalAddress::new(address), width)
             .map_err(|error| MemoryError::Backend(format!("read {address:#x}: {error:?}")))?;
         #[cfg(test)]
-        record_pci_access(self.0, address, width, value as u32, false);
+        {
+            record_pci_access(self.0, address, width, value as u32, false);
+            record_image_read(self.0, address, width);
+        }
         output.copy_from_slice(&value.to_le_bytes()[..output.len()]);
         Ok(())
     }
@@ -544,13 +627,21 @@ impl od_isa::GuestMemory for GuestMemory<'_, '_> {
             )
             .map_err(|error| MemoryError::Backend(format!("write {address:#x}: {error:?}")))?;
         #[cfg(test)]
-        record_pci_access(
-            self.0,
-            address,
-            width,
-            u64::from_le_bytes(bytes) as u32,
-            true,
-        );
+        {
+            record_pci_access(
+                self.0,
+                address,
+                width,
+                u64::from_le_bytes(bytes) as u32,
+                true,
+            );
+            if queue_action.is_some() && input.len() == 4 {
+                self.0.observations.queue_action_writes.push((
+                    address,
+                    u32::from_le_bytes(input.try_into().expect("DWORD action")),
+                ));
+            }
+        }
         if address == DISPLAY_BASE + DISPLAY_FRAME_GENERATION && input.len() == 4 {
             self.0.doorbells += 1;
             if self.0.observe_frames {
@@ -774,6 +865,21 @@ fn queue_action_base(address: u64) -> Option<u64> {
 }
 
 #[cfg(test)]
+fn record_image_read(run: &mut Run<'_>, address: u64, width: AccessWidth) {
+    let image_base = run.queue_base + PCI_IMAGE_OFFSET;
+    let image_bytes = MODE.frame_bytes();
+    if !(image_base..image_base + image_bytes).contains(&address) {
+        return;
+    }
+    let word_offset = run.observations.image_read_words % (image_bytes / 4);
+    if width != AccessWidth::Dword || address != image_base + word_offset * 4 {
+        run.observations.image_read_sequence_ok = false;
+    } else {
+        run.observations.image_read_words += 1;
+    }
+}
+
+#[cfg(test)]
 fn record_pci_access(
     run: &mut Run<'_>,
     address: u64,
@@ -931,6 +1037,8 @@ mod tests {
             present_epoch: 0,
             queue_base: LAB_BASE,
             queue_action_addresses: Vec::new(),
+            inject_stale_image: false,
+            observations: GuestObservations::default(),
             pci_accesses: Vec::new(),
             old_present: None,
             recover_after_reset: false,
@@ -971,6 +1079,8 @@ mod tests {
             present_epoch: 0,
             queue_base: LAB_BASE,
             queue_action_addresses: Vec::new(),
+            inject_stale_image: false,
+            observations: GuestObservations::default(),
             pci_accesses: Vec::new(),
             old_present: None,
             recover_after_reset: false,

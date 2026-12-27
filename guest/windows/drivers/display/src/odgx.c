@@ -52,6 +52,20 @@ static uint32_t gx_read(ODGX_CONTEXT *context, uint32_t offset)
     return context->io.read32(context->io.context, offset);
 }
 
+static void gx_read_image(ODGX_CONTEXT *context, uint32_t *destination,
+                          uint32_t words)
+{
+    uint32_t i;
+    if (context->io.read_image32 != NULL) {
+        context->io.read_image32(context->io.context, GX_IMAGE, destination,
+                                 words);
+        return;
+    }
+    for (i = 0u; i < words; ++i) {
+        destination[i] = gx_read(context, GX_IMAGE + i * 4u);
+    }
+}
+
 static void gx_write(ODGX_CONTEXT *context, uint32_t offset, uint32_t value)
 {
     context->io.write32(context->io.context, offset, value);
@@ -709,9 +723,7 @@ static int gx_execute_locked(ODGX_CONTEXT *context, ODGX_REQUEST *request,
             result = ODGX_LIMIT;
             goto done;
         }
-        for (i = 0u; i < words; ++i) {
-            image_scratch[i] = gx_read(context, GX_IMAGE + i * 4u);
-        }
+        gx_read_image(context, image_scratch, words);
         image_copied = 1;
         gx_barrier(context);
         if (gx_read(context, GX_EPOCH) != context->epoch ||

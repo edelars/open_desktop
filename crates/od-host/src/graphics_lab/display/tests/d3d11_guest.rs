@@ -415,6 +415,8 @@ fn x64_guest_d3d11_ddi_replaces_inputs_on_metal() {
 
     assert_eq!(run.frames.len(), 4);
     assert_eq!(run.scratch_frames.len(), 4);
+    assert!(run.observations.image_read_sequence_ok);
+    assert_eq!(run.observations.image_read_words, 1_920_000);
     for (index, oracle) in expected.iter().enumerate() {
         assert_eq!(run.frames[index].0, index as u64 + 1);
         assert_eq!(run.scratch_frames[index].0, index as u64 + 1);
@@ -435,6 +437,116 @@ fn x64_guest_d3d11_ddi_replaces_inputs_on_metal() {
         "x64 guest immutable inputs: steps={} fences={:?}",
         run.steps,
         run.work.iter().map(|work| work.fence).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[ignore = "macOS-only end-to-end x64 REP IMAGE reset test; requires OD_D3D11_X64_IMAGE and Metal"]
+#[cfg(target_os = "macos")]
+fn x64_guest_d3d11_ddi_reset_mid_image_copy_stops_before_ack_on_metal() {
+    let image = x64_guest_image();
+    let mut run = d3d11_guest::execute_pci_reset_during_image_copy(
+        &image,
+        od_machine::graphics_lab::pci::DEFAULT_BAR as u32,
+    )
+    .unwrap_or_else(|error| panic!("IMAGE reset guest execution failed: {error}"));
+
+    assert_eq!(run.hlt_status, 0xd311_0104, "work={:?}", run.work);
+    assert_eq!(run.reset_epoch, 2);
+    assert_eq!(run.present_epoch, 1);
+    assert_eq!(run.present_fence, 6);
+    assert_eq!(run.event_value, 6);
+    assert_eq!(run.display_doorbells, 0);
+    assert_eq!(run.mode_revision, 1);
+    assert_eq!(run.frame_generation, 0);
+    assert!(run.frame.is_none());
+    assert!(run.frames.is_empty());
+    assert!(run.scratch_frames.is_empty());
+    assert_eq!(run.queue_base, od_machine::graphics_lab::pci::DEFAULT_BAR);
+    assert_pci_lifecycle(&run.pci_accesses, run.queue_base as u32);
+    assert_eq!(run.queue_action_addresses.len(), 6);
+    assert!(
+        run.queue_action_addresses
+            .iter()
+            .all(|address| *address == run.queue_base + 0x18)
+    );
+
+    let (source, destination) = run
+        .observations
+        .rep_image_copy
+        .expect("reset injection captured REP IMAGE-to-scratch cursors");
+    let image_base = run.queue_base + 0x20_0000;
+    let image_offset = source - image_base;
+    let scratch_offset = destination - 0x30_0000;
+    assert!(image_offset > 0);
+    assert_eq!(image_offset, scratch_offset);
+    assert_eq!(image_offset % 4, 0);
+    assert!(run.observations.rep_image_prefix_matches);
+    assert!(run.observations.image_read_sequence_ok);
+    assert_eq!(run.observations.image_read_words, 480_000);
+
+    let kinds = [
+        WorkKind::Target,
+        WorkKind::Vertices,
+        WorkKind::VertexShader,
+        WorkKind::PixelShader,
+        WorkKind::Clear,
+        WorkKind::Present,
+        WorkKind::Reset,
+    ];
+    assert_eq!(run.work.len(), kinds.len());
+    for (index, (work, kind)) in run.work.iter().zip(kinds).enumerate() {
+        let fence = if kind == WorkKind::Reset {
+            0
+        } else {
+            index as u32 + 1
+        };
+        assert_eq!(work.kind, kind, "work index {index}");
+        assert_eq!(work.fence, fence, "work index {index}");
+        assert_eq!(work.status, 0, "work index {index}");
+        let event = match kind {
+            WorkKind::Target | WorkKind::Clear | WorkKind::Present => u64::from(fence),
+            WorkKind::Reset => 0,
+            WorkKind::Vertices
+            | WorkKind::VertexShader
+            | WorkKind::PixelShader
+            | WorkKind::Draw
+            | WorkKind::Destroy
+            | WorkKind::DestroyInput => 0,
+        };
+        assert_eq!(work.event_value, event, "work index {index}");
+    }
+    let last_submit = run
+        .observations
+        .queue_action_writes
+        .iter()
+        .rposition(|(_, action)| *action == 2)
+        .expect("the PRESENT submit must be recorded");
+    assert_eq!(
+        last_submit + 1,
+        run.observations.queue_action_writes.len(),
+        "cancelled PRESENT was ACKed",
+    );
+    assert!(
+        run.observations.queue_action_writes[..last_submit]
+            .iter()
+            .any(|(_, action)| *action == 3)
+    );
+
+    for offset in (0..800 * 600 * 4).step_by(4) {
+        let value = run
+            .lab
+            .bus
+            .read_physical(
+                od_machine::GuestPhysicalAddress::new(0x30_0000 + offset as u64),
+                od_machine::AccessWidth::Dword,
+            )
+            .expect("read scratch after stale stop");
+        assert_eq!(value, 0, "scratch offset {offset:#x}");
+    }
+    eprintln!(
+        "x64 guest REP IMAGE reset: source={source:#x} destination={destination:#x} bytes={image_offset} reads={}",
+        run.observations.image_read_words
     );
 }
 

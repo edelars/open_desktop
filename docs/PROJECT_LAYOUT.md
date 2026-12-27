@@ -82,7 +82,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Host-side KVM-раннер (S4-34a, Linux, C) | `tools/kvm-runner/` |
 | Работа с дисковыми образами как инструмент | `tools/image-tool/src/`; offline-команда доставки гостевых инструментов — [`tools/image-tool/README.md`](../tools/image-tool/README.md) |
 | Сборочная orchestration и генерация | `tools/build/` |
-| Запуск и обработка benchmarks | `tools/bench/` |
+| Запуск и обработка benchmarks | `tools/bench/`, включая [сравнение двух VMHost в сцене DDI](../tools/bench/graphics_ddi_present.py) |
 | Межкомпонентные CPU/system/compat сценарии | `tests/cpu/`, `tests/system/`, `tests/compat/` |
 | Небольшие собственные тестовые данные | `tests/fixtures/x86/`, `tests/fixtures/guest/` (в том числе `tests/fixtures/guest/stage10/` для дисплея этапа 10), `tests/fixtures/firmware/` (fixtures прошивки этапа 7; каталог создаёт S7-08) |
 | Планы реализации | `docs/plans/` |
