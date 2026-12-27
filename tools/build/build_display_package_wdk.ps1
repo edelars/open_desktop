@@ -4,7 +4,8 @@ param(
     [string]$Inf2Cat = "Inf2Cat.exe",
     [string]$SignTool = "signtool.exe",
     [string]$OpenSSL = "openssl.exe",
-    [string]$OsTarget = "10_X64"
+    [string]$OsTarget = "10_X64",
+    [switch]$UseLocalTestCertificate
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,11 +41,22 @@ foreach ($name in $inputNames) {
 }
 $inf2catPath = Resolve-Tool $Inf2Cat
 $signToolPath = Resolve-Tool $SignTool
-$opensslPath = Resolve-Tool $OpenSSL
+$opensslPath = $null
+if (-not $UseLocalTestCertificate) {
+    $opensslPath = Resolve-Tool $OpenSSL
+}
+
+$installer = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "../../guest/windows/drivers/display/install-display.ps1"))
+if (-not (Test-Path -LiteralPath $installer -PathType Leaf) -or
+    ((Get-Item -LiteralPath $installer).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Required non-reparse installer script is missing: $installer"
+}
 
 $parent = Split-Path -Parent $output
 New-Item -ItemType Directory -Path $parent -Force | Out-Null
 $temporary = Join-Path $env:TEMP ("oddisplay-wdk-" + [Guid]::NewGuid().ToString("N"))
+$localCertificate = $null
+$localCertificateThumbprint = $null
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $privateAcl = New-Object Security.AccessControl.DirectorySecurity
 $privateAcl.SetAccessRuleProtection($true, $false)
@@ -65,23 +77,49 @@ try {
     foreach ($name in $inputNames) {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $stage $name)
     }
-    $installer = Join-Path $PSScriptRoot "../../guest/windows/drivers/display/install-display.ps1"
-    Copy-Item -LiteralPath ([IO.Path]::GetFullPath($installer)) -Destination (Join-Path $stage "install-display.ps1")
+    Copy-Item -LiteralPath $installer -Destination (Join-Path $stage "install-display.ps1")
 
-    # OpenSSL owns certificate creation. The short-lived private key and PFX
-    # remain in this temporary directory and are deleted by finally.
-    $key = Join-Path $temporary "host-test-key.pem"
-    $certPem = Join-Path $temporary "host-test-cert.pem"
-    $pfx = Join-Path $temporary "host-test-signing.pfx"
-    Invoke-Checked $opensslPath @("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", $key)
-    Invoke-Checked $opensslPath @("req", "-new", "-x509", "-key", $key, "-sha256", "-days", "21", "-subj", "/CN=Open Desktop Temporary WDK Test Driver Signing", "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=codeSigning", "-out", $certPem)
-    Invoke-Checked $opensslPath @("pkcs12", "-export", "-out", $pfx, "-inkey", $key, "-in", $certPem, "-passout", "pass:")
+    if ($UseLocalTestCertificate) {
+        $localCertificate = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject ("CN=Open Desktop Temporary WDK Test Driver Signing " + [Guid]::NewGuid().ToString("N")) `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -KeyAlgorithm RSA `
+            -KeyLength 3072 `
+            -KeyExportPolicy NonExportable `
+            -HashAlgorithm SHA256 `
+            -KeyUsage DigitalSignature `
+            -NotAfter ([DateTime]::Now.AddDays(21))
+        $candidateThumbprint = $localCertificate.Thumbprint.Replace(" ", "").ToUpperInvariant()
+        if ($candidateThumbprint -notmatch "\A[0-9A-F]{40}\z") {
+            throw "New-SelfSignedCertificate returned an invalid certificate thumbprint"
+        }
+        $localCertificateThumbprint = $candidateThumbprint
+        $localCertificatePath = "Cert:\CurrentUser\My\$localCertificateThumbprint"
+        if (-not (Test-Path -LiteralPath $localCertificatePath)) {
+            throw "The temporary signing certificate was not found in CurrentUser\My"
+        }
+        $certificateForSignTool = @("/s", "My", "/sha1", $localCertificateThumbprint)
+        Export-Certificate -Cert $localCertificate -FilePath (Join-Path $stage "oddisplay.cer") -Type CERT | Out-Null
+        Write-Output "Temporary test certificate thumbprint (verify this value): $localCertificateThumbprint"
+    }
+    else {
+        # OpenSSL owns certificate creation. The short-lived private key and PFX
+        # remain in this temporary directory and are deleted by finally.
+        $key = Join-Path $temporary "host-test-key.pem"
+        $certPem = Join-Path $temporary "host-test-cert.pem"
+        $pfx = Join-Path $temporary "host-test-signing.pfx"
+        Invoke-Checked $opensslPath @("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", $key)
+        Invoke-Checked $opensslPath @("req", "-new", "-x509", "-key", $key, "-sha256", "-days", "21", "-subj", "/CN=Open Desktop Temporary WDK Test Driver Signing", "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=codeSigning", "-out", $certPem)
+        Invoke-Checked $opensslPath @("pkcs12", "-export", "-out", $pfx, "-inkey", $key, "-in", $certPem, "-passout", "pass:")
+        $certificateForSignTool = @("/f", $pfx)
+    }
 
     # Sign the SYS before catalog generation because Inf2Cat records the
     # post-signing SYS hash in the catalog. The EXE is outside the INF package.
-    Invoke-Checked $signToolPath @("sign", "/fd", "SHA256", "/f", $pfx, (Join-Path $stage "oddisplay.sys"))
-    Invoke-Checked $signToolPath @("sign", "/fd", "SHA256", "/f", $pfx, (Join-Path $stage "odresize.exe"))
-    Invoke-Checked $signToolPath @("sign", "/fd", "SHA256", "/f", $pfx, (Join-Path $stage "install-display.ps1"))
+    Invoke-Checked $signToolPath (@("sign", "/fd", "SHA256") + $certificateForSignTool + @((Join-Path $stage "oddisplay.sys")))
+    Invoke-Checked $signToolPath (@("sign", "/fd", "SHA256") + $certificateForSignTool + @((Join-Path $stage "odresize.exe")))
+    Invoke-Checked $signToolPath (@("sign", "/fd", "SHA256") + $certificateForSignTool + @((Join-Path $stage "install-display.ps1")))
 
     # Inf2Cat reads the staged INF and driver files and emits the actual
     # Windows PnP catalog. No archive or hand-written manifest is substituted.
@@ -90,8 +128,10 @@ try {
     if (-not (Test-Path -LiteralPath $catalog -PathType Leaf)) {
         throw "Inf2Cat did not produce oddisplay.cat"
     }
-    Invoke-Checked $signToolPath @("sign", "/fd", "SHA256", "/f", $pfx, $catalog)
-    Invoke-Checked $opensslPath @("x509", "-in", $certPem, "-outform", "DER", "-out", (Join-Path $stage "oddisplay.cer"))
+    Invoke-Checked $signToolPath (@("sign", "/fd", "SHA256") + $certificateForSignTool + @($catalog))
+    if (-not $UseLocalTestCertificate) {
+        Invoke-Checked $opensslPath @("x509", "-in", $certPem, "-outform", "DER", "-out", (Join-Path $stage "oddisplay.cer"))
+    }
 
     $hashes = @{}
     foreach ($name in @("oddisplay.sys", "oddisplay.inf", "odresize.exe", "oddisplay.cat", "oddisplay.cer", "install-display.ps1")) {
@@ -107,7 +147,17 @@ try {
     Move-Item -LiteralPath $stage -Destination $output
 }
 finally {
-    if (Test-Path -LiteralPath $temporary) {
-        Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Stop
+    try {
+        if ($localCertificateThumbprint -match "\A[0-9A-F]{40}\z") {
+            $localCertificatePath = "Cert:\CurrentUser\My\$localCertificateThumbprint"
+            if (Test-Path -LiteralPath $localCertificatePath) {
+                Remove-Item -LiteralPath $localCertificatePath -DeleteKey -ErrorAction Stop
+            }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporary) {
+            Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Stop
+        }
     }
 }

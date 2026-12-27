@@ -11,6 +11,16 @@ $installerAst = [System.Management.Automation.Language.Parser]::ParseFile(
 if ($parseErrors.Count -ne 0) {
     throw "installer parse failed: $($parseErrors[0].Message)"
 }
+$prepareScriptPath = Join-Path $PSScriptRoot "..\..\..\tools\build\prepare_display_test.ps1"
+$prepareTokens = $null
+$prepareParseErrors = $null
+$prepareAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $prepareScriptPath,
+    [ref]$prepareTokens,
+    [ref]$prepareParseErrors)
+if ($prepareParseErrors.Count -ne 0) {
+    throw "prepare script parse failed: $($prepareParseErrors[0].Message)"
+}
 
 $assertFunction = $installerAst.Find({
     param($node)
@@ -19,6 +29,27 @@ $assertFunction = $installerAst.Find({
 }, $true)
 if ($null -eq $assertFunction) {
     throw "installer does not define Assert-DisplayAdapterPresent"
+}
+$outcomeFunction = $installerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Get-DisplayInstallOutcome"
+}, $true)
+if ($null -eq $outcomeFunction) {
+    throw "installer does not define Get-DisplayInstallOutcome"
+}
+$driverDateFunction = $prepareAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Get-DriverVerDateFromText"
+}, $true)
+$dateGuardFunction = $prepareAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Assert-DriverDateNotInFuture"
+}, $true)
+if ($null -eq $driverDateFunction -or $null -eq $dateGuardFunction) {
+    throw "prepare script does not define its DriverVer date parsing and guard functions"
 }
 $expectedHardwareId = "PCI\VEN_4F44&DEV_0001&CC_038000"
 if ($assertFunction.Extent.Text.IndexOf(
@@ -68,6 +99,42 @@ function Get-PnpDeviceProperty {
 }
 
 . ([scriptblock]::Create($assertFunction.Extent.Text))
+. ([scriptblock]::Create($outcomeFunction.Extent.Text))
+. ([scriptblock]::Create($driverDateFunction.Extent.Text))
+. ([scriptblock]::Create($dateGuardFunction.Extent.Text))
+
+$futureDriverDate = Get-DriverVerDateFromText "DriverVer=12/26/2026,10.22.0.2"
+$vmUtcDate = [DateTime]::ParseExact(
+    "2024-01-01",
+    "yyyy-MM-dd",
+    [Globalization.CultureInfo]::InvariantCulture,
+    [Globalization.DateTimeStyles]::None)
+try {
+    Assert-DriverDateNotInFuture $futureDriverDate $vmUtcDate
+    throw "a future DriverVer date was not rejected for the injected VM UTC date"
+}
+catch {
+    if ($_.Exception.Message -notlike "*Verify the real date and time in the test VM*") {
+        throw
+    }
+}
+
+$sameUtcDate = [DateTime]::ParseExact(
+    "2026-12-26",
+    "yyyy-MM-dd",
+    [Globalization.CultureInfo]::InvariantCulture,
+    [Globalization.DateTimeStyles]::None)
+Assert-DriverDateNotInFuture $futureDriverDate $sameUtcDate
+
+try {
+    Get-DriverVerDateFromText "DriverVer=13/40/2026,10.22.0.2"
+    throw "an invalid DriverVer date was not rejected"
+}
+catch {
+    if ($_.Exception.Message -notlike "*valid MM/dd/yyyy date*") {
+        throw
+    }
+}
 
 function Assert-PresentCheckPasses([string]$Name) {
     try {
@@ -108,6 +175,54 @@ $script:MockDeviceQueryError = $false
 $script:MockPropertyQueryError = $true
 Assert-PresentCheckFails "hardware ID query error" "could not verify"
 $script:MockPropertyQueryError = $false
+
+$acceptedWithoutBinding = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode 0 `
+    -DevicePresent $true `
+    -DeviceStatus "OK" `
+    -ServiceName "BasicDisplay" `
+    -DriverVersion "10.22.0.1" `
+    -ExpectedDriverVersion "10.22.0.2" `
+    -ProblemCode 0
+if (-not $acceptedWithoutBinding.PackageAccepted -or $acceptedWithoutBinding.DriverActive) {
+    throw "PnPUtil acceptance without oddisplay binding was reported incorrectly"
+}
+
+$activeDriver = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode 0 `
+    -DevicePresent $true `
+    -DeviceStatus "OK" `
+    -ServiceName "oddisplay" `
+    -DriverVersion "10.22.0.2" `
+    -ExpectedDriverVersion "10.22.0.2" `
+    -ProblemCode 0
+if (-not $activeDriver.PackageAccepted -or -not $activeDriver.DriverActive) {
+    throw "active oddisplay binding was reported incorrectly"
+}
+
+$staleDriver = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode 0 `
+    -DevicePresent $true `
+    -DeviceStatus "OK" `
+    -ServiceName "oddisplay" `
+    -DriverVersion "10.22.0.1" `
+    -ExpectedDriverVersion "10.22.0.2" `
+    -ProblemCode 0
+if (-not $staleDriver.PackageAccepted -or $staleDriver.DriverActive) {
+    throw "an older oddisplay version was reported as the newly installed driver"
+}
+
+$restartRequired = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode 3010 `
+    -DevicePresent $false `
+    -DeviceStatus "Unknown" `
+    -ServiceName "" `
+    -DriverVersion "" `
+    -ExpectedDriverVersion "10.22.0.2" `
+    -ProblemCode -1
+if (-not $restartRequired.PackageAccepted -or -not $restartRequired.RestartRequired -or $restartRequired.DriverActive) {
+    throw "PnPUtil restart-required result was reported incorrectly"
+}
 
 $commands = $installerAst.FindAll({
     param($node)

@@ -8,6 +8,14 @@
 #define OD_FB_BASE_LO 0x018u
 #define OD_FB_BASE_HI 0x01cu
 #define OD_CAPS 0x008u
+#define OD_ACTIVE_WIDTH 0x060u
+#define OD_ACTIVE_HEIGHT 0x064u
+#define OD_ACTIVE_FORMAT 0x068u
+#define OD_STRIDE 0x06cu
+#define OD_STATUS 0x070u
+#define OD_FRAME_GENERATION 0x080u
+#define OD_FORMAT_BGRX8888 1u
+#define OD_TARGET_UNINITIALIZED ((D3DDDI_VIDEO_PRESENT_TARGET_ID)0xFFFFFFFFu)
 
 #ifndef DXGK_ALL_VIDPN_SOURCES
 #define DXGK_ALL_VIDPN_SOURCES ((D3DDDI_VIDEO_PRESENT_SOURCE_ID)0xFFFFFFFFu)
@@ -346,6 +354,7 @@ NTSTATUS APIENTRY OdStartDevice(CONST PVOID MiniportDeviceContext,
         DxgkInterface->DxgkCbGetDeviceInformation == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    InterlockedExchange(&Adapter->system_display_enabled, 0);
     *NumberOfVideoPresentSources = 0;
     *NumberOfChildren = 0;
 
@@ -489,6 +498,7 @@ NTSTATUS APIENTRY OdStopDevice(CONST PVOID MiniportDeviceContext)
     if (Adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    InterlockedExchange(&Adapter->system_display_enabled, 0);
     ExAcquireFastMutex(&Adapter->device_mutex);
     Adapter->started = FALSE;
     Adapter->stopping = TRUE;
@@ -1164,9 +1174,18 @@ static NTSTATUS OdSetPowerState(CONST PVOID MiniportDeviceContext, ULONG DeviceU
 {
     OD_ADAPTER *Adapter = OdAdapterFromHandle(MiniportDeviceContext);
     NTSTATUS Status = STATUS_SUCCESS;
+    BOOLEAN AdapterPowerRequest;
     UNREFERENCED_PARAMETER(ActionType);
-    if (Adapter == NULL || DeviceUid != DISPLAY_ADAPTER_HW_ID) {
+    if (Adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    AdapterPowerRequest = DeviceUid == DISPLAY_ADAPTER_HW_ID;
+    if (!AdapterPowerRequest) {
+        if (DeviceUid >= Adapter->screen_count) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // Child power state does not gate the adapter or its virtual scanout.
+        return STATUS_SUCCESS;
     }
     ExAcquireFastMutex(&Adapter->device_mutex);
     if (DevicePowerState == PowerDeviceD0) {
@@ -1206,6 +1225,123 @@ static NTSTATUS OdSetPowerState(CONST PVOID MiniportDeviceContext, ULONG DeviceU
     return STATUS_INVALID_PARAMETER;
 }
 
+// These callbacks run during a system bugcheck at any IRQL. Keep them and all
+// accessed state nonpageable, avoid locks and kernel services, and write only
+// to the already mapped single primary framebuffer.
+static NTSTATUS APIENTRY OdSystemDisplayEnable(
+    PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags, UINT *Width, UINT *Height,
+    D3DDDIFORMAT *ColorFormat)
+{
+    OD_ADAPTER *Adapter = (OD_ADAPTER *)MiniportDeviceContext;
+    UINT ModeWidth;
+    UINT ModeHeight;
+    UINT ModeStride;
+    ULONG DeviceStatus;
+    ULONG DeviceFormat;
+
+    UNREFERENCED_PARAMETER(Flags);
+    if (Adapter == NULL || Width == NULL || Height == NULL || ColorFormat == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedExchange(&Adapter->system_display_enabled, 0);
+    if ((TargetId != OD_CHILD_UID && TargetId != OD_TARGET_UNINITIALIZED) ||
+        Adapter->screen_count != 1 ||
+        !Adapter->started || Adapter->stopping || !Adapter->powered ||
+        Adapter->screens[0].framebuffer == NULL || Adapter->registers == NULL) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    DeviceStatus = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Adapter->registers + OD_STATUS));
+    ModeWidth = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Adapter->registers + OD_ACTIVE_WIDTH));
+    ModeHeight = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Adapter->registers + OD_ACTIVE_HEIGHT));
+    DeviceFormat = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Adapter->registers + OD_ACTIVE_FORMAT));
+    ModeStride = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Adapter->registers + OD_STRIDE));
+    if ((DeviceStatus & 1u) == 0u || DeviceFormat != OD_FORMAT_BGRX8888 ||
+        ModeWidth < 640u || ModeWidth > 4096u ||
+        ModeHeight < 480u || ModeHeight > 2304u ||
+        ModeStride != ModeWidth * OD_PRESENT_BYTES_PER_PIXEL ||
+        (ULONGLONG)ModeStride * ModeHeight > OD_FRAMEBUFFER_BYTES) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    Adapter->system_display_width = ModeWidth;
+    Adapter->system_display_height = ModeHeight;
+    Adapter->system_display_stride = ModeStride;
+    *Width = ModeWidth;
+    *Height = ModeHeight;
+    *ColorFormat = D3DDDIFMT_X8R8G8B8;
+    InterlockedExchange(&Adapter->system_display_enabled, 1);
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY OdSystemDisplayWrite(
+    PVOID MiniportDeviceContext, PVOID Source, UINT SourceWidth,
+    UINT SourceHeight, UINT SourceStride, UINT PositionX, UINT PositionY)
+{
+    OD_ADAPTER *Adapter = (OD_ADAPTER *)MiniportDeviceContext;
+    CONST UCHAR *SourceBytes = (CONST UCHAR *)Source;
+    UINT ModeWidth;
+    UINT ModeHeight;
+    ULONGLONG SourceRowBytes;
+    ULONGLONG SourceSpan;
+    ULONGLONG LastDestinationByte;
+    UINT Row;
+
+    if (Adapter == NULL || Source == NULL || SourceWidth == 0 || SourceHeight == 0 ||
+        InterlockedCompareExchange(&Adapter->system_display_enabled, 0, 0) == 0 ||
+        Adapter->screen_count != 1 || !Adapter->started || Adapter->stopping ||
+        !Adapter->powered || Adapter->screens[0].framebuffer == NULL ||
+        Adapter->registers == NULL) {
+        return;
+    }
+    ModeWidth = Adapter->system_display_width;
+    ModeHeight = Adapter->system_display_height;
+    if (PositionX > ModeWidth || SourceWidth > ModeWidth - PositionX ||
+        PositionY > ModeHeight || SourceHeight > ModeHeight - PositionY) {
+        return;
+    }
+    SourceRowBytes = (ULONGLONG)SourceWidth * OD_PRESENT_BYTES_PER_PIXEL;
+    if (SourceRowBytes > SourceStride ||
+        SourceStride > MAXULONG_PTR / SourceHeight ||
+        Adapter->system_display_stride != ModeWidth * OD_PRESENT_BYTES_PER_PIXEL ||
+        (ULONGLONG)Adapter->system_display_stride * ModeHeight > OD_FRAMEBUFFER_BYTES) {
+        return;
+    }
+    SourceSpan = (ULONGLONG)(SourceHeight - 1u) * SourceStride + SourceRowBytes;
+    if (SourceSpan > MAXULONG_PTR - (ULONG_PTR)Source) {
+        return;
+    }
+    LastDestinationByte =
+        ((ULONGLONG)(PositionY + SourceHeight - 1u) * ModeWidth +
+         PositionX + SourceWidth) * OD_PRESENT_BYTES_PER_PIXEL;
+    if (LastDestinationByte > OD_FRAMEBUFFER_BYTES) {
+        return;
+    }
+
+    for (Row = 0; Row < SourceHeight; ++Row) {
+        CONST UCHAR *SourceRow = SourceBytes + (SIZE_T)Row * SourceStride;
+        volatile uint32_t *DestinationRow = Adapter->screens[0].framebuffer +
+            (SIZE_T)(PositionY + Row) * (Adapter->system_display_stride /
+                                         OD_PRESENT_BYTES_PER_PIXEL) + PositionX;
+        UINT Column;
+
+        for (Column = 0; Column < SourceWidth; ++Column) {
+            UINT Offset = Column * OD_PRESENT_BYTES_PER_PIXEL;
+            uint32_t Pixel = (uint32_t)SourceRow[Offset] |
+                             ((uint32_t)SourceRow[Offset + 1u] << 8) |
+                             ((uint32_t)SourceRow[Offset + 2u] << 16);
+            DestinationRow[Column] = Pixel;
+        }
+    }
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Adapter->registers + OD_FRAME_GENERATION), 0u);
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     KMDDOD_INITIALIZATION_DATA InitializationData;
@@ -1235,5 +1371,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     InitializationData.DxgkDdiRecommendMonitorModes = OdRecommendMonitorModes;
     InitializationData.DxgkDdiQueryVidPnHWCapability = OdQueryVidPnHardwareCapability;
     InitializationData.DxgkDdiPresentDisplayOnly = OdPresentDisplayOnly;
+    InitializationData.DxgkDdiSystemDisplayEnable = OdSystemDisplayEnable;
+    InitializationData.DxgkDdiSystemDisplayWrite = OdSystemDisplayWrite;
     return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &InitializationData);
 }

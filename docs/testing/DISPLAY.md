@@ -161,6 +161,56 @@ nice -n 10 "$out/test_bus" --test-threads=1
 контроль интервала опроса и испытания при потере устройства. Установку
 или показ кадра нельзя выводить из успешной кросс-сборки.
 
+<a id="s10-22-first-boot"></a>
+### S10-22. Первый запуск с локальным комплектом WDK
+
+[Памятка для тестировщика](DISPLAY_FIRST_BOOT.md) охватывает снимок,
+[подключение USB только для чтения](../specs/USB_PRINT_SCOPE.md#8-как-подключить-накопитель-к-windows),
+подготовку каталога и подписи в Windows, установку и восстановление VM.
+Обычная установленная машина использует один PCI-дисплей, параллельные
+vCPU и Turbo. Для этого пути не нужны `--display-test-pci` и
+`--display-test-disk`.
+
+[Сборщик локального образа](../../tools/build/make_display_test_kit.py)
+принимает ровно три неподписанных файла из сборки с `--with-resize`,
+исходные архивы Microsoft из раздела [кросс-сборки](#s10-22-driver)
+и штатный `od-image-tool`. Архивы NuGet и извлечённые заголовки одной
+версии хранятся вне Git. Полученный диск предназначен только для
+собственной изолированной тестовой VM, см.
+[происхождение инструментов](../policies/DEPENDENCIES.md#подпись-тестового-драйвера-дисплея-s10-22).
+
+```sh
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1
+out=work/tmp/display-first-boot
+nice -n 10 cargo build --offline --locked --jobs 1 -p od-image-tool
+nice -n 10 python3 -B tools/build/build_windows_display.py --with-resize \
+    --wdk-root "$WDK_ROOT" --sdk-root "$SDK_ROOT" --output-dir "$out/driver"
+nice -n 10 python3 -B tools/build/make_display_test_kit.py \
+    --source-root "$out/driver" --wdk-archive "$WDK_ARCHIVE" --sdk-archive "$SDK_ARCHIVE" \
+    --image-tool target/debug/od-image-tool --disk "$out/DisplayTest.raw" \
+    --readme docs/testing/DISPLAY_FIRST_BOOT.md
+nice -n 10 python3 -B -m unittest discover -s tools/build -p test_make_display_test_kit.py
+nice -n 10 pwsh -NoProfile -File guest/windows/tests/install_display_presence_test.ps1
+```
+
+Здесь `WDK_ARCHIVE` и `SDK_ARCHIVE` задают пути к исходным файлам
+`.nupkg` или их побайтовым копиям. Путь к образу должен быть новым.
+На диске `OD8PAYLOAD` каталог `OD8\driver` содержит входы для сборки.
+Проверить хеши носителя, отсутствие личных ключей и готового CAT, затем
+выполнить в госте
+[подготовку](../../tools/build/prepare_display_test.ps1) из `OD8\tools\build`.
+В отличие от [экспорта готового пакета](#s10-22-wdk-export), подпись
+и создание CAT происходят в Windows после подключения носителя.
+
+Ветка `-UseLocalTestCertificate` [сценария WDK](../../tools/build/build_display_package_wdk.ps1)
+использует временный неэкспортируемый ключ в личном хранилище пользователя
+и экспортирует только открытый сертификат. Доверие и допуск тестовой
+подписи — отдельные решения владельца гостевой системы. После проверки
+запустить [установщик](../../guest/windows/drivers/display/install-display.ps1)
+из собранного каталога. Зафиксировать выбранную службу устройства, код
+проблемы и состояние после перезапуска. Не принимать появление пакета
+в Driver Store за успешную привязку драйвера.
+
 <a id="s10-22-delivery"></a>
 ### S10-22. Локальный носитель тестового драйвера
 

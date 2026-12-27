@@ -1,5 +1,6 @@
 param(
-    [string]$PackageDirectory = $PSScriptRoot
+    [string]$PackageDirectory = $PSScriptRoot,
+    [switch]$CheckAdapterOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,7 +37,7 @@ function Assert-DisplayAdapterPresent {
                                 [string]$hardwareId,
                                 $targetHardwareId,
                                 [System.StringComparison]::OrdinalIgnoreCase)) {
-                            return
+                            return $device
                         }
                     }
                 }
@@ -49,6 +50,42 @@ function Assert-DisplayAdapterPresent {
     throw "required display adapter hardware ID is not currently present: $targetHardwareId"
 }
 
+function Get-DisplayInstallOutcome {
+    param(
+        [int]$PnPUtilExitCode,
+        [bool]$DevicePresent,
+        [string]$DeviceStatus,
+        [string]$ServiceName,
+        [string]$DriverVersion,
+        [string]$ExpectedDriverVersion,
+        [int]$ProblemCode = -1
+    )
+
+    $packageAccepted = ($PnPUtilExitCode -eq 0 -or $PnPUtilExitCode -eq 3010)
+    $restartRequired = ($PnPUtilExitCode -eq 3010)
+    $driverActive = $packageAccepted -and $DevicePresent -and
+        $DeviceStatus -eq "OK" -and $ServiceName -eq "oddisplay" -and
+        -not [string]::IsNullOrWhiteSpace($ExpectedDriverVersion) -and
+        $DriverVersion -eq $ExpectedDriverVersion -and
+        $ProblemCode -eq 0
+    return [pscustomobject]@{
+        PackageAccepted = $packageAccepted
+        RestartRequired = $restartRequired
+        DriverActive = $driverActive
+    }
+}
+
+if ($CheckAdapterOnly) {
+    try {
+        $null = Assert-DisplayAdapterPresent
+        Write-Output "install-display: required display adapter hardware ID is present"
+    }
+    catch {
+        throw "target display adapter presence check failed: $($_.Exception.Message)"
+    }
+    return
+}
+
 $package = [IO.Path]::GetFullPath($PackageDirectory)
 $required = @("oddisplay.inf", "oddisplay.sys", "odresize.exe", "oddisplay.cer", "oddisplay.cat")
 foreach ($name in $required) {
@@ -58,6 +95,10 @@ foreach ($name in $required) {
         Fail "required package file missing or reparse point: $name"
     }
 }
+$infText = [IO.File]::ReadAllText((Join-Path $package "oddisplay.inf"))
+$driverVersionMatch = [regex]::Match($infText, "(?im)^\s*DriverVer\s*=\s*[^,]+,\s*([0-9]+(?:\.[0-9]+){1,3})\s*$")
+if (-not $driverVersionMatch.Success) { Fail "could not read DriverVer from oddisplay.inf" }
+$expectedDriverVersion = $driverVersionMatch.Groups[1].Value
 
 $expectedCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Join-Path $package "oddisplay.cer"))
 $pin = $expectedCert.Thumbprint.Replace(" ", "").ToUpperInvariant()
@@ -88,7 +129,7 @@ foreach ($name in @("oddisplay.inf", "oddisplay.sys")) {
 }
 
 try {
-    Assert-DisplayAdapterPresent
+    $presentAdapter = Assert-DisplayAdapterPresent
 } catch {
     Fail "target display adapter presence check failed: $($_.Exception.Message)"
 }
@@ -96,5 +137,72 @@ try {
 $pnputil = Get-Command "pnputil.exe" -ErrorAction SilentlyContinue
 if ($null -eq $pnputil) { Fail "pnputil.exe was not found" }
 & $pnputil.Source /add-driver (Join-Path $package "oddisplay.inf") /install
-if ($LASTEXITCODE -ne 0) { Fail "PnPUtil failed with exit code $LASTEXITCODE" }
+$pnputilExitCode = $LASTEXITCODE
+$outcome = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode $pnputilExitCode `
+    -DevicePresent $false `
+    -DeviceStatus "Unknown" `
+    -ServiceName "" `
+    -DriverVersion "" `
+    -ExpectedDriverVersion $expectedDriverVersion `
+    -ProblemCode -1
+if (-not $outcome.PackageAccepted) { Fail "PnPUtil failed with exit code $pnputilExitCode" }
 Write-Output "install-display: PnPUtil accepted the pinned, trusted driver package"
+if ($outcome.RestartRequired) {
+    Write-Output "install-display: Windows reported that a restart is required (exit code 3010)"
+}
+
+$devicePresent = $false
+$deviceStatus = "Unknown"
+$serviceName = "Unknown"
+$driverVersion = "Unknown"
+$problemCode = -1
+try {
+    $installedDevice = Get-PnpDevice -InstanceId $presentAdapter.InstanceId -PresentOnly -ErrorAction Stop
+    if ($null -ne $installedDevice) {
+        $devicePresent = $true
+        $deviceStatus = [string]$installedDevice.Status
+        $deviceProperties = @(Get-PnpDeviceProperty `
+            -InstanceId $presentAdapter.InstanceId `
+            -KeyName @("DEVPKEY_Device_Service", "DEVPKEY_Device_ProblemCode", "DEVPKEY_Device_DriverVersion") `
+            -ErrorAction Stop)
+        foreach ($property in $deviceProperties) {
+            if ($property.KeyName -eq "DEVPKEY_Device_Service") {
+                $serviceName = [string]$property.Data
+            }
+            elseif ($property.KeyName -eq "DEVPKEY_Device_DriverVersion") {
+                $driverVersion = [string]$property.Data
+            }
+            elseif ($property.KeyName -eq "DEVPKEY_Device_ProblemCode") {
+                if ($null -ne $property.Data) {
+                    $problemCode = [int]$property.Data
+                }
+            }
+        }
+    }
+} catch {
+    $deviceStatus = "Unknown (query failed: $($_.Exception.Message))"
+}
+$outcome = Get-DisplayInstallOutcome `
+    -PnPUtilExitCode $pnputilExitCode `
+    -DevicePresent $devicePresent `
+    -DeviceStatus $deviceStatus `
+    -ServiceName $serviceName `
+    -DriverVersion $driverVersion `
+    -ExpectedDriverVersion $expectedDriverVersion `
+    -ProblemCode $problemCode
+if ($outcome.DriverActive) {
+    Write-Output "install-display: oddisplay $driverVersion is active for $($presentAdapter.InstanceId) (status $deviceStatus, problem code $problemCode)"
+    if ($outcome.RestartRequired) {
+        Write-Output "install-display: Windows still requested a restart; confirm the device again after reboot"
+    }
+    exit 0
+}
+
+Write-Output "install-display: package accepted, but oddisplay is not confirmed active"
+Write-Output "install-display: expected-version=$expectedDriverVersion device present=$devicePresent status=$deviceStatus service=$serviceName driver-version=$driverVersion problem-code=$problemCode"
+Write-Output "install-display: inspect $env:windir\inf\setupapi.dev.log for the device installation result"
+if ($outcome.RestartRequired) {
+    Write-Output "install-display: restart Windows, then check the device in Device Manager; do not rerun installation just to verify the pending restart"
+}
+exit 1

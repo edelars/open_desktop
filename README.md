@@ -83,7 +83,7 @@ These are emulated guest devices. A working device model or firmware test does n
 
 | Device | What works today |
 | --- | --- |
-| **USB keyboard and pointer** | The emulated xHCI controller provides a USB HID keyboard and absolute pointer. Input has been exercised in firmware tests; Windows guest input is not yet verified. No physical USB passthrough or USB storage support. [USB report](docs/reports/STAGE_8_REPORT.md#s8-43-реализовать-usb-hid-клавиатуру-и-абсолютный-указатель) |
+| **USB keyboard and pointer** | The emulated xHCI controller provides a USB HID keyboard and absolute pointer. Input has been exercised in firmware tests; Windows guest input is not yet verified. A running Windows VM can also [attach a raw image as USB storage](docs/specs/USB_PRINT_SCOPE.md#8-как-подключить-накопитель-к-windows). [USB report](docs/reports/STAGE_8_REPORT.md#s8-43-реализовать-usb-hid-клавиатуру-и-абсолютный-указатель) |
 | **Audio** | An experimental Intel HD Audio (HDA) controller model is implemented. Guest-driver compatibility and audible playback through the macOS app are not yet verified. [Audio spec](docs/specs/AUDIO_DEVICE.md) |
 | **Networking** | An experimental Intel 82540EM-compatible Ethernet adapter is implemented (off by default). Guest networking is not yet verified end to end. [Network spec](docs/specs/NIC_DEVICE.md) |
 | **Display** | UEFI GOP provides boot and Windows Setup output. The [Windows display driver](#windows-display-driver) adds resolution changes and cursor support. [Display spec](docs/specs/DISPLAY_DEVICE.md) |
@@ -101,9 +101,11 @@ These are emulated guest devices. A working device model or firmware test does n
 
 ### Install in a development VM
 
+For a [first test with the local USB kit](docs/testing/DISPLAY_FIRST_BOOT.md), take a snapshot of the stopped VM. Start Windows, open **USB storage → Choose raw image** and attach `DisplayTest.raw` read-only. Open `OD8\START.txt` on the new drive. Run `.\tools\build\prepare_display_test.ps1` from `OD8` in Windows PowerShell 5.1 to build the signed package inside the test VM. [Build the kit on macOS](docs/testing/DISPLAY.md#s10-22-first-boot).
+
 Start an installed `windows-x64` VM with the [macOS development build](#macos-app). Open Desktop automatically presents a [virtual PCI display adapter](docs/specs/DISPLAY_DEVICE.md#31-pci-profile-дисплея-s10-12-test-only) to Windows (`PCI\VEN_4F44&DEV_0001&CC_038000`). The adapter remains available after you detach the driver disk.
 
-1. Copy the complete [test-signed driver package](#build-the-driver-package) into the guest, or open `OD8\Display` on the [read-only `OD8PAYLOAD` disk](docs/testing/DISPLAY.md#s10-22-wdk-export).
+1. Use the signed directory created in the VM, copy a complete [test-signed driver package](#build-the-driver-package) into the guest, or open `OD8\Display` on the [read-only `OD8PAYLOAD` disk](docs/testing/DISPLAY.md#s10-22-wdk-export).
 2. Use a guest configured to load test-signed drivers. Confirm the certificate thumbprint with the package builder before trusting the signer. The installer leaves boot settings and certificate stores unchanged.
 3. Open PowerShell as administrator in the package directory with `signtool.exe` on `PATH` and run `.\install-display.ps1`.
 4. For automatic resizing, open a regular PowerShell window in the same directory and start `.\odresize.exe` once per interactive session.

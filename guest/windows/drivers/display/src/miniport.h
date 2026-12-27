@@ -39,6 +39,10 @@ typedef struct _OD_ADAPTER {
     BOOLEAN started;
     BOOLEAN stopping;
     BOOLEAN powered;
+    volatile LONG system_display_enabled;
+    UINT system_display_width;
+    UINT system_display_height;
+    UINT system_display_stride;
     KEVENT poll_stop;
     HANDLE poll_thread_handle;
 

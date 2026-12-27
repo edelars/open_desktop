@@ -3,7 +3,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=12/26/2026,10.22.0.1
+DriverVer=12/26/2026,10.22.0.2
 CatalogFile=oddisplay.cat
 PnpLockdown=1
 
@@ -15,7 +15,7 @@ PnpLockdown=1
 
 [OD_Display_Install]
 CopyFiles=OD_Display_DriverCopy
-FeatureScore=FF
+FeatureScore=F6
 
 [OD_Display_Install.Services]
 AddService=oddisplay,0x00000002,OD_Display_Service
