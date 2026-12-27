@@ -38,7 +38,9 @@ use od_isa::execute::{
 };
 use od_isa::memory::PrivilegeLevel;
 use od_isa::memory::{AccessContext, AccessOrigin, GuestMemory, InstructionMode, MemoryError};
-use od_isa::state::{CodeSegmentDescriptorCache, StackSegmentDescriptorCache};
+use od_isa::state::{
+    CodeSegmentDescriptorCache, DataSegmentDescriptorCache, StackSegmentDescriptorCache,
+};
 use od_isa::{
     ARITHMETIC_FLAGS, CliProfile, CpuActivity, HaltProfile, INTEGER_FLAGS, LongModeState, Register,
     StiProfile, StiShadow,
@@ -337,6 +339,7 @@ struct Msrs {
     lstar: u64,
     mask: u64,
     kernel_gs_base: u64,
+    compatibility32: bool,
 }
 
 /// The cells of [`Msrs`] for one call of the set loop.
@@ -346,6 +349,7 @@ struct MsrCells {
     lstar: std::cell::Cell<u64>,
     mask: std::cell::Cell<u64>,
     kernel_gs_base: std::cell::Cell<u64>,
+    compatibility32: bool,
 }
 
 impl MsrCells {
@@ -356,6 +360,7 @@ impl MsrCells {
             lstar: msrs.lstar.into(),
             mask: msrs.mask.into(),
             kernel_gs_base: msrs.kernel_gs_base.into(),
+            compatibility32: msrs.compatibility32,
         }
     }
 
@@ -366,6 +371,7 @@ impl MsrCells {
             lstar: self.lstar.get(),
             mask: self.mask.get(),
             kernel_gs_base: self.kernel_gs_base.get(),
+            compatibility32: self.compatibility32,
         }
     }
 }
@@ -669,6 +675,7 @@ impl Machine {
             lstar,
             mask: 0x4700,
             kernel_gs_base,
+            compatibility32: false,
         });
     }
 
@@ -841,6 +848,11 @@ fn with_set<R>(
             .with_msr_syscall_mask_write(&cells.mask)
             .with_msr_kernel_gs_base_write(&cells.kernel_gs_base),
         None => set,
+    };
+    let set = if msrs.is_some_and(|cells| cells.compatibility32) {
+        set.with_iretq_compatibility32()
+    } else {
+        set
     };
     let set = match cr8 {
         Some(cell) => set.with_cr8_tpr(cell),
@@ -2698,6 +2710,9 @@ impl<'a> Case<'a> {
         } else {
             Engine::take_order(&turbo, self.memory_order)
         };
+        if turbo.msrs.as_ref().is_some_and(|msrs| msrs.compatibility32) {
+            engine.get().compatibility32_enabled = true;
+        }
         let mut last = None;
         let mut retired = 0;
         for call in 0..self.calls {
@@ -28566,6 +28581,105 @@ fn compatibility32_compilation_marks_ranges_without_pending_decodes() {
     e.drain_code_watch(ram);
     assert!(e.lookup_index(start).is_none());
     assert!(!e.code_bytes.contains_key(&page));
+}
+
+#[test]
+fn cpl3_compatibility32_vex_sequence_matches_paged_turbo() {
+    let program = [
+        0xc5, 0xf1, 0xef, 0xc9, // vpxor xmm1, xmm1, xmm1
+        0xc5, 0xf5, 0x75, 0x02, // vpcmpeqw ymm0, ymm1, [edx]
+        0xc5, 0xfd, 0xd7, 0xc0, // vpmovmskb eax, ymm0
+        0x85, 0xc0, // test eax, eax
+        0xc5, 0xf8, 0x77, // vzeroupper
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.sse(0x7687_eb5a);
+        machine.syscall(CODE, 0);
+        machine.msrs.as_mut().unwrap().compatibility32 = true;
+        machine.count_cpuid = true;
+        machine.state.cs_selector = Some(0x23);
+        machine.state.cs_cache = Some(CodeSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags: 4,
+        });
+        machine.state.ds_selector = 0x2b;
+        machine.state.ds_cache = Some(DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        machine.state.xcr0 = Some(7);
+        machine.state.gpr[usize::from(RDX)] = 0x7ffe_0040;
+        put(&machine.bus, DATA_PTR + 0x40, &[0xff; 32]);
+
+        // Map the captured EDX page through the CPL3 page tables to the existing data page.
+        put_qword(&machine.bus, PDPT_A + 8, 0xa000 | P | RW | US);
+        put_qword(&machine.bus, 0xa000 + 511 * 8, 0xb000 | P | RW | US);
+        put_qword(&machine.bus, 0xb000 + 480 * 8, DATA_PTR | P | RW | US);
+    };
+    let outcome = Case::new(
+        "CPL3 Compatibility32 VEX paged Turbo",
+        0x7687_eb5a,
+        &prepare,
+    )
+    .program(&program)
+    .budget(5)
+    .calls(1)
+    .fresh()
+    .user()
+    .memory_order(super::MemoryOrder::Tso)
+    .check();
+
+    assert_eq!(
+        outcome.retired, 5,
+        "exit {:?}, state {:?}",
+        outcome.report.exit, outcome.state
+    );
+    assert_eq!(outcome.stats.compatibility32_retired, 5);
+    assert_eq!(outcome.state.gpr[usize::from(RAX)] as u32, 0);
+    assert_ne!(
+        outcome.state.rflags & (1 << 6),
+        0,
+        "TEST sets ZF for zero mask"
+    );
+    assert_eq!(outcome.state.cs_selector, Some(0x23));
+    assert_eq!(outcome.state.rip, CODE + program.len() as u64);
+}
+
+#[test]
+fn cpl3_windows_no_mpx_bnd_ret_pops_qword_from_paged_stack() {
+    let program = [
+        0xf2, 0xc3, // bnd ret (MPX is disabled by the Windows CPUID profile)
+        0x48, 0xc1, 0xc9, 0x10, 0xe9, 0xdf, 0x04, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    const RETURN_RIP: u64 = CODE + 0x40;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.sse(0x3554_0e76);
+        machine.count_cpuid = true; // OdX8664V2Windows, whose CPUID table leaves MPX clear.
+        machine.state.gpr[usize::from(RSP)] = STACK_TOP - 8;
+        put_qword(&machine.bus, STACK_TOP - 8, RETURN_RIP);
+    };
+    let outcome = Case::new("CPL3 Windows BND RET", 0x3554_0e76, &prepare)
+        .program(&program)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .user()
+        .check();
+
+    assert_eq!(
+        outcome.retired, 1,
+        "exit {:?}, RIP {:#x}",
+        outcome.report.exit, outcome.state.rip
+    );
+    assert_eq!(outcome.state.rip, RETURN_RIP);
+    assert_eq!(outcome.state.gpr[usize::from(RSP)], STACK_TOP);
+    assert_eq!(outcome.report.exit, "Run(InstructionBudgetExhausted)");
 }
 
 #[test]

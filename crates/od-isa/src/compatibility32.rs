@@ -635,6 +635,7 @@ impl CompatInstruction {
 /// (the segment override, which the entry decoder takes out of the byte stream).
 struct CodeView<'m> {
     memory: &'m mut dyn GuestMemory,
+    start: u64,
     skipped: [u64; 15],
     skipped_len: usize,
     /// The first byte fetched (the first byte of the instruction).
@@ -655,6 +656,9 @@ impl GuestMemory for CodeView<'_> {
                     address
                 }
             });
+        if address < self.start || address - self.start >= 15 {
+            return Err(general_protection());
+        }
         if address > u64::from(u32::MAX) {
             self.crossed = true;
             return Err(MemoryError::Backend(
@@ -716,7 +720,7 @@ fn unsupported(opcode: Opcode, length: u8) -> DecodeError {
 /// Primary opcodes that are valid in 32-bit code but whose semantics are not modeled here (or that
 /// the 64-bit decoder would read as another instruction): segment-register and far-pointer forms,
 /// decimal-adjust, BOUND, ARPL, INTO and INT1, far calls and returns, IRETD, SALC, the
-/// 32-bit LES/LDS (VEX bytes in 64-bit mode), INS/OUTS, and the invalid-in-64-bit `82`.
+/// INS/OUTS, and the invalid-in-64-bit `82`. LES/LDS are discriminated from VEX in `decode_view`.
 const fn primary_unmodeled(byte: u8) -> bool {
     matches!(
         byte,
@@ -733,20 +737,7 @@ const fn primary_unmodeled(byte: u8) -> bool {
             | 0x62
             | 0x63
             | 0x6c
-            ..=0x6f
-                | 0x82
-                | 0x8e
-                | 0x9a
-                | 0xc4
-                | 0xc5
-                | 0xca
-                | 0xcb
-                | 0xce
-                | 0xcf
-                | 0xd4
-                | 0xd5
-                | 0xd6
-                | 0xf1
+            ..=0x6f | 0x82 | 0x8e | 0x9a | 0xca | 0xcb | 0xce | 0xcf | 0xd4 | 0xd5 | 0xd6 | 0xf1
     )
 }
 
@@ -790,6 +781,7 @@ fn decode_dyn(
 ) -> Result<Instruction, DecodeError> {
     let mut view = CodeView {
         memory,
+        start: rip,
         skipped: [0; 15],
         skipped_len: 0,
         first: None,
@@ -887,6 +879,24 @@ fn decode_view(
         operation: Operation::Compat32(operation),
     };
     match byte {
+        // C4/C5 are LES/LDS in 32-bit mode when the following ModR/M byte is
+        // a memory form. The register form is the unambiguous VEX marker.
+        0xc4 | 0xc5 => {
+            if after_opcode >= 15 {
+                return Err(general_protection().into());
+            }
+            let modrm_or_vex = view.fetch(rip.wrapping_add(u64::from(after_opcode)), context)?;
+            if modrm_or_vex >> 6 != 3 {
+                return Err(unsupported(opcode, after_opcode));
+            }
+            if !plain {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: after_opcode,
+                });
+            }
+            delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
+        }
         // INC/DEC r16/r32.
         0x40..=0x4f => {
             if prefixes.group1.is_some() {
@@ -1373,9 +1383,12 @@ fn delegate(
         });
     };
     if long64_only(&instruction.operation)
-        || instruction.prefixes.rex.is_some()
+        || (instruction.prefixes.rex.is_some() && instruction.vex.is_none())
         || instruction.prefixes.segment.is_some()
     {
+        return Err(unsupported(instruction.opcode, instruction.length));
+    }
+    if instruction.vex.is_some() && !vex_compat32_supported(&instruction.operation) {
         return Err(unsupported(instruction.opcode, instruction.length));
     }
     if let Some(prefix) = prefixes.segment {
@@ -1409,6 +1422,36 @@ fn delegate(
     instruction.length += removed;
     instruction.address_size = OperandSize::Dword;
     Ok(instruction)
+}
+
+/// VEX forms admitted for the observed compatibility-mode Windows boot path.
+/// The shared decoder and executor own their semantics and memory access rules.
+fn vex_compat32_supported(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::VexLogicPermute {
+            kind: crate::long_decode::SseLogicPermuteKind::And
+                | crate::long_decode::SseLogicPermuteKind::Andn
+                | crate::long_decode::SseLogicPermuteKind::Or
+                | crate::long_decode::SseLogicPermuteKind::Xor,
+            ..
+        } | Operation::VexSse2Int {
+            kind: crate::sse2_int::Sse2IntKind::Pand
+                | crate::sse2_int::Sse2IntKind::Pandn
+                | crate::sse2_int::Sse2IntKind::Por
+                | crate::sse2_int::Sse2IntKind::Pxor
+                | crate::sse2_int::Sse2IntKind::Pcmpeqb
+                | crate::sse2_int::Sse2IntKind::Pcmpeqw
+                | crate::sse2_int::Sse2IntKind::Pcmpeqd
+                | crate::sse2_int::Sse2IntKind::Pcmpgtb
+                | crate::sse2_int::Sse2IntKind::Pcmpgtw
+                | crate::sse2_int::Sse2IntKind::Pcmpgtd,
+            ..
+        } | Operation::VexCross {
+            kind: crate::long_decode::VexCrossKind::Pmovmskb,
+            ..
+        } | Operation::VexZeroUpper { all: false }
+    )
 }
 
 /// The operations whose semantics are those of 64-bit mode (a 64-bit stack, RIP-relative or

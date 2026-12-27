@@ -188,6 +188,79 @@ fn a_32_bit_register_write_zeroes_the_upper_half() {
 }
 
 #[test]
+fn compatibility32_executes_the_windows_vex_sequence_with_segmented_ymm_state() {
+    let code = [
+        0xc5, 0xf1, 0xef, 0xc9, // VPXOR xmm1, xmm1, xmm1
+        0xc5, 0xf5, 0x75, 0x02, // VPCMPEQW ymm0, ymm1, [edx]
+        0xc5, 0xfd, 0xd7, 0xc0, // VPMOVMSKB eax, ymm0
+        0x85, 0xc0, // TEST eax, eax
+        0xc5, 0xf8, 0x77, // VZEROUPPER
+    ];
+    let (mut state, mut memory) = compat_machine();
+    state.gpr[Register::Rdx as usize] = DATA;
+    state.rflags = 0x8d7;
+    let mut memory_vector = [0xff; 32];
+    memory_vector[..2].fill(0);
+    memory_vector[30..].fill(0);
+    memory.put(DATA, &memory_vector);
+    let cells = Cells::new();
+    {
+        let mut fp = cells.fp.borrow_mut();
+        fp.sse.xmm[1] = [0x55; 16];
+        fp.sse.ymm_hi[1] = [0xaa; 16];
+        for register in 0..8 {
+            if register != 1 {
+                fp.sse.ymm_hi[register] = [0x5a; 16];
+            }
+        }
+        fp.sse.ymm_hi[8] = [0x88; 16];
+        fp.sse.ymm_hi[15] = [0xff; 16];
+    }
+    let out = run_with(state, memory, &code, 5, cells, true);
+    assert_eq!(out.retired, 5);
+    assert_eq!(out.state.rip, RIP + code.len() as u64);
+    assert_eq!(reg(&out, Register::Rax), 0xc000_0003);
+    assert_eq!(
+        out.state.rflags & 0x40,
+        0,
+        "TEST clears ZF for the mixed mask"
+    );
+    let fp = out.cells.fp.borrow();
+    assert_eq!(fp.sse.xmm[1], [0; 16]);
+    assert_eq!(fp.sse.ymm_hi[1], [0; 16]);
+    let mut expected_xmm0 = [0; 16];
+    expected_xmm0[..2].fill(0xff);
+    assert_eq!(fp.sse.xmm[0], expected_xmm0);
+    for register in 0..8 {
+        assert_eq!(fp.sse.ymm_hi[register], [0; 16], "YMM{register}.hi");
+    }
+    assert_eq!(fp.sse.ymm_hi[8], [0x88; 16], "hidden YMM8 is untouched");
+    assert_eq!(fp.sse.ymm_hi[15], [0xff; 16], "hidden YMM15 is untouched");
+
+    // XCR0.SSE without XCR0.YMM rejects the 256-bit compare before its
+    // segmented memory operand is touched or architectural state is committed.
+    let (mut state, memory) = compat_machine();
+    state.xcr0 = Some(0b11);
+    state.gpr[Register::Rdx as usize] = DATA;
+    let before = state.clone();
+    let out = run(state, memory, &[0xc5, 0xf5, 0x75, 0x02], 1);
+    assert_eq!(out.exit, fault(6, None));
+    assert_eq!(out.retired, 0);
+    assert_eq!(out.state, before);
+
+    let (mut state, memory) = compat_machine();
+    let mut ds = state.ds_cache.unwrap();
+    ds.limit = 15;
+    state.ds_cache = Some(ds);
+    state.gpr[Register::Rdx as usize] = 0;
+    let before = state.clone();
+    let out = run(state, memory, &[0xc5, 0xf5, 0x75, 0x02], 1);
+    assert_eq!(out.exit, fault(13, Some(0)));
+    assert_eq!(out.retired, 0);
+    assert_eq!(out.state, before, "DS limit fault leaves state unchanged");
+}
+
+#[test]
 fn address_size_prefix_and_unmodeled_opcodes_are_unsupported_without_change() {
     for code in [
         &[0x67, 0x8b, 0x00][..],      // 16-bit addressing
@@ -3625,6 +3698,11 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
                     *register = 0;
                 }
             }
+            // XSAVE is conditional on EDX:EAX. Keep EAX nonzero for this
+            // oracle form so the CS decision is compared with its data write.
+            if body.starts_with(&[0x0f, 0xae, 0x25]) {
+                state.gpr[Register::Rax as usize] = 1;
+            }
             if full_stack {
                 let mut fp = cells.fp.borrow_mut();
                 fp.x87.tag_word = 0;
@@ -3696,6 +3774,7 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
         "forms that reached no memory: reads {inconclusive_reads:?}, writes {inconclusive_writes:?}"
     );
     // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
-    // 15 additional read forms cover the AES, SHA and PCLMULQDQ memory operands.
-    assert_eq!((reads, writes), (484, 299));
+    // EAX=1 makes the XSAVE case reach its data write instead of being a no-op.
+    // Additional read forms cover the AES, SHA and PCLMULQDQ memory operands.
+    assert_eq!((reads, writes), (485, 301));
 }

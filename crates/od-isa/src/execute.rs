@@ -50976,9 +50976,10 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                         && instruction.length == 2
                         && instruction.prefixes
                             == (Prefixes {
-                                group1: Some(0xf3),
+                                group1: instruction.prefixes.group1,
                                 ..Prefixes::default()
-                            }))
+                            })
+                        && matches!(instruction.prefixes.group1, Some(0xf2 | 0xf3)))
                     // `67 E8 cd`: ADR-0023 decision 1 (slice C2a): a `Neutral` form runs alike at every CPL
                     // of the set. 67h does not change CALL rel32 in 64-bit mode: the address size acts only
                     // on memory operands and the implicit rCX/rSI/rDI, the stack size is the mode's (SDM
@@ -76267,7 +76268,12 @@ fn step_vex_move(
         }
         Op::VexZeroUpper { all } => {
             let sse = state.sse.as_mut().expect("checked above");
-            for i in 0..16 {
+            let registers = if context.mode == InstructionMode::Compatibility32 {
+                8
+            } else {
+                16
+            };
+            for i in 0..registers {
                 sse.ymm_hi[i] = [0; 16];
                 if all {
                     sse.xmm[i] = [0; 16];
@@ -84506,6 +84512,196 @@ mod tests {
     use crate::Register;
     use crate::memory::{AccessKind, page_fault_error_code};
     use crate::state::{Gdtr, SseState, X87State};
+
+    #[test]
+    fn bnd_ret_and_rep_ret_share_near_return_execution_and_lock_is_ud() {
+        for code in [
+            &[0xc3, 0x90][..],
+            &[0xf2, 0xc3, 0x90][..],
+            &[0xf3, 0xc3, 0x90][..],
+        ] {
+            let mut state = LongModeState::default();
+            state.rip = 0x2000;
+            state.gpr[Register::Rsp as usize] = 0x1000;
+            state.rflags = crate::CF | crate::ZF;
+            let flags = state.rflags;
+            let mut memory = Memory::at(code, 0x2000);
+            let target = 0x3000u64;
+            memory.bytes[..8].copy_from_slice(&target.to_le_bytes());
+            let instruction =
+                crate::long_decode::decode(&mut memory, 0x2000, AccessContext::default()).unwrap();
+            assert_eq!(instruction.operation, Operation::Return { stack_adjust: 0 });
+            assert_eq!(instruction.length as usize, code.len() - 1);
+            if code[0] == 0xf2 {
+                assert!(
+                    fast_handler(&instruction).is_none(),
+                    "BND RET uses Turbo fallback"
+                );
+            }
+            assert_eq!(
+                exec_return(&mut state, &mut memory, AccessContext::default(), 0),
+                Ok(StepOutcome::Branched)
+            );
+            assert_eq!(state.rip, target, "{code:02x?}");
+            assert_eq!(state.gpr[Register::Rsp as usize], 0x1008, "{code:02x?}");
+            assert_eq!(state.rflags, flags, "{code:02x?}");
+            assert_eq!(
+                memory.fetches,
+                (0x2000..0x2000 + (code.len() as u64 - 1)).collect::<Vec<_>>()
+            );
+            assert_eq!(memory.accesses, [(AccessKind::Read, 0x1000, 8)]);
+        }
+
+        let mut state = LongModeState::default();
+        state.rip = 0x2000;
+        state.gpr[Register::Rsp as usize] = 0x1000;
+        let before = state.clone();
+        let mut memory = Memory::at(&[0xf0, 0xc3], 0x2000);
+        assert!(matches!(
+            crate::long_decode::decode(&mut memory, 0x2000, AccessContext::default()),
+            Err(crate::long_decode::DecodeError::Invalid { .. })
+        ));
+        assert_eq!(state, before);
+        assert!(memory.accesses.is_empty());
+    }
+
+    #[test]
+    fn compatibility32_decodes_logged_vpxor_vex_register_form() {
+        // Windows 11 compatibility32 crash at 0x7687eb5a: C5 F1 EF C9.
+        let mut memory = Memory::at(&[0xc5, 0xf1, 0xef, 0xc9], 0x1000);
+        let context = AccessContext {
+            mode: InstructionMode::Compatibility32,
+            ..AccessContext::default()
+        };
+        let instruction = crate::long_decode::decode(&mut memory, 0x1000, context)
+            .expect("C5 register form must be decoded as VEX VPXOR in compatibility32");
+        assert_eq!(instruction.length, 4);
+        assert!(instruction.vex.is_some());
+        assert!(matches!(
+            instruction.operation,
+            Operation::VexSse2Int {
+                kind: crate::sse2_int::Sse2IntKind::Pxor,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn compatibility32_ignores_vex_extension_bits_but_keeps_reserved_vvvv_checks() {
+        let context = AccessContext {
+            mode: InstructionMode::Compatibility32,
+            ..AccessContext::default()
+        };
+        // C4.B and the high vvvv bit select unavailable registers, which are
+        // ignored in compatibility mode. The register form still identifies
+        // the C4 prefix because its first payload byte has mod=11.
+        let mut memory = Memory::at(&[0xc4, 0xc1, 0x31, 0xef, 0xc9], 0x1000);
+        let instruction = crate::long_decode::decode(&mut memory, 0x1000, context).unwrap();
+        assert!(matches!(
+            instruction.operation,
+            Operation::VexSse2Int {
+                kind: crate::sse2_int::Sse2IntKind::Pxor,
+                destination: 1,
+                src1: 1,
+                source: Sse3Source::Register(1),
+                ..
+            }
+        ));
+
+        // B extension on a memory form is ignored too: ModR/M r/m=2 remains EDX.
+        let mut memory = Memory::at(&[0xc4, 0xc1, 0x35, 0x75, 0x02], 0x2000);
+        let instruction = crate::long_decode::decode(&mut memory, 0x2000, context).unwrap();
+        assert!(matches!(
+            instruction.operation,
+            Operation::VexSse2Int {
+                kind: crate::sse2_int::Sse2IntKind::Pcmpeqw,
+                source: Sse3Source::Memory(crate::long_decode::MemoryOperand {
+                    base: crate::long_decode::AddressBase::Register(Register::Rdx),
+                    address_size: OperandSize::Dword,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // VZEROUPPER still requires the full reserved VEX.vvvv encoding.
+        let mut memory = Memory::at(&[0xc4, 0xe1, 0x38, 0x77], 0x3000);
+        assert!(matches!(
+            crate::long_decode::decode(&mut memory, 0x3000, context),
+            Err(DecodeError::Invalid { .. })
+        ));
+        // Address-size override retains the project's 16-bit-addressing refusal.
+        let mut memory = Memory::at(&[0x67, 0xc5, 0xf1, 0xef, 0xc9], 0x4000);
+        assert!(matches!(
+            crate::long_decode::decode(&mut memory, 0x4000, context),
+            Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn compatibility32_decodes_windows_login_vex_sequence_and_keeps_les_lds_refusal() {
+        let code = [
+            0xc5, 0xf1, 0xef, 0xc9, // VPXOR xmm1, xmm1, xmm1
+            0xc5, 0xf5, 0x75, 0x02, // VPCMPEQW ymm0, ymm1, [edx]
+            0xc5, 0xfd, 0xd7, 0xc0, // VPMOVMSKB eax, ymm0
+            0xc5, 0xf8, 0x77, // VZEROUPPER
+        ];
+        let context = AccessContext {
+            mode: InstructionMode::Compatibility32,
+            ..AccessContext::default()
+        };
+        let mut memory = Memory::at(&code, 0x1000);
+        let expected = [
+            (0x1000, 4, 0xef),
+            (0x1004, 4, 0x75),
+            (0x1008, 4, 0xd7),
+            (0x100c, 3, 0x77),
+        ];
+        for (rip, length, opcode) in expected {
+            let instruction = crate::long_decode::decode(&mut memory, rip, context)
+                .unwrap_or_else(|error| panic!("failed to decode at {rip:#x}: {error:?}"));
+            assert_eq!(instruction.length, length, "at {rip:#x}");
+            assert_eq!(instruction.opcode.byte, opcode, "at {rip:#x}");
+            assert!(instruction.vex.is_some(), "at {rip:#x}");
+        }
+
+        // C4/C5 with memory ModR/M retain the 32-bit LES/LDS refusal.
+        for les_lds in [[0xc4, 0x00], [0xc5, 0x00]] {
+            let mut memory = Memory::at(&les_lds, 0x2000);
+            assert!(matches!(
+                crate::long_decode::decode(&mut memory, 0x2000, context),
+                Err(DecodeError::Unsupported { opcode, .. }) if opcode.byte == les_lds[0]
+            ));
+        }
+
+        // Legacy prefixes that cannot precede VEX are architectural #UDs.
+        for prefix in [0xf0, 0xf2, 0xf3, 0x66] {
+            let mut memory = Memory::at(&[prefix, 0xc5, 0xf1, 0xef, 0xc9], 0x3000);
+            assert!(matches!(
+                crate::long_decode::decode(&mut memory, 0x3000, context),
+                Err(DecodeError::Invalid { .. })
+            ));
+        }
+
+        // Removed segment prefixes still count toward the 15-byte instruction
+        // limit; byte 16 must not be fetched from the next page.
+        let code = [
+            0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0xc5, 0xf1,
+            0xef, 0xc9,
+        ];
+        let mut memory = Memory::at(&code, 0xff1);
+        assert!(matches!(
+            crate::long_decode::decode(&mut memory, 0xff1, context),
+            Err(DecodeError::Memory(MemoryError::Architectural(
+                ArchitecturalFault {
+                    vector: 13,
+                    error_code: Some(0),
+                    ..
+                }
+            )))
+        ));
+        assert!(!memory.fetches.contains(&0x1000));
+    }
 
     #[test]
     fn vex_roundsd_precision_suppression_rc_daz_and_invalid_fault() {

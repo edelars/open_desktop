@@ -294,9 +294,10 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // the five size/REX prefix combinations; none has a fast-step handler.
     // RDRAND adds five register decodes (default, operand-size, REX.W, and mixed prefix forms);
     // none receives a fast-step class because its source/profile contract is handled separately.
+    // F2 C3 adds one decoded BND RET alias; it remains outside the static fast-step set.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (154_005, 32_208, 978, 33_186)
+        (154_006, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }

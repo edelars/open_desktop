@@ -5889,14 +5889,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
     fn decode(&mut self) -> Result<Instruction, DecodeError> {
         // VEX is recognized before legacy parsing. In long mode, an optional leading
         // address-size override is also accepted; other legacy prefixes retain the
-        // existing refusal path. In Compatibility32, C4/C5 remain LES/LDS.
-        let mut pending: Option<u8> = None;
+        // existing refusal path. Compatibility32 reaches this branch only after
+        // `compatibility32::decode_view` has distinguished the register-form VEX
+        // marker from the memory-form LES/LDS instructions.
+        let mut pending: Option<u8>;
         let mut pending_after_prefix: Option<u8> = None;
+        let first = self.byte()?;
+        if matches!(first, 0xc4 | 0xc5) {
+            return self.decode_vex_with_address_override(first, false);
+        }
+        pending = Some(first);
         if self.context.mode != InstructionMode::Compatibility32 {
-            let first = self.byte()?;
-            if matches!(first, 0xc4 | 0xc5) {
-                return self.decode_vex_with_address_override(first, false);
-            }
             // TURBO_EVEX E1: a leading 0x62 byte is the EVEX prefix (in 64-bit
             // mode; in Compatibility32 it stays the legacy BOUND path below).
             if first == 0x62 {
@@ -5907,10 +5910,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 if matches!(second, 0xc4 | 0xc5) {
                     return self.decode_vex_with_address_override(second, true);
                 }
-                pending = Some(first);
                 pending_after_prefix = Some(second);
-            } else {
-                pending = Some(first);
             }
         }
         let mut prefixes = Prefixes::default();
@@ -6700,7 +6700,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         let locked_ud_candidate = prefixes.group1 == Some(0xf0)
             && matches!(
                 (opcode.map, opcode.byte),
-                (OpcodeMap::Primary, 0x9e | 0x9f)
+                (OpcodeMap::Primary, 0x9e | 0x9f | 0xc3)
                     // ADR-0023 C1: LOCK VERR/VERW/LAR/LSL is #UD (the arms decode the whole form first).
                     | (OpcodeMap::Escape0f, 0x0d | 0x00 | 0x02 | 0x03)
             );
@@ -9174,13 +9174,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && self.length == 2;
         let rep_ret = opcode.map == OpcodeMap::Primary
             && opcode.byte == 0xc3
+            && matches!(prefixes.group1, Some(0xf2 | 0xf3))
             && prefixes
                 == (Prefixes {
-                    group1: Some(0xf3),
+                    group1: prefixes.group1,
                     ..Prefixes::default()
                 })
             && prefix_count == 1
-            && prefix_bytes[0] == 0xf3
+            && Some(prefix_bytes[0]) == prefixes.group1
             && self.length == 2;
         // Intel SDM Vol. 2A, Jcc: REP/REPNE are branch hints and are ignored. Only the lone
         // prefix on the short Jcc is admitted; `0F 8x`, LOCK, 0x66, 0x67 and a segment override
@@ -14673,6 +14674,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 // In 64-bit mode a near RET always uses a 64-bit target and
                 // stack pop. Intel SDM 093 Vol.1 §6.4.7 specifies that the
                 // operand-size prefix is ignored for near branches.
+                if prefixes.group1 == Some(0xf0) {
+                    return Err(DecodeError::Invalid {
+                        opcode,
+                        length: self.length,
+                    });
+                }
                 if prefixes != Prefixes::default()
                     && prefixes
                         != (Prefixes {
@@ -14680,10 +14687,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                             ..Prefixes::default()
                         })
                     && !(prefix_count == 1
-                        && prefix_bytes[0] == 0xf3
+                        && matches!(prefixes.group1, Some(0xf2 | 0xf3))
+                        && Some(prefix_bytes[0]) == prefixes.group1
                         && prefixes
                             == (Prefixes {
-                                group1: Some(0xf3),
+                                group1: prefixes.group1,
                                 ..Prefixes::default()
                             }))
                 {
@@ -15266,7 +15274,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         first: u8,
         address_override: bool,
     ) -> Result<Instruction, DecodeError> {
-        let vex = if first == 0xc5 {
+        let mut vex = if first == 0xc5 {
             let b = self.byte()?;
             // C5: R=bit7 (inverted), vvvv=bits6:3 (inverted), L=bit2, pp=bits1:0. Map=0F, W=0.
             Vex {
@@ -15303,6 +15311,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1: (!(b1 >> 3)) & 0xf,
             }
         };
+        // In compatibility mode VEX extension bits do not name the R8–R15
+        // register banks. Keep reserved-vvvv validation against the encoded
+        // low nibble below, while using the architecturally visible registers
+        // for operands and effective-address decoding.
+        let reserved_src1 = vex.src1;
+        if self.context.mode == InstructionMode::Compatibility32 {
+            vex.re = true;
+            vex.x = true;
+            vex.b = true;
+            vex.src1 &= 7;
+        }
         let mut prefixes = vex.legacy_prefixes();
         prefixes.address_override = address_override;
         let opcode_byte = self.byte()?;
@@ -17175,7 +17194,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source,
             }
         } else if let Some(all) = zero_upper {
-            if src1 != 0 {
+            if reserved_src1 != 0 {
                 return Err(invalid(self.length));
             }
             Operation::VexZeroUpper { all }
@@ -17329,7 +17348,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Vptest
                     | VexCrossKind::Vtestps
                     | VexCrossKind::Vtestpd
-            ) && src1 != 0
+            ) && reserved_src1 != 0
             {
                 return Err(invalid(self.length));
             }
@@ -33641,7 +33660,6 @@ mod tests {
             &[0x48, 0xe8, 0, 0, 0, 0][..],
             &[0xf3, 0xe8, 0, 0, 0, 0][..],
             &[0x48, 0xc3][..],
-            &[0xf2, 0xc3][..],
             &[0xf3, 0xf3, 0xc3][..],
             &[0x66, 0xf3, 0xc3][..],
             &[0x2e, 0x66, 0xc3][..],
@@ -33688,10 +33706,15 @@ mod tests {
             assert_eq!(instruction.operand_size, OperandSize::Qword);
             assert_eq!(instruction.operation, Operation::Return { stack_adjust: 0 });
         }
-        let rep_ret = Memory::new(&[0xf3, 0xc3]).decode().unwrap();
-        assert_eq!(rep_ret.length, 2);
-        assert_eq!(rep_ret.operand_size, OperandSize::Qword);
-        assert_eq!(rep_ret.operation, Operation::Return { stack_adjust: 0 });
+        for bytes in [&[0xf2, 0xc3][..], &[0xf3, 0xc3][..]] {
+            let instruction = Memory::new(bytes).decode().unwrap();
+            assert_eq!(instruction.length, 2);
+            assert_eq!(instruction.operand_size, OperandSize::Qword);
+            assert_eq!(instruction.operation, Operation::Return { stack_adjust: 0 });
+        }
+
+        let mut locked = Memory::new(&[0xf0, 0xc3]);
+        assert!(matches!(locked.decode(), Err(DecodeError::Invalid { .. })));
     }
 
     #[test]
