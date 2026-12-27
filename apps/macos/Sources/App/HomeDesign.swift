@@ -10,6 +10,8 @@ private enum WindowsPreviewAsset {
 /// Shared colors and sizing for the Home window. Colors resolve against the current AppKit appearance and
 /// increase edge contrast when the user has enabled the accessibility contrast setting.
 enum DesktopStyle {
+    static let titlebarControlHeight: CGFloat = 28
+
     private static func color(light: NSColor, dark: NSColor, highContrast: Bool = false) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -38,6 +40,14 @@ enum DesktopStyle {
     static let radius: CGFloat = 12
     static let buttonRadius: CGFloat = 8
     static let gap: CGFloat = 16
+}
+
+private extension View {
+    func toolbarControl(width: CGFloat, height: CGFloat) -> some View {
+        frame(width: width, height: height)
+            .contentShape(Rectangle())
+            .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+    }
 }
 
 enum HomeMachineFilter: String, CaseIterable, Identifiable {
@@ -118,6 +128,10 @@ struct MachineToolbar: View {
     let machine: MachineController?
     @ObservedObject var library: LibraryModel
     @ObservedObject var tabs: MachineTabWorkspace
+    var controlHeight: CGFloat? = nil
+
+    private var primaryControlHeight: CGFloat { controlHeight ?? 40 }
+    private var secondaryControlHeight: CGFloat { controlHeight ?? 36 }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -129,12 +143,10 @@ struct MachineToolbar: View {
                     else if machine.allows(.pause) { machine.pause() }
                 } label: {
                     Image(systemName: machine.runState == .running ? "pause.fill" : "play.fill")
-                        .frame(width: 28, height: 26)
+                        .toolbarControl(width: 40, height: primaryControlHeight)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(machine.runState == .running ? DesktopStyle.paused : DesktopStyle.running)
-                .frame(width: 40, height: 40)
-                .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
                 .disabled(!(machine.allows(.start) || machine.allows(.resume) || machine.allows(.pause)))
                 .help(machine.runState == .running
                     ? AppLocalization.string("home.pause", defaultValue: "Pause")
@@ -148,17 +160,18 @@ struct MachineToolbar: View {
                         : AppLocalization.string("home.start", defaultValue: "Start"))
 
                 Button { library.confirmStop(machine) } label: {
-                    Image(systemName: "stop.fill").foregroundStyle(DesktopStyle.destructive).frame(width: 28, height: 26)
+                    Image(systemName: "stop.fill")
+                        .foregroundStyle(DesktopStyle.destructive)
+                        .toolbarControl(width: 40, height: primaryControlHeight)
                 }
                 .buttonStyle(.plain)
-                .frame(width: 40, height: 40)
-                .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
                 .disabled(!machine.allows(.stop))
                 .help(AppLocalization.string("home.stop", defaultValue: "Stop machine…"))
                 .accessibilityLabel(AppLocalization.string("home.stop", defaultValue: "Stop machine…"))
 
                 if machine.config?.machineProfile == .windowsX64 {
-                    USBToolbarButton(machine: machine, channel: machine.usbStorage, library: library, tabs: tabs)
+                    USBToolbarButton(machine: machine, channel: machine.usbStorage, library: library, tabs: tabs,
+                                     controlHeight: secondaryControlHeight)
                 }
                 if let transfer = machine.fileTransferText {
                     Menu {
@@ -168,10 +181,11 @@ struct MachineToolbar: View {
                                 Label(AppLocalization.string("home.transfer.cancel", defaultValue: "Cancel file transfer"), systemImage: "xmark.circle")
                             }
                         }
-                    } label: { Image(systemName: "arrow.up.doc").frame(width: 28, height: 26) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .frame(width: 36, height: 36)
-                    .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                    } label: {
+                        Image(systemName: "arrow.up.doc")
+                            .toolbarControl(width: 36, height: secondaryControlHeight)
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                     .help(transfer).accessibilityLabel(transfer)
                 }
                 Menu {
@@ -191,24 +205,25 @@ struct MachineToolbar: View {
                         Label(AppLocalization.string("home.back", defaultValue: "Back to Home"), systemImage: "square.grid.2x2")
                     }
                 } label: {
-                    Image(systemName: "ellipsis").frame(width: 28, height: 26)
+                    Image(systemName: "ellipsis")
+                        .toolbarControl(width: 36, height: secondaryControlHeight)
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                .frame(width: 36, height: 36)
-                .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                 .help(AppLocalization.string("home.more", defaultValue: "More actions"))
                 .accessibilityLabel(AppLocalization.string("home.more", defaultValue: "More actions"))
             } else {
                 Button { _ = library.presentOpenPanel() } label: {
-                    Image(systemName: "folder").frame(width: 28, height: 26)
+                    Image(systemName: "folder")
+                        .toolbarControl(width: 36, height: secondaryControlHeight)
                 }
-                .buttonStyle(.plain).frame(width: 36, height: 36).background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                .buttonStyle(.plain)
                 .help(AppLocalization.string("home.open", defaultValue: "Open machine"))
                 .accessibilityLabel(AppLocalization.string("home.open", defaultValue: "Open machine"))
                 Button { library.presentingCreate = true } label: {
-                    Image(systemName: "plus.rectangle.on.rectangle").frame(width: 28, height: 26)
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .toolbarControl(width: 36, height: secondaryControlHeight)
                 }
-                .buttonStyle(.plain).frame(width: 36, height: 36).background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                .buttonStyle(.plain)
                 .help(AppLocalization.string("home.create", defaultValue: "Create machine"))
                 .accessibilityLabel(AppLocalization.string("home.create", defaultValue: "Create machine"))
             }
@@ -239,20 +254,23 @@ private struct USBToolbarButton: View {
     let channel: USBStorageChannel?
     @ObservedObject var library: LibraryModel
     @ObservedObject var tabs: MachineTabWorkspace
+    let controlHeight: CGFloat
 
     @ViewBuilder
     var body: some View {
         if let channel {
-            USBAttachedToolbarButton(machine: machine, channel: channel, library: library, tabs: tabs)
+            USBAttachedToolbarButton(machine: machine, channel: channel, library: library, tabs: tabs,
+                                     controlHeight: controlHeight)
         } else {
-            Button {} label: { Image(systemName: "externaldrive").frame(width: 28, height: 26) }
-                .buttonStyle(.plain)
-                .foregroundStyle(DesktopStyle.secondary)
-                .frame(width: 36, height: 36)
-                .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
-                .disabled(true)
-                .help(AppLocalization.string("usb.menu", defaultValue: "USB storage…"))
-                .accessibilityLabel(AppLocalization.string("usb.menu", defaultValue: "USB storage…"))
+            Button {} label: {
+                Image(systemName: "externaldrive")
+                    .toolbarControl(width: 36, height: controlHeight)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(DesktopStyle.secondary)
+            .disabled(true)
+            .help(AppLocalization.string("usb.menu", defaultValue: "USB storage…"))
+            .accessibilityLabel(AppLocalization.string("usb.menu", defaultValue: "USB storage…"))
         }
     }
 }
@@ -262,6 +280,7 @@ private struct USBAttachedToolbarButton: View {
     @ObservedObject var channel: USBStorageChannel
     @ObservedObject var library: LibraryModel
     @ObservedObject var tabs: MachineTabWorkspace
+    let controlHeight: CGFloat
 
     var body: some View {
         Button {
@@ -269,12 +288,10 @@ private struct USBAttachedToolbarButton: View {
             DispatchQueue.main.async { library.pendingUSBStorage = machine }
         } label: {
             Image(systemName: channel.writable ? "externaldrive.badge.exclamationmark" : channel.state == .attached ? "externaldrive.badge.checkmark" : "externaldrive")
-                .frame(width: 28, height: 26)
+                .toolbarControl(width: 36, height: controlHeight)
         }
         .buttonStyle(.plain)
         .foregroundStyle(channel.writable ? DesktopStyle.paused : DesktopStyle.text)
-        .frame(width: 36, height: 36)
-        .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
         .disabled((machine.runState != .running && machine.runState != .paused) || channel.state == .failed)
         .help(channel.writable
             ? AppLocalization.format("home.usb.writable", defaultValue: "USB storage: %@, read and write", arguments: [channel.deviceName ?? ""])

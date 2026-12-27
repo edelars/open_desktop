@@ -604,8 +604,9 @@ private struct ChromeTitlebar: View {
                 Button { sidebarVisible.toggle() } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: DesktopStyle.titlebarControlHeight)
                         .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(AppLocalization.string(sidebarVisible ? "home.sidebar.hide" : "home.sidebar.show",
@@ -622,12 +623,13 @@ private struct ChromeTitlebar: View {
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: DesktopStyle.titlebarControlHeight)
                     .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .frame(width: 28, height: 28)
+            .frame(width: 28, height: DesktopStyle.titlebarControlHeight)
             .fixedSize()
             .accessibilityLabel(AppLocalization.string("Действия с вкладками", defaultValue: "Tab Actions"))
 
@@ -640,6 +642,7 @@ private struct ChromeTitlebar: View {
                         }
                         newTabButton
                     }
+                    .frame(height: 38)
                 }
                 .frame(height: 38)
                 .layoutPriority(1)
@@ -654,7 +657,8 @@ private struct ChromeTitlebar: View {
             }
             Spacer(minLength: 6)
             if let library = model.library, let tabs = model.workspace {
-                MachineToolbar(machine: model.machine, library: library, tabs: tabs)
+                MachineToolbar(machine: model.machine, library: library, tabs: tabs,
+                               controlHeight: DesktopStyle.titlebarControlHeight)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
@@ -680,7 +684,8 @@ private struct ChromeTitlebar: View {
                 Button { model.createMachine() } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 30, height: DesktopStyle.titlebarControlHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(AppLocalization.string("home.create", defaultValue: "Create machine"))
@@ -705,6 +710,7 @@ private struct ChromeTabButton: View {
                     Text(tab.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
                     Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -723,7 +729,7 @@ private struct ChromeTabButton: View {
             .help(AppLocalization.format("tabs.accessibility.close", defaultValue: "Close tab %@", arguments: [tab.title]))
         }
         .padding(.horizontal, 12)
-        .frame(width: tab.isWelcome ? 142 : 176, height: 32)
+        .frame(width: tab.isWelcome ? 142 : 176, height: DesktopStyle.titlebarControlHeight)
         .background(selected ? DesktopStyle.selection : (hovered ? DesktopStyle.surface : .clear),
                     in: RoundedRectangle(cornerRadius: 10))
         .onHover { hovered = $0 }
