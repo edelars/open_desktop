@@ -1,0 +1,139 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29603,6 +29603,136 @@
+ 
+ #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+ #[test]
++fn object_remover_cached_packed_chain_rechecks_rounding_mode_and_state() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1, producing sticky PE
++        0x0f, 0x10, 0x23, // MOVUPS xmm4,[rbx]
++        0x0f, 0x58, 0xe5, // ADDPS xmm4,xmm5
++        0xeb, 0x00, // direct branch bounds the block
++    ];
++    let prepare = |machine: &mut Machine| {
++        machine.code(CODE, &code);
++        machine.code(DATA, &0x3f80_0000u32.to_le_bytes().repeat(4));
++        machine.sse(0x26);
++        machine.fp_sse_declared = true;
++        machine.state.gpr[RBX as usize] = DATA;
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x3380_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[5] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++    };
++    let mut reference = Machine::user(0xa26);
++    let mut turbo = Machine::user(0xa26);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let initial_state = reference.state.clone();
++    let initial_fp = reference.fp.clone();
++    let initial_defined = reference.defined;
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++
++    for (mxcsr, expected_general) in [(0x9fc0, 0), (0x1f80, 0), (0x3f80, 1)] {
++        reference.state = initial_state.clone();
++        turbo.state = initial_state.clone();
++        reference.fp = initial_fp.clone();
++        turbo.fp = initial_fp.clone();
++        reference.defined = initial_defined;
++        turbo.defined = initial_defined;
++        reference.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++        turbo.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++
++        let left = run_reference(&mut reference, 4);
++        let before_retired = engine.get().stats.retired;
++        let before_general = engine.get().stats.general_steps;
++        packed_pair_host_state(0, true);
++        let right = run_turbo(&mut turbo, engine.get(), 4);
++        packed_pair_host_state(0, false);
++
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(right.instructions_executed, 4, "MXCSR {mxcsr:#x}");
++        assert_eq!(
++            engine.get().stats.general_steps - before_general,
++            expected_general,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_ne!(
++            turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20,
++            0,
++            "the initial inexact ADDPS must preserve sticky PE for MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(
++            turbo.fp.as_ref().unwrap().sse.mxcsr & !0x3f,
++            mxcsr & !0x3f,
++            "MXCSR controls changed unexpectedly"
++        );
++        if mxcsr == 0x3f80 {
++            // The hinted entry replays once; the next RIP may get an unhinted cached block.
++            assert!(engine.get().stats.compiled_blocks <= 2);
++        } else {
++            assert_eq!(engine.get().stats.compiled_blocks, 1);
++        }
++        assert_eq!(
++            engine.get().stats.retired - before_retired,
++            4 - expected_general
++        );
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_fresh_loaded_admission_matches_after_mxcsr_switch() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1 under MXCSR 9fc0
++        0x0f, 0xae, 0x53, 0x20, // LDMXCSR [rbx+20h]
++        0x0f, 0x58, 0xc0, // ADDPS xmm0,xmm0 under the newly loaded MXCSR
++        0xeb, 0x00, // direct branch ends the user block
++    ];
++    for host_fpsr in [0, 0x10] {
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &code);
++            machine.sse(0x25);
++            machine.fp_sse_declared = true;
++            machine.state.gpr[RBX as usize] = DATA;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++            fp.sse.xmm[1] = 0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++            put(&machine.bus, DATA + 0x20, &0x1f80u32.to_le_bytes());
++        };
++        let mut reference = Machine::user(0xa25);
++        let mut turbo = Machine::user(0xa25);
++        prepare(&mut reference);
++        prepare(&mut turbo);
++        let left = run_reference(&mut reference, 4);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        packed_pair_host_state(host_fpsr, true);
++        let right = run_turbo(&mut turbo, engine.get(), 4);
++        packed_pair_host_state(host_fpsr, false);
++
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "host FPSR {host_fpsr:#x}"
++        );
++        assert_eq!(right.instructions_executed, 4);
++        // A pending host IXC with guest PE clear takes the native packed slow environment path.
++        assert_eq!(engine.get().stats.retired, 4);
++        assert_eq!(engine.get().stats.general_steps, 0);
++        assert_eq!(engine.get().stats.compiled_blocks, 1);
++        assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, 0x1f80);
++        let expected_xmm: [u8; 16] = 0x40c0_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected_xmm);
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
+ fn object_remover_packed_fast_and_replay_restore_host_fp_state() {
+     let _restore = PackedHostFpRestore::capture();
+     for (lhs, host_fpcr, host_fpsr, expected_native) in [

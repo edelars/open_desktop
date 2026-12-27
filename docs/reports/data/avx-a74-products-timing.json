@@ -1,0 +1,758 @@
+{
+  "purpose": "Local Debian CPL3 packed AVX2 loop only. Durations use host COM1 receipt times, not guest time. First and warm refer to successive calls to the same guest function in one boot.",
+  "cpu": "Apple M3 Max",
+  "host_ram_gib": 36,
+  "os": "macOS 26.7.4",
+  "rustc": "1.99.0",
+  "build": "cargo build --offline --release -p od-runner",
+  "profile": "Jn versus Jm. Same guest and CPUID. VPMOVSXBD m64, VPMULLD reg and m256, VPBROADCASTD from XMM. Twelve loop instructions plus one broadcast per phase.",
+  "inputs_sha256": {
+    "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "guest_inputs": {
+      "esp.raw": "5f9d3a7fd4e29aed18e7a5e16a017798b5237b0ab11aa66520962ae47317bcab",
+      "init": "eff514a816336da36458544734d073037362b552c1ddf235480b3fed4e7f9061",
+      "init.c": "fec78cc67e1566d6b58647582302ec50b955f54deaac8fc66fa80758644ef9e2",
+      "initrd.img": "9fd351788f8fde6e56e3a37959dbd3d34c09d3126478f577ae9a0870be0430d5",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "runner_a": "6c9457e5d16e5fb82dfcc7f81a50a1b9c88da4aa89bb7fb390a3b30fbe8c12e8",
+    "runner_b": "ad2941cea2ecad5559bd0cea33ecbd7141134902a15ff96e1eb6cf62ea65ba49"
+  },
+  "driver_sha256": "5dbbab4c76037ab23c13c7eaa6843834fd3002eee5aa59332e7b1f4a0be92780",
+  "recipe_sha256": "099c0d7d6cb5381daf0d20803a570a91c47b0a2c7462b3c80e83295342e1817e",
+  "vcpus": 4,
+  "workers": 1,
+  "affinity": 0,
+  "memory_order": "TSO",
+  "quantum_instructions": 65536,
+  "ram_mib": 2048,
+  "uid": 501,
+  "real_uid": 501,
+  "nice": -5,
+  "sleep_between_polls_s": 0.0005,
+  "boot": "Fresh boot per point, no RIP instrumentation. A=Jn, B=Jm. control3 is a separate baseline. Consecutive AB or BA are pairs within the four balanced series.",
+  "phases_same_rip": true,
+  "markers": [
+    "PACKED phase=first begin",
+    "PACKED phase=first end",
+    "PACKED phase=warm begin",
+    "PACKED phase=warm end",
+    "PACKED result phase=first hash=0x58727805bea22d1a",
+    "PACKED result phase=warm hash=0x58727805bea22d1a",
+    "PACKED PASS"
+  ],
+  "rows": [
+    {
+      "series": "control3",
+      "index": 1,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6484055829932913,
+        7.426691625034437,
+        7.426691625034437,
+        13.205965665983967,
+        13.209082458051853,
+        13.209082458051853,
+        13.209082458051853
+      ],
+      "console_sha256": "c19dc32884f6a68d44a7394930e3376cc6f3c8f5da09d42ff1c3b78484d6ab50",
+      "peak_rss_bytes": 2496610304,
+      "boot_wall_seconds": 13.252459291019477,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.778286042041145,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3515181865,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.779274040949531
+    },
+    {
+      "series": "control3",
+      "index": 2,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.7337993750115857,
+        7.614997999975458,
+        7.61577987507917,
+        13.489826792036183,
+        13.492923417012207,
+        13.492923417012207,
+        13.492923417012207
+      ],
+      "console_sha256": "be714d54692c333ee351a4ed463ef1359ea95de33ca4ee04cd0abc4c4aa67ce5",
+      "peak_rss_bytes": 2450653184,
+      "boot_wall_seconds": 13.537392750033177,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.881198624963872,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3515824277,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.874046916957013
+    },
+    {
+      "series": "control3",
+      "index": 3,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.7297516249818727,
+        7.624001583899371,
+        7.624001583899371,
+        13.467432125005871,
+        13.47055966698099,
+        13.47055966698099,
+        13.471343084005639
+      ],
+      "console_sha256": "d3aa4fe0783e40de23a852aed53b07d4ee03e2e5b9eeb855a6f432dbdb6f28e5",
+      "peak_rss_bytes": 2532098048,
+      "boot_wall_seconds": 13.516590083949268,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.894249958917499,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3517476117,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.8434305411065
+    },
+    {
+      "series": "abba1",
+      "index": 1,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6422430840320885,
+        7.46022841706872,
+        7.46022841706872,
+        13.299922166974284,
+        13.303026542067528,
+        13.303026542067528,
+        13.303026542067528
+      ],
+      "console_sha256": "1615aee0302c4c4b745f6266d664495e1b3660b9f41a977e86ca65c862400d71",
+      "peak_rss_bytes": 2535522304,
+      "boot_wall_seconds": 13.343505416996777,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.817985333036631,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3402316637,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.839693749905564
+    },
+    {
+      "series": "abba1",
+      "index": 2,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.669511166983284,
+        1.6819591249804944,
+        1.6819591249804944,
+        1.694391791941598,
+        1.6975012499606237,
+        1.6975012499606237,
+        1.6975012499606237
+      ],
+      "console_sha256": "654e30dfc5e3d7d0156c2dc8adf85c237e1862de7d5e88064b8ab536d4f40c84",
+      "peak_rss_bytes": 2516533248,
+      "boot_wall_seconds": 1.7386491670040414,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 0.012447957997210324,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3319189918,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012432666961103678
+    },
+    {
+      "series": "abba1",
+      "index": 3,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6630567500833422,
+        1.6762615001061931,
+        1.6762615001061931,
+        1.6892575829988346,
+        1.6915934170829132,
+        1.6923814580077305,
+        1.6923814580077305
+      ],
+      "console_sha256": "a8dac6923b9ca35ada3596620c4d294e80a076cc52a2c6b83cfd4af880bcff9a",
+      "peak_rss_bytes": 2517745664,
+      "boot_wall_seconds": 1.7314730420475826,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 0.01320475002285093,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3377945297,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012996082892641425
+    },
+    {
+      "series": "abba1",
+      "index": 4,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6356120830168948,
+        7.411452499916777,
+        7.411452499916777,
+        13.141068249940872,
+        13.144075333024375,
+        13.144075333024375,
+        13.144075333024375
+      ],
+      "console_sha256": "d1e2290c6b014b5c2417885e9d485d692865056cbc91e30d14b88eab7c7323aa",
+      "peak_rss_bytes": 2515353600,
+      "boot_wall_seconds": 13.186190166976303,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.775840416899882,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3350987934,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.729615750024095
+    },
+    {
+      "series": "baab1",
+      "index": 1,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6491026249714196,
+        1.6615212500328198,
+        1.6615212500328198,
+        1.6739488750463352,
+        1.6770675830775872,
+        1.6770675830775872,
+        1.6770675830775872
+      ],
+      "console_sha256": "8f39b9a6f36deb0ce90102b7d715a333a98743e1de7304b2f96486ff56d5e78f",
+      "peak_rss_bytes": 2516631552,
+      "boot_wall_seconds": 1.7159922500140965,
+      "cpl3_retired": {
+        "0": 30756706,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.012418625061400235,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3411937191,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012427625013515353
+    },
+    {
+      "series": "baab1",
+      "index": 2,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.652721333084628,
+        7.553464792086743,
+        7.553464792086743,
+        13.424119667033665,
+        13.426467667100951,
+        13.427243292098865,
+        13.427243292098865
+      ],
+      "console_sha256": "1e850b5aefd502c8412f58940f319614757d38f79a1539f34b3ffde7112635d3",
+      "peak_rss_bytes": 2495692800,
+      "boot_wall_seconds": 13.466165417106822,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.900743459002115,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3558365303,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.870654874946922
+    },
+    {
+      "series": "baab1",
+      "index": 3,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6673661660170183,
+        7.458987916004844,
+        7.458987916004844,
+        13.225495708058588,
+        13.227840916020796,
+        13.228626625030302,
+        13.228626625030302
+      ],
+      "console_sha256": "0642e3f696ad046f668b38fe3b35b4d8854c67207ed684afbc1b4df451690f61",
+      "peak_rss_bytes": 2472263680,
+      "boot_wall_seconds": 13.269848416093737,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.791621749987826,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3417020702,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.766507792053744
+    },
+    {
+      "series": "baab1",
+      "index": 4,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6987293750280514,
+        1.7118351249955595,
+        1.7118351249955595,
+        1.7240967090474442,
+        1.7270688340067863,
+        1.7278543340507895,
+        1.7278543340507895
+      ],
+      "console_sha256": "8f2d7fdc46bb08f7a93a2122b18f13bf9debee4867600ef09f84f59b72399fad",
+      "peak_rss_bytes": 2479865856,
+      "boot_wall_seconds": 1.7703352089738473,
+      "cpl3_retired": {
+        "0": 30756706,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.013105749967508018,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3180496450,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.01226158405188471
+    },
+    {
+      "series": "abba2",
+      "index": 1,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.699359083082527,
+        7.587595042074099,
+        7.587595042074099,
+        13.404050917015411,
+        13.406378125073388,
+        13.407154125045054,
+        13.407154125045054
+      ],
+      "console_sha256": "35d8e871d14fd392bef9f23f5784f50c1134baf20c55e1ba7b9cbbf4bfe7ca73",
+      "peak_rss_bytes": 2499198976,
+      "boot_wall_seconds": 13.445188958081417,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.888235958991572,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3332296260,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.816455874941312
+    },
+    {
+      "series": "abba2",
+      "index": 2,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6750032079871744,
+        1.6874689999967813,
+        1.6874689999967813,
+        1.6998710420448333,
+        1.7029912499710917,
+        1.703779041999951,
+        1.703779041999951
+      ],
+      "console_sha256": "16e1b83ee1e595d4383c5dcf0a0f2456de574d4635eb2199cf5f246b0b2026a2",
+      "peak_rss_bytes": 2481635328,
+      "boot_wall_seconds": 1.742681207950227,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.012465792009606957,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3240536033,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012402042048051953
+    },
+    {
+      "series": "abba2",
+      "index": 3,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6953127500601113,
+        1.7077589590335265,
+        1.7077589590335265,
+        1.7201577090891078,
+        1.7224922090535983,
+        1.7224922090535983,
+        1.7224922090535983
+      ],
+      "console_sha256": "34d438acca84480b7ee0d7e9f5a2a79601607367c201538d3481614815a0e0fb",
+      "peak_rss_bytes": 2479046656,
+      "boot_wall_seconds": 1.7629609589930624,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.012446208973415196,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3236907855,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012398750055581331
+    },
+    {
+      "series": "abba2",
+      "index": 4,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.651393083971925,
+        7.42987200000789,
+        7.42987200000789,
+        13.188120291917585,
+        13.19124383397866,
+        13.19124383397866,
+        13.19124383397866
+      ],
+      "console_sha256": "632860fdbe55decd8ee1919e7311829dee1c52943091569da87b7ff723fb0bb6",
+      "peak_rss_bytes": 2517778432,
+      "boot_wall_seconds": 13.229364291997626,
+      "cpl3_retired": {
+        "0": 30756706,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.778478916035965,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3384970388,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.758248291909695
+    },
+    {
+      "series": "baab2",
+      "index": 1,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.6611607499653473,
+        1.6735719579737633,
+        1.6735719579737633,
+        1.6852105000289157,
+        1.6875331669580191,
+        1.6875331669580191,
+        1.6875331669580191
+      ],
+      "console_sha256": "393907e40cc8195fa4acd4f9d05fddbd05b357542afb257913f944d823c2d6bd",
+      "peak_rss_bytes": 2488385536,
+      "boot_wall_seconds": 1.7278988329926506,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.012411208008415997,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3316024970,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.011638542055152357
+    },
+    {
+      "series": "baab2",
+      "index": 2,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6732750410446897,
+        7.472120083053596,
+        7.472120083053596,
+        13.255433415994048,
+        13.257819291087799,
+        13.258605083101429,
+        13.258605083101429
+      ],
+      "console_sha256": "611a75e2324eb09dad15fb4baaf3967ddb91930509d6cb850e2a96c8cb64879c",
+      "peak_rss_bytes": 2448195584,
+      "boot_wall_seconds": 13.298238625051454,
+      "cpl3_retired": {
+        "0": 30756620,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.798845042008907,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3430901419,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.783313332940452
+    },
+    {
+      "series": "baab2",
+      "index": 3,
+      "build": "Jn",
+      "receipt_seconds": [
+        1.6712308339774609,
+        7.50655137503054,
+        7.50655137503054,
+        13.284614542033523,
+        13.287730250041932,
+        13.287730250041932,
+        13.287730250041932
+      ],
+      "console_sha256": "b351d3baebef9974b8322424db4823504120e38e7c68a7a9bf756ae63c1316fb",
+      "peak_rss_bytes": 2517270528,
+      "boot_wall_seconds": 13.328178750001825,
+      "cpl3_retired": {
+        "0": 30756706,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.835320541053079,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3323987134,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.778063167002983
+    },
+    {
+      "series": "baab2",
+      "index": 4,
+      "build": "Jm",
+      "receipt_seconds": [
+        1.679448917042464,
+        1.6918853330425918,
+        1.6918853330425918,
+        1.704301958088763,
+        1.707419833051972,
+        1.707419833051972,
+        1.707419833051972
+      ],
+      "console_sha256": "1eba71e9f9fdc5ef7336f1d20ffe2bec353b3648beaa87fe60cb8a96ad663fb0",
+      "peak_rss_bytes": 2482470912,
+      "boot_wall_seconds": 1.749538042000495,
+      "cpl3_retired": {
+        "0": 30756706,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.012436416000127792,
+      "loop_iterations_per_phase": 1000000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 12000001,
+      "retired": 3406093627,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.012416625046171248
+    }
+  ],
+  "summary": {
+    "first_seconds": {
+      "control": [
+        5.778286042041145,
+        5.881198624963872,
+        5.894249958917499
+      ],
+      "Jn": {
+        "min": 5.775840416899882,
+        "median": 5.808415187522769,
+        "max": 5.900743459002115
+      },
+      "Jm": {
+        "min": 0.012411208008415997,
+        "median": 0.01244708348531276,
+        "max": 0.01320475002285093
+      },
+      "median_change_percent": -99.78570603024298,
+      "paired_change_percent": [
+        -99.78604349642262,
+        -99.77137959033261,
+        -99.78954134936244,
+        -99.77371191467165,
+        -99.7882932664991,
+        -99.78461098233178,
+        -99.78597103529229,
+        -99.7868769005467
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    },
+    "warm_seconds": {
+      "control": [
+        5.779274040949531,
+        5.874046916957013,
+        5.8434305411065
+      ],
+      "Jn": {
+        "min": 5.729615750024095,
+        "median": 5.780688249971718,
+        "max": 5.870654874946922
+      },
+      "Jm": {
+        "min": 0.011638542055152357,
+        "median": 0.0124093335471116,
+        "max": 0.012996082892641425
+      },
+      "median_change_percent": -99.78533120952903,
+      "paired_change_percent": [
+        -99.78710070264721,
+        -99.77317706003956,
+        -99.78830939174179,
+        -99.78736551663415,
+        -99.78677665033989,
+        -99.7846784399172,
+        -99.79875650193702,
+        -99.78510748866368
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    },
+    "peak_rss_bytes": {
+      "control": [
+        2496610304,
+        2450653184,
+        2532098048
+      ],
+      "Jn": {
+        "min": 2448195584,
+        "median": 2507276288.0,
+        "max": 2535522304
+      },
+      "Jm": {
+        "min": 2479046656,
+        "median": 2485428224.0,
+        "max": 2517745664
+      },
+      "median_change_percent": -0.8713863767055297,
+      "paired_change_percent": [
+        -0.7489208819044173,
+        0.095098518156652,
+        0.8389955686853766,
+        0.3074985917359753,
+        -0.7027710946053141,
+        -1.5383313919816752,
+        1.6416152476811263,
+        -1.382434490568985
+      ],
+      "paired_wins": 4,
+      "below_best_baseline": 0
+    },
+    "boot_wall_seconds": {
+      "control": [
+        13.252459291019477,
+        13.537392750033177,
+        13.516590083949268
+      ],
+      "Jn": {
+        "min": 13.186190166976303,
+        "median": 13.31320868752664,
+        "max": 13.466165417106822
+      },
+      "Jm": {
+        "min": 1.7159922500140965,
+        "median": 1.7406651874771342,
+        "max": 1.7703352089738473
+      },
+      "median_change_percent": -86.92527678088611,
+      "paired_change_percent": [
+        -86.97007186140627,
+        -86.86904238356952,
+        -87.25700897870915,
+        -86.65896434184752,
+        -87.03862613323285,
+        -86.67388001357354,
+        -87.00655867508947,
+        -86.87339001962098
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    }
+  }
+}

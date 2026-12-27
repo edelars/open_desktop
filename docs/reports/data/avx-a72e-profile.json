@@ -1,0 +1,111 @@
+{
+  "base_revision": "d6d50b5",
+  "profile": "windows",
+  "inputs_sha256": {
+    "init": "3c240c47de678ddd87efef44c24fc17e4df3e52634de764d6fa1f4d412cfc177",
+    "init.c": "90fa3153dcfb7c6eae82e3c7b7eda124ae05f71478dfa0eb2b236a5c55d2c305",
+    "initrd.img": "37548e90c88dcfb4a43364015338dffe18b0b40ab84085e7000de8df815cebd3",
+    "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "esp.raw": "d772e8e9ad256b883839eea31dc5540ca02e23e3e8bb84fde2d5d54f12371be9",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "runs": [
+    {
+      "sample": "A2",
+      "build": "baseline",
+      "runner_sha256": "d60180d469874d4278133a50deece965417c875c6315a9f22fe8cfb9654c7abc",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3247467882,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3E983203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000240",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK FAIL",
+        "MOVBE SELFTEST SKIP",
+        "RESULT FAIL"
+      ]
+    },
+    {
+      "sample": "B3",
+      "build": "MOVBE before XSAVE repair",
+      "runner_sha256": "a9ecc17f08c5bebe762bcb2a070fec2800132009df8c537c2ff5d5ffe2d21773",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3047273196,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000240",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK FAIL",
+        "MOVBE SELFTEST PASS",
+        "RESULT FAIL"
+      ]
+    },
+    {
+      "sample": "C",
+      "build": "MOVBE with XSAVE repair",
+      "runner_sha256": "3a067128cefee2fa61b393d829d0cfd63cef7a20d5074a8847eaf06b61697a2f",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3637615484,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000340",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK PASS",
+        "MOVBE SELFTEST PASS",
+        "RESULT PASS"
+      ]
+    },
+    {
+      "sample": "D",
+      "build": "VEX element transfers, VMOVQ, VNNI and Turbo opcode 52 recheck",
+      "runner_sha256": "d6054b7b4890c99400040984f085d77be742d2a28b684ba64f33eff32735110d",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3218987747,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000340",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK PASS",
+        "MOVBE SELFTEST PASS",
+        "RESULT PASS"
+      ]
+    }
+  ]
+}

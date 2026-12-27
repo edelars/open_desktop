@@ -1,0 +1,168 @@
+{
+  "purpose": "Packaged Windows runner. Four-vCPU Linux CPL3 test on the Windows profile. This does not test Windows or measure elapsed time.",
+  "inputs_sha256": {
+    "init.c": "d0fcbbb6eb269168162a4acc30436792ca5aee9e10dedae2ba91f7424a9dd757",
+    "init": "b637abf9fd34b0b7fcf6a2fe509be1276caaab6362ac515723da4cf28b29ee4f",
+    "initrd.img": "f06d3749944f395c418bf5e3e9a0122459449caa238136b74436570e3ec4db48",
+    "esp.raw": "284f6931db58976345605a06bd0339d2f208b2272fb916b8d0f14237ef10f168",
+    "seed.nv": "46a3d5f370ff6b60eb964f8068298aaa13de5020fadacc5a2dd3cf4902760a02",
+    "prepare.py": "4b2775244bcafa4b7c5436ccde6547229b2672531cd2ce9180dd9e4bdbeac69b",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "avx-a73-xsave.c.txt": "3b1788abc2e206b590a6662c018d4d3b37b28a278194f4d2a0f96a784d32a506",
+    "avx-a73-candidate.c.txt": "1904b034ff7148ce086154ad872d10d0158c4faba52e781656614612a60c9ae1"
+  },
+  "firmware_sha256": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+  "build": "cargo build --release --locked --offline -p od-runner --features od-runner/s8-20-nvme-fixture --target-dir target/install-fixture",
+  "runs": [
+    {
+      "build": "W",
+      "runner_sha256": "13d816ea25b338a282c738537446f8235c93b3d4531c38a5e0bab6a5b26a6a95",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "retired": 3212666216,
+      "cpl3_retired_by_vcpu": [
+        17905,
+        17905,
+        19588,
+        18212
+      ],
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "com1_sha256": "b109c6465494ddc8572eaa664949fc9ae6f28f2a3415f0d3a6ed8f2a1e9124e7",
+      "records": [
+        "OD-AVX CPUID.MAX=0x0000000D",
+        "OD-AVX CPUID.1.ECX=0x3ED83203",
+        "OD-AVX CPUID.7.0.EBX=0x20000128",
+        "OD-AVX CPUID.7.1.EAX=0x00000010",
+        "OD-AVX CPUID.D.0.EAX=0x00000007",
+        "OD-AVX CPUID.D.0.EBX=0x00000340",
+        "OD-AVX CPUID.D.0.ECX=0x00000340",
+        "OD-AVX XGETBV.0=0x0000000000000007",
+        "OD-AVX FEATURE-CHECK PASS",
+        "OD-AVX XSAVE CPU=0x00000000 ACTUAL=0x00000000 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000001 ACTUAL=0x00000001 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000002 ACTUAL=0x00000002 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000003 ACTUAL=0x00000003 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX CANDIDATE CPU=0x00000000 ACTUAL=0x00000000 C1=0x3ED83203 EBX=0x20000128 EAX=0x00000010 XCR0=0x0000000000000007 PASS",
+        "OD-AVX CANDIDATE CPU=0x00000001 ACTUAL=0x00000001 C1=0x3ED83203 EBX=0x20000128 EAX=0x00000010 XCR0=0x0000000000000007 PASS",
+        "OD-AVX CANDIDATE CPU=0x00000002 ACTUAL=0x00000002 C1=0x3ED83203 EBX=0x20000128 EAX=0x00000010 XCR0=0x0000000000000007 PASS",
+        "OD-AVX CANDIDATE CPU=0x00000003 ACTUAL=0x00000003 C1=0x3ED83203 EBX=0x20000128 EAX=0x00000010 XCR0=0x0000000000000007 PASS",
+        "OD-AVX MOVBE SELFTEST PASS",
+        "OD-AVX RESULT PASS"
+      ],
+      "sidecar_sha256": "cec206a474290f572638ff1f6e3c7e8116388f222c889befaa2baaf1ce7cc463",
+      "capture": {
+        "candidate_count": 13,
+        "capture_status": "captured",
+        "diagnostic_only": true,
+        "elf_sha256": "b637abf9fd34b0b7fcf6a2fe509be1276caaab6362ac515723da4cf28b29ee4f",
+        "load_bias": "0x0",
+        "load_bias_status": "runtime_bytes_verified",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "pairs": 52,
+      "overflowed": false,
+      "counts_per_vcpu_identical": [
+        {
+          "form_tag": "vpmovsxbd-xmm",
+          "elf_vaddr": "0x38003317",
+          "expected_bytes": "c4e27921c1",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "form_tag": "vpmovsxbd-ymm",
+          "elf_vaddr": "0x38003368",
+          "expected_bytes": "c4e27d21c1",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "form_tag": "vpmovsxdq-ymm",
+          "elf_vaddr": "0x380033b8",
+          "expected_bytes": "c4e27d25c1",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "form_tag": "vpmulld-ymm",
+          "elf_vaddr": "0x38003411",
+          "expected_bytes": "c4e27540c2",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpmuldq-ymm",
+          "elf_vaddr": "0x38003461",
+          "expected_bytes": "c4e27528c2",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpsllvd-ymm",
+          "elf_vaddr": "0x380034b1",
+          "expected_bytes": "c4e27547c2",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpbroadcastd-ymm",
+          "elf_vaddr": "0x380034f8",
+          "expected_bytes": "c4e27d58c1",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vperm2i128-ymm",
+          "elf_vaddr": "0x38003544",
+          "expected_bytes": "c4e37546c221",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vinserti128-ymm",
+          "elf_vaddr": "0x38003591",
+          "expected_bytes": "c4e37538ca01",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpdpbusd-ymm",
+          "elf_vaddr": "0x3800374e",
+          "expected_bytes": "c4e26d50cb",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpdpbusds-ymm",
+          "elf_vaddr": "0x380037a4",
+          "expected_bytes": "c4e26d51cb",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpdpwssd-ymm",
+          "elf_vaddr": "0x380039c6",
+          "expected_bytes": "c4e26d52cb",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "form_tag": "vpdpwssds-ymm",
+          "elf_vaddr": "0x38003a22",
+          "expected_bytes": "c4e26d53cb",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        }
+      ]
+    }
+  ]
+}

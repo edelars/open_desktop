@@ -1,0 +1,64 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -33646,3 +33646,61 @@
+         }
+     }
+ }
++// Insert this test into crates/od-machine/src/turbo/tests.rs for the OR29 trial.
++// It uses the existing interpreter-vs-Turbo `run_program_user_at_order` oracle.
++#[test]
++fn user_relaxed_exit_pair_stores_match_interpreter_at_exact_budget_64() {
++    use super::MemoryOrder;
++
++    fn program(destinations: &[u8], terminator: bool) -> Vec<u8> {
++        let mut bytes = Vec::new();
++        for (index, &xmm) in destinations.iter().enumerate() {
++            // MOVAPS xmmN,xmm4/5: REX.R extends the destination register number.
++            let source = 4 + index as u8;
++            if xmm >= 8 {
++                bytes.push(0x44); // REX.R
++            }
++            bytes.extend_from_slice(&[0x0F, 0x28, 0xC0 | ((xmm & 7) << 3) | source]);
++        }
++        let count = destinations.len() + usize::from(terminator);
++        bytes.extend(std::iter::repeat(0x90).take(64 - count));
++        if terminator {
++            bytes.extend_from_slice(&[0xEB, 0x00]); // ordinary direct-branch terminator
++        }
++        bytes
++    }
++
++    for (case, destinations) in [
++        ("odd adjacent XMM1/2", &[1, 2][..]),
++        ("top adjacent XMM14/15", &[14, 15][..]),
++        ("gap keeps XMM1 and XMM3 separate", &[1, 3][..]),
++    ] {
++        for terminator in [false, true] {
++            let name = format!("{case}, terminator={terminator}");
++            let outcome = run_program_user_at_order(
++                &name,
++                0x0A29,
++                CODE + 0x600,
++                &program(destinations, terminator),
++                64,
++                MemoryOrder::Relaxed,
++            )
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            assert_eq!(outcome.retired, 64, "{name}: exact instruction budget");
++            assert_eq!(
++                outcome.stats.cpl3_retired, 64,
++                "{name}: generated user code"
++            );
++            let sse = &outcome.turbo.fp.as_ref().unwrap().sse;
++            assert_ne!(sse.xmm[4], sse.xmm[5], "{name}: source values must differ");
++            for (index, &xmm) in destinations.iter().enumerate() {
++                let source = 4 + index;
++                assert_eq!(
++                    sse.xmm[usize::from(xmm)],
++                    sse.xmm[source],
++                    "{name}, xmm{xmm}"
++                );
++            }
++        }
++    }
++}

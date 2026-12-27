@@ -1,0 +1,152 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6005,6 +6005,15 @@
+ }
+ 
+ impl<'e> Ctx<'e> {
++    fn emit_movbe_reverse(&mut self, size: OperandSize, reg: u32) {
++        match size {
++            OperandSize::Word => self.asm.emit(a64::rev16(reg, reg)),
++            OperandSize::Dword => self.asm.emit(a64::rev(false, reg, reg)),
++            OperandSize::Qword => self.asm.emit(a64::rev(true, reg, reg)),
++            OperandSize::Byte => unreachable!("MOVBE has no byte form"),
++        }
++    }
++
+     fn exit_before(&mut self) -> Label {
+         if let Some(label) = self.exit_here {
+             return label;
+@@ -8941,12 +8950,18 @@
+                 Operation::Mov {
+                     dst: Operand::Register(dst),
+                     src: Operand::Memory(mem),
++                }
++                | Operation::Movbe {
++                    to_register: true,
++                    register: dst,
++                    memory: mem,
+                 },
+                 _,
+             ) if matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
+                 && mem.size == dst.size()
+                 && insn.prefixes.group1.is_none()
+-                && !insn.prefixes.operand_override =>
++                && (!matches!(insn.operation, Operation::Mov { .. })
++                    || !insn.prefixes.operand_override) =>
+             {
+                 if mem.base == AddressBase::Register(dst.register()) {
+                     return None;
+@@ -9035,7 +9050,7 @@
+                 expected = next;
+                 continue;
+             }
+-            if kind == ScalarSpanKind::Gpr
++            if kind != ScalarSpanKind::Sse
+                 || !Self::scalar_span_prefixes_ok(insn, plan)
+                 || insn.prefixes.group1.is_some()
+             {
+@@ -9107,6 +9122,7 @@
+         mem: MemoryOperand,
+         gpr_dst: Option<RegisterView>,
+         preserve: LoadPreserve,
++        reverse: bool,
+     ) -> Option<Label> {
+         let kind = if gpr_dst.is_some() {
+             ScalarSpanKind::Gpr
+@@ -9134,12 +9150,19 @@
+         } else {
+             self.asm.cbz_to(true, 17, fallback);
+         }
+-        let hit_dst = gpr_dst.and_then(|view| self.full_dst(view)).unwrap_or(T0);
++        let hit_dst = if reverse {
++            T0
++        } else {
++            gpr_dst.and_then(|view| self.full_dst(view)).unwrap_or(T0)
++        };
+         self.scalar_load_span_hit(span.width, offset, hit_dst);
++        if reverse {
++            self.emit_movbe_reverse(mem.size, T0);
++        }
+         if let Some(view) = gpr_dst
+             && hit_dst == T0
+         {
+-            self.store_reg(T0, view, true);
++            self.store_reg(T0, view, mem.size == OperandSize::Dword);
+         }
+         self.asm.b_to(done);
+         self.asm.bind(fallback);
+@@ -9152,11 +9175,18 @@
+         width: u32,
+         gpr_dst: Option<RegisterView>,
+         preserve: LoadPreserve,
++        reverse: bool,
+     ) {
+-        let done = self.emit_scalar_load_hit(mem, gpr_dst, preserve);
++        let done = self.emit_scalar_load_hit(mem, gpr_dst, preserve, reverse);
+         if let Some(view) = gpr_dst {
+             self.segmented_address(&mem, mem.segment);
+-            self.gpr_mem_load_after_address(view, width);
++            if reverse {
++                self.load_mem(width, T0, &[]);
++                self.emit_movbe_reverse(mem.size, T0);
++                self.store_reg(T0, view, mem.size == OperandSize::Dword);
++            } else {
++                self.gpr_mem_load_after_address(view, width);
++            }
+         } else {
+             self.address(&mem, false);
+             self.load_mem_preserving(width, T0, &[], None, preserve);
+@@ -9843,6 +9873,7 @@
+                             } else {
+                                 LoadPreserve::None
+                             },
++                            false,
+                         );
+                         if width == 8 && !self.resident_xmm_loop {
+                             self.xmm_reload();
+@@ -9925,6 +9956,7 @@
+                     } else {
+                         LoadPreserve::None
+                     },
++                    false,
+                 );
+                 let home = Self::xmm_home(xmm);
+                 if zero_rest {
+@@ -15490,23 +15522,14 @@
+                 memory,
+             } => {
+                 let size = size_bytes(memory.size);
+-                self.segmented_address(&memory, memory.segment);
+                 if to_register {
+-                    self.load_mem(size, T0, &[]);
+-                } else {
+-                    self.load_reg(T0, register);
+-                }
+-                match memory.size {
+-                    OperandSize::Word => self.asm.emit(a64::rev16(T0, T0)),
+-                    OperandSize::Dword => self.asm.emit(a64::rev(false, T0, T0)),
+-                    OperandSize::Qword => self.asm.emit(a64::rev(true, T0, T0)),
+-                    OperandSize::Byte => unreachable!("MOVBE has no byte form"),
+-                }
+-                if to_register {
+-                    self.store_reg(T0, register, memory.size == OperandSize::Dword);
+-                } else {
+-                    self.store_mem_with(size, T0, &[], StoreMode::Plain);
++                    self.emit_scalar_load(memory, size, Some(register), LoadPreserve::None, true);
++                    return true;
+                 }
++                self.segmented_address(&memory, memory.segment);
++                self.load_reg(T0, register);
++                self.emit_movbe_reverse(memory.size, T0);
++                self.store_mem_with(size, T0, &[], StoreMode::Plain);
+                 true
+             }
+             Operation::Arithmetic { kind, dst, src } => self.alu(
+@@ -16410,6 +16433,7 @@
+                             size_bytes(mem.size),
+                             Some(d),
+                             LoadPreserve::None,
++                            false,
+                         );
+                     }
+                     (Operand::Memory(mem), Operand::Register(s)) => {

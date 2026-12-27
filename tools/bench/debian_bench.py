@@ -64,6 +64,10 @@ SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS = 3
 SECTION_WINDOW_SAMPLE_MAX_SECONDS = 30
 SECTION_WINDOW_SAMPLE_INTERVAL_MS = 1
 SAMPLE_TOOL = Path("/usr/bin/sample")
+GEEKBENCH_ELF_MANIFEST_KEYS = {
+    "geekbench_x86_64": "x86_64_sha256",
+    "geekbench_avx2": "avx2_sha256",
+}
 EXPECTED_GEEKBENCH_SECTIONS = (
     "Running File Compression",
     "Running Navigation",
@@ -107,6 +111,12 @@ ELF_MAP_LINE = re.compile(
     r"ELF_MAP status=captured pid=\d+ start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
     r"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{8}) "
     r"launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
+)
+SECTION_WINDOW_ELF_MAP_LINE = re.compile(
+    r"ELF_MAP status=captured pid=(\d+) start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
+    r"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{8}) "
+    r"launch=setarch-addr-no-randomize path=/opt/geekbench/(geekbench_x86_64|geekbench_avx2)"
+    r"(?: sha256=([0-9a-fA-F]{64}))?"
 )
 PC_SNAPSHOT_ELF_MAP_LINE = re.compile(
     r"ELF_MAP status=captured pid=(\d+) start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
@@ -372,12 +382,83 @@ def rip_hit_load_bias(spec_path: Path) -> int:
     return bias
 
 
+def expected_rip_hit_elf(artifacts_dir: Path, spec_path: Path) -> tuple[str, str]:
+    """Bind the spec ELF hash to one of the exact Geekbench payloads in the manifest."""
+    spec = json.loads(spec_path.read_text())
+    if not isinstance(spec, dict):
+        raise ValueError("spec root is not an object")
+    spec_digest = spec.get("elf_sha256")
+    if not isinstance(spec_digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", spec_digest):
+        raise ValueError("spec has no valid elf_sha256")
+    spec_digest = spec_digest.lower()
+    manifest = json.loads((artifacts_dir / "manifest.json").read_text())
+    geekbench = manifest.get("geekbench") if isinstance(manifest, dict) else None
+    if not isinstance(geekbench, dict):
+        raise ValueError("manifest has no geekbench object")
+    matches = []
+    for basename in GEEKBENCH_ELF_MANIFEST_KEYS:
+        digest = geekbench_payload_sha256(geekbench, basename)
+        if digest == spec_digest:
+            matches.append(basename)
+    if len(matches) != 1:
+        raise ValueError("spec elf_sha256 must match exactly one Geekbench ELF hash in manifest.json")
+    return matches[0], spec_digest
+
+
+def geekbench_payload_sha256(geekbench: dict, basename: str) -> str:
+    key = GEEKBENCH_ELF_MANIFEST_KEYS.get(basename)
+    if key is None:
+        raise ValueError(f"unsupported Geekbench ELF basename: {basename}")
+    digest = geekbench.get(key)
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise ValueError(f"manifest has no valid geekbench.{key}")
+    return digest.lower()
+
+
+def expected_geekbench_payload_sha256(artifacts_dir: Path, basename: str) -> str:
+    manifest = json.loads((artifacts_dir / "manifest.json").read_text())
+    geekbench = manifest.get("geekbench") if isinstance(manifest, dict) else None
+    if not isinstance(geekbench, dict):
+        raise ValueError("manifest has no geekbench object")
+    return geekbench_payload_sha256(geekbench, basename)
+
+
+def section_window_expected_elf(artifacts_dir: Path, basename: str) -> tuple[str | None, str]:
+    try:
+        return expected_geekbench_payload_sha256(artifacts_dir, basename), "manifest-verified"
+    except FileNotFoundError:
+        if basename == "geekbench_x86_64" and not (artifacts_dir / "manifest.json").exists():
+            return None, "legacy-unverified"
+        raise
+
+
 def rip_hit_guest_bias_arg(mode: str, bias: int | None = None) -> str:
     if mode not in ("geekbench-rip-hit", SECTION_WINDOW_MODE):
         return ""
     if bias is None:
         raise ValueError(f"{mode} requires a validated load_bias")
     return f"od.rip-hit-load-bias=0x{bias:x}"
+
+
+def rip_hit_guest_elf_args(mode: str, basename: str | None, digest: str | None) -> str:
+    if mode != "geekbench-rip-hit":
+        return ""
+    if basename not in ("geekbench_x86_64", "geekbench_avx2") or digest is None:
+        raise ValueError("geekbench-rip-hit requires a validated expected ELF")
+    return f"od.rip-hit-elf={basename} od.rip-hit-elf-sha256={digest}"
+
+
+def section_window_guest_elf_args(mode: str, basename: str | None, digest: str | None) -> str:
+    if mode != SECTION_WINDOW_MODE:
+        return ""
+    if basename not in ("geekbench_x86_64", "geekbench_avx2"):
+        raise ValueError("section-window requires a supported expected Geekbench ELF")
+    args = f"od.section-window-elf={basename}"
+    if digest is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("section-window expected ELF SHA-256 is invalid")
+        args += f" od.section-window-elf-sha256={digest}"
+    return args
 
 
 class SectionWindowObserver:
@@ -392,6 +473,7 @@ class SectionWindowObserver:
         self.sections: dict[str, list[str]] = {"Single-Core": [], "Multi-Core": []}
         self.object_detection: dict | None = None
         self.background_blur: dict | None = None
+        self.multi_asset_compression: dict | None = None
         self.on_multicore_section = on_multicore_section
         self.host_samples: list[dict] | None = None
 
@@ -438,6 +520,10 @@ class SectionWindowObserver:
                     if self.object_detection is not None:
                         self.invalid_order = True
                     self.object_detection = event
+                if self.active_section == "Multi-Core" and text == "Running Asset Compression":
+                    if self.multi_asset_compression is not None:
+                        self.invalid_order = True
+                    self.multi_asset_compression = event
                 elif self.active_section == "Multi-Core" and text == "Running Background Blur":
                     if self.object_detection is None or self.background_blur is not None:
                         self.invalid_order = True
@@ -464,6 +550,18 @@ class SectionWindowObserver:
                 self.background_blur["receipt_monotonic_ns"]
                 - self.object_detection["receipt_monotonic_ns"]
             )
+        multi_asset_elapsed = None
+        if (
+            sections_complete
+            and self.multi_asset_compression is not None
+            and self.object_detection is not None
+            and self.object_detection["receipt_monotonic_ns"]
+            >= self.multi_asset_compression["receipt_monotonic_ns"]
+        ):
+            multi_asset_elapsed = (
+                self.object_detection["receipt_monotonic_ns"]
+                - self.multi_asset_compression["receipt_monotonic_ns"]
+            )
         result = {
             "capture_status": "captured" if captured else "incomplete",
             "sections_complete": sections_complete,
@@ -473,6 +571,8 @@ class SectionWindowObserver:
             "object_detection": self.object_detection,
             "background_blur": self.background_blur,
             "elapsed_ns": elapsed,
+            "multi_asset_compression": self.multi_asset_compression,
+            "multi_asset_elapsed_ns": multi_asset_elapsed,
             "line_byte_offset": self.offset,
         }
         if self.host_samples is not None:
@@ -670,11 +770,17 @@ def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
         return True
 
 
-def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
+def elf_map_capture_status(
+    mode: str, lines: list[str], rip_hit_basename: str | None = None
+) -> str | None:
     if mode not in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE):
         return None
     for line in lines:
-        match = ELF_MAP_LINE.fullmatch(line)
+        match = (
+            rip_hit_elf_map_match(line, rip_hit_basename)
+            if mode == "geekbench-rip-hit"
+            else ELF_MAP_LINE.fullmatch(line)
+        )
         if match and int(match.group(2), 16) > int(match.group(1), 16):
             if int(match.group(3), 16) & ADDR_NO_RANDOMIZE:
                 return "captured"
@@ -773,16 +879,53 @@ def pc_snapshot_sidecar_status(
 
 
 def section_window_bias_status(lines: list[str]) -> str:
-    for line in lines:
-        match = ELF_MAP_LINE.fullmatch(line)
-        if not match:
-            continue
-        if int(match.group(2), 16) <= int(match.group(1), 16):
-            return "invalid-map-range"
-        if not (int(match.group(3), 16) & ADDR_NO_RANDOMIZE):
-            return "addr-no-randomize-not-set"
-        return "verified" if int(match.group(1), 16) == SECTION_WINDOW_LOAD_BIAS else "bias-mismatch"
-    return "not-captured"
+    status, mapping = section_window_elf_map_status(lines, "geekbench_x86_64", None)
+    return mapping.get("bias_status", status) if mapping is not None else status
+
+
+def section_window_elf_map_status(
+    lines: list[str], expected_basename: str, expected_sha256: str | None
+) -> tuple[str, dict | None]:
+    records = [line for line in lines if line.startswith("ELF_MAP ")]
+    if len(set(records)) > 1:
+        return "conflicting-map-records", None
+    if not records:
+        return "not-captured", None
+    match = SECTION_WINDOW_ELF_MAP_LINE.fullmatch(records[0])
+    if match is None:
+        return "invalid-map-record", None
+    pid, start, end, personality, basename, observed_sha256 = match.groups()
+    mapping = {
+        "pid": int(pid), "start": int(start, 16), "end": int(end, 16),
+        "personality": int(personality, 16), "basename": basename,
+        "path": f"/opt/geekbench/{basename}",
+        "sha256": observed_sha256.lower() if observed_sha256 else None,
+    }
+    if mapping["pid"] == 0:
+        return "invalid-pid", mapping
+    if basename != expected_basename:
+        return "path-mismatch", mapping
+    if mapping["end"] <= mapping["start"]:
+        return "invalid-map-range", mapping
+    if not mapping["personality"] & ADDR_NO_RANDOMIZE:
+        mapping["bias_status"] = "addr-no-randomize-not-set"
+        return "addr-no-randomize-not-set", mapping
+    mapping["bias_status"] = (
+        "verified" if mapping["start"] == SECTION_WINDOW_LOAD_BIAS else "bias-mismatch"
+    )
+    if mapping["bias_status"] != "verified":
+        return "bias-mismatch", mapping
+    if expected_sha256 is None:
+        return (
+            ("legacy-unverified", mapping)
+            if expected_basename == "geekbench_x86_64"
+            else ("sha256-missing", mapping)
+        )
+    if observed_sha256 is None:
+        return "sha256-missing", mapping
+    if observed_sha256.lower() != expected_sha256.lower():
+        return "sha256-mismatch", mapping
+    return "captured", mapping
 
 
 def section_window_diagnostic_complete(
@@ -806,7 +949,7 @@ def section_window_diagnostic_complete(
         and odbench_status is not None
         and reader_error is None
         and bias_status == "verified"
-        and elf_map_status == "captured"
+        and elf_map_status in ("captured", "legacy-unverified")
     )
 
 
@@ -842,13 +985,26 @@ def rip_hit_bias_status(args: argparse.Namespace, lines: list[str]) -> str | Non
         expected_bias = int(json.loads(args.rip_hit_spec.read_text())["load_bias"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         return f"invalid-spec:{error}"
+    basename = getattr(args, "rip_hit_elf_basename", None)
     for line in lines:
-        match = ELF_MAP_LINE.fullmatch(line)
+        match = rip_hit_elf_map_match(line, basename)
         if match and int(match.group(2), 16) > int(match.group(1), 16):
             if not int(match.group(3), 16) & ADDR_NO_RANDOMIZE:
                 return "addr-no-randomize-not-set"
             return "verified" if int(match.group(1), 16) == expected_bias else "bias-mismatch"
     return "not-captured"
+
+
+def rip_hit_elf_map_match(line: str, basename: str | None) -> re.Match | None:
+    if basename not in ("geekbench_x86_64", "geekbench_avx2"):
+        return None
+    path = re.escape(f"/opt/geekbench/{basename}")
+    return re.fullmatch(
+        rf"ELF_MAP status=captured pid=[1-9]\d* start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
+        rf"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{{8}}) "
+        rf"launch=setarch-addr-no-randomize path={path}",
+        line,
+    )
 
 
 def expected_geekbench_elf_sha256(artifacts_dir: Path) -> str:
@@ -966,7 +1122,7 @@ def firmware_runner_command(
         "--nvme-pci",
         "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
         "--com1-out", str(com1),
-        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live or args.mode in (SECTION_WINDOW_MODE, PC_SNAPSHOT_MODE) else []),
+        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live or args.mode in ("geekbench-rip-hit", SECTION_WINDOW_MODE, PC_SNAPSHOT_MODE) else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
         *(
@@ -1000,10 +1156,24 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     rip_bias_arg = rip_hit_guest_bias_arg(guest_mode, guest_bias)
     if rip_bias_arg:
         rip_bias_arg += " "
+    rip_elf_args = rip_hit_guest_elf_args(
+        guest_mode,
+        getattr(args, "rip_hit_elf_basename", None),
+        getattr(args, "rip_hit_elf_sha256", None),
+    )
+    section_elf_args = section_window_guest_elf_args(
+        guest_mode,
+        getattr(args, "section_window_elf", None),
+        getattr(args, "section_window_elf_sha256", None),
+    )
+    if rip_elf_args:
+        rip_elf_args += " "
+    if section_elf_args:
+        section_elf_args += " "
     cmdline = (
         "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 "
         f"initrd=\\EFI\\BOOT\\INITRD.IMG root=UUID={uuid} rw rootwait init=/bench/run.sh "
-        f"od.nonce=bench-{guest_mode} {rip_bias_arg}nokaslr"
+        f"od.nonce=bench-{guest_mode} {rip_bias_arg}{rip_elf_args}{section_elf_args}nokaslr"
     )
     sys.path.insert(0, str(ROOT / "tests" / "system"))
     import firmware_linux_uefi_efivars_acpi as efi
@@ -1116,6 +1286,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="geekbench-rip-hit only: exact ELF/RIP candidate JSON passed to the firmware runner",
     )
+    parser.add_argument(
+        "--section-window-elf",
+        choices=("geekbench_x86_64", "geekbench_avx2"),
+        default=None,
+        help=f"{SECTION_WINDOW_MODE} only: expected ELF selected by the ordinary Geekbench launcher (default: geekbench_x86_64)",
+    )
     parser.add_argument("--ram-mib", type=int, default=4096)
     parser.add_argument("--budget", type=int, default=None, help=f"default: {DEFAULT_BUDGET}")
     # Measured on the Debian image: 65536 is 1.4-1.7x faster than 1024 (1/2/4 vCPU).
@@ -1185,9 +1361,18 @@ def main(argv: list[str] | None = None) -> int:
         help="linux-direct only: run the general interpreter step only (the reference, much slower)",
     )
     args = parser.parse_args(argv)
+    if args.mode != SECTION_WINDOW_MODE and args.section_window_elf is not None:
+        parser.error(f"--section-window-elf requires --mode {SECTION_WINDOW_MODE}")
     if args.mode != SECTION_WINDOW_MODE and (args.sample_multicore_section or args.sample_seconds is not None):
         parser.error("--sample-multicore-section and --sample-seconds require --mode " + SECTION_WINDOW_MODE)
     if args.mode == SECTION_WINDOW_MODE:
+        args.section_window_elf = args.section_window_elf or "geekbench_x86_64"
+        try:
+            args.section_window_elf_sha256, args.section_window_elf_sha256_status = (
+                section_window_expected_elf(args.artifacts_dir, args.section_window_elf)
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} cannot validate the expected Geekbench ELF: {error}")
         if args.path != "firmware":
             parser.error(f"--mode {SECTION_WINDOW_MODE} requires --path firmware")
         if args.vcpus != 4:
@@ -1273,8 +1458,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--mode geekbench-rip-hit requires an existing --rip-hit-spec JSON")
         try:
             args.rip_hit_load_bias = rip_hit_load_bias(args.rip_hit_spec)
+            args.rip_hit_elf_basename, args.rip_hit_elf_sha256 = expected_rip_hit_elf(
+                args.artifacts_dir, args.rip_hit_spec
+            )
         except (OSError, ValueError, KeyError, TypeError) as error:
-            parser.error(f"--rip-hit-spec has an invalid load_bias: {error}")
+            parser.error(f"--rip-hit-spec or Geekbench ELF manifest is invalid: {error}")
         if args.host_timeout_s is not None:
             parser.error(
                 "--mode geekbench-rip-hit is bounded by its guest budget and marker; "
@@ -1377,7 +1565,9 @@ def main(argv: list[str] | None = None) -> int:
     completion = run_completion_fields(exit_code, exit_kind, console, args.mode, host_timed_out)
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     elf_map_lines = map_lines_for_validation(args.mode, console, out_dir / "com1-live.txt")
-    elf_map_status = elf_map_capture_status(args.mode, elf_map_lines)
+    elf_map_status = elf_map_capture_status(
+        args.mode, elf_map_lines, getattr(args, "rip_hit_elf_basename", None)
+    )
     pc_snapshot_map_status, pc_snapshot_map = (
         pc_snapshot_elf_map_status(elf_map_lines, args.pc_snapshot_elf_sha256)
         if args.mode == PC_SNAPSHOT_MODE else (None, None)
@@ -1415,8 +1605,25 @@ def main(argv: list[str] | None = None) -> int:
         live_path = out_dir / "com1-live.txt"
         live_bytes = live_path.read_bytes() if live_path.exists() else b""
         observer_result = args.section_window_observer.result()
-        elf_map_status = elf_map_capture_status(SECTION_WINDOW_MODE, elf_map_lines)
-        section_bias_status = section_window_bias_status(elf_map_lines)
+        elf_map_status, section_elf_mapping = section_window_elf_map_status(
+            elf_map_lines, args.section_window_elf, args.section_window_elf_sha256
+        )
+        section_bias_status = (
+            section_elf_mapping.get("bias_status", elf_map_status)
+            if section_elf_mapping is not None else elf_map_status
+        )
+        section_window_elf = {
+            "expected_basename": args.section_window_elf,
+            "expected_path": f"/opt/geekbench/{args.section_window_elf}",
+            "expected_sha256": args.section_window_elf_sha256,
+            "expected_sha256_status": args.section_window_elf_sha256_status,
+            "observed_basename": section_elf_mapping.get("basename") if section_elf_mapping else None,
+            "observed_path": section_elf_mapping.get("path") if section_elf_mapping else None,
+            "observed_sha256": section_elf_mapping.get("sha256") if section_elf_mapping else None,
+            "verification_status": elf_map_status,
+            "pid": section_elf_mapping.get("pid") if section_elf_mapping else None,
+            "load_bias_status": section_bias_status,
+        }
         section_complete = section_window_diagnostic_complete(
             exit_code,
             exit_kind,
@@ -1450,6 +1657,7 @@ def main(argv: list[str] | None = None) -> int:
             "full_sections_observed": observer_result.get("sections_complete") is True,
             "odbench_end_status": odbench_status,
             "geekbench_process_exit_status": section_window_benchmark_exit_status(console),
+            "elf": section_window_elf,
             "markers": observer_result,
             "reader": {
                 "clock": "host time.monotonic_ns receipt time",
@@ -1532,6 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     if section_window is not None:
         summary["section_window"] = section_window
+        summary["section_window_elf"] = section_window["elf"]
     if args.mode == PC_SNAPSHOT_MODE:
         summary.update({
             "diagnostic_complete": pc_snapshot_usable,

@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Prepare one-worker CPL3 AVX-VNNI first/warm inputs and a paired J/Jv driver."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path.cwd().resolve()
+DATA = ROOT / "docs/reports/data"
+OUT = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else ROOT / "work/tmp/avx-a74-vnni-20261227"
+if len(sys.argv) > 2:
+    raise SystemExit("usage: python3 -B docs/reports/data/avx-a74-prepare-vnni.py.txt [OUTPUT_DIR]")
+ITERATIONS = 4_194_304  # Four VPDPBUSDS instruction slots: 16,777,216 commands per phase.
+
+if not (ROOT / "AGENTS.md").is_file() or not (DATA / "vm1-bench.py.txt").is_file():
+    raise SystemExit("run this recipe from the project root")
+if OUT.exists():
+    raise SystemExit(f"refusing to overwrite existing preparation directory: {OUT}")
+
+guest = OUT / "VNNI" / "longonepage"
+guest.mkdir(parents=True)
+(guest / "init.c").write_text((DATA / "avx-a74-vnni.c.txt").read_text())
+shutil.copyfile(DATA / "geekbench-bg64-longpages-prepare.py.txt", guest / "prepare.py")
+prepare_source = (guest / "prepare.py").read_text()
+assert prepare_source.count("target=HERE/'working.raw'") == 1
+(guest / "prepare.py").write_text(prepare_source.split("target=HERE/'working.raw'", 1)[0])
+
+driver = (DATA / "vm1-bench.py.txt").read_text()
+
+def replace_once(old: str, new: str) -> None:
+    global driver
+    assert driver.count(old) == 1, f"expected one driver anchor: {old[:100]!r}"
+    driver = driver.replace(old, new, 1)
+
+def replace_region(start: str, end: str, replacement: str) -> None:
+    global driver
+    assert driver.count(start) == 1 and driver.count(end) == 1
+    left = driver.index(start)
+    right = driver.index(end, left)
+    driver = driver[:left] + replacement + driver[right:]
+
+replace_once('"""Run paired, fresh-boot Debian INT/FP/REG S/P screens with validated JSONL results."""',
+             '"""Run paired fresh-boot Debian one-worker AVX-VNNI first/warm screens."""')
+replace_once('ITERATIONS = 16_777_216', f'ITERATIONS = {ITERATIONS}')
+replace_once('CPL3_MULTIPLIERS = {"INT": (31, 4), "FP": (15, 4), "REG": (5, 8)}\n', '')
+replace_once('names = ("esp.raw", "working.raw", "seed.nv", "init", "init.c", "initrd.img")',
+             'names = ("esp.raw", "seed.nv", "init", "init.c", "initrd.img")')
+replace_once('if "#define PAGES 8192UL" not in source or "#define ITERATIONS 16777216UL" not in source:',
+             f'if "#define N 1" not in source or "#define ITERATIONS {ITERATIONS}UL" not in source:')
+replace_once('if b"OD-SMP" in line:', 'if b"AVX-A74" in line:')
+replace_once('"--parallel", "--vcpus", "4",', '"--parallel", "--turbo-order", "tso", "--vcpus", "4",')
+replace_once('    working_clone = output / "working-clone.raw"\n', '')
+replace_once('''        working_source = guest / "working.raw"
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw stat changed before clone")
+        copy_clone(guest / "esp.raw", esp_clone)
+        copy_clone(working_source, working_clone)
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw changed while cloning")
+''', '        copy_clone(guest / "esp.raw", esp_clone)\n')
+replace_once('''            "--disk", str(esp_clone), "--disk", str(working_clone),
+            "--disk-write-cache", str(working_clone), "--nvme-pci",
+''', '            "--disk", str(esp_clone), "--nvme-pci",\n')
+replace_once('''        for clone in (esp_clone, working_clone):
+            clone.unlink(missing_ok=True)''', '        esp_clone.unlink(missing_ok=True)')
+replace_once('''def load_point(runner: Path, guest: Path, output: Path, label: str,
+               mode: str, run_index: int, common_hashes: dict[str, Any],
+               expected_working_stat: dict[str, int]) -> dict[str, Any]:''',
+             '''def load_point(runner: Path, guest: Path, output: Path, label: str,
+               mode: str, run_index: int, common_hashes: dict[str, Any]) -> dict[str, Any]:''')
+replace_once('    working_stats = {mode: file_stat(guest / "working.raw") for mode, guest in guest_dirs.items()}\n', '')
+replace_once('''        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes,
+                         working_stats[mode])''',
+             '        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes)')
+replace_once('''        if file_stat(guest / "working.raw") != working_stats[mode]:
+            raise ValidationError(f"{mode} working.raw stat changed during the sequence")
+''', '')
+replace_once('''        identity = child_identity(child_pid)
+        record["runner_uid_nice_rss_kib_at_start"] = identity''',
+             '''        time.sleep(0.2)
+        identity = child_identity(child_pid)
+        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(child_pid)], text=True).strip()
+        record["runner_uid_nice_rss_kib_at_start"] = identity
+        record["runner_comm_after_exec"] = comm''')
+replace_once('''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")''',
+             '''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")
+        if Path(comm).name != runner.name:
+            raise ValidationError(f"runner did not exec expected binary {runner.name!r}; comm={comm!r}")''')
+replace_once('help="absolute path containing longpages/ and longonepage/"',
+             'help="absolute prepared VNNI guest directory"')
+replace_once('guest_dirs = {mode: guest_root / ("longonepage" if mode == "S" else "longpages") for mode in ("S", "P")}',
+             'guest_dirs = {"S": guest_root / "longonepage"}')
+replace_once('parser.add_argument("--workload", choices=tuple(CPL3_MULTIPLIERS), required=True,',
+             'parser.add_argument("--workload", choices=("VNNI",), required=True,')
+replace_once('help="guest input family and CPL3 validation formula"',
+             'help="must be VNNI; checks the one-worker CPL3 retirement threshold"')
+replace_once('help="quoted sequence, e.g. \'AS BP BS AP\'"',
+             'help="J/Jv counterbalanced sequence, e.g. \'AS BS BS AS\'"')
+replace_once('''            new_data = stream.read()
+            position += len(new_data)
+        pending += new_data
+        while b"\\n" in pending:
+            line, pending = pending.split(b"\\n", 1)
+            if b"AVX-A74" in line:
+                now = time.monotonic()
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([now - started, marker])''',
+             '''            new_data = stream.read()
+            receipt = time.monotonic()
+            position += len(new_data)
+        pending += new_data
+        while b"\\n" in pending:
+            line, pending = pending.split(b"\\n", 1)
+            if b"AVX-A74" in line:
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([receipt - started, marker])''')
+replace_once('time.sleep(0.002)', 'time.sleep(0.0005)')
+
+# Only the A/B worker-count combination exists in this screen. Reject P tokens while parsing.
+replace_once('if not re.fullmatch(r"[AB][SP]", token):', 'if not re.fullmatch(r"[AB]S", token):')
+replace_once('use AS/AP/BS/BP', 'use AS/BS only')
+replace_once('    parser.add_argument("--validate-mode", choices=("S", "P"), help="mode for --validate-saved")\n', '')
+replace_once('    parser.add_argument("--validate-saved", type=Path, help="read-only validate a saved scale-* directory")\n', '')
+replace_region('def validate_saved(', 'def parse_sequence(', '')
+replace_region('    if args.validate_saved:', '    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):','')
+
+validation = '''def validate(raw: bytes, markers: list[list[Any]], report: dict[str, Any],
+             workload: str, workers: int) -> dict[str, Any]:
+    if workload != "VNNI" or workers != 1:
+        raise ValidationError("expected the single-worker VNNI screen")
+    if report.get("status") != "completed" or report.get("stop_reason") != "Shutdown":
+        raise ValidationError("runner did not report completed guest Shutdown")
+    if report.get("cpu_loop") != "unified" or report.get("guest") != "windows":
+        raise ValidationError("unexpected CPU loop or guest profile")
+    vcpus = report.get("vcpus")
+    if not isinstance(vcpus, list) or len(vcpus) != 4 or report.get("quantum_instructions") != QUANTUM:
+        raise ValidationError("expected four vCPUs and the pinned runner quantum")
+    console = raw.decode("utf-8", "replace")
+    cpus = re.findall(r"smp: Brought up\\s+\\d+\\s+nodes?,\\s+(\\d+)\\s+CPUs?\\b", console)
+    if len(cpus) != 1 or int(cpus[0]) != 4:
+        raise ValidationError(f"guest online CPU count mismatch: {cpus!r}")
+    if any(marker in console.lower() for marker in BAD_MARKERS):
+        raise ValidationError("guest console contains a failure marker")
+    lines = [line.strip() for line in console.splitlines() if line.startswith("AVX-A74 ")]
+    observed = [str(item[1]) for item in markers]
+    if lines != observed:
+        raise ValidationError("streamed VNNI markers differ from final COM1 transcript")
+    if len(lines) != 8 or lines[0] != "AVX-A74 CPUID avx2=1 vnni=1 xcr0=0x00000007":
+        raise ValidationError(f"feature/mode marker mismatch: {lines!r}")
+    expected_edges = ["AVX-A74 phase=first begin", "AVX-A74 phase=first end",
+                      "AVX-A74 phase=warm begin", "AVX-A74 phase=warm end"]
+    if lines[1:5] != expected_edges or lines[7] != "AVX-A74 PASS":
+        raise ValidationError(f"phase or completion markers malformed: {lines!r}")
+    expected = [0, 34554432, 2147483647, -2147483648, 123, 28554432, -62108864, 2147483647]
+    expected_hex = ",".join(f"{value & 0xffffffff:08x}" for value in expected)
+    for index, phase in ((5, "first"), (6, "warm")):
+        if lines[index] != f"AVX-A74 result phase={phase} lanes={expected_hex}":
+            raise ValidationError(f"{phase} independent eight-lane result mismatch: {lines[index]!r}")
+    times = {line: float(elapsed) for elapsed, line in markers}
+    intervals = {}
+    for phase in ("first", "warm"):
+        begin, end = times[f"AVX-A74 phase={phase} begin"], times[f"AVX-A74 phase={phase} end"]
+        if end <= begin:
+            raise ValidationError(f"non-positive {phase} interval")
+        if begin <= 0 or end <= 0:
+            raise ValidationError(f"non-positive {phase} marker timestamp")
+        intervals[f"{phase}_seconds"] = end - begin
+    retired = report.get("retired")
+    if type(retired) is not int or retired < 8 * ITERATIONS:
+        raise ValidationError(f"runner retired counter too small: {retired!r}")
+    by_id = {item.get("vcpu"): item for item in vcpus}
+    if set(by_id) != set(range(4)):
+        raise ValidationError("invalid vCPU ids")
+    cpl3 = {str(cpu): by_id[cpu].get("cpl3_retired") for cpu in range(4)}
+    if any(type(cpl3[str(cpu)]) is not int for cpu in range(4)):
+        raise ValidationError("missing per-vCPU CPL3 retired counters")
+    if cpl3["0"] < 12 * ITERATIONS or any(cpl3[str(cpu)] > 100_000 for cpu in range(1, 4)):
+        raise ValidationError(f"guest must pin the sole worker to CPU0: {cpl3!r}")
+    return {"status": "completed", "stop_reason": "Shutdown", "retired": retired,
+            "cpl3_retired": cpl3, "online_cpus": 4, "loop_iterations_per_phase": ITERATIONS,
+            "vpdpbusds_commands_per_phase": 4 * ITERATIONS, **intervals}
+
+
+'''
+replace_region('def validate(', 'def child_identity(', validation)
+
+bench = OUT / "bench.py"
+bench.write_text(driver)
+subprocess.run(["python3", "-B", str(guest / "prepare.py")], cwd=ROOT, check=True)
+
+binary = guest / "init"
+objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+if objdump is None:
+    raise SystemExit("guest built, but neither llvm-objdump nor objdump is on PATH")
+disassembly = subprocess.check_output([objdump, "-d", str(binary)], text=True, errors="replace")
+for encoding in (bytes.fromhex("c4421d51ce"), bytes.fromhex("c4421551cf")):
+    if binary.read_bytes().count(encoding) != 2:
+        raise SystemExit(f"expected two exact VPDPBUSDS encodings {encoding.hex()}")
+if disassembly.count("run_phase") == 0:
+    raise SystemExit("objdump output does not identify run_phase; inspect disassembly manually")
+if "vpdpbusds" not in disassembly or "%ymm14, %ymm12, %ymm9" not in disassembly or "%ymm15, %ymm13, %ymm9" not in disassembly:
+    raise SystemExit("objdump did not decode the two expected YMM source tuples in run_phase")
+body = disassembly.split("<run_phase>:", 1)[1].split("<init_main>:", 1)[0]
+outside = disassembly.replace(body, "")
+if "vpdpbusds" in outside or "vmovdqu" in outside:
+    raise SystemExit("unexpected compiler-generated AVX/VNNI outside the feature-gated run_phase")
+(OUT / "init.disassembly.txt").write_text(disassembly)
+print(f"Prepared guest and paired driver under {OUT}")
+print(f"Disassembly: {OUT}/init.disassembly.txt")
+print(f"Command: python3 -B {bench} --workload VNNI --a {OUT}/runner-J --b {OUT}/runner-Jv --guest-root {OUT}/VNNI --results {OUT}/runs --sequence 'AS BS BS AS'")

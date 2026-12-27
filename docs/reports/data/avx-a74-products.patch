@@ -1,0 +1,198 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2055,9 +2055,12 @@
+ enum VexAvx2Form {
+     Permute128,
+     Insert128,
++    MulD,
+     MulDq,
+     ShiftLeftD,
++    SignExtendBdMemory,
+     SignExtendDqMemory,
++    BroadcastDRegister,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -3406,6 +3409,52 @@
+             src: source,
+             immediate,
+         }),
++        Operation::VexCross {
++            kind: od_isa::long_decode::VexCrossKind::Broadcastd,
++            bits: 256,
++            destination,
++            source: source @ Sse3Source::Register(_),
++            ..
++        } => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::BroadcastDRegister,
++            dst: destination,
++            src1: 0,
++            src: source,
++            immediate: 0,
++        }),
++        Operation::VexAvx2 {
++            kind: od_isa::long_decode::VexAvx2Kind::Pmulld,
++            bits: 256,
++            destination,
++            src1,
++            source,
++        } => {
++            if let Sse3Source::Memory(mem) = source
++                && !mem_ok(&mem)
++            {
++                return None;
++            }
++            Some(SseForm::VexAvx2 {
++                kind: VexAvx2Form::MulD,
++                dst: destination,
++                src1,
++                src: source,
++                immediate: 0,
++            })
++        }
++        Operation::VexAvx2 {
++            kind: od_isa::long_decode::VexAvx2Kind::Pmovsxbd,
++            bits: 256,
++            destination,
++            src1,
++            source: Sse3Source::Memory(mem),
++        } if mem_ok(&mem) => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::SignExtendBdMemory,
++            dst: destination,
++            src1,
++            src: Sse3Source::Memory(mem),
++            immediate: 0,
++        }),
+         Operation::VexAvx2 {
+             kind: od_isa::long_decode::VexAvx2Kind::Pmuldq,
+             bits: 256,
+@@ -13793,6 +13842,64 @@
+         use VexAvx2Form as K;
+         self.vex_gate();
+         match kind {
++            K::BroadcastDRegister => {
++                let Sse3Source::Register(r) = src else {
++                    unreachable!()
++                };
++                self.xmm_ensure(r);
++                self.asm.emit(a64::dup_elem4s(0, Self::xmm_home(r), 0));
++                self.asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
++                self.xmm_mark_dirty(dst);
++                self.vex_store_hi(0, dst);
++            }
++            K::MulD => {
++                let low_out = Self::xmm_home(dst);
++                match src {
++                    Sse3Source::Register(r) => {
++                        self.xmm_ensure(src1);
++                        self.xmm_ensure(r);
++                        self.vex_load_hi(1, src1);
++                        self.vex_load_hi(2, r);
++                        self.asm.emit(a64::vec3(
++                            a64::VecOp::Mul,
++                            2,
++                            low_out,
++                            Self::xmm_home(src1),
++                            Self::xmm_home(r),
++                        ));
++                        self.asm.emit(a64::vec3(a64::VecOp::Mul, 2, 5, 1, 2));
++                    }
++                    Sse3Source::Memory(mem) => {
++                        self.address(&mem, false);
++                        let exit = self.exit_before();
++                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
++                        self.asm.emit(a64::add_imm(true, 15, 15, 31, false));
++                        self.asm.tbnz_to(15, 12, exit);
++                        self.host128(false);
++                        self.xmm_reload();
++                        self.asm.emit(a64::ldr_q(1, 13, 0));
++                        if self.memory_order == super::MemoryOrder::Tso {
++                            self.asm.emit(0xD503_39BF);
++                        }
++                        self.asm.emit(a64::ldr_q(2, 13, 16));
++                        if self.memory_order == super::MemoryOrder::Tso {
++                            self.asm.emit(0xD503_39BF);
++                        }
++                        self.xmm_ensure(src1);
++                        self.vex_load_hi(3, src1);
++                        self.asm.emit(a64::vec3(
++                            a64::VecOp::Mul,
++                            2,
++                            low_out,
++                            Self::xmm_home(src1),
++                            1,
++                        ));
++                        self.asm.emit(a64::vec3(a64::VecOp::Mul, 2, 5, 3, 2));
++                    }
++                }
++                self.xmm_mark_dirty(dst);
++                self.vex_store_hi(5, dst);
++            }
+             K::Permute128 | K::Insert128 => {
+                 let Sse3Source::Register(r) = src else {
+                     unreachable!()
+@@ -13859,8 +13966,7 @@
+                     self.asm.emit(a64::movz(false, T0, 32, 0));
+                     self.asm.emit(a64::fmov_s_w(3, T0));
+                     self.asm.emit(a64::dup4s(3, 3));
+-                    self.asm
+-                        .emit(a64::vec3(a64::VecOp::Umin, 2, 4, low_b, 3));
++                    self.asm.emit(a64::vec3(a64::VecOp::Umin, 2, 4, low_b, 3));
+                     self.asm.emit(a64::ushl4s(low_out, low_a, 4));
+                     self.asm.emit(a64::vec3(a64::VecOp::Umin, 2, 4, 2, 3));
+                     self.asm.emit(a64::ushl4s(5, 1, 4));
+@@ -13892,6 +13998,19 @@
+                 self.xmm_mark_dirty(dst);
+                 self.vex_store_hi(5, dst);
+             }
++            K::SignExtendBdMemory => {
++                let Sse3Source::Memory(mem) = src else {
++                    unreachable!()
++                };
++                self.address(&mem, false);
++                self.load_mem(8, T0, &[]);
++                self.asm.emit(a64::fmov_d_x(1, T0));
++                self.asm.emit(a64::sshll8h(1, 1));
++                self.asm.emit(a64::sshll4s(Self::xmm_home(dst), 1));
++                self.asm.emit(a64::sshll2_4s(5, 1));
++                self.xmm_mark_dirty(dst);
++                self.vex_store_hi(5, dst);
++            }
+         }
+     }
+ 
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -786,6 +786,21 @@
+     0x4F20_A400 | (rn << 5) | rd
+ }
+ 
++/// `SSHLL Vd.8H, Vn.8B, #0` (signed widening of eight bytes).
++pub fn sshll8h(rd: u32, rn: u32) -> u32 {
++    0x0F08_A400 | (rn << 5) | rd
++}
++
++/// `SSHLL Vd.4S, Vn.4H, #0` (signed widening of the lower four halfwords).
++pub fn sshll4s(rd: u32, rn: u32) -> u32 {
++    0x0F10_A400 | (rn << 5) | rd
++}
++
++/// `SSHLL2 Vd.4S, Vn.8H, #0` (signed widening of the upper four halfwords).
++pub fn sshll2_4s(rd: u32, rn: u32) -> u32 {
++    0x4F10_A400 | (rn << 5) | rd
++}
++
+ /// TURBO_EVEX E2: `SQADD Vd.4S, Vn.4S, Vm.4S` (signed saturating dword adds;
+ /// VPDPBUSDS accumulation).
+ pub fn sqadd4s(rd: u32, rn: u32, rm: u32) -> u32 {
+@@ -1861,6 +1876,10 @@
+             (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
+             (cnt16b(0, 1), 0x4e205820, "cnt v0.16b, v1.16b"),
+             (smull4s(0, 1, 2), 0x0e62c020, "smull v0.4s, v1.4h, v2.4h"),
++            (sshll8h(1, 1), 0x0f08a421, "sshll v1.8h, v1.8b, #0"),
++            (sshll4s(2, 1), 0x0f10a422, "sshll v2.4s, v1.4h, #0"),
++            (sshll2_4s(5, 1), 0x4f10a425, "sshll2 v5.4s, v1.8h, #0"),
++            (vec3(VecOp::Mul, 2, 5, 3, 4), 0x4ea49c65, "mul v5.4s, v3.4s, v4.4s"),
+             (uzp1_4s(0, 1, 2), 0x4e821820, "uzp1 v0.4s, v1.4s, v2.4s"),
+             (sqadd4s(0, 1, 2), 0x4ea20c20, "sqadd v0.4s, v1.4s, v2.4s"),
+             (uaddlp2d(0, 1), 0x6ea02820, "uaddlp v0.2d, v1.4s"),

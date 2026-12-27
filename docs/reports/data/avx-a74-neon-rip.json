@@ -1,0 +1,248 @@
+{
+  "purpose": "CPL3 routing check on CPU 0. Two calls with two iterations per call. No timing.",
+  "inputs_sha256": {
+    "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "guest_inputs": {
+      "esp.raw": "8b69662cba3ab49f607fcf763da565d71a569c686c4ae701cb36c64ecc2627e4",
+      "init": "2d953d1fbf81a99fd710f3fb3530f8f287772c70972437d7760303df28e82da2",
+      "init.c": "b88afe60db68ac40ea3a3cdf9914f3ad5eafba0c43b5c2b238c2ea942b9daff0",
+      "initrd.img": "3322701625f5b206763c4dd63cf6e1d2216573db0d8ed3fe17aa704dccc27e2c",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "runner_a": "23fcced88a69312fbfea272918d08823a5e56a097bddcab28e358cd19087c570",
+    "runner_b": "6c9457e5d16e5fb82dfcc7f81a50a1b9c88da4aa89bb7fb390a3b30fbe8c12e8"
+  },
+  "driver_sha256": "641576a46c94be0ee5f1fa7e4ea2fa52a89d417aa86a153f1cb52293fae4eab6",
+  "recipe_sha256": "d02f6606b10d3682cc41cdd1b37d285ca7c43a80cc5431af96791dcdbbeb30b6",
+  "runs": [
+    {
+      "build": "Jp",
+      "runner_sha256": "23fcced88a69312fbfea272918d08823a5e56a097bddcab28e358cd19087c570",
+      "sidecar_sha256": "951e67cbae494def18d978a3d942943e7e3dfe6aad013106253dd66887a5b8c8",
+      "console_sha256": "2b917f792a823ddf07b32bfebfcc88f2b5f35a637a1a84b74483ae770632685e",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "metrics": {
+        "cpl3_retired": {
+          "0": 6759,
+          "1": 0,
+          "2": 86,
+          "3": 0
+        },
+        "loop_iterations_per_phase": 2,
+        "online_cpus": 4,
+        "packed_forms_per_phase": 18,
+        "retired": 3223581298,
+        "status": "completed",
+        "stop_reason": "Shutdown"
+      },
+      "records": [
+        "PACKED phase=first begin",
+        "PACKED phase=first end",
+        "PACKED phase=warm begin",
+        "PACKED phase=warm end",
+        "PACKED result phase=first hash=0x5e4da10ed4828a06",
+        "PACKED result phase=warm hash=0x5e4da10ed4828a06",
+        "PACKED PASS"
+      ],
+      "capture": {
+        "candidate_count": 9,
+        "capture_status": "captured",
+        "diagnostic_only": true,
+        "elf_sha256": "2d953d1fbf81a99fd710f3fb3530f8f287772c70972437d7760303df28e82da2",
+        "load_bias": "0x0",
+        "load_bias_status": "runtime_bytes_verified",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "vcpu0": [
+        {
+          "elf_vaddr": "0x3800147b",
+          "expected_bytes": "c4c27d2501",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001480",
+          "expected_bytes": "c4c27d254910",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001486",
+          "expected_bytes": "c4c27d255120",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x3800148c",
+          "expected_bytes": "c4c27d255930",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001492",
+          "expected_bytes": "c4c22d28e3",
+          "form_tag": "VPMULDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001497",
+          "expected_bytes": "c4c21d28ed",
+          "form_tag": "VPMULDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x3800149c",
+          "expected_bytes": "c4e37d46f420",
+          "form_tag": "VPERM2I128",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x380014a2",
+          "expected_bytes": "c4e34d38fd01",
+          "form_tag": "VINSERTI128",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x380014a8",
+          "expected_bytes": "c4424547c1",
+          "form_tag": "VPSLLVD",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        }
+      ],
+      "others": "All 27 counters at vCPUs 1\u20133 were zero.",
+      "overflowed": false
+    },
+    {
+      "build": "Jn",
+      "runner_sha256": "6c9457e5d16e5fb82dfcc7f81a50a1b9c88da4aa89bb7fb390a3b30fbe8c12e8",
+      "sidecar_sha256": "951e67cbae494def18d978a3d942943e7e3dfe6aad013106253dd66887a5b8c8",
+      "console_sha256": "965ed630201b4a3eb0a24e4e4c7ad89481c3fa623605090165e1b809bada5fe4",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "metrics": {
+        "cpl3_retired": {
+          "0": 6759,
+          "1": 86,
+          "2": 0,
+          "3": 0
+        },
+        "loop_iterations_per_phase": 2,
+        "online_cpus": 4,
+        "packed_forms_per_phase": 18,
+        "retired": 3486250401,
+        "status": "completed",
+        "stop_reason": "Shutdown"
+      },
+      "records": [
+        "PACKED phase=first begin",
+        "PACKED phase=first end",
+        "PACKED phase=warm begin",
+        "PACKED phase=warm end",
+        "PACKED result phase=first hash=0x5e4da10ed4828a06",
+        "PACKED result phase=warm hash=0x5e4da10ed4828a06",
+        "PACKED PASS"
+      ],
+      "capture": {
+        "candidate_count": 9,
+        "capture_status": "captured",
+        "diagnostic_only": true,
+        "elf_sha256": "2d953d1fbf81a99fd710f3fb3530f8f287772c70972437d7760303df28e82da2",
+        "load_bias": "0x0",
+        "load_bias_status": "runtime_bytes_verified",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "vcpu0": [
+        {
+          "elf_vaddr": "0x3800147b",
+          "expected_bytes": "c4c27d2501",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001480",
+          "expected_bytes": "c4c27d254910",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001486",
+          "expected_bytes": "c4c27d255120",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x3800148c",
+          "expected_bytes": "c4c27d255930",
+          "form_tag": "VPMOVSXDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001492",
+          "expected_bytes": "c4c22d28e3",
+          "form_tag": "VPMULDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x38001497",
+          "expected_bytes": "c4c21d28ed",
+          "form_tag": "VPMULDQ",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x3800149c",
+          "expected_bytes": "c4e37d46f420",
+          "form_tag": "VPERM2I128",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x380014a2",
+          "expected_bytes": "c4e34d38fd01",
+          "form_tag": "VINSERTI128",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        },
+        {
+          "elf_vaddr": "0x380014a8",
+          "expected_bytes": "c4424547c1",
+          "form_tag": "VPSLLVD",
+          "native_retired": 4,
+          "slow_step_retired": 0
+        }
+      ],
+      "others": "All 27 counters at vCPUs 1\u20133 were zero.",
+      "overflowed": false
+    }
+  ]
+}

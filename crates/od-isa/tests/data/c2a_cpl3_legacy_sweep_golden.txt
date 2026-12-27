@@ -1,7 +1,12 @@
 # ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths over the reduced sweep of C1-0 (source (a)),
-# Regenerated for new-forms review on da76ed8 plus fixes. Added SHA, AES, PCLMULQDQ
-# and F3 0F BD groups. The legacy F3 0F BC folds match a3d4e6c again (no BMI1).
-# The separate fixed corpus, masks and decision-2 rows match a3d4e6c. Line: group | the
+# Initial 2026-12-26 regeneration from d6d50b5 added only MOVBE encodings (0F 38 and 0F38 F0/F1).
+# The later VEX C5 address-override additions are listed separately below.
+# 2026-12-26: added the two audited 67-prefixed VEX C5 move-store forms, VMOVUPS and VMOVUPD.
+# The earlier P C5 [] change from five to three entries follows b7c1637 rejecting
+# L=1 VMOVSD. The fixed corpus, masks and decision-2 rows are unchanged.
+# A7.3: FS/GS XSAVE/XRSTOR, FS/GS VMOVUPS/VMOVUPD stores and FS/GS/67 VZEROALL.
+# Only these five sweep groups changed. The fixed corpus and decision-2 rows still match.
+# Each line gives the group | the
 # FNV-1a 64 fold of the folds of its encodings in byte order (the fold of `c2a_cpl3_legacy_golden.txt`) |
 # the masks of their recorded inputs, run-length coded (`mask*count`).
 0F 00 [47]|c2cbe78f5eab3406|fff*38
@@ -231,15 +236,17 @@
 0F 33 [67]|4a419133a7ceef88|fff*1
 0F 33 []|4a419133a7ceef88|fff*1
 0F 34 []|5fcf0c253cba8971|000*1
-0F 38 [47]|c7fd2eb5e49416e9|fc0*5
-0F 38 [48]|bbcb524240df355f|fc0*5
-0F 38 [4F]|c7fd2eb5e49416e9|fc0*5
-0F 38 [66 48]|c04dda11fcabc4ef|fc0*11
-0F 38 [66]|a173838d4b2191de|fc0*11
-0F 38 [67]|bbcb524240df355f|fc0*5
+0F 38 [47]|d8f5014d4ce9ae7e|fc0*5,fff*2
+0F 38 [48]|75dffb960391623b|fc0*5,fff*2
+0F 38 [4F]|46c431f4b6981c48|fc0*5,fff*2
+0F 38 [64]|9b6c136b34eca2d8|fff*2
+0F 38 [65]|54c578b2b4cc6375|fff*2
+0F 38 [66 48]|399041cfcf225b97|fc0*11,fff*2
+0F 38 [66]|8385268d29895fee|fc0*11,fff*2
+0F 38 [67]|31216c0463621476|fc0*5,fff*2
 0F 38 [F2 48]|134a621afcbeaa93|fff*2
 0F 38 [F2]|747c9abeca7c831d|fff*2
-0F 38 []|fc004848f8b1151e|fc0*5
+0F 38 []|eacf5591fddbf2d8|fc0*5,fff*2
 0F 3A [47]|39da92e910efce92|fc0*1
 0F 3A [48]|384e135b2fb03953|fc0*1
 0F 3A [4F]|39da92e910efce92|fc0*1
@@ -1065,8 +1072,8 @@
 0F AE [47]|3e75a480000eb0c8|fc0*4,000*2,fc0*6,fff*2,fc0*4,000*2,fc0*6,fff*2
 0F AE [48]|ef8762733bbb4b5e|fc0*8,fff*2,fc0*8,fff*2
 0F AE [4F]|bd9c23028f5279c2|fc0*8,fff*2,fc0*8,fff*2
-0F AE [64]|ad1d8d12786b6f0e|fc0*4,000*2,fc0*6,000*2,fc0*2
-0F AE [65]|d017447588724c84|fc0*4,000*2,fc0*6,000*2,fc0*2
+0F AE [64]|9d45d17fc37d924e|fc0*4,000*2,fc0*10,000*2,fc0*6
+0F AE [65]|c55667729c69a104|fc0*4,000*2,fc0*10,000*2,fc0*6
 0F AE [67]|192928b0b540874d|fc0*10,fff*2,fc0*10,fff*2
 0F AE []|58f40c380b61d8d2|fc0*4,000*2,fc0*6,fff*2,fc0*4,000*2,fc0*6,fff*5
 0F AF [47]|ab5f5b15da7a375d|fff*56
@@ -1766,10 +1773,28 @@
 0F38 DE [66]|d17341a7626202ce|fc0*56
 0F38 DF [66 48]|dcd5caa5dc8d21b4|fc0*56
 0F38 DF [66]|0c3464210988ce94|fc0*56
+0F38 F0 [47]|51568989e634c50a|fff*32
+0F38 F0 [48]|c5adaa1ca67e19d2|fff*32
+0F38 F0 [4F]|371de51df67b9c60|fff*32
+0F38 F0 [64]|e35dcd074d42ab49|fff*32
+0F38 F0 [65]|4ae7c3d230d06328|fff*32
+0F38 F0 [66 48]|170aebf16f7af3a2|fff*32
+0F38 F0 [66]|809b6cb6fd7a3cf9|fff*32
+0F38 F0 [67]|06d1085f6eb605a0|fff*32
 0F38 F0 [F2 48]|6bf103da6c8e309b|fff*56
 0F38 F0 [F2]|7f88b57f4b1558da|fff*56
+0F38 F0 []|b18360e5123c838c|fff*32
+0F38 F1 [47]|a86fbd8d046f22a6|fff*32
+0F38 F1 [48]|19c42017157e4a82|fff*32
+0F38 F1 [4F]|f2b93a3d58e87d56|fff*32
+0F38 F1 [64]|1f5bf00cdb57fd38|fff*32
+0F38 F1 [65]|4b931a0b30d9300e|fff*32
+0F38 F1 [66 48]|b7da9129d3e4d1dd|fff*32
+0F38 F1 [66]|efbff869c2e71a0f|fff*32
+0F38 F1 [67]|349ccf54df13e2fc|fff*32
 0F38 F1 [F2 48]|073f709b462644c7|fff*56
 0F38 F1 [F2]|8b19b56e8b0ed06d|fff*56
+0F38 F1 []|b4edb3dbd50838a4|fff*32
 0F3A 08 [66 48]|c383d64f49cf30fd|fc0*56
 0F3A 08 [66]|3f65f6e268a18bad|fc0*56
 0F3A 09 [66 48]|dd09e1e74fc7e37c|fc0*56
@@ -3446,7 +3471,10 @@ P C2 []|087e02896c6996f5|fff*56
 P C3 [66]|cbeb888616e2e723|fff*1
 P C3 [F3]|cbeb888616e2e723|fff*1
 P C3 []|cbeb888616e2e723|fff*1
-P C5 []|f8243103e3fa41d2|fc0*5
+P C5 [64]|fe9f47825586e3b2|fc0*3
+P C5 [65]|fe9f47825586e3b2|fc0*3
+P C5 [67]|fe9f47825586e3b2|fc0*3
+P C5 []|fe9f47825586e3b2|fc0*3
 P C6 [47]|9879518bc5a25f0d|fff*7
 P C6 [48]|c90d3378860b610c|fff*7
 P C6 [4F]|9879518bc5a25f0d|fff*7

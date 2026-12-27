@@ -1,0 +1,54 @@
+{
+  "purpose": "Negative control for the AVX-VNNI RIP hit spec. Debian XSAVE probe on build H. The target ELF was not executed.",
+  "spec_sha256": "a823e6b2ae0fedfb5810e8e3c8491960fe78f390c39476d3ceb3d16de1b8201b",
+  "sidecar_sha256": "2ef9f5e60f92e4fddf48caa3a07e6ca1561dc1891c2271ecd0edbc8a334ac4de",
+  "runner_sha256": "d8848ffc2e10c3adaaa7518f80404d2d0d59b5a8c4598262691e367b6adcf1f1",
+  "uid": 501,
+  "real_uid": 501,
+  "nice": -5,
+  "stop_reason": "Shutdown",
+  "retired": 3343520960,
+  "cpl3_retired_by_vcpu": [
+    14134,
+    14134,
+    15806,
+    14342
+  ],
+  "com1_sha256": "5965d8582871a7fa61995e00e0ef8904000229c73ffafc729f34101931a55843",
+  "od_avx_records": [
+    "OD-AVX CPUID.MAX=0x0000000D",
+    "OD-AVX CPUID.1.ECX=0x3ED83203",
+    "OD-AVX CPUID.7.0.EBX=0x20000108",
+    "OD-AVX CPUID.7.1.EAX=0x00000000",
+    "OD-AVX CPUID.D.0.EAX=0x00000007",
+    "OD-AVX CPUID.D.0.EBX=0x00000340",
+    "OD-AVX CPUID.D.0.ECX=0x00000340",
+    "OD-AVX XGETBV.0=0x0000000000000007",
+    "OD-AVX FEATURE-CHECK PASS",
+    "OD-AVX XSAVE CPU=0x00000000 ACTUAL=0x00000000 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+    "OD-AVX XSAVE CPU=0x00000001 ACTUAL=0x00000001 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+    "OD-AVX XSAVE CPU=0x00000002 ACTUAL=0x00000002 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+    "OD-AVX XSAVE CPU=0x00000003 ACTUAL=0x00000003 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+    "OD-AVX MOVBE SELFTEST PASS",
+    "OD-AVX RESULT PASS"
+  ],
+  "capture": {
+    "candidate_count": 16,
+    "capture_status": "not_observed",
+    "diagnostic_only": true,
+    "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa",
+    "load_bias": "0x555555400000",
+    "load_bias_status": "explicit_bias_no_candidate_match",
+    "schema_version": 1,
+    "vcpus": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "per_cpu_candidate_pairs": 64,
+  "native_retired": 0,
+  "slow_step_retired": 0,
+  "overflowed": false
+}

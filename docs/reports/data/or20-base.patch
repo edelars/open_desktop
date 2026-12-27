@@ -1,0 +1,950 @@
+diff --git a/crates/od-machine/src/firmware_board.rs b/crates/od-machine/src/firmware_board.rs
+index 41a23c5..eae6e9a 100644
+--- a/crates/od-machine/src/firmware_board.rs
++++ b/crates/od-machine/src/firmware_board.rs
+@@ -1794,7 +1794,9 @@ impl BackgroundSlowWindow {
+             let end = self.scanned + relative + 1;
+             let line = String::from_utf8_lossy(&bytes[self.scanned..end]);
+             let line = line.trim();
+-            if self.section == PcSection::Hdr && line == "Multi-Core" {
++            if matches!(self.section, PcSection::Hdr | PcSection::ObjectRemover)
++                && line == "Multi-Core"
++            {
+                 self.finished = true;
+             } else if line == "Running Object Detection"
+                 && !self.object_seen
+@@ -3113,11 +3115,9 @@ impl LoadedFirmwareBoard {
+     pub fn enable_com1_lf_trace(&mut self) -> bool {
+         if self.vcpu_count() != 1
+             || self.execution_mode() != crate::ExecutionMode::Interleaved
+-            || self
+-                .com1_log
+-                .slow_window
+-                .as_ref()
+-                .is_some_and(|window| window.section == PcSection::Hdr)
++            || self.com1_log.slow_window.as_ref().is_some_and(|window| {
++                matches!(window.section, PcSection::Hdr | PcSection::ObjectRemover)
++            })
+         {
+             return false;
+         }
+@@ -3140,11 +3140,17 @@ impl LoadedFirmwareBoard {
+         self.enable_slow_window(path, PcSection::Hdr)
+     }
+ 
++    /// Arm the Object Remover diagnostic before the unified run starts.
++    pub fn enable_object_remover_slow_window(&mut self, path: std::path::PathBuf) -> bool {
++        self.enable_slow_window(path, PcSection::ObjectRemover)
++    }
++
+     fn enable_slow_window(&mut self, path: std::path::PathBuf, section: PcSection) -> bool {
+         if self.vcpu_count() != 1
+             || self.execution_mode() != crate::ExecutionMode::Interleaved
+             || self.com1_log.pc_snapshot.is_some()
+-            || (section == PcSection::Hdr && self.com1_log.lf_trace.is_some())
++            || (matches!(section, PcSection::Hdr | PcSection::ObjectRemover)
++                && self.com1_log.lf_trace.is_some())
+             || path.exists()
+             || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_some()
+             || self.turbo[BOOT_VCPU_INDEX]
+@@ -3181,6 +3187,8 @@ impl LoadedFirmwareBoard {
+                 }
+                 if window.section == PcSection::Hdr {
+                     engine.enable_hdr_window_profile();
++                } else if window.section == PcSection::ObjectRemover {
++                    engine.enable_object_remover_window_profile();
+                 } else {
+                     engine.enable_profile(false);
+                 }
+@@ -3202,10 +3210,10 @@ impl LoadedFirmwareBoard {
+                     .unwrap_or("");
+                 let text = format!(
+                     "{}\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} start_retired={start_retired} end_retired={retired} start_ns={} end_ns={} duration_ns={}\n{report}",
+-                    if window.section == PcSection::Hdr {
+-                        "hdr-slow-window-v1"
+-                    } else {
+-                        "background-slow-window-v1"
++                    match window.section {
++                        PcSection::Hdr => "hdr-slow-window-v1",
++                        PcSection::ObjectRemover => "object-remover-slow-window-v1",
++                        _ => "background-slow-window-v1",
+                     },
+                     std::process::id(),
+                     start.duration_since(background).as_nanos(),
+@@ -12191,6 +12199,90 @@ mod tests {
+         assert!(board.enable_com1_lf_trace());
+     }
+ 
++    #[test]
++    fn object_remover_slow_and_lf_trace_reject_both_enable_orders() {
++        let Some(arena) = crate::turbo::test_arena() else {
++            return;
++        };
++        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
++        assert!(board.enable_turbo(arena));
++        let path = std::env::temp_dir().join(format!(
++            "od-object-remover-lf-conflict-{}-{:?}",
++            std::process::id(),
++            std::thread::current().id()
++        ));
++        assert!(board.enable_com1_lf_trace());
++        assert!(!board.enable_object_remover_slow_window(path.clone()));
++        board.com1_log.lf_trace = None;
++        assert!(board.enable_object_remover_slow_window(path.clone()));
++        assert!(!board.enable_com1_lf_trace());
++        board.com1_log.slow_window = None;
++        assert!(!path.exists());
++    }
++
++    #[test]
++    fn object_remover_window_uses_ordered_marker_and_report_contract() {
++        let Some(arena) = crate::turbo::test_arena() else {
++            return;
++        };
++        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
++        assert!(board.enable_turbo(arena));
++        let dir = std::env::temp_dir().join(format!(
++            "od-object-remover-window-{}-{:?}",
++            std::process::id(),
++            std::thread::current().id()
++        ));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("window.txt");
++        assert!(board.enable_object_remover_slow_window(path.clone()));
++        let marker_line = b"  Running Object Remover\n";
++        let transcript = b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n";
++        let marker_offset = transcript
++            .windows(marker_line.len())
++            .position(|line| line == marker_line)
++            .unwrap()
++            + marker_line.len()
++            - 1;
++        board.com1_log.bytes.extend_from_slice(transcript);
++        let marker = std::time::Instant::now() - std::time::Duration::from_secs(56);
++        board
++            .com1_log
++            .slow_window
++            .as_mut()
++            .unwrap()
++            .observe_lines(transcript, marker, 11);
++        assert_eq!(
++            board.com1_log.slow_window.as_ref().unwrap().marker,
++            Some((marker, 11, marker_offset as u64))
++        );
++        board.poll_background_slow_window(20);
++        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
++
++        let now = std::time::Instant::now();
++        let window = board.com1_log.slow_window.as_mut().unwrap();
++        window.marker = Some((
++            now - std::time::Duration::from_secs(66),
++            11,
++            marker_offset as u64,
++        ));
++        window.start = Some((now - std::time::Duration::from_secs(10), 20));
++        board.poll_background_slow_window(30);
++
++        let report = std::fs::read_to_string(&path).unwrap();
++        assert!(report.starts_with("object-remover-slow-window-v1\n"));
++        assert!(report.contains(&format!(
++            "run_id={} ",
++            dir.file_name().unwrap().to_string_lossy()
++        )));
++        assert!(report.contains(&format!(
++            "marker_offset={marker_offset} marker_retired=11 start_retired=20 end_retired=30"
++        )));
++        assert!(report.contains("turbo profile:"));
++        assert!(report.contains("object-remover mxcsr controls"));
++        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[test]
+     fn hdr_slow_window_bounds_report_and_late_fail_closed() {
+         let Some(arena) = crate::turbo::test_arena() else {
+@@ -12326,6 +12418,14 @@ mod tests {
+             30,
+         );
+         assert_eq!(tracker.marker.unwrap().1, 30);
++        let mut multi_core = BackgroundSlowWindow::new("unused".into());
++        multi_core.section = PcSection::ObjectRemover;
++        multi_core.observe_lines(
++            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Multi-Core\n",
++            now,
++            31,
++        );
++        assert!(multi_core.finished && multi_core.marker.is_some());
+         for bytes in [
+             &b"  Running Object Detection\n  Running Background Blur\n  Running Object Remover\n"[..],
+             &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Horizon Detection\n"[..],
+@@ -12402,6 +12502,14 @@ mod tests {
+             3,
+         );
+         assert!(window.finished);
++        let mut window = BackgroundSlowWindow::new("unused".into());
++        window.section = PcSection::ObjectRemover;
++        window.observe_lines(
++            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Multi-Core\n",
++            now,
++            4,
++        );
++        assert!(window.finished && window.marker.is_some());
+         for name in ["Ray Tracer", "Structure from Motion", "Unknown Future"] {
+             let mut window = BackgroundSlowWindow::new("unused".into());
+             window.observe_lines(format!("  Running {name}\n").as_bytes(), now, 4);
+diff --git a/crates/od-machine/src/turbo/mod.rs b/crates/od-machine/src/turbo/mod.rs
+index b4bc9f6..aa06505 100644
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3981,7 +3981,14 @@ impl TurboEngine {
+     pub(crate) fn enable_hdr_window_profile(&mut self) {
+         self.enable_profile(false);
+         if let Some(profile) = self.profile.as_deref_mut() {
+-            profile.enable_hdr_mxcsr();
++            profile.enable_mxcsr("hdr");
++        }
++    }
++
++    pub(crate) fn enable_object_remover_window_profile(&mut self) {
++        self.enable_profile(false);
++        if let Some(profile) = self.profile.as_deref_mut() {
++            profile.enable_mxcsr("object-remover");
+         }
+     }
+ 
+@@ -4795,7 +4802,7 @@ impl TurboEngine {
+                 (state.rip, cpl_of(state), reason, instruction)
+             });
+             if let Some(profile) = self.profile.as_deref_mut() {
+-                let observe = profile.wants_hdr_mxcsr(slow);
++                let observe = profile.wants_mxcsr(slow);
+                 let mxcsr = if observe {
+                     // SAFETY: RunEnv::fp points to the live FP member for this run and is
+                     // not borrowed while generated code executes; the run has now returned.
+@@ -4807,7 +4814,7 @@ impl TurboEngine {
+                 };
+                 profile.leave(exit, slow);
+                 if observe && let Some((rip, cpl, _, Some(instruction))) = slow {
+-                    profile.record_hdr_mxcsr(rip, cpl, instruction, mxcsr);
++                    profile.record_mxcsr(rip, cpl, instruction, mxcsr);
+                 }
+             }
+         }
+diff --git a/crates/od-machine/src/turbo/profile.rs b/crates/od-machine/src/turbo/profile.rs
+index 254e228..4686d2f 100644
+--- a/crates/od-machine/src/turbo/profile.rs
++++ b/crates/od-machine/src/turbo/profile.rs
+@@ -130,7 +130,7 @@ struct Site {
+     instruction: Option<Instruction>,
+     count: u64,
+     nanos: u64,
+-    // HDR-only counts of guest MXCSR control state (sticky bits 0..5 removed).
++    // Optional counts of guest MXCSR control state (sticky bits 0..5 removed).
+     mxcsr_controls: Option<HashMap<Option<u32>, u64>>,
+ }
+ 
+@@ -175,7 +175,7 @@ pub(crate) struct SlowProfile {
+     interleaved: bool,
+     /// Whether another vCPU can run between this engine's interleaved quanta.
+     has_peer_vcpus: bool,
+-    hdr_mxcsr: bool,
++    mxcsr_label: Option<&'static str>,
+ }
+ 
+ fn nanos(from: Instant, to: Instant) -> u64 {
+@@ -186,7 +186,7 @@ impl SlowProfile {
+     pub(crate) fn new(has_peer_vcpus: bool) -> Self {
+         Self {
+             sites: HashMap::default(),
+-            hdr_mxcsr: false,
++            mxcsr_label: None,
+             pending: None,
+             armed: false,
+             entered: None,
+@@ -299,20 +299,20 @@ impl SlowProfile {
+         }
+     }
+ 
+-    pub(crate) fn enable_hdr_mxcsr(&mut self) {
+-        self.hdr_mxcsr = true;
++    pub(crate) fn enable_mxcsr(&mut self, label: &'static str) {
++        self.mxcsr_label = Some(label);
+     }
+ 
+-    /// Only the HDR diagnostic observes this accompanying state; it is not an exit cause.
+-    pub(crate) fn wants_hdr_mxcsr(
++    /// The selected window diagnostic observes this accompanying state; it is not an exit cause.
++    pub(crate) fn wants_mxcsr(
+         &self,
+         slow: Option<(u64, u8, SlowReason, Option<Instruction>)>,
+     ) -> bool {
+-        self.hdr_mxcsr
++        self.mxcsr_label.is_some()
+             && matches!(slow, Some((_, _, SlowReason::Refused(Refusal::Check), Some(insn))) if is_sse_fp_arithmetic(&insn))
+     }
+ 
+-    pub(crate) fn record_hdr_mxcsr(
++    pub(crate) fn record_mxcsr(
+         &mut self,
+         rip: u64,
+         cpl: u8,
+@@ -538,10 +538,10 @@ impl SlowProfile {
+                 let _ = writeln!(out, "    decoded: {instruction:?}");
+             }
+         }
+-        if self.hdr_mxcsr {
++        if let Some(label) = self.mxcsr_label {
+             let _ = writeln!(
+                 out,
+-                "hdr mxcsr controls (sticky bits excluded; accompanying state, not cause): rip cpl control count"
++                "{label} mxcsr controls (sticky bits excluded; accompanying state, not cause): rip cpl control count"
+             );
+             let mut rows = Vec::new();
+             for (&(rip, code), sites) in &self.sites {
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 79df3ab..720c9c4 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29273,13 +29273,13 @@ fn hdr_profile_mxcsr_controls_are_per_site_and_exclude_sticky_bits() {
+     let insn = decode_all(CODE, &[0xf3, 0x0f, 0x58, 0xc1]).unwrap()[0];
+     let slow = Some((CODE, 3, SlowReason::Refused(Refusal::Check), Some(insn)));
+     let mut profile = SlowProfile::new(false);
+-    assert!(!profile.wants_hdr_mxcsr(slow));
+-    profile.enable_hdr_mxcsr();
+-    assert!(profile.wants_hdr_mxcsr(slow));
+-    assert!(!profile.wants_hdr_mxcsr(Some((CODE, 3, SlowReason::NoTemplate, Some(insn)))));
++    assert!(!profile.wants_mxcsr(slow));
++    profile.enable_mxcsr("hdr");
++    assert!(profile.wants_mxcsr(slow));
++    assert!(!profile.wants_mxcsr(Some((CODE, 3, SlowReason::NoTemplate, Some(insn)))));
+     for value in [Some(0x1f80), Some(0x1fbf), Some(0x9fc0), None] {
+         profile.leave(super::TurboExit::Slow, slow);
+-        profile.record_hdr_mxcsr(CODE, 3, insn, value);
++        profile.record_mxcsr(CODE, 3, insn, value);
+     }
+     let report = profile.report_decoded(40);
+     assert!(report.contains("0x00001f80 2"));
+@@ -29295,9 +29295,26 @@ fn hdr_profile_mxcsr_controls_are_per_site_and_exclude_sticky_bits() {
+ 
+ #[test]
+ fn hdr_profile_refusal_keeps_guest_state_unchanged() {
++    let report = check_window_profile_refusal(0xa94, super::TurboEngine::enable_hdr_window_profile);
++    assert!(report.contains("hdr mxcsr controls"), "{report}");
++}
++
++#[test]
++fn object_remover_profile_records_real_guest_mxcsr_controls() {
++    let report = check_window_profile_refusal(
++        0xa95,
++        super::TurboEngine::enable_object_remover_window_profile,
++    );
++    assert!(report.contains("object-remover mxcsr controls"), "{report}");
++}
++
++fn check_window_profile_refusal(
++    machine_id: u64,
++    enable_profile: fn(&mut super::TurboEngine),
++) -> String {
+     let code = [0xf3, 0x0f, 0x58, 0xc1, 0xf4];
+     let make = || {
+-        let mut machine = Machine::new(0xa94);
++        let mut machine = Machine::new(machine_id);
+         machine.code(CODE, &code);
+         machine.sse(29);
+         machine.fp_sse_declared = true;
+@@ -29312,7 +29329,7 @@ fn hdr_profile_refusal_keeps_guest_state_unchanged() {
+     let mut profiled = make();
+     let mut a = Engine::fresh(&plain, super::MemoryOrder::Relaxed);
+     let mut b = Engine::fresh(&profiled, super::MemoryOrder::Relaxed);
+-    b.get().enable_hdr_window_profile();
++    enable_profile(b.get());
+     let ar = run_turbo(&mut plain, a.get(), 2);
+     let br = run_turbo(&mut profiled, b.get(), 2);
+     assert_eq!(ar.exit, br.exit);
+@@ -29324,6 +29341,7 @@ fn hdr_profile_refusal_keeps_guest_state_unchanged() {
+         .finish_window_profile(std::time::Instant::now())
+         .unwrap();
+     assert!(report.contains("0x00009fc0 1"), "{report}");
++    report
+ }
+ 
+ /// Prototype: legacy scalar Add/Mul/Sub with DAZ=FTZ=1, compared with general step.
+diff --git a/tools/bench/background_phase_analyze.py b/tools/bench/background_phase_analyze.py
+index 62127f1..4be78b7 100755
+--- a/tools/bench/background_phase_analyze.py
++++ b/tools/bench/background_phase_analyze.py
+@@ -4,50 +4,8 @@ import hashlib
+ import json
+ import re
+ import sys
+-from collections import Counter
+ from pathlib import Path
+-from turbo_pc_map import main_thread_pcs, validate_sample
+-
+-
+-def main_tree(sample):
+-    lines = sample.splitlines()
+-    headers = [(i, re.match(r'^\s*(\d+) Thread_\d+\s+DispatchQueue_1: com\.apple\.main-thread\b', line))
+-               for i, line in enumerate(lines)]
+-    headers = [(i, match) for i, match in headers if match]
+-    if len(headers) != 1: raise ValueError('main-thread header missing or duplicated')
+-    index, match = headers[0]; total = int(match.group(1)); nodes = []; stack = []
+-    if total <= 0: raise ValueError('invalid main-thread count')
+-    for line in lines[index+1:]:
+-        if re.match(r'^\s*\d+ Thread_', line) or line.startswith('Total number in stack'): break
+-        match = re.match(r'^    \+ ((?:[!:|+] |  )*)(\d+) (.+)$', line)
+-        if not match:
+-            if re.match(r'^\s*\+', line): raise ValueError('unrecognized stack node')
+-            continue
+-        indent, count, text = match.group(1), int(match.group(2)), match.group(3)
+-        if len(indent) % 2 or count <= 0: raise ValueError('invalid stack indentation or count')
+-        depth = len(indent)//2
+-        if depth > len(stack): raise ValueError('stack depth jumped')
+-        stack = stack[:depth]
+-        if depth and not stack: raise ValueError('orphan stack node')
+-        node = {'count':count, 'child':0, 'text':text, 'depth':depth}
+-        if stack: stack[-1]['child'] += count
+-        nodes.append(node); stack.append(node)
+-    if sum(n['count'] for n in nodes if n['depth']==0) != total: raise ValueError('root count mismatch')
+-    if any(n['child'] > n['count'] for n in nodes): raise ValueError('children exceed parent')
+-    named_exclusive, named_inclusive, anonymous = Counter(), Counter(), Counter()
+-    for node in nodes:
+-        exclusive = node['count'] - node['child']; text = node['text']
+-        is_anon = text.startswith('???') or '(in <unknown binary>)' in text
+-        if is_anon:
+-            address = re.search(r'\[(0x[0-9a-fA-F]+)\]', text)
+-            if exclusive and not address: raise ValueError('anonymous exclusive node lacks PC')
+-            if exclusive: anonymous[int(address.group(1),16)] += exclusive
+-        else:
+-            symbol = re.sub(r'\s+\+\s+\d+\s+\[0x[0-9a-fA-F]+\].*$', '', text)
+-            named_inclusive[symbol] += node['count']
+-            named_exclusive[symbol] += exclusive
+-    if sum(named_exclusive.values()) + sum(anonymous.values()) != total: raise ValueError('exclusive count mismatch')
+-    return total, anonymous, +named_exclusive, +named_inclusive
++from turbo_pc_map import main_thread_pcs, main_tree, validate_sample
+ 
+ 
+ def cluster(pcs, width):
+diff --git a/tools/bench/background_slow_window_runner.py b/tools/bench/background_slow_window_runner.py
+index 50995e2..036f29e 100755
+--- a/tools/bench/background_slow_window_runner.py
++++ b/tools/bench/background_slow_window_runner.py
+@@ -15,9 +15,9 @@ runner = Path(os.environ['OD_SECTION_RUNNER'])
+ report = out / 'background-slow-window.txt'
+ digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+ section = os.environ.get('OD_BACKGROUND_SLOW_SECTION', 'background')
+-if section not in ('background', 'hdr'):
++if section not in ('background', 'hdr', 'object_remover'):
+     sys.exit('invalid slow section')
+-if section == 'hdr':
++if section in ('hdr', 'object_remover'):
+     # Fail closed instead of silently combining two diagnostic instruments.
+     forbidden = ('OD_COM1_LF_TRACE', 'OD_TURBO_PC_', 'OD_BACKGROUND_PC_',
+                  'OD_FETCH_CACHE_', 'OD_BACKGROUND_SLOW_WINDOW_OUT')
+@@ -32,8 +32,11 @@ if section == 'hdr':
+     if uid == 0 or euid != uid or report.exists() or (com.exists() and com.stat().st_size):
+         sys.exit('ordinary user and new report and COM1 paths are required')
+ 
+-    stages = ('Object Detection', 'Background Blur', 'Horizon Detection', 'Object Remover', 'HDR')
+-    caps = (600, 3600, 4500, 5400, 180)
++    all_stages = ('Object Detection', 'Background Blur', 'Horizon Detection', 'Object Remover', 'HDR')
++    stages = all_stages if section == 'hdr' else all_stages[:-1]
++    caps = (600, 3600, 4500, 5400, 180) if section == 'hdr' else (600, 3600, 4500, 180)
++    target = stages[-1]
++    expected_header = 'hdr-slow-window-v1' if section == 'hdr' else 'object-remover-slow-window-v1'
+     earlier = {'File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer',
+                'Photo Library', 'Clang', 'Text Processing', 'Asset Compression'}
+ 
+@@ -62,8 +65,9 @@ if section == 'hdr':
+             lines = text.splitlines()
+             fields = dict(item.split('=', 1) for item in lines[1].split())
+             start, end, duration = (int(fields[k]) for k in ('start_ns', 'end_ns', 'duration_ns'))
+-            return (len(markers) >= 5 and valid_order(markers) and markers[-1][0] == 'HDR'
+-                    and lines[0] == 'hdr-slow-window-v1' and fields['run_id'] == out.name
++            completed = sum(name in stages for name, _ in markers)
++            return (completed >= len(stages) and valid_order(markers) and markers[-1][0] == target
++                    and lines[0] == expected_header and fields['run_id'] == out.name
+                     and int(fields['pid']) == pid and int(fields['marker_offset']) == markers[-1][1]
+                     and data[markers[-1][1]:markers[-1][1] + 1] == b'\n'
+                     and 55_000_000_000 <= start <= 58_000_000_000
+@@ -76,6 +80,7 @@ if section == 'hdr':
+ 
+     before = digest(runner)
+     env = os.environ.copy()
++    env['OD_BACKGROUND_SLOW_SECTION'] = section
+     env['OD_BACKGROUND_SLOW_WINDOW_OUT'] = str(report)
+     launch = time.monotonic()
+     log = (out / 'section-observation.txt').open('w', buffering=1)
+diff --git a/tools/bench/test_background_slow_window_runner.py b/tools/bench/test_background_slow_window_runner.py
+index 2588f62..3b98ba8 100644
+--- a/tools/bench/test_background_slow_window_runner.py
++++ b/tools/bench/test_background_slow_window_runner.py
+@@ -83,7 +83,8 @@ case(b'', 'global_cap', advance=100, hung=True)
+ HDR = (b'  Running Object Detection\r\n  Running Background Blur\r\n'
+        b'  Running Horizon Detection\r\n  Running Object Remover\r\n  Running HDR\r\n')
+ 
+-def hdr_case(marker, expected, report_mode=None, advance=1, seal=b'', extra_env=None, extra_args=(), uid=501):
++def slow_case(section, marker, expected, report_mode=None, advance=1, seal=b'', extra_env=None,
++              extra_args=(), uid=501, priority=-5, change_runner=False):
+     with tempfile.TemporaryDirectory() as directory:
+         root = Path(directory)
+         runner, com = root / 'runner', root / 'com1'
+@@ -99,31 +100,36 @@ def hdr_case(marker, expected, report_mode=None, advance=1, seal=b'', extra_env=
+             state['time'] += 65 if state['steps'] == 1 and report_mode else advance
+             state['steps'] += 1
+             if state['steps'] == 1: com.write_bytes(marker)
++            if state['steps'] == 1 and change_runner: runner.write_bytes(b'changed runner')
+             if state['steps'] == 2 and report_mode:
+-                offset = marker.index(b'Running HDR') + len(b'Running HDR\r\n') - 1
++                target = b'HDR' if section == 'hdr' else b'Object Remover'
++                offset = marker.index(b'Running ' + target) + len(b'Running ' + target + b'\r\n') - 1
+                 if report_mode == 'bad_offset': offset -= 1
++                if report_mode == 'bad_marker':
++                    offset = marker.index(b'Running Object Detection') + len(b'Running Object Detection\r\n') - 1
+                 pid = 999 if report_mode == 'bad_pid' else 123
+                 retired = -1 if report_mode == 'bad_retired' else 10
++                start_retired, end_retired = (9, 8) if report_mode == 'bad_retired_order' else (20, 30)
+                 end = 80_000_000_000 if report_mode == 'bad_time' else 65_500_000_000
+-                header = 'background' if report_mode == 'bad_header' else 'hdr'
++                header = 'background' if report_mode == 'bad_header' else section.replace('_', '-')
+                 (root / 'background-slow-window.txt').write_text(
+                     f'{header}-slow-window-v1\nrun_id={root.name} pid={pid} marker_offset={offset} '
+-                    f'marker_retired={retired} start_retired=20 end_retired=30 start_ns=55500000000 '
++                    f'marker_retired={retired} start_retired={start_retired} end_retired={end_retired} start_ns=55500000000 '
+                     f'end_ns={end} duration_ns={end-55500000000}\nturbo profile: test\n')
+         def spawn(*args, **kwargs):
+-            assert kwargs['env']['OD_BACKGROUND_SLOW_SECTION'] == 'hdr'
++            assert kwargs['env']['OD_BACKGROUND_SLOW_SECTION'] == section
+             assert kwargs['env']['OD_BACKGROUND_SLOW_WINDOW_OUT'] == str(root / 'background-slow-window.txt')
+             return process
+-        env = {'OD_SECTION_RUNNER': str(runner), 'OD_BACKGROUND_SLOW_SECTION': 'hdr'}
++        env = {'OD_SECTION_RUNNER': str(runner), 'OD_BACKGROUND_SLOW_SECTION': section}
+         env.update(extra_env or {})
+         with patch.dict(os.environ, env, clear=True), patch('sys.argv', [str(SCRIPT), '--com1-live', str(com), *extra_args]), \
+              patch('os.getuid', return_value=uid), patch('os.geteuid', return_value=uid), \
+-             patch('os.getpriority', return_value=-5), patch('subprocess.Popen', side_effect=spawn), \
++             patch('os.getpriority', return_value=priority), patch('subprocess.Popen', side_effect=spawn), \
+              patch('time.monotonic', side_effect=lambda: state['time']), patch('time.sleep', side_effect=sleep):
+             try: runpy.run_path(str(SCRIPT), run_name='__main__')
+             except SystemExit: pass
+         log = root / 'section-observation.txt'
+-        if expected == 'mixed':
++        if expected in ('mixed', 'refused'):
+             assert not log.exists() and process.returncode is None
+         else:
+             assert f'stop_reason={expected}' in log.read_text(), log.read_text()
+@@ -131,6 +137,10 @@ def hdr_case(marker, expected, report_mode=None, advance=1, seal=b'', extra_env=
+             assert ('report_sha256=' in log.read_text()) == (expected == 'report_ready')
+             assert f'uid={uid} euid={uid}' in log.read_text()
+ 
++
++def hdr_case(marker, expected, report_mode=None, advance=1, seal=b'', extra_env=None, extra_args=(), uid=501):
++    return slow_case('hdr', marker, expected, report_mode, advance, seal, extra_env, extra_args, uid)
++
+ hdr_case(HDR, 'report_ready', 'good')
+ for mode in ('bad_offset', 'bad_pid', 'bad_retired', 'bad_time', 'bad_header'):
+     hdr_case(HDR, 'invalid_report', mode)
+@@ -151,6 +161,33 @@ hdr_case(HDR, 'mixed', extra_env={'OD_TURBO_PC_MAP_OUT': 'bad'})
+ hdr_case(HDR, 'mixed', extra_args=['--turbo-profile'])
+ hdr_case(HDR, 'report_ready', 'good', uid=502)
+ 
++OBJECT_REMOVER = (b'  Running Object Detection\r\n  Running Background Blur\r\n'
++                 b'  Running Horizon Detection\r\n  Running Object Remover\r\n')
++
++def object_remover_case(marker, expected, report_mode=None, advance=1, seal=b'', extra_env=None, extra_args=(),
++                        uid=501, priority=-5, change_runner=False):
++    return slow_case('object_remover', marker, expected, report_mode, advance, seal,
++                     extra_env, extra_args, uid, priority, change_runner)
++
++
++object_remover_case(OBJECT_REMOVER, 'report_ready', 'good')
++for mode in ('bad_offset', 'bad_marker', 'bad_pid', 'bad_retired', 'bad_retired_order', 'bad_time', 'bad_header'):
++    object_remover_case(OBJECT_REMOVER, 'invalid_report', mode)
++object_remover_case(OBJECT_REMOVER, 'invalid_seal', 'good', seal=b'  Running HDR\r\n')
++object_remover_case(OBJECT_REMOVER.replace(b'  Running Horizon Detection\r\n', b''), 'invalid_order')
++object_remover_case(OBJECT_REMOVER + b'  Running HDR\r\n', 'invalid_order')
++object_remover_case(OBJECT_REMOVER, 'Object Remover_cap', advance=200)
++object_remover_case(OBJECT_REMOVER.split(b'  Running Object Remover')[0], 'Horizon Detection_cap', advance=100)
++object_remover_case(OBJECT_REMOVER[:-2], 'Horizon Detection_cap', advance=100)
++object_remover_case(b'  Running Object Detection\r\n', 'Object Detection_cap', advance=200)
++object_remover_case(b'', 'global_cap', advance=1000)
++object_remover_case(OBJECT_REMOVER, 'mixed', extra_env={'OD_TURBO_PC_MAP_OUT': 'bad'})
++object_remover_case(OBJECT_REMOVER, 'mixed', extra_args=['--turbo-profile'])
++object_remover_case(OBJECT_REMOVER, 'refused', uid=0)
++object_remover_case(OBJECT_REMOVER, 'incorrect_priority', priority=0)
++object_remover_case(OBJECT_REMOVER, 'runner_changed', change_runner=True)
++object_remover_case(OBJECT_REMOVER, 'report_ready', 'good', uid=502)
++
+ with tempfile.TemporaryDirectory() as directory:
+     root = Path(directory)
+     runner, com = root / 'runner', root / 'com1'
+diff --git a/tools/bench/test_turbo_pc_map.py b/tools/bench/test_turbo_pc_map.py
+index 5ff79d2..68b697a 100644
+--- a/tools/bench/test_turbo_pc_map.py
++++ b/tools/bench/test_turbo_pc_map.py
+@@ -1,11 +1,14 @@
++import contextlib
++import datetime
+ import hashlib
++import io
+ import unittest
+ import json
+ import tempfile
+ from pathlib import Path
+ from unittest.mock import patch
+ import turbo_pc_map
+-from turbo_pc_map import correlate, correlate_causal, correlate_detail, main_thread_pcs, validate_bounds_mode, validate_causal_bounds, validate_horizon_transcript, validate_retired_pre, validate_sample
++from turbo_pc_map import correlate, correlate_causal, correlate_detail, main_thread_pcs, main_tree, validate_bounds_mode, validate_causal_bounds, validate_horizon_transcript, validate_retired_pre, validate_sample
+ 
+ ANCHOR = 1_000_000_000
+ START = 1_400_000_000
+@@ -254,6 +257,102 @@ class CorrelationTests(unittest.TestCase):
+         with self.assertRaises(ValueError):
+             main_thread_pcs(sample.replace('[0x1020]', 'missing'))
+ 
++    def test_exclusive_main_tree_counts_self_and_root_only_matches_root_mode(self):
++        sample = '''Call graph:
++    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
++    + 6 ???  (in <unknown binary>)  [0x1010]
++    + 4 named  (in runner)
++    10 Thread_2
++'''
++        self.assertEqual(main_thread_pcs(sample), (10, {0x1010: 6}))
++        self.assertEqual(main_tree(sample)[:2], (10, {0x1010: 6}))
++
++    def test_exclusive_nested_anonymous_frames_under_named_root_sum_duplicate_pc(self):
++        sample = '''Call graph:
++    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
++    + 10 named_root  (in runner)
++    + ! 6 ???  (in <unknown binary>)  [0x1010]
++    + !   4 named_child  (in runner)
++    + ! 4 ???  (in <unknown binary>)  [0x1010]
++    10 Thread_2
++'''
++        self.assertEqual(main_thread_pcs(sample), (10, {}))
++        total, anonymous, named_exclusive, _ = main_tree(sample)
++        self.assertEqual((total, anonymous, named_exclusive), (10, {0x1010: 6}, {'named_child  (in runner)': 4}))
++
++    def test_exclusive_main_tree_rejects_inconsistent_or_incomplete_counts(self):
++        count_mismatch = '''Call graph:
++    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
++    + 9 named  (in runner)
++    10 Thread_2
++'''
++        child_exceeds_parent = '''Call graph:
++    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
++    + 10 parent  (in runner)
++    + ! 11 child  (in runner)
++    10 Thread_2
++'''
++        for sample in (count_mismatch, child_exceeds_parent):
++            with self.subTest(sample=sample), self.assertRaises(ValueError):
++                main_tree(sample)
++
++    def test_anonymous_frame_with_multiple_addresses_is_rejected(self):
++        sample = '''Call graph:
++    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
++    + 10 ???  (in <unknown binary>)  [0x1010, 0x1020]
++    10 Thread_2
++'''
++        with self.assertRaisesRegex(ValueError, 'multiple addresses'):
++            main_thread_pcs(sample)
++        with self.assertRaisesRegex(ValueError, 'multiple addresses'):
++            main_tree(sample)
++        for address_text in ('[0x1010oops]', '[0x1010, junk]'):
++            malformed = sample.replace('[0x1010, 0x1020]', address_text)
++            with self.subTest(address_text=address_text), self.assertRaisesRegex(ValueError, 'malformed'):
++                main_thread_pcs(malformed)
++            with self.subTest(tree_address_text=address_text), self.assertRaisesRegex(ValueError, 'malformed'):
++                main_tree(malformed)
++
++    def test_cli_exclusive_mode_is_explicit_and_root_mode_is_unchanged(self):
++        launch = datetime.datetime.fromisoformat('2026-12-11T15:00:00-03:00')
++        observed = datetime.datetime.fromisoformat('2026-12-11T15:01:00-03:00')
++        launch_ns = int(launch.timestamp() * 1_000_000_000)
++        start_ns = int(observed.timestamp() * 1_000_000_000)
++        sample = (f'Process: od-runner [42]\nLaunch Time: {launch:%Y-%m-%d %H:%M:%S.%f %z}\n'
++                  f'Date/Time: {observed:%Y-%m-%d %H:%M:%S.%f %z}\n'
++                  'Sort by top of stack, same collapsed (when >= 5):\nCall graph:\n'
++                  '    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)\n'
++                  '    + 10 named_root  (in runner)\n'
++                  '    + ! 6 ???  (in <unknown binary>)  [0x1010]\n'
++                  '    + !   4 named_child  (in runner)\n'
++                  '    + ! 4 ???  (in <unknown binary>)  [0x1010]\n'
++                  '    10 Thread_2\n').encode()
++        start_mono = 60_000_000_000
++        end_mono = 61_000_000_000
++        end_ns = start_ns + 1_000_000_000
++        footer_ns = end_ns + 200_000_000
++        event_ns = start_ns - 200_000_000
++        event_mono = event_ns - launch_ns
++        map_bytes = (f'pc-map-v1 pid=42 engine=0 arena_base=0x1000 arena_size=4096 stubs_end=0x1010 anchor_wall_ns={launch_ns} dropped=0 runner_sha256=abc\n'
++                     f'block 0 0 {event_ns} {event_mono} 0x1010 0x1020 0x4000 0x4004 0x8 User Tso\n'
++                     f'end wall_ns={footer_ns} mono_ns={end_mono + 200_000_000}\n').encode()
++        bounds = {'pid': 42, 'runner_sha256': 'abc', 'runner_launch_wall_ns': launch_ns,
++                  'sample_sha256': hashlib.sha256(sample).hexdigest(), 'anchor_wall_ns': launch_ns,
++                  'anchor_mono_ns': 0, 'start_wall_ns': start_ns, 'end_wall_ns': end_ns,
++                  'start_mono_ns': start_mono, 'end_mono_ns': end_mono}
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            (root / 'map').write_bytes(map_bytes)
++            (root / 'sample').write_bytes(sample)
++            (root / 'bounds.json').write_text(json.dumps(bounds))
++            for extra, expected in (([], 'main_total=10 mapped=0'),
++                                    (['--exclusive-main-pcs'], 'mode=exclusive-main-pcs main_total=10 mapped=6')):
++                output = io.StringIO()
++                argv = ['turbo_pc_map.py', str(root/'map'), str(root/'sample'), str(root/'bounds.json'), *extra]
++                with patch('sys.argv', argv), contextlib.redirect_stdout(output):
++                    turbo_pc_map.main()
++                self.assertIn(expected, output.getvalue())
++
+     def test_source_hash_is_checked_when_requested(self):
+         header = f'pc-map-v1 pid=42 engine=0 arena_base=0x1000 arena_size=4096 stubs_end=0x1010 anchor_wall_ns={ANCHOR} dropped=0 runner_sha256=abc source_sha256=source'
+         footer = 'end wall_ns=2000000000 mono_ns=1000000000'
+diff --git a/tools/bench/turbo_pc_map.py b/tools/bench/turbo_pc_map.py
+index 8ea4aed..dad4e06 100755
+--- a/tools/bench/turbo_pc_map.py
++++ b/tools/bench/turbo_pc_map.py
+@@ -2,6 +2,7 @@
+ """Correlate one same-process macOS sample with a bounded Turbo block publication map."""
+ import argparse
+ import bisect
++from collections import Counter
+ import datetime
+ import hashlib
+ import json
+@@ -388,22 +389,99 @@ def main_thread_pcs(sample):
+             raise ValueError('invalid main-thread branch count')
+         direct += count
+         if detail.startswith('???'):
+-            address = re.search(r'\[(0x[0-9a-fA-F]+)\]', detail)
+-            if address is None:
++            addresses = _bracketed_addresses(detail)
++            if not addresses:
+                 raise ValueError('anonymous main-thread branch missing address')
+-            pc = int(address.group(1), 16)
++            if len(addresses) != 1:
++                raise ValueError('anonymous main-thread branch has multiple addresses')
++            pc = int(addresses[0], 16)
+             pcs[pc] = pcs.get(pc, 0) + count
+     if total <= 0 or direct != total:
+         raise ValueError('main-thread direct branch count mismatch')
+     return total, pcs
+ 
+ 
++def _bracketed_addresses(text):
++    addresses = []
++    for group in re.findall(r'\[([^\]]*)\]', text):
++        if '0x' not in group.lower():
++            continue
++        parts = [part.strip() for part in group.split(',')]
++        if any(re.fullmatch(r'0x[0-9a-fA-F]+', part) is None for part in parts):
++            raise ValueError('malformed anonymous frame address')
++        addresses.extend(parts)
++    return addresses
++
++
++def main_tree(sample):
++    """Return total, exclusive anonymous PCs, named exclusive and named inclusive counts."""
++    lines = sample.splitlines()
++    headers = [(i, re.match(r'^\s*(\d+) Thread_\d+\s+DispatchQueue_1: com\.apple\.main-thread\b', line))
++               for i, line in enumerate(lines)]
++    headers = [(i, match) for i, match in headers if match]
++    if len(headers) != 1:
++        raise ValueError('main-thread header missing or duplicated')
++    index, match = headers[0]
++    total = int(match.group(1))
++    nodes = []
++    stack = []
++    if total <= 0:
++        raise ValueError('invalid main-thread count')
++    for line in lines[index + 1:]:
++        if re.match(r'^\s*\d+ Thread_', line) or line.startswith('Total number in stack'):
++            break
++        match = re.match(r'^    \+ ((?:[!:|+] |  )*)(\d+) (.+)$', line)
++        if not match:
++            if re.match(r'^\s*\+', line):
++                raise ValueError('unrecognized stack node')
++            continue
++        indent, count, text = match.group(1), int(match.group(2)), match.group(3)
++        if len(indent) % 2 or count <= 0:
++            raise ValueError('invalid stack indentation or count')
++        depth = len(indent) // 2
++        if depth > len(stack):
++            raise ValueError('stack depth jumped')
++        stack = stack[:depth]
++        if depth and not stack:
++            raise ValueError('orphan stack node')
++        node = {'count': count, 'child': 0, 'text': text, 'depth': depth}
++        if stack:
++            stack[-1]['child'] += count
++        nodes.append(node)
++        stack.append(node)
++    if sum(node['count'] for node in nodes if node['depth'] == 0) != total:
++        raise ValueError('root count mismatch')
++    if any(node['child'] > node['count'] for node in nodes):
++        raise ValueError('children exceed parent')
++    named_exclusive, named_inclusive, anonymous = Counter(), Counter(), Counter()
++    for node in nodes:
++        exclusive = node['count'] - node['child']
++        text = node['text']
++        is_anonymous = text.startswith('???') or '(in <unknown binary>)' in text
++        if is_anonymous:
++            addresses = _bracketed_addresses(text)
++            if exclusive and not addresses:
++                raise ValueError('anonymous exclusive node lacks PC')
++            if exclusive and len(addresses) != 1:
++                raise ValueError('anonymous exclusive node has multiple addresses')
++            if exclusive:
++                anonymous[int(addresses[0], 16)] += exclusive
++        else:
++            symbol = re.sub(r'\s+\+\s+\d+\s+\[0x[0-9a-fA-F]+\].*$', '', text)
++            named_inclusive[symbol] += node['count']
++            named_exclusive[symbol] += exclusive
++    if sum(named_exclusive.values()) + sum(anonymous.values()) != total:
++        raise ValueError('exclusive count mismatch')
++    return total, anonymous, +named_exclusive, +named_inclusive
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('map', type=Path)
+     parser.add_argument('sample', type=Path)
+     parser.add_argument('bounds', type=Path, help='JSON pid, runner_sha256, anchor_wall_ns, anchor_mono_ns, start_wall_ns, end_wall_ns, start_mono_ns, end_mono_ns')
+     parser.add_argument('--strict-provenance', action='store_true', help='require map digest and source SHA in bounds')
++    parser.add_argument('--exclusive-main-pcs', action='store_true', help='attribute exclusive anonymous PCs across the full main-thread call tree')
+     args = parser.parse_args()
+     bounds = json.loads(args.bounds.read_text())
+     validate_bounds_mode(bounds)
+@@ -415,7 +493,10 @@ def main():
+             if sidecar.exists() and any(token.startswith(b'section=') for token in sidecar.read_bytes().split()):
+                 raise ValueError('section sidecar requires causal mode')
+     sample = validate_sample(args.sample.read_bytes(), bounds)
+-    total, pcs = main_thread_pcs(sample)
++    if args.exclusive_main_pcs:
++        total, pcs, _, _ = main_tree(sample)
++    else:
++        total, pcs = main_thread_pcs(sample)
+     map_bytes = args.map.read_bytes()
+     if args.strict_provenance and ('map_sha256' not in bounds or 'source_sha256' not in bounds):
+         raise ValueError('strict provenance requires map digest and source SHA')
+@@ -442,7 +523,10 @@ def main():
+         result = correlate(map_bytes.decode().splitlines(), pcs, bounds['start_wall_ns'], bounds['end_wall_ns'], bounds['pid'], bounds['runner_sha256'], bounds['anchor_wall_ns'], bounds['start_mono_ns'] - bounds['anchor_mono_ns'], bounds['end_mono_ns'] - bounds['anchor_mono_ns'], bounds.get('source_sha256'))
+     mapped = sum(count for pc, count in pcs.items() if result[pc][0] == 'block')
+     ambiguous = sum(count for pc, count in pcs.items() if result[pc][0] == 'ambiguous')
+-    print(f'main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
++    if args.exclusive_main_pcs:
++        print(f'mode=exclusive-main-pcs main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
++    else:
++        print(f'main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
+     for pc in sorted(pcs, key=pcs.get, reverse=True):
+         print(hex(pc), pcs[pc], *result[pc])
+ 
+diff --git a/tools/runner/src/firmware_boot.rs b/tools/runner/src/firmware_boot.rs
+index 5c9efd3..26028bf 100644
+--- a/tools/runner/src/firmware_boot.rs
++++ b/tools/runner/src/firmware_boot.rs
+@@ -3494,7 +3494,7 @@ fn boot(
+         }
+     }
+     let slow_window_path = std::env::var_os("OD_BACKGROUND_SLOW_WINDOW_OUT");
+-    let hdr_slow_window = parse_hdr_slow_section(
++    let slow_window_section = parse_slow_window_section(
+         std::env::var_os("OD_BACKGROUND_SLOW_SECTION").as_deref(),
+         slow_window_path.is_some(),
+         com1_lf_trace_out.is_some(),
+@@ -3504,7 +3504,7 @@ fn boot(
+             failure(
+                 "invalid_input",
+                 "background_slow_window",
+-                "invalid slow window section".to_owned(),
++                "OD_BACKGROUND_SLOW_SECTION must be background, hdr, or object_remover with OD_BACKGROUND_SLOW_WINDOW_OUT; hdr and object_remover exclude OD_COM1_LF_TRACE_OUT".to_owned(),
+             ),
+             3,
+         )
+@@ -3717,13 +3717,15 @@ fn boot(
+             }
+         }
+         if let Some(path) = slow_window_path {
+-            let enabled = if hdr_slow_window {
+-                board.enable_hdr_slow_window(path.into())
+-            } else {
+-                board.enable_background_slow_window(path.into())
++            let enabled = match slow_window_section {
++                SlowWindowSection::Background => board.enable_background_slow_window(path.into()),
++                SlowWindowSection::Hdr => board.enable_hdr_slow_window(path.into()),
++                SlowWindowSection::ObjectRemover => {
++                    board.enable_object_remover_slow_window(path.into())
++                }
+             };
+             if !enabled {
+-                return Err((failure("invalid_input", "background_slow_window", "requires one interleaved vCPU, an unprofiled turbo engine and a new output path".to_owned()), 3));
++                return Err((failure("invalid_input", "background_slow_window", "requires one interleaved vCPU, an unprofiled turbo engine, no conflicting diagnostics and a new output path".to_owned()), 3));
+             }
+         }
+         if let Some(path) = pc_snapshot_path {
+@@ -6036,15 +6038,25 @@ fn emit(value: Value, code: u8) -> ExitCode {
+     ExitCode::from(code)
+ }
+ 
+-fn parse_hdr_slow_section(
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum SlowWindowSection {
++    Background,
++    Hdr,
++    ObjectRemover,
++}
++
++fn parse_slow_window_section(
+     value: Option<&std::ffi::OsStr>,
+     has_output: bool,
+     lf_trace: bool,
+-) -> Result<bool, ()> {
++) -> Result<SlowWindowSection, ()> {
+     match value {
+-        None => Ok(false),
+-        Some(value) if value == "background" && has_output => Ok(false),
+-        Some(value) if value == "hdr" && has_output && !lf_trace => Ok(true),
++        None => Ok(SlowWindowSection::Background),
++        Some(value) if value == "background" && has_output => Ok(SlowWindowSection::Background),
++        Some(value) if value == "hdr" && has_output && !lf_trace => Ok(SlowWindowSection::Hdr),
++        Some(value) if value == "object_remover" && has_output && !lf_trace => {
++            Ok(SlowWindowSection::ObjectRemover)
++        }
+         Some(_) => Err(()),
+     }
+ }
+@@ -6310,15 +6322,27 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn hdr_slow_section_requires_output_and_excludes_lf_trace() {
++    fn slow_section_requires_output_and_excludes_conflicting_lf_trace() {
++        use super::{SlowWindowSection, parse_slow_window_section as parse};
+         use std::ffi::OsStr;
+-        let parse = super::parse_hdr_slow_section;
+-        assert_eq!(parse(None, false, false), Ok(false));
+-        assert_eq!(parse(None, true, true), Ok(false));
+-        assert_eq!(parse(Some(OsStr::new("background")), true, true), Ok(false));
+-        assert_eq!(parse(Some(OsStr::new("hdr")), true, false), Ok(true));
++        assert_eq!(parse(None, false, false), Ok(SlowWindowSection::Background));
++        assert_eq!(parse(None, true, true), Ok(SlowWindowSection::Background));
++        assert_eq!(
++            parse(Some(OsStr::new("background")), true, true),
++            Ok(SlowWindowSection::Background)
++        );
++        assert_eq!(
++            parse(Some(OsStr::new("hdr")), true, false),
++            Ok(SlowWindowSection::Hdr)
++        );
++        assert_eq!(
++            parse(Some(OsStr::new("object_remover")), true, false),
++            Ok(SlowWindowSection::ObjectRemover)
++        );
+         assert!(parse(Some(OsStr::new("hdr")), false, false).is_err());
+         assert!(parse(Some(OsStr::new("hdr")), true, true).is_err());
++        assert!(parse(Some(OsStr::new("object_remover")), false, false).is_err());
++        assert!(parse(Some(OsStr::new("object_remover")), true, true).is_err());
+         assert!(parse(Some(OsStr::new("background")), false, false).is_err());
+         assert!(parse(Some(OsStr::new("unknown")), true, false).is_err());
+     }

@@ -4,50 +4,8 @@ import hashlib
 import json
 import re
 import sys
-from collections import Counter
 from pathlib import Path
-from turbo_pc_map import main_thread_pcs, validate_sample
-
-
-def main_tree(sample):
-    lines = sample.splitlines()
-    headers = [(i, re.match(r'^\s*(\d+) Thread_\d+\s+DispatchQueue_1: com\.apple\.main-thread\b', line))
-               for i, line in enumerate(lines)]
-    headers = [(i, match) for i, match in headers if match]
-    if len(headers) != 1: raise ValueError('main-thread header missing or duplicated')
-    index, match = headers[0]; total = int(match.group(1)); nodes = []; stack = []
-    if total <= 0: raise ValueError('invalid main-thread count')
-    for line in lines[index+1:]:
-        if re.match(r'^\s*\d+ Thread_', line) or line.startswith('Total number in stack'): break
-        match = re.match(r'^    \+ ((?:[!:|+] |  )*)(\d+) (.+)$', line)
-        if not match:
-            if re.match(r'^\s*\+', line): raise ValueError('unrecognized stack node')
-            continue
-        indent, count, text = match.group(1), int(match.group(2)), match.group(3)
-        if len(indent) % 2 or count <= 0: raise ValueError('invalid stack indentation or count')
-        depth = len(indent)//2
-        if depth > len(stack): raise ValueError('stack depth jumped')
-        stack = stack[:depth]
-        if depth and not stack: raise ValueError('orphan stack node')
-        node = {'count':count, 'child':0, 'text':text, 'depth':depth}
-        if stack: stack[-1]['child'] += count
-        nodes.append(node); stack.append(node)
-    if sum(n['count'] for n in nodes if n['depth']==0) != total: raise ValueError('root count mismatch')
-    if any(n['child'] > n['count'] for n in nodes): raise ValueError('children exceed parent')
-    named_exclusive, named_inclusive, anonymous = Counter(), Counter(), Counter()
-    for node in nodes:
-        exclusive = node['count'] - node['child']; text = node['text']
-        is_anon = text.startswith('???') or '(in <unknown binary>)' in text
-        if is_anon:
-            address = re.search(r'\[(0x[0-9a-fA-F]+)\]', text)
-            if exclusive and not address: raise ValueError('anonymous exclusive node lacks PC')
-            if exclusive: anonymous[int(address.group(1),16)] += exclusive
-        else:
-            symbol = re.sub(r'\s+\+\s+\d+\s+\[0x[0-9a-fA-F]+\].*$', '', text)
-            named_inclusive[symbol] += node['count']
-            named_exclusive[symbol] += exclusive
-    if sum(named_exclusive.values()) + sum(anonymous.values()) != total: raise ValueError('exclusive count mismatch')
-    return total, anonymous, +named_exclusive, +named_inclusive
+from turbo_pc_map import main_thread_pcs, main_tree, validate_sample
 
 
 def cluster(pcs, width):

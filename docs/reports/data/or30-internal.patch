@@ -1,0 +1,42 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7977,9 +7977,9 @@
+         }
+     }
+ 
+-    /// Store dirty homes on an eligible User Relaxed exit, pairing adjacent XMM registers.
+-    fn xmm_flush_user_relaxed_exit(&mut self, mode: super::CodeMode) {
+-        if mode != super::CodeMode::User || self.memory_order != super::MemoryOrder::Relaxed {
++    /// Pair dirty homes before an internal invalidation in User Relaxed mode.
++    fn xmm_flush_user_relaxed(&mut self) {
++        if self.mode != super::CodeMode::User || self.memory_order != super::MemoryOrder::Relaxed {
+             self.xmm_flush();
+             return;
+         }
+@@ -8031,7 +8031,7 @@
+     /// whose snapshot the binding flushes while the homes are still resident).
+     fn xmm_flush_invalidate(&mut self) {
+         let flushed = self.home_dirty_mask() != 0;
+-        self.xmm_flush();
++        self.xmm_flush_user_relaxed();
+         self.home_valid = [false; 16];
+         if flushed {
+             self.exit_here = None;
+@@ -19825,7 +19825,7 @@
+             true
+         } else if plan.role == Role::Terminator {
+             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
+-            ctx.xmm_flush_user_relaxed_exit(mode);
++            ctx.xmm_flush();
+             // The terminator's definedness is applied before it (none of them change it).
+             ctx.defined = ctx.defined.then(effects_of(insn));
+             ctx.emit_terminator(insn)
+@@ -19849,7 +19849,7 @@
+     }
+     if !terminated {
+         // TURBO_SSE S3: the fallthrough leaves the block; its homes are flushed.
+-        ctx.xmm_flush_user_relaxed_exit(mode);
++        ctx.xmm_flush();
+         let defined = ctx.defined;
+         ctx.emit_defined(defined);
+         ctx.goto(end_rip);

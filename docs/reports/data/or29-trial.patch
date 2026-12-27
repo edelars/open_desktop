@@ -1,0 +1,89 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -364,6 +364,11 @@
+ pub fn stp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+     0xA900_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+ }
++/// `STP Qt, Qt2, [Xn, #offset]`: `offset` is a signed multiple of 16 in -1024..=1008.
++pub fn stp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
++    debug_assert!(offset % 16 == 0 && (-1024..=1008).contains(&offset));
++    0xAD00_0000 | ((((offset / 16) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
++}
+ pub fn stp_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+     0xA980_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+ }
+@@ -1624,6 +1629,13 @@
+     }
+ 
+     #[test]
++    fn enc_simd_q_pair_store() {
++        assert_eq!(stp_q(0, 1, 16, 0), 0xAD00_0600);
++        assert_eq!(stp_q(17, 18, 16, 16), 0xAD00_CA11);
++        assert_eq!(stp_q(30, 31, 16, 224), 0xAD07_7E1E);
++    }
++
++    #[test]
+     fn enc_simd() {
+         assert_eq!(sshr8h(16, 16, 8), 0x4f18_0610);
+         assert_eq!(sshr4s(31, 31, 31), 0x4f21_07ff);
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7977,6 +7977,40 @@
+         }
+     }
+ 
++    /// Store dirty homes on an eligible User Relaxed exit, pairing adjacent XMM registers.
++    fn xmm_flush_user_relaxed_exit(&mut self, mode: super::CodeMode) {
++        if mode != super::CodeMode::User || self.memory_order != super::MemoryOrder::Relaxed {
++            self.xmm_flush();
++            return;
++        }
++        let mask = self.home_dirty_mask();
++        if mask == 0 {
++            return;
++        }
++        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
++        let mut xmm = 0u8;
++        while xmm < 16 {
++            if mask & (1 << xmm) == 0 {
++                xmm += 1;
++                continue;
++            }
++            if xmm < 15 && mask & (1 << (xmm + 1)) != 0 {
++                self.asm.emit(a64::stp_q(
++                    Self::xmm_home(xmm),
++                    Self::xmm_home(xmm + 1),
++                    16,
++                    16 * i32::from(xmm),
++                ));
++                xmm += 2;
++            } else {
++                self.asm
++                    .emit(a64::str_q(Self::xmm_home(xmm), 16, 16 * u32::from(xmm)));
++                xmm += 1;
++            }
++        }
++        self.home_dirty = [false; 16];
++    }
++
+     /// TURBO_SSE S3: store every dirty home to the context array and mark it clean (the
+     /// homes stay resident). The fallthrough/terminator flush of the block.
+     fn xmm_flush(&mut self) {
+@@ -19791,7 +19825,7 @@
+             true
+         } else if plan.role == Role::Terminator {
+             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
+-            ctx.xmm_flush();
++            ctx.xmm_flush_user_relaxed_exit(mode);
+             // The terminator's definedness is applied before it (none of them change it).
+             ctx.defined = ctx.defined.then(effects_of(insn));
+             ctx.emit_terminator(insn)
+@@ -19815,7 +19849,7 @@
+     }
+     if !terminated {
+         // TURBO_SSE S3: the fallthrough leaves the block; its homes are flushed.
+-        ctx.xmm_flush();
++        ctx.xmm_flush_user_relaxed_exit(mode);
+         let defined = ctx.defined;
+         ctx.emit_defined(defined);
+         ctx.goto(end_rip);

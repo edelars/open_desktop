@@ -1,0 +1,349 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -31134,6 +31134,346 @@
+     }
+ }
+ 
++const OR29_START: u64 = 0x4e_978e;
++const OR29_BODY_INSTRUCTIONS: usize = 318;
++const OR29_INSTRUCTIONS_PER_ITERATION: u64 = 327;
++const OR29_CODE_PT: u64 = 0xa000;
++const OR29_CONST_PT: u64 = 0xb000;
++const OR29_CODE_FRAME0: u64 = 0x80000;
++const OR29_CONST_FRAME: u64 = 0x82000;
++
++fn or29_elf_bytes_at(file: &[u8], vaddr: u64, len: usize) -> Vec<u8> {
++    let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
++    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
++    let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
++    assert!(file.len() >= 64 && &file[..4] == b"\x7fELF");
++    let phoff = usize::try_from(u64_at(32)).unwrap();
++    let phentsize = usize::from(u16_at(54));
++    let phnum = usize::from(u16_at(56));
++    let end = vaddr.checked_add(len as u64).unwrap();
++    for index in 0..phnum {
++        let ph = phoff
++            .checked_add(index.checked_mul(phentsize).unwrap())
++            .unwrap();
++        if u32_at(ph) != 1 {
++            continue;
++        }
++        let offset = usize::try_from(u64_at(ph + 8)).unwrap();
++        let segment_vaddr = u64_at(ph + 16);
++        let file_size = usize::try_from(u64_at(ph + 32)).unwrap();
++        if segment_vaddr <= vaddr && end <= segment_vaddr + file_size as u64 {
++            let start = offset + usize::try_from(vaddr - segment_vaddr).unwrap();
++            return file[start..start + len].to_vec();
++        }
++    }
++    panic!("ELF virtual range is not file backed");
++}
++
++fn or29_program() -> (Vec<u8>, Vec<u8>, u64) {
++    use od_isa::long_decode::{AddressBase, Operation, Sse3Source};
++    use sha2::{Digest, Sha256};
++
++    let path = std::env::var("OD_OR29_ELF").expect("set OD_OR29_ELF to the verified local ELF");
++    let file = std::fs::read(path).expect("read OD_OR29_ELF");
++    let hash = Sha256::digest(&file)
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    assert_eq!(
++        hash,
++        "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa"
++    );
++
++    let source = or29_elf_bytes_at(
++        &file,
++        OR29_START,
++        usize::try_from(0x4e_9c76u64 - OR29_START).unwrap(),
++    );
++    let decoded = decode_all(OR29_START, &source).expect("decode selected ELF range");
++    assert_eq!(decoded.len(), OR29_BODY_INSTRUCTIONS + 1);
++    assert!(matches!(
++        decoded.last().unwrap().operation,
++        Operation::Return { .. }
++    ));
++    let body_len = decoded[..OR29_BODY_INSTRUCTIONS]
++        .iter()
++        .map(|instruction| usize::from(instruction.length))
++        .sum::<usize>();
++    let mut rip_relative = None;
++    let mut rip = OR29_START;
++    for instruction in &decoded {
++        if let Operation::SseFpArith {
++            source: Sse3Source::Memory(operand),
++            ..
++        } = instruction.operation
++        {
++            if operand.base == AddressBase::NextRip {
++                assert!(
++                    rip_relative.is_none(),
++                    "unexpected extra RIP-relative SSE source"
++                );
++                rip_relative = Some(
++                    (rip + u64::from(instruction.length)).wrapping_add_signed(operand.displacement),
++                );
++            }
++        }
++        rip += u64::from(instruction.length);
++    }
++    let constant_address = rip_relative.expect("the source cycle's RIP-relative scalar source");
++    let constant = or29_elf_bytes_at(&file, constant_address, 4);
++
++    let mut program = source[..body_len].to_vec();
++    // The fragment's epilogue restores two saved registers and advances RSP by 24 bytes. Restore
++    // the volatile arguments and stack frame, then count down and branch to the verified body.
++    program.extend_from_slice(&[0x48, 0x83, 0xec, 0x18]); // sub rsp, 24
++    program.extend_from_slice(&[0x4c, 0x89, 0xef]); // mov rdi, r13
++    program.extend_from_slice(&[0x4c, 0x89, 0xe6]); // mov rsi, r12
++    program.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
++    program.extend_from_slice(&[0x45, 0x31, 0xc9]); // xor r9d, r9d
++    program.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
++    program.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx
++    program.extend_from_slice(&[0x49, 0xff, 0xcf]); // dec r15
++    let branch_at = OR29_START + program.len() as u64;
++    let displacement = i32::try_from(OR29_START as i64 - (branch_at as i64 + 6)).unwrap();
++    program.extend_from_slice(&[0x0f, 0x85]); // jnz body
++    program.extend_from_slice(&displacement.to_le_bytes());
++    program.extend_from_slice(&[0xeb, 0x00]); // terminal jmp, never reached within the exact budget
++    assert_eq!(
++        decode_all(OR29_START, &program).unwrap().len(),
++        OR29_BODY_INSTRUCTIONS + 9 + 1
++    );
++    (program, constant, constant_address)
++}
++
++fn or29_machine(iters: u64, mxcsr: u32) -> (Machine, u64) {
++    let (program, constant, constant_address) = or29_program();
++    let mut machine = Machine::user(0x0a29);
++    let code_page0 = OR29_START & !0xfff;
++    assert_eq!((OR29_START + program.len() as u64 - 1) & !0xfff, code_page0);
++    let const_page = constant_address & !0xfff;
++    assert_ne!(const_page, code_page0);
++    let code_pd_index = (code_page0 >> 21) & 0x1ff;
++    let const_pd_index = (const_page >> 21) & 0x1ff;
++    assert_ne!(code_pd_index, const_pd_index);
++    put_qword(
++        &machine.bus,
++        PD_A + code_pd_index * 8,
++        OR29_CODE_PT | P | RW | US,
++    );
++    put_qword(
++        &machine.bus,
++        PD_A + const_pd_index * 8,
++        OR29_CONST_PT | P | RW | US,
++    );
++    put_qword(
++        &machine.bus,
++        OR29_CODE_PT + ((code_page0 >> 12) & 0x1ff) * 8,
++        OR29_CODE_FRAME0 | P | RW | US,
++    );
++    put_qword(
++        &machine.bus,
++        OR29_CONST_PT + ((const_page >> 12) & 0x1ff) * 8,
++        OR29_CONST_FRAME | P | RW | US | NX,
++    );
++    let code_offset = (OR29_START & 0xfff) as usize;
++    assert!(code_offset + program.len() <= 0x1000);
++    machine.code(OR29_CODE_FRAME0 + code_offset as u64, &program);
++    machine.code(OR29_CONST_FRAME + (constant_address & 0xfff), &constant);
++
++    const PARAM_A: u64 = DATA + 0x100;
++    const PARAM_B: u64 = DATA + 0x180;
++    const ARRAY_A: u64 = DATA + 0x3000;
++    const ARRAY_B: u64 = DATA + 0x5000;
++    for (param, array) in [(PARAM_A, ARRAY_A), (PARAM_B, ARRAY_B)] {
++        put(&machine.bus, param + 20, &24u32.to_le_bytes());
++        put_qword(&machine.bus, param + 24, array + 0x400);
++    }
++    for (base, values) in [
++        (
++            ARRAY_A,
++            [0.125f32, 0.375, 0.625, -0.25, 0.75, 0.5, -0.125, 0.25],
++        ),
++        (
++            ARRAY_B,
++            [0.25f32, -0.125, 0.5, 0.125, -0.375, 0.625, 0.75, 0.375],
++        ),
++    ] {
++        let mut bytes = Vec::with_capacity(0x1000);
++        for index in 0..(0x1000 / 4) {
++            bytes.extend_from_slice(&values[index % values.len()].to_bits().to_le_bytes());
++        }
++        put(&machine.bus, base, &bytes);
++    }
++    machine.sse(0x0a29);
++    machine.fp_sse_declared = true;
++    machine.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++    for (register, value) in machine.fp.as_mut().unwrap().sse.xmm.iter_mut().enumerate() {
++        let lane = (0.25f32 + register as f32 * 0.03125)
++            .to_bits()
++            .to_le_bytes();
++        for chunk in value.chunks_exact_mut(4) {
++            chunk.copy_from_slice(&lane);
++        }
++    }
++    machine.state.rip = OR29_START;
++    machine.state.gpr[RSP as usize] = STACK + 0x1000;
++    machine.state.gpr[R12 as usize] = PARAM_A;
++    machine.state.gpr[R13 as usize] = PARAM_B;
++    machine.state.gpr[R14 as usize] = 0x1414;
++    machine.state.gpr[R15 as usize] = iters;
++    machine.state.gpr[R8 as usize] = 0;
++    machine.state.gpr[R9 as usize] = 0;
++    machine.state.gpr[RCX as usize] = 0;
++    machine.state.gpr[RDX as usize] = 0;
++    machine.state.gpr[RDI as usize] = PARAM_B;
++    machine.state.gpr[RSI as usize] = PARAM_A;
++    put_qword(&machine.bus, STACK + 0x1008, 0x3333);
++    put_qword(&machine.bus, STACK + 0x1010, 0x4444);
++    assert_eq!(
++        machine.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    (machine, OR29_START + program.len() as u64 - 2)
++}
++
++fn or29_replay_differential_case(mxcsr: u32) {
++    let iters = 2;
++    let (mut reference, end_rip) = or29_machine(iters, mxcsr);
++    let (mut turbo, turbo_end_rip) = or29_machine(iters, mxcsr);
++    assert_eq!(end_rip, turbo_end_rip);
++    let initial_fp = turbo.fp.clone();
++    let budget = iters * OR29_INSTRUCTIONS_PER_ITERATION;
++    let expected = run_reference(&mut reference, budget);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    let actual = run_turbo(&mut turbo, engine.get(), budget);
++    assert_eq!(actual.exit, expected.exit);
++    assert_eq!(actual.instructions_executed, budget);
++    assert_eq!(expected.instructions_executed, budget);
++    assert_eq!(turbo.state.rip, end_rip);
++    assert_eq!(turbo.state, reference.state);
++    assert_eq!(turbo.fp, reference.fp);
++    assert_eq!(turbo.defined, reference.defined);
++    assert_eq!(engine.get().stats.general_steps, 0);
++    assert_eq!(engine.get().stats.compiled_blocks, 6);
++    assert_eq!(turbo.state.gpr[R15 as usize], 0);
++    assert_eq!(
++        turbo.state.gpr[RDI as usize],
++        reference.state.gpr[RDI as usize]
++    );
++    assert_eq!(
++        turbo.state.gpr[RSI as usize],
++        reference.state.gpr[RSI as usize]
++    );
++    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr & !0x3f, mxcsr & !0x3f);
++    assert_ne!(
++        turbo.fp, initial_fp,
++        "the selected cycle must perform arithmetic"
++    );
++    for lane in turbo.fp.as_ref().unwrap().sse.xmm[0].chunks_exact(4) {
++        let value = f32::from_le_bytes(lane.try_into().unwrap());
++        assert!(value.is_finite());
++        assert_ne!(value, 0.0);
++    }
++}
++
++#[test]
++#[ignore = "local ELF differential fixture; requires OD_OR29_ELF"]
++fn or29_replay_differential() {
++    for mxcsr in [0x1f80, 0x9fc0] {
++        or29_replay_differential_case(mxcsr);
++    }
++}
++
++fn or29_microbench(mxcsr: u32) {
++    use sha2::{Digest, Sha256};
++    use std::time::Instant;
++
++    let iters = 30_000;
++    let (mut machine, end_rip) = or29_machine(iters, mxcsr);
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = iters * OR29_INSTRUCTIONS_PER_ITERATION;
++    let start = Instant::now();
++    let cold = run_turbo(&mut machine, engine.get(), budget);
++    let cold_ns = start.elapsed().as_nanos();
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
++    assert!(code_bytes > 0);
++
++    machine.state = initial_state.clone();
++    machine.fp = initial_fp.clone();
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let start = Instant::now();
++    let warm = run_turbo(&mut machine, engine.get(), budget);
++    let warm_ns = start.elapsed().as_nanos();
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++    let expected_exit = PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted);
++    assert_eq!(cold.exit, expected_exit);
++    assert_eq!(warm.exit, expected_exit);
++    assert_eq!(cold.instructions_executed, budget);
++    assert_eq!(warm.instructions_executed, budget);
++    assert_eq!(machine.state.rip, end_rip);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.defined, cold_defined);
++    assert_eq!(cold_stats.general_steps, 0);
++    assert_eq!(warm_stats.general_steps, 0);
++    assert_eq!(cold_stats.retired, budget);
++    assert_eq!(warm_stats.retired, budget);
++    assert_eq!(cold_stats.compiled_blocks, 6);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(machine.state.gpr[R15 as usize], 0);
++    assert_eq!(
++        machine.fp.as_ref().unwrap().sse.mxcsr & !0x3f,
++        mxcsr & !0x3f
++    );
++    assert_ne!(
++        machine.fp, initial_fp,
++        "the selected cycle must perform arithmetic"
++    );
++    for lane in machine.fp.as_ref().unwrap().sse.xmm[0].chunks_exact(4) {
++        let value = f32::from_le_bytes(lane.try_into().unwrap());
++        assert!(value.is_finite());
++        assert_ne!(value, 0.0);
++    }
++
++    let digest_input = format!("{:?}", (&machine.state, &machine.fp, &machine.defined));
++    let state_sha256 = Sha256::digest(digest_input.as_bytes())
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    println!(
++        "cold_ns={cold_ns} warm_ns={warm_ns} iterations={iters} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={code_bytes} exit_budget=1 state_sha256={state_sha256} prime_instructions=0 prime_general=0 prime_compiled=0 prime_code_bytes=0 mxcsr={mxcsr:#x}",
++        cold.instructions_executed,
++        cold_stats.retired,
++        warm_stats.retired,
++        cold_stats.general_steps,
++        warm_stats.general_steps,
++        cold_stats.compiled_blocks,
++        warm_stats.compiled_blocks,
++    );
++}
++
++#[test]
++#[ignore = "30k-iteration local ELF benchmark; requires OD_OR29_ELF"]
++fn or29_normal_microbench() {
++    or29_microbench(0x1f80);
++}
++
++#[test]
++#[ignore = "30k-iteration local ELF benchmark; requires OD_OR29_ELF"]
++fn or29_dual_microbench() {
++    or29_microbench(0x9fc0);
++}
++
+ #[test]
+ fn bg58_register_gate_reuse_matches_general() {
+     // Copy establishes a dirty home; aliases, arithmetic and the HLT exit must retain it.

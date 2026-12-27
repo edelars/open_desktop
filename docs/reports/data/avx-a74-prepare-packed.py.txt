@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Prepare the packed AVX2 first/warm screen or a two-iteration RIP-hit diagnostic."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path.cwd().resolve()
+DATA = ROOT / "docs/reports/data"
+if len(sys.argv) not in (2, 3):
+    raise SystemExit("usage: python3 -B docs/reports/data/avx-a74-prepare-packed.py.txt OUTPUT_DIR [full|mini]")
+OUT = Path(sys.argv[1]).resolve()
+PROFILE = sys.argv[2] if len(sys.argv) == 3 else "full"
+if PROFILE not in ("full", "mini"):
+    raise SystemExit("profile must be full or mini")
+MINI = PROFILE == "mini"
+ITERATIONS = 2 if MINI else 1_300_000
+if OUT.exists():
+    raise SystemExit(f"refusing to overwrite output directory: {OUT}")
+if not (ROOT / "AGENTS.md").is_file():
+    raise SystemExit("run this recipe from the project root")
+OUT.mkdir(parents=True)
+guest = OUT / "PACKED" / "longonepage"
+guest.mkdir(parents=True)
+
+source = (DATA / "avx-a74-packed.c.txt").read_text()
+assert source.count("#define ITERATIONS 1300000UL") == 1
+(guest / "init.c").write_text(source.replace("#define ITERATIONS 1300000UL", f"#define ITERATIONS {ITERATIONS}UL", 1))
+shutil.copyfile(DATA / "geekbench-bg64-longpages-prepare.py.txt", guest / "prepare.py")
+prepare = (guest / "prepare.py").read_text()
+assert prepare.count("target=HERE/'working.raw'") == 1
+prepare = prepare.split("target=HERE/'working.raw'", 1)[0]
+link_flags = "'-static','-e','_start'"
+assert prepare.count(link_flags) == 1
+prepare = prepare.replace(link_flags, "'-static','--image-base=0x38000000','-e','_start'", 1)
+(guest / "prepare.py").write_text(prepare)
+
+driver = (DATA / "vm1-bench.py.txt").read_text()
+def once(old: str, new: str) -> None:
+    global driver
+    assert driver.count(old) == 1, f"driver anchor mismatch: {old[:80]!r}"
+    driver = driver.replace(old, new, 1)
+def region(start: str, end: str, replacement: str) -> None:
+    global driver
+    assert driver.count(start) == 1 and driver.count(end) == 1
+    left, right = driver.index(start), driver.index(end, driver.index(start))
+    driver = driver[:left] + replacement + driver[right:]
+
+once('"""Run paired, fresh-boot Debian INT/FP/REG S/P screens with validated JSONL results."""',
+     '"""Run the packed AVX2 first/warm screen or mini RIP-hit diagnostic."""')
+once('ITERATIONS = 16_777_216', f'ITERATIONS = {ITERATIONS}\nMINI = {MINI!r}')
+once('CPL3_MULTIPLIERS = {"INT": (31, 4), "FP": (15, 4), "REG": (5, 8)}\n', '')
+once('names = ("esp.raw", "working.raw", "seed.nv", "init", "init.c", "initrd.img")',
+     'names = ("esp.raw", "seed.nv", "init", "init.c", "initrd.img")')
+once('if "#define PAGES 8192UL" not in source or "#define ITERATIONS 16777216UL" not in source:',
+     f'if "#define ITERATIONS {ITERATIONS}UL" not in source:')
+once('if b"OD-SMP" in line:', 'if b"PACKED" in line:')
+once('"--parallel", "--vcpus", "4",', '"--parallel", "--turbo-order", "tso", "--vcpus", "4",')
+once('    working_clone = output / "working-clone.raw"\n', '')
+once('''        working_source = guest / "working.raw"
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw stat changed before clone")
+        copy_clone(guest / "esp.raw", esp_clone)
+        copy_clone(working_source, working_clone)
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw changed while cloning")
+''', '        copy_clone(guest / "esp.raw", esp_clone)\n')
+once('''            "--disk", str(esp_clone), "--disk", str(working_clone),
+            "--disk-write-cache", str(working_clone), "--nvme-pci",
+''', '            "--disk", str(esp_clone), "--nvme-pci",\n')
+once('''        for clone in (esp_clone, working_clone):
+            clone.unlink(missing_ok=True)''', '        esp_clone.unlink(missing_ok=True)')
+once('''def load_point(runner: Path, guest: Path, output: Path, label: str,
+               mode: str, run_index: int, common_hashes: dict[str, Any],
+               expected_working_stat: dict[str, int]) -> dict[str, Any]:''',
+     '''def load_point(runner: Path, guest: Path, output: Path, label: str,
+               mode: str, run_index: int, common_hashes: dict[str, Any],
+               rip_hit_spec: Path | None) -> dict[str, Any]:''')
+once('    working_stats = {mode: file_stat(guest / "working.raw") for mode, guest in guest_dirs.items()}\n', '')
+once('''        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes,
+                         working_stats[mode])''',
+     '        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes, args.rip_hit_spec)')
+once('''        if file_stat(guest / "working.raw") != working_stats[mode]:
+            raise ValidationError(f"{mode} working.raw stat changed during the sequence")
+''', '')
+once('''        identity = child_identity(child_pid)
+        record["runner_uid_nice_rss_kib_at_start"] = identity''',
+     '''        time.sleep(0.2)
+        identity = child_identity(child_pid)
+        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(child_pid)], text=True).strip()
+        record["runner_uid_nice_rss_kib_at_start"] = identity
+        record["runner_comm_after_exec"] = comm''')
+once('''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")''',
+     '''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")
+        if Path(comm).name != runner.name:
+            raise ValidationError(f"runner did not exec expected binary {runner.name!r}; comm={comm!r}")''')
+once('help="absolute path containing longpages/ and longonepage/"', 'help="absolute prepared PACKED guest directory"')
+once('guest_dirs = {mode: guest_root / ("longonepage" if mode == "S" else "longpages") for mode in ("S", "P")}',
+     'guest_dirs = {"S": guest_root / "longonepage"}')
+once('parser.add_argument("--workload", choices=tuple(CPL3_MULTIPLIERS), required=True,',
+     'parser.add_argument("--workload", choices=("PACKED",), required=True,')
+once('help="guest input family and CPL3 validation formula"',
+     'help="PACKED screen; mini mode is counters only, no timing claim"')
+once('    parser.add_argument("--sequence", type=parse_sequence, help="quoted sequence, e.g. \'AS BP BS AP\'")\n',
+     '    parser.add_argument("--sequence", type=parse_sequence, help="full: AS BS BS AS; mini: AS or BS")\n'
+     '    parser.add_argument("--rip-hit-spec", type=Path, help="mini-only bounded raw RIP counters (max 16 candidates)")\n')
+once('if not re.fullmatch(r"[AB][SP]", token):', 'if not re.fullmatch(r"[AB]S", token):')
+once('use AS/AP/BS/BP', 'use AS/BS only')
+once('    parser.add_argument("--validate-mode", choices=("S", "P"), help="mode for --validate-saved")\n', '')
+once('    parser.add_argument("--validate-saved", type=Path, help="read-only validate a saved scale-* directory")\n', '')
+region('def validate_saved(', 'def parse_sequence(', '')
+region('    if args.validate_saved:', '    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):','')
+once('''        command = [
+            str(runner), "boot-firmware", "--image", str(FIRMWARE),''',
+     '''        command = [
+            str(runner), "boot-firmware", "--image", str(FIRMWARE),''')
+once('''        record["command"] = command
+        runner_started = time.monotonic()''',
+     '''        if rip_hit_spec is not None:
+            spec=json.loads(rip_hit_spec.read_text())
+            spec["elf_path"]=str((guest/"init").resolve())
+            spec["output_path"]="rip-hits.json"
+            local_spec=output/"rip-hit-spec.json"
+            local_spec.write_text(json.dumps(spec,sort_keys=True))
+            rip_hit_spec=local_spec
+        if rip_hit_spec is not None:
+            command.extend(["--rip-hit-spec", str(rip_hit_spec)])
+        record["rip_hit_spec"] = str(rip_hit_spec) if rip_hit_spec is not None else None
+        record["command"] = command
+        runner_started = time.monotonic()''')
+once('time.sleep(0.002)', 'time.sleep(0.0005)')
+once('''            new_data = stream.read()
+            position += len(new_data)
+        pending += new_data
+        while b"\\n" in pending:
+            line, pending = pending.split(b"\\n", 1)
+            if b"PACKED" in line:
+                now = time.monotonic()
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([now - started, marker])''',
+     '''            new_data = stream.read()
+            receipt = time.monotonic()
+            position += len(new_data)
+        pending += new_data
+        while b"\\n" in pending:
+            line, pending = pending.split(b"\\n", 1)
+            if b"PACKED" in line:
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([receipt - started, marker])''')
+once('''    args = parser.parse_args()
+    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):''',
+     '''    args = parser.parse_args()
+    if MINI and args.rip_hit_spec is None:
+        parser.error("mini mode requires --rip-hit-spec")
+    if not MINI and args.rip_hit_spec is not None:
+        parser.error("--rip-hit-spec is mini-only")
+    if args.rip_hit_spec is not None:
+        try:
+            spec=json.loads(args.rip_hit_spec.read_text())
+        except (OSError,json.JSONDecodeError) as error:
+            parser.error(f"invalid RIP hit spec: {error}")
+        candidates=spec.get("candidates") if isinstance(spec,dict) else None
+        if not isinstance(candidates,list) or not 1<=len(candidates)<=16:
+            parser.error("RIP hit spec must have 1..16 candidates")
+    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):''')
+
+expected_widen = [[-2,3,-4,5],[6,-7,8,-9],[10,11,12,13],[-14,15,-16,17]]
+expected_mul = [[6,-15,42,-72],[33,65,105,153]]
+expected_perm = [-2,3,6,-15]
+expected_insert = [-2,3,33,65]
+expected_shift = [0xfffffffc,0,0,0,33,0,0x80000000,0]
+payload = b"".join((value & 0xffffffffffffffff).to_bytes(8,"little") for row in expected_widen for value in row)
+payload += b"".join((value & 0xffffffffffffffff).to_bytes(8,"little") for row in expected_mul for value in row)
+payload += b"".join((value & 0xffffffffffffffff).to_bytes(8,"little") for value in expected_perm+expected_insert)
+payload += b"".join(value.to_bytes(4,"little") for value in expected_shift)
+expected_hash = 14695981039346656037
+for byte in payload:
+    expected_hash = ((expected_hash ^ byte) * 1099511628211) & 0xffffffffffffffff
+
+validation = f'''def validate(raw: bytes, markers: list[list[Any]], report: dict[str, Any],
+             workload: str, workers: int) -> dict[str, Any]:
+    if workload != "PACKED" or workers != 1:
+        raise ValidationError("expected one-worker PACKED guest")
+    if report.get("status") != "completed" or report.get("stop_reason") != "Shutdown":
+        raise ValidationError("runner did not report completed guest Shutdown")
+    if report.get("cpu_loop") != "unified" or report.get("guest") != "windows":
+        raise ValidationError("unexpected CPU loop or guest profile")
+    vcpus=report.get("vcpus")
+    if not isinstance(vcpus,list) or len(vcpus)!=4 or report.get("quantum_instructions")!=QUANTUM:
+        raise ValidationError("expected four vCPUs and pinned runner quantum")
+    console=raw.decode("utf-8","replace")
+    cpus=re.findall(r"smp: Brought up\\s+\\d+\\s+nodes?,\\s+(\\d+)\\s+CPUs?\\b",console)
+    if len(cpus)!=1 or int(cpus[0])!=4: raise ValidationError(f"guest online CPU count mismatch: {{cpus!r}}")
+    if any(marker in console.lower() for marker in BAD_MARKERS): raise ValidationError("guest console has failure marker")
+    lines=[line.strip() for line in console.splitlines() if line.startswith("PACKED ")]
+    if lines != [str(item[1]) for item in markers]: raise ValidationError("streamed markers differ from COM1 transcript")
+    expected=["PACKED phase=first begin","PACKED phase=first end","PACKED phase=warm begin","PACKED phase=warm end",
+              "PACKED result phase=first hash=0x{expected_hash:016x}","PACKED result phase=warm hash=0x{expected_hash:016x}","PACKED PASS"]
+    if lines!=expected: raise ValidationError(f"packed phase/results mismatch: {{lines!r}}")
+    times={{line:float(elapsed) for elapsed,line in markers}}
+    intervals={{}}
+    for phase in ("first","warm"):
+        begin,end=times[f"PACKED phase={{phase}} begin"],times[f"PACKED phase={{phase}} end"]
+        if begin<=0 or (end<begin if MINI else end<=begin): raise ValidationError(f"invalid {{phase}} interval timestamps")
+        if not MINI: intervals[f"{{phase}}_seconds"]=end-begin
+    retired=report.get("retired")
+    if type(retired) is not int or retired<8*ITERATIONS: raise ValidationError(f"retired count too small: {{retired!r}}")
+    by_id={{item.get("vcpu"):item for item in vcpus}}
+    if set(by_id)!=set(range(4)): raise ValidationError("invalid vCPU ids")
+    cpl3={{str(cpu):by_id[cpu].get("cpl3_retired") for cpu in range(4)}}
+    if any(type(cpl3[str(cpu)]) is not int for cpu in range(4)): raise ValidationError("missing CPL3 counters")
+    if cpl3["0"]<22*ITERATIONS or any(cpl3[str(cpu)]>100_000 for cpu in range(1,4)):
+        raise ValidationError(f"guest worker pin/counter mismatch: {{cpl3!r}}")
+    return {{"status":"completed","stop_reason":"Shutdown","retired":retired,"cpl3_retired":cpl3,
+            "online_cpus":4,"loop_iterations_per_phase":ITERATIONS,"packed_forms_per_phase":9*ITERATIONS,**intervals}}
+
+
+'''
+region('def validate(', 'def child_identity(', validation)
+
+bench = OUT / "bench.py"
+bench.write_text(driver)
+subprocess.run(["python3", "-B", str(guest / "prepare.py")], cwd=ROOT, check=True)
+
+binary = guest / "init"
+objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+if not objdump: raise SystemExit("guest built, but no objdump is available")
+disassembly = subprocess.check_output([objdump,"-d",str(binary)],text=True,errors="replace")
+(OUT / "init.disassembly.txt").write_text(disassembly)
+body = disassembly.split("<packed_phase>:",1)[1].split("<packed_validate>:",1)[0]
+required = {"vpmovsxdq":4,"vpmuldq":2,"vperm2i128":1,"vinserti128":1,"vpsllvd":1}
+found = {}
+for mnemonic in required:
+    found[mnemonic]=len(re.findall(rf"\b{mnemonic}\b",body))
+    if found[mnemonic]!=required[mnemonic]: raise SystemExit(f"disassembly count for {mnemonic}: {found[mnemonic]}")
+if "PACKED feature" in disassembly: raise SystemExit("unexpected packed marker in feature gate")
+
+if MINI:
+    candidates=[]
+    for line in body.splitlines():
+        match=re.match(r"\s*([0-9a-f]+):\s*((?:[0-9a-f]{2}\s+)+)\s*(vpmovsxdq|vpmuldq|vperm2i128|vinserti128|vpsllvd)\b",line)
+        if match:
+            candidates.append({"elf_vaddr":int(match[1],16),"expected_bytes":"".join(match[2].split()),
+                               "form_tag":match[3].upper(),"symbol":"packed_phase"})
+    if len(candidates)!=9 or len(candidates)>16: raise SystemExit(f"mini RIP candidate count unexpected: {len(candidates)}")
+    spec={"elf_path":str(binary.resolve()),"elf_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
+          "load_bias":0,"output_path":str(OUT/"rip-hits.json"),"candidates":candidates}
+    (OUT/"rip-hit-spec.json").write_text(json.dumps(spec,indent=2)+"\n")
+print(f"Prepared {'mini counter diagnostic' if MINI else 'full first/warm screen'} under {OUT}")
+print(f"Disassembly: {OUT/'init.disassembly.txt'}")
+if MINI:
+    print(f"Command: python3 -B {bench} --workload PACKED --a RUNNER-Jv --b RUNNER-Jp --guest-root {OUT/'PACKED'} --results RESULTS --sequence 'AS' --rip-hit-spec {OUT/'rip-hit-spec.json'}")
+else:
+    print(f"Command: python3 -B {bench} --workload PACKED --a RUNNER-Jv --b RUNNER-Jp --guest-root {OUT/'PACKED'} --results RESULTS --sequence 'AS BS BS AS'")

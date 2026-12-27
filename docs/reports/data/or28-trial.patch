@@ -1,0 +1,129 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -19395,6 +19395,7 @@
+         MAX_BLOCK,
+         None,
+         packed32_mxcsr_hint,
++        true,
+     )
+ }
+ 
+@@ -19411,7 +19412,7 @@
+     next_host: Option<*const u8>,
+ ) -> Compiled {
+     compile_limited_impl(
+-        engine, rip, page, host_page, context, mode, max, next_host, false,
++        engine, rip, page, host_page, context, mode, max, next_host, false, false,
+     )
+ }
+ 
+@@ -19426,6 +19427,7 @@
+     max: usize,
+     next_host: Option<*const u8>,
+     packed32_mxcsr_hint: bool,
++    allow_scalar_boundary_split: bool,
+ ) -> Compiled {
+     let capture_detail = engine
+         .pc_map
+@@ -19501,6 +19503,18 @@
+     {
+         prefix_len -= 1;
+     }
++    if allow_scalar_boundary_split
++        && max == MAX_BLOCK
++        && next_host.is_none()
++        && mode == CodeMode::User
++        && engine.memory_order == super::MemoryOrder::Relaxed
++        && prefix_len == MAX_BLOCK
++        && !fetch.crossed
++        && !fetch.outside
++        && scalar_subss_mulss_boundary_candidate(&insns, host_page, rip, context)
++    {
++        prefix_len -= 1;
++    }
+     if prefix_len == 0 {
+         return Compiled::Slow;
+     }
+@@ -19533,6 +19547,82 @@
+     compiled
+ }
+ 
++/// Move one scalar boundary only when the normal full block would place a
++/// memory-source SUBSS immediately before a supported register MULSS. The
++/// detached decoder view has no next page or detail sink, so this peek cannot
++/// fault guest memory, publish decode metadata, or add code-watch bytes.
++fn scalar_subss_mulss_boundary_candidate(
++    insns: &[(u64, Instruction, Plan)],
++    host_page: *const u8,
++    rip: u64,
++    context: AccessContext,
++) -> bool {
++    let Some((last_rip, last, last_plan)) = insns.last() else {
++        return false;
++    };
++    if last_plan.role != Role::Straight
++        || !matches!(
++            last_plan.sse,
++            Some(SseForm::FpArith {
++                kind: SseFpArithKind::Sub,
++                shape: SseFpShape::Scalar32,
++                src: Sse3Source::Memory(mem),
++                ..
++            }) if mem.size == OperandSize::Dword
++        )
++    {
++        return false;
++    }
++
++    // The previous scalar arithmetic can forward its loaded FP environment
++    // only to this SUBSS. Keep it in the same emitted prefix when it exists.
++    if insns
++        .get(insns.len().saturating_sub(2))
++        .is_some_and(|(_, _, plan)| {
++            plan.role == Role::Straight
++                && matches!(
++                    plan.sse,
++                    Some(SseForm::FpArith { kind, shape, .. })
++                        if Ctx::scalar_add_mul_sub(kind, shape)
++                )
++        })
++    {
++        return false;
++    }
++
++    let next_rip = last_rip.wrapping_add(u64::from(last.length));
++    if *last_rip >> 12 != rip >> 12 || next_rip >> 12 != rip >> 12 {
++        return false;
++    }
++    let mut peek = CodePage {
++        host: host_page,
++        page: rip >> 12,
++        next: None,
++        outside: false,
++        crossed: false,
++        detail_fetches: None,
++    };
++    let Ok(next) = long_decode::decode(&mut peek, next_rip, context) else {
++        return false;
++    };
++    if peek.outside || peek.crossed {
++        return false;
++    }
++    let Some(plan) = plan_for(&next, CodeMode::User, super::MemoryOrder::Relaxed) else {
++        return false;
++    };
++    plan.role == Role::Straight
++        && matches!(
++            plan.sse,
++            Some(SseForm::FpArith {
++                kind: SseFpArithKind::Mul,
++                shape: SseFpShape::Scalar32,
++                src: Sse3Source::Register(_),
++                ..
++            })
++        )
++}
++
+ /// XMM homes may survive a self-loop only when every template keeps them resident.
+ fn resident_xmm_loop(
+     rip: u64,

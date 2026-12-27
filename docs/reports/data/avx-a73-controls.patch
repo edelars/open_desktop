@@ -1,0 +1,524 @@
+--- a/crates/od-isa/src/long_decode.rs
++++ b/crates/od-isa/src/long_decode.rs
+@@ -15367,28 +15367,37 @@
+                 length: self.length,
+             });
+         }
+-        // VEX VPAND/VPANDN/VPXOR use mandatory 66 in map 0F. Their legacy
+-        // no-prefix forms are MMX and cannot be represented by VEX; reject
+-        // wrong pp before decoding a possible memory operand.
+-        if vex.map == 1 && matches!(opcode_byte, 0xdb | 0xdf | 0xef) && vex.pp != 1 {
++        // VEX integer operations in map 0F require mandatory 66.
++        // Reject all other pp values before decoding ModRM or an address; 70
++        // is kept separate because PSHUFD/HW/LW have real pp=66/F3/F2 owners.
++        if vex.map == 1
++            && matches!(
++                opcode_byte,
++                0x60..=0x6d
++                    | 0x74..=0x76
++                    | 0xd1..=0xd5
++                    | 0xd7..=0xe5
++                    | 0xe8..=0xef
++                    | 0xf1..=0xf6
++                    | 0xf8..=0xfe
++            )
++            && vex.pp != 1
++        {
+             return Err(DecodeError::Invalid {
+                 opcode,
+                 length: self.length,
+             });
+         }
+-        // The VEX packed-immediate shift groups 71/72/73 have mandatory 66.
+-        // Reject other pp encodings before attempting ModRM/address decode.
+-        if vex.map == 1 && matches!(opcode_byte, 0x71..=0x73) && vex.pp != 1 {
++        // Opcode 70 has three distinct shuffle owners: only pp=00 is invalid.
++        if vex.map == 1 && opcode_byte == 0x70 && vex.pp == 0 {
+             return Err(DecodeError::Invalid {
+                 opcode,
+                 length: self.length,
+             });
+         }
+-        // VPUNPCKLBW is the only VEX opcode 60 form: it requires mandatory
+-        // 66. The legacy no-prefix 0F 60 form is MMX, which VEX cannot encode;
+-        // pp=00 therefore has no VEX instruction and is #UD (SDM §§2.3.6.3,
+-        // 2.3.7). Reject all non-66 pp values before ModRM/address decoding.
+-        if vex.map == 1 && opcode_byte == 0x60 && vex.pp != 1 {
++        // The VEX packed-immediate shift groups 71/72/73 have mandatory 66.
++        // Reject other pp encodings before attempting ModRM/address decode.
++        if vex.map == 1 && matches!(opcode_byte, 0x71..=0x73) && vex.pp != 1 {
+             return Err(DecodeError::Invalid {
+                 opcode,
+                 length: self.length,
+@@ -15505,7 +15514,7 @@
+                 length: self.length,
+             });
+         }
+-        if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30..=0x35) && vex.pp != 1 {
++        if vex.map == 2 && matches!(opcode_byte, 0x20..=0x25 | 0x30..=0x35) && vex.pp != 1 {
+             return Err(DecodeError::Invalid {
+                 opcode,
+                 length: self.length,
+@@ -15916,7 +15925,9 @@
+         if vex.map == 3 && opcode_byte == 0x51 {
+             return Err(invalid(self.length));
+         }
+-        if vex.map == 2 && vex.pp == 1 && vex.w && matches!(opcode_byte, 0x58 | 0x59) {
++        // VEX map-2 broadcast integer forms 58..5A use only pp=66 and W=0.
++        // Refuse malformed prefixes before ModRM can trigger an operand access.
++        if vex.map == 2 && matches!(opcode_byte, 0x58..=0x5a) && (vex.pp != 1 || vex.w) {
+             return Err(invalid(self.length));
+         }
+         let vnni = vex.map == 2 && (0x50..=0x53).contains(&opcode_byte);
+@@ -16359,20 +16370,6 @@
+         if vex.map == 1 && opcode_byte == 0x50 && prefixes.group1.is_some() {
+             return Err(invalid(self.length));
+         }
+-        // VPOR is the VEX form of 66 0F EB (the no-prefix opcode is MMX POR).
+-        // A malformed VEX pp must not fall through to the legacy MMX decoder.
+-        if vex.map == 1
+-            && opcode_byte == 0xeb
+-            && (!prefixes.operand_override || prefixes.group1.is_some())
+-        {
+-            return Err(invalid(self.length));
+-        }
+-        // VPBROADCASTD is only `66.0F38.W0 58 /r`; reject other pp/W forms
+-        // before decoding the source operand so malformed m32 forms cannot
+-        // fall through to an internal Unsupported result.
+-        if vex.map == 2 && opcode_byte == 0x58 && (!prefixes.operand_override || vex.w) {
+-            return Err(invalid(self.length));
+-        }
+         // VPABSB/W/D have only mandatory pp=66 forms. Reject another pp before
+         // decoding a possible memory source, while preserving the WIG and L bits.
+         if vex.map == 2 && matches!(opcode_byte, 0x1c..=0x1e) && !prefixes.operand_override {
+@@ -16403,6 +16400,20 @@
+         if vex.map == 3
+             && matches!(opcode_byte, 0x06 | 0x18 | 0x19 | 0x38 | 0x39 | 0x46)
+             && (!prefixes.operand_override || vex.w)
++        {
++            return Err(invalid(self.length));
++        }
++        // These AVX2 permutes have fixed W/L/prefix contracts. Keep their
++        // malformed candidates architectural #UD instead of generic Unsupported.
++        if vex.map == 2
++            && matches!(opcode_byte, 0x16 | 0x36)
++            && (!prefixes.operand_override || vex.w || !vex.l)
++        {
++            return Err(invalid(self.length));
++        }
++        if vex.map == 3
++            && opcode_byte == 0x01
++            && (!prefixes.operand_override || !vex.w || !vex.l || vex.src1 != 0)
+         {
+             return Err(invalid(self.length));
+         }
+@@ -17262,7 +17273,6 @@
+                 kind,
+                 VexCrossKind::PermilpsImm
+                     | VexCrossKind::PermilpdImm
+-                    | VexCrossKind::Permpd
+                     | VexCrossKind::Permq
+                     | VexCrossKind::Extractf128
+                     | VexCrossKind::Extracti128
+@@ -17311,7 +17321,7 @@
+                 return Err(invalid(self.length));
+             }
+             if kind == VexCrossKind::Broadcasti128
+-                && (bits != 256 || vex.w || matches!(source, Sse3Source::Register(_)))
++                && (bits != 256 || matches!(source, Sse3Source::Register(_)))
+             {
+                 return Err(invalid(self.length));
+             }
+@@ -17351,15 +17361,6 @@
+                     | VexCrossKind::MaskmovdStore
+                     | VexCrossKind::MaskmovqStore
+             ) && matches!(source, Sse3Source::Register(_))
+-            {
+-                return Err(invalid(self.length));
+-            }
+-            // VPERMPS/VPERMD/VPERMPD exist only as 256-bit forms (Intel SDM Vol. 2B);
+-            // the encoding with L=0 is #UD, never a 128-bit permute.
+-            if matches!(
+-                kind,
+-                VexCrossKind::Permps | VexCrossKind::Permd | VexCrossKind::Permpd
+-            ) && bits == 128
+             {
+                 return Err(invalid(self.length));
+             }
+@@ -19980,7 +19981,9 @@
+ fn vex_addr32_form_is_audited(operation: &Operation) -> bool {
+     matches!(
+         operation,
+-        Operation::VexFpArith { .. }
++        Operation::LdmxcsrMemory { .. }
++            | Operation::Stmxcsr(_)
++            | Operation::VexFpArith { .. }
+             | Operation::VexFpMisc { .. }
+             | Operation::Fma { .. }
+             | Operation::Fma4 { .. }
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -40143,6 +40143,9 @@
+             return Ok(outcome);
+         }
+         if let Some(outcome) = vex_xcr0_gate(state, 128) {
++            return Ok(outcome);
++        }
++        if let Some(outcome) = vex_sse_gate(state) {
+             return Ok(outcome);
+         }
+     }
+@@ -49054,6 +49057,7 @@
+             return step_xmm_handler_form(state, memory, context, &instruction, next_rip);
+         }
+         if sse_cpl0_form(&instruction)
++            && instruction.vex.is_none()
+             && let Some(fault) = sse_cpl0_gate(state)
+         {
+             return Ok(StepOutcome::Fault(fault));
+@@ -52326,6 +52330,7 @@
+             context,
+             (kind, xmm, operand, immediate),
+             instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0),
++            true,
+             next_rip,
+         )?;
+         // The shared tail below is bypassed, so the definedness of the flags is updated here: PTEST and the
+@@ -72127,7 +72132,11 @@
+             return Ok(outcome);
+         }
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = if vex {
++        vex_sse_gate(state)
++    } else {
++        sse2_gate_fault(state)
++    } {
+         return Ok(outcome);
+     }
+     let address = match operand.linear_address_48(state, next_rip) {
+@@ -73196,6 +73205,7 @@
+     context: AccessContext,
+     (kind, xmm, operand, immediate): (Sse41Kind, u8, Sse41Operand, u8),
+     rex_w: bool,
++    legacy_controls: bool,
+     next_rip: u64,
+ ) -> Result<StepOutcome, MemoryError> {
+     const CR0_EM: u64 = 1 << 2;
+@@ -73208,8 +73218,9 @@
+             linear_address: None,
+         }))
+     };
+-    if state.cr0.is_some_and(|cr0| cr0 & CR0_EM != 0)
+-        || state.cr4.is_some_and(|cr4| cr4 & CR4_OSFXSR == 0)
++    if legacy_controls
++        && (state.cr0.is_some_and(|cr0| cr0 & CR0_EM != 0)
++            || state.cr4.is_some_and(|cr4| cr4 & CR4_OSFXSR == 0))
+     {
+         return fault(6);
+     }
+@@ -73919,7 +73930,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let mxcsr = state
+@@ -74322,7 +74333,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let mxcsr = state
+@@ -74682,7 +74693,11 @@
+             return Ok(outcome);
+         }
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = if vex {
++        vex_sse_gate(state)
++    } else {
++        sse_fp_gate(state)
++    } {
+         return Ok(outcome);
+     }
+     let lane_count = if bits == 256 { 2 } else { 1 };
+@@ -74913,7 +74928,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let mxcsr = state
+@@ -75016,7 +75031,11 @@
+             linear_address: None,
+         }));
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = if evex_encoding {
++        sse_fp_gate(state)
++    } else {
++        vex_sse_gate(state)
++    } {
+         return Ok(outcome);
+     }
+     let lane_count = if bits == 256 { 2 } else { 1 };
+@@ -75269,7 +75288,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let mxcsr = state
+@@ -75419,7 +75438,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let lane_count = if bits == 256 { 2 } else { 1 };
+@@ -75524,6 +75543,20 @@
+     None
+ }
+ 
++/// AVX state admission after OSXSAVE and XCR0 checks. VEX instructions do not
++/// inherit the legacy SSE #UD conditions (CR0.EM and CR4.OSFXSR); CR0.TS still
++/// raises #NM before operand access.
++fn vex_sse_gate(state: &LongModeState) -> Option<StepOutcome> {
++    const CR0_TS: u64 = 1 << 3;
++    state.cr0.filter(|cr0| cr0 & CR0_TS != 0).map(|_| {
++        StepOutcome::Fault(ArchitecturalFault {
++            vector: 7,
++            error_code: None,
++            linear_address: None,
++        })
++    })
++}
++
+ /// TURBO_AVX A3: a VEX logic/permute form, per 128-bit lane through
+ /// `logic_permute_result` (the legacy kernel): 256-bit forms run both lanes
+ /// independently (UNPCK/SHUF semantics are lane-local in AVX), 128-bit forms zero
+@@ -75548,7 +75581,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let wide = bits == 256;
+@@ -75635,7 +75668,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -75737,7 +75770,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, xcr0_bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     match operation {
+@@ -76135,7 +76168,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     // VMOVD/VMOVQ transfers (66/F3 0F 6E/7E, 128-bit only, decoder-enforced): one
+@@ -76433,7 +76466,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -76525,6 +76558,9 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
++    if let Some(outcome) = vex_sse_gate(state) {
++        return Ok(outcome);
++    }
+     let operand = match source {
+         Sse3Source::Register(index) => Sse41Operand::Xmm(index),
+         Sse3Source::Memory(memory) => Sse41Operand::Memory(memory),
+@@ -76535,6 +76571,7 @@
+         context,
+         (kind, first, operand, immediate),
+         wide,
++        false,
+         next_rip,
+     )?;
+     if matches!(outcome, StepOutcome::Advanced)
+@@ -76563,7 +76600,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -76662,7 +76699,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -76722,7 +76759,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -76826,7 +76863,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let wide = bits == 256;
+@@ -77002,7 +77039,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -77133,7 +77170,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     if matches!(
+@@ -77675,7 +77712,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -77727,7 +77764,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+ 
+@@ -77781,7 +77818,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, 128) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let n = usize::from(element_bytes);
+@@ -77853,7 +77890,7 @@
+     if let Some(o) = vex_xcr0_gate(state, 128) {
+         return Ok(o);
+     }
+-    if let Some(o) = sse_fp_gate(state) {
++    if let Some(o) = vex_sse_gate(state) {
+         return Ok(o);
+     }
+     let (raw, register_source) = match source {
+@@ -77920,7 +77957,7 @@
+     if let Some(outcome) = vex_xcr0_gate(state, bits) {
+         return Ok(outcome);
+     }
+-    if let Some(outcome) = sse2_gate_fault(state) {
++    if let Some(outcome) = vex_sse_gate(state) {
+         return Ok(outcome);
+     }
+     let wide = bits == 256;
+@@ -80416,13 +80453,15 @@
+                 // the decoded memory operand.
+                 prefixes_without_segment.group1.is_none()
+                     && !prefixes_without_segment.operand_override
+-                    && !prefixes_without_segment.address_override
++                // VEX 67 selects 32-bit effective-address calculation in
++                // long mode for the memory operand, just like other audited VEX forms.
+             } else {
+                 prefixes_without_segment == Prefixes::default()
+                     || (prefixes_without_segment.group1.is_none()
+                         && !prefixes_without_segment.operand_override
+                         && prefixes_without_segment.rex.is_some_and(|rex| rex & 8 == 0))
+             };
++            let legacy_controls = instruction.vex.is_none();
+             if instruction.opcode.map != OpcodeMap::Escape0f
+                 || instruction.opcode.byte != 0xae
+                 || !allowed_prefixes
+@@ -80430,14 +80469,16 @@
+                 || source.size != OperandSize::Dword
+                 // 64-bit addressing, or the 32-bit addressing of a compatibility-mode operand.
+                 || source.address_size
+-                    != if source.segment.is_compat32() {
++                    != if source.segment.is_compat32()
++                        || (instruction.vex.is_some() && prefixes_without_segment.address_override)
++                    {
+                         OperandSize::Dword
+                     } else {
+                         OperandSize::Qword
+                     }
+                 || !sse_declared
+-                || cr0 & (1 << 2) != 0
+-                || cr4 & (1 << 9) == 0
++                || (legacy_controls && cr0 & (1 << 2) != 0)
++                || (legacy_controls && cr4 & (1 << 9) == 0)
+             {
+                 return unsupported;
+             }
+--- a/crates/od-isa/src/long_mode_entry.rs
++++ b/crates/od-isa/src/long_mode_entry.rs
+@@ -507,7 +507,10 @@
+             panic!("VEX without XCR0.SSE|YMM must raise #UD");
+         };
+         assert_eq!(fault.vector, 6);
+-        assert_eq!(state, before_ud, "#UD must leave the instruction state unchanged");
++        assert_eq!(
++            state, before_ud,
++            "#UD must leave the instruction state unchanged"
++        );
+         assert_eq!(state.rip, TARGET + 3, "the VEX #UD leaves RIP at the fault");
+ 
+         state.rip = TARGET + 7;

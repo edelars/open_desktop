@@ -1,0 +1,64 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -329,6 +329,7 @@
+             Operation::Arithmetic { .. }
+                 | Operation::Logic { .. }
+                 | Operation::Mov { .. }
++                | Operation::Movbe { .. }
+                 | Operation::MovImmediate { .. }
+                 | Operation::Extend { .. }
+                 | Operation::Imul { .. }
+@@ -393,6 +394,21 @@
+             ));
+     let size = insn.operand_size;
+     match insn.operation {
++        // MOVBE's direct path uses the decoded width and segment/address metadata. The
++        // decoder already rejects invalid mandatory prefixes; keep LOCK/REP in the general
++        // step and admit only the actual 16/32/64-bit memory forms here.
++        Operation::Movbe {
++            register, memory, ..
++        } if insn.prefixes.group1.is_none()
++            && mem_ok_seg(&memory)
++            && matches!(
++                memory.size,
++                OperandSize::Word | OperandSize::Dword | OperandSize::Qword
++            )
++            && register.size() == memory.size =>
++        {
++            p(Role::Straight, 0, 0, true)
++        }
+         Operation::Arithmetic { kind, dst, src } if fast => {
+             let mem = matches!(dst, Operand::Memory(_)) || matches!(src, Operand::Memory(_));
+             if let Operand::Memory(m) = dst {
+@@ -15468,6 +15484,31 @@
+         }
+         let size = insn.operand_size;
+         match insn.operation {
++            Operation::Movbe {
++                to_register,
++                register,
++                memory,
++            } => {
++                let size = size_bytes(memory.size);
++                self.segmented_address(&memory, memory.segment);
++                if to_register {
++                    self.load_mem(size, T0, &[]);
++                } else {
++                    self.load_reg(T0, register);
++                }
++                match memory.size {
++                    OperandSize::Word => self.asm.emit(a64::rev16(T0, T0)),
++                    OperandSize::Dword => self.asm.emit(a64::rev(false, T0, T0)),
++                    OperandSize::Qword => self.asm.emit(a64::rev(true, T0, T0)),
++                    OperandSize::Byte => unreachable!("MOVBE has no byte form"),
++                }
++                if to_register {
++                    self.store_reg(T0, register, memory.size == OperandSize::Dword);
++                } else {
++                    self.store_mem_with(size, T0, &[], StoreMode::Plain);
++                }
++                true
++            }
+             Operation::Arithmetic { kind, dst, src } => self.alu(
+                 AluKind::Arith(kind),
+                 dst,

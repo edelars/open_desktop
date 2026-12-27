@@ -1,0 +1,74 @@
+diff --git a/crates/od-machine/src/turbo/mod.rs b/crates/od-machine/src/turbo/mod.rs
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -95,6 +95,7 @@
+ const LOOKUP_WAYS: usize = 2;
+ const LOOKUP_ENTRIES: usize = LOOKUP_SIZE * LOOKUP_WAYS;
+ pub(crate) const MAX_BLOCK: usize = 64;
++pub(crate) const MAX_USER_RELAXED_BLOCK: usize = 128;
+ 
+ /// Exit reasons of generated code (x0 at `exit_common`).
+ pub(crate) const EXIT_BUDGET: u64 = 1;
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2,8 +2,8 @@
+ //! to AArch64. See the module documentation of `turbo` for the register convention.
+ 
+ use super::{
+-    CTX_PORT_HELPER, CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, OP_FILL128, OP_MMIO, OP_WRITE,
+-    TLB_BITS, TurboEngine,
++    CTX_PORT_HELPER, CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, MAX_USER_RELAXED_BLOCK,
++    OP_FILL128, OP_MMIO, OP_WRITE, TLB_BITS, TurboEngine,
+ };
+ use od_isa::Register;
+ use od_isa::long_decode::{
+@@ -19286,10 +19286,19 @@
+     context: AccessContext,
+     mode: CodeMode,
+ ) -> Compiled {
+-    compile_limited(engine, rip, page, host_page, context, mode, MAX_BLOCK, None)
++    let max = if mode == CodeMode::User
++        && engine.memory_order == super::MemoryOrder::Relaxed
++        && engine.poll_segment >= MAX_USER_RELAXED_BLOCK as i64
++        && engine.ctx.budget >= MAX_USER_RELAXED_BLOCK as i64
++    {
++        MAX_USER_RELAXED_BLOCK
++    } else {
++        MAX_BLOCK
++    };
++    compile_limited(engine, rip, page, host_page, context, mode, max, None)
+ }
+ 
+-/// [`compile`] with a possibly tighter instruction limit than [`MAX_BLOCK`].
++/// [`compile`] with an instruction limit bounded by the selected mode and order.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn compile_limited(
+     engine: &mut TurboEngine,
+@@ -19313,10 +19322,14 @@
+         crossed: false,
+         detail_fetches: capture_detail.then(Vec::new),
+     };
++    let block_limit = match (mode, engine.memory_order) {
++        (CodeMode::User, super::MemoryOrder::Relaxed) => MAX_USER_RELAXED_BLOCK,
++        _ => MAX_BLOCK,
++    };
+     let max = if next_host.is_some() {
+         1
+     } else {
+-        max.min(MAX_BLOCK)
++        max.min(block_limit)
+     };
+     let _ = page;
+     engine.chain_sites.clear();
+@@ -19501,8 +19514,8 @@
+     // Flag liveness (backward): everything is live at the end and at every possible exit.
+     // The same for the definedness of the flags: needed after an instruction until the static
+     // effects of the instructions after it set or clear every one of them.
+-    let mut live_after = [F_ALL; MAX_BLOCK];
+-    let mut defined_dead_after = [false; MAX_BLOCK];
++    let mut live_after = [F_ALL; MAX_USER_RELAXED_BLOCK];
++    let mut defined_dead_after = [false; MAX_USER_RELAXED_BLOCK];
+     let mut live = F_ALL;
+     let mut defined_live = od_isa::ARITHMETIC_FLAGS;
+     // Only the state after each instruction is consumed. The last slot already

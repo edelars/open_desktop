@@ -1,11 +1,14 @@
+import contextlib
+import datetime
 import hashlib
+import io
 import unittest
 import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 import turbo_pc_map
-from turbo_pc_map import correlate, correlate_causal, correlate_detail, main_thread_pcs, validate_bounds_mode, validate_causal_bounds, validate_horizon_transcript, validate_retired_pre, validate_sample
+from turbo_pc_map import correlate, correlate_causal, correlate_detail, main_thread_pcs, main_tree, validate_bounds_mode, validate_causal_bounds, validate_horizon_transcript, validate_retired_pre, validate_sample
 
 ANCHOR = 1_000_000_000
 START = 1_400_000_000
@@ -253,6 +256,102 @@ class CorrelationTests(unittest.TestCase):
             main_thread_pcs(sample.replace('    10 Thread_1', '    11 Thread_1'))
         with self.assertRaises(ValueError):
             main_thread_pcs(sample.replace('[0x1020]', 'missing'))
+
+    def test_exclusive_main_tree_counts_self_and_root_only_matches_root_mode(self):
+        sample = '''Call graph:
+    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
+    + 6 ???  (in <unknown binary>)  [0x1010]
+    + 4 named  (in runner)
+    10 Thread_2
+'''
+        self.assertEqual(main_thread_pcs(sample), (10, {0x1010: 6}))
+        self.assertEqual(main_tree(sample)[:2], (10, {0x1010: 6}))
+
+    def test_exclusive_nested_anonymous_frames_under_named_root_sum_duplicate_pc(self):
+        sample = '''Call graph:
+    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
+    + 10 named_root  (in runner)
+    + ! 6 ???  (in <unknown binary>)  [0x1010]
+    + !   4 named_child  (in runner)
+    + ! 4 ???  (in <unknown binary>)  [0x1010]
+    10 Thread_2
+'''
+        self.assertEqual(main_thread_pcs(sample), (10, {}))
+        total, anonymous, named_exclusive, _ = main_tree(sample)
+        self.assertEqual((total, anonymous, named_exclusive), (10, {0x1010: 6}, {'named_child  (in runner)': 4}))
+
+    def test_exclusive_main_tree_rejects_inconsistent_or_incomplete_counts(self):
+        count_mismatch = '''Call graph:
+    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
+    + 9 named  (in runner)
+    10 Thread_2
+'''
+        child_exceeds_parent = '''Call graph:
+    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
+    + 10 parent  (in runner)
+    + ! 11 child  (in runner)
+    10 Thread_2
+'''
+        for sample in (count_mismatch, child_exceeds_parent):
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                main_tree(sample)
+
+    def test_anonymous_frame_with_multiple_addresses_is_rejected(self):
+        sample = '''Call graph:
+    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)
+    + 10 ???  (in <unknown binary>)  [0x1010, 0x1020]
+    10 Thread_2
+'''
+        with self.assertRaisesRegex(ValueError, 'multiple addresses'):
+            main_thread_pcs(sample)
+        with self.assertRaisesRegex(ValueError, 'multiple addresses'):
+            main_tree(sample)
+        for address_text in ('[0x1010oops]', '[0x1010, junk]'):
+            malformed = sample.replace('[0x1010, 0x1020]', address_text)
+            with self.subTest(address_text=address_text), self.assertRaisesRegex(ValueError, 'malformed'):
+                main_thread_pcs(malformed)
+            with self.subTest(tree_address_text=address_text), self.assertRaisesRegex(ValueError, 'malformed'):
+                main_tree(malformed)
+
+    def test_cli_exclusive_mode_is_explicit_and_root_mode_is_unchanged(self):
+        launch = datetime.datetime.fromisoformat('2026-12-11T15:00:00-03:00')
+        observed = datetime.datetime.fromisoformat('2026-12-11T15:01:00-03:00')
+        launch_ns = int(launch.timestamp() * 1_000_000_000)
+        start_ns = int(observed.timestamp() * 1_000_000_000)
+        sample = (f'Process: od-runner [42]\nLaunch Time: {launch:%Y-%m-%d %H:%M:%S.%f %z}\n'
+                  f'Date/Time: {observed:%Y-%m-%d %H:%M:%S.%f %z}\n'
+                  'Sort by top of stack, same collapsed (when >= 5):\nCall graph:\n'
+                  '    10 Thread_1 DispatchQueue_1: com.apple.main-thread  (serial)\n'
+                  '    + 10 named_root  (in runner)\n'
+                  '    + ! 6 ???  (in <unknown binary>)  [0x1010]\n'
+                  '    + !   4 named_child  (in runner)\n'
+                  '    + ! 4 ???  (in <unknown binary>)  [0x1010]\n'
+                  '    10 Thread_2\n').encode()
+        start_mono = 60_000_000_000
+        end_mono = 61_000_000_000
+        end_ns = start_ns + 1_000_000_000
+        footer_ns = end_ns + 200_000_000
+        event_ns = start_ns - 200_000_000
+        event_mono = event_ns - launch_ns
+        map_bytes = (f'pc-map-v1 pid=42 engine=0 arena_base=0x1000 arena_size=4096 stubs_end=0x1010 anchor_wall_ns={launch_ns} dropped=0 runner_sha256=abc\n'
+                     f'block 0 0 {event_ns} {event_mono} 0x1010 0x1020 0x4000 0x4004 0x8 User Tso\n'
+                     f'end wall_ns={footer_ns} mono_ns={end_mono + 200_000_000}\n').encode()
+        bounds = {'pid': 42, 'runner_sha256': 'abc', 'runner_launch_wall_ns': launch_ns,
+                  'sample_sha256': hashlib.sha256(sample).hexdigest(), 'anchor_wall_ns': launch_ns,
+                  'anchor_mono_ns': 0, 'start_wall_ns': start_ns, 'end_wall_ns': end_ns,
+                  'start_mono_ns': start_mono, 'end_mono_ns': end_mono}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'map').write_bytes(map_bytes)
+            (root / 'sample').write_bytes(sample)
+            (root / 'bounds.json').write_text(json.dumps(bounds))
+            for extra, expected in (([], 'main_total=10 mapped=0'),
+                                    (['--exclusive-main-pcs'], 'mode=exclusive-main-pcs main_total=10 mapped=6')):
+                output = io.StringIO()
+                argv = ['turbo_pc_map.py', str(root/'map'), str(root/'sample'), str(root/'bounds.json'), *extra]
+                with patch('sys.argv', argv), contextlib.redirect_stdout(output):
+                    turbo_pc_map.main()
+                self.assertIn(expected, output.getvalue())
 
     def test_source_hash_is_checked_when_requested(self):
         header = f'pc-map-v1 pid=42 engine=0 arena_base=0x1000 arena_size=4096 stubs_end=0x1010 anchor_wall_ns={ANCHOR} dropped=0 runner_sha256=abc source_sha256=source'

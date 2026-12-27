@@ -2,6 +2,7 @@
 """Correlate one same-process macOS sample with a bounded Turbo block publication map."""
 import argparse
 import bisect
+from collections import Counter
 import datetime
 import hashlib
 import json
@@ -388,14 +389,90 @@ def main_thread_pcs(sample):
             raise ValueError('invalid main-thread branch count')
         direct += count
         if detail.startswith('???'):
-            address = re.search(r'\[(0x[0-9a-fA-F]+)\]', detail)
-            if address is None:
+            addresses = _bracketed_addresses(detail)
+            if not addresses:
                 raise ValueError('anonymous main-thread branch missing address')
-            pc = int(address.group(1), 16)
+            if len(addresses) != 1:
+                raise ValueError('anonymous main-thread branch has multiple addresses')
+            pc = int(addresses[0], 16)
             pcs[pc] = pcs.get(pc, 0) + count
     if total <= 0 or direct != total:
         raise ValueError('main-thread direct branch count mismatch')
     return total, pcs
+
+
+def _bracketed_addresses(text):
+    addresses = []
+    for group in re.findall(r'\[([^\]]*)\]', text):
+        if '0x' not in group.lower():
+            continue
+        parts = [part.strip() for part in group.split(',')]
+        if any(re.fullmatch(r'0x[0-9a-fA-F]+', part) is None for part in parts):
+            raise ValueError('malformed anonymous frame address')
+        addresses.extend(parts)
+    return addresses
+
+
+def main_tree(sample):
+    """Return total, exclusive anonymous PCs, named exclusive and named inclusive counts."""
+    lines = sample.splitlines()
+    headers = [(i, re.match(r'^\s*(\d+) Thread_\d+\s+DispatchQueue_1: com\.apple\.main-thread\b', line))
+               for i, line in enumerate(lines)]
+    headers = [(i, match) for i, match in headers if match]
+    if len(headers) != 1:
+        raise ValueError('main-thread header missing or duplicated')
+    index, match = headers[0]
+    total = int(match.group(1))
+    nodes = []
+    stack = []
+    if total <= 0:
+        raise ValueError('invalid main-thread count')
+    for line in lines[index + 1:]:
+        if re.match(r'^\s*\d+ Thread_', line) or line.startswith('Total number in stack'):
+            break
+        match = re.match(r'^    \+ ((?:[!:|+] |  )*)(\d+) (.+)$', line)
+        if not match:
+            if re.match(r'^\s*\+', line):
+                raise ValueError('unrecognized stack node')
+            continue
+        indent, count, text = match.group(1), int(match.group(2)), match.group(3)
+        if len(indent) % 2 or count <= 0:
+            raise ValueError('invalid stack indentation or count')
+        depth = len(indent) // 2
+        if depth > len(stack):
+            raise ValueError('stack depth jumped')
+        stack = stack[:depth]
+        if depth and not stack:
+            raise ValueError('orphan stack node')
+        node = {'count': count, 'child': 0, 'text': text, 'depth': depth}
+        if stack:
+            stack[-1]['child'] += count
+        nodes.append(node)
+        stack.append(node)
+    if sum(node['count'] for node in nodes if node['depth'] == 0) != total:
+        raise ValueError('root count mismatch')
+    if any(node['child'] > node['count'] for node in nodes):
+        raise ValueError('children exceed parent')
+    named_exclusive, named_inclusive, anonymous = Counter(), Counter(), Counter()
+    for node in nodes:
+        exclusive = node['count'] - node['child']
+        text = node['text']
+        is_anonymous = text.startswith('???') or '(in <unknown binary>)' in text
+        if is_anonymous:
+            addresses = _bracketed_addresses(text)
+            if exclusive and not addresses:
+                raise ValueError('anonymous exclusive node lacks PC')
+            if exclusive and len(addresses) != 1:
+                raise ValueError('anonymous exclusive node has multiple addresses')
+            if exclusive:
+                anonymous[int(addresses[0], 16)] += exclusive
+        else:
+            symbol = re.sub(r'\s+\+\s+\d+\s+\[0x[0-9a-fA-F]+\].*$', '', text)
+            named_inclusive[symbol] += node['count']
+            named_exclusive[symbol] += exclusive
+    if sum(named_exclusive.values()) + sum(anonymous.values()) != total:
+        raise ValueError('exclusive count mismatch')
+    return total, anonymous, +named_exclusive, +named_inclusive
 
 
 def main():
@@ -404,6 +481,7 @@ def main():
     parser.add_argument('sample', type=Path)
     parser.add_argument('bounds', type=Path, help='JSON pid, runner_sha256, anchor_wall_ns, anchor_mono_ns, start_wall_ns, end_wall_ns, start_mono_ns, end_mono_ns')
     parser.add_argument('--strict-provenance', action='store_true', help='require map digest and source SHA in bounds')
+    parser.add_argument('--exclusive-main-pcs', action='store_true', help='attribute exclusive anonymous PCs across the full main-thread call tree')
     args = parser.parse_args()
     bounds = json.loads(args.bounds.read_text())
     validate_bounds_mode(bounds)
@@ -415,7 +493,10 @@ def main():
             if sidecar.exists() and any(token.startswith(b'section=') for token in sidecar.read_bytes().split()):
                 raise ValueError('section sidecar requires causal mode')
     sample = validate_sample(args.sample.read_bytes(), bounds)
-    total, pcs = main_thread_pcs(sample)
+    if args.exclusive_main_pcs:
+        total, pcs, _, _ = main_tree(sample)
+    else:
+        total, pcs = main_thread_pcs(sample)
     map_bytes = args.map.read_bytes()
     if args.strict_provenance and ('map_sha256' not in bounds or 'source_sha256' not in bounds):
         raise ValueError('strict provenance requires map digest and source SHA')
@@ -442,7 +523,10 @@ def main():
         result = correlate(map_bytes.decode().splitlines(), pcs, bounds['start_wall_ns'], bounds['end_wall_ns'], bounds['pid'], bounds['runner_sha256'], bounds['anchor_wall_ns'], bounds['start_mono_ns'] - bounds['anchor_mono_ns'], bounds['end_mono_ns'] - bounds['anchor_mono_ns'], bounds.get('source_sha256'))
     mapped = sum(count for pc, count in pcs.items() if result[pc][0] == 'block')
     ambiguous = sum(count for pc, count in pcs.items() if result[pc][0] == 'ambiguous')
-    print(f'main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
+    if args.exclusive_main_pcs:
+        print(f'mode=exclusive-main-pcs main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
+    else:
+        print(f'main_total={total} mapped={mapped} ambiguous={ambiguous} unknown_or_named={total-mapped-ambiguous}')
     for pc in sorted(pcs, key=pcs.get, reverse=True):
         print(hex(pc), pcs[pc], *result[pc])
 

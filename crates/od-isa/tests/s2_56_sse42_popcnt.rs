@@ -1939,19 +1939,6 @@ fn neighbouring_encodings_stay_unsupported_without_change() {
         // FS/GS operand; cpl0_profile_set.rs, s7_32_w3_*).
         (vec![0xf3, 0x40, 0x40, 0x0f, 0xb8, 0xca], "duplicate REX"),
         (vec![0xf0, 0x0f, 0xb8, 0x00], "LOCK without F3"),
-        // CRC32 without F2: 0F 38 F0/F1 is MOVBE, owned elsewhere.
-        (
-            vec![0x0f, 0x38, 0xf0, 0x00],
-            "0F 38 F0 without prefix (MOVBE)",
-        ),
-        (
-            vec![0x0f, 0x38, 0xf1, 0x00],
-            "0F 38 F1 without prefix (MOVBE)",
-        ),
-        (
-            vec![0x66, 0x0f, 0x38, 0xf1, 0x00],
-            "66 0F 38 F1 (MOVBE r/m16)",
-        ),
         (vec![0xf3, 0x0f, 0x38, 0xf0, 0xca], "F3 0F 38 F0"),
         (vec![0xf3, 0x0f, 0x38, 0xf1, 0xca], "F3 0F 38 F1"),
         (vec![0xf2, 0xf3, 0x0f, 0x38, 0xf1, 0xca], "F2 F3"),

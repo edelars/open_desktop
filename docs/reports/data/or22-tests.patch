@@ -1,0 +1,206 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29742,6 +29742,203 @@
+     }
+ }
+ 
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_or22_pending_ixc_survives_boundary_replay_and_restores_host() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1: 1.0 + 2^-24, native and inexact
++        0x0f, 0x5c, 0xc3, // SUBPS xmm0,xmm3: subnormal source forces replay
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x3380_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[3] = 1u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[5] = [0x55; 16];
++        fp.sse.xmm[6] = [0x66; 16];
++    };
++    let mut reference = Machine::user(0xa22);
++    let mut turbo = Machine::user(0xa22);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let left = run_reference(&mut reference, 2);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    // Bounded FP admission needs a clean host environment on the first call.
++    packed_pair_host_state(0, true);
++    let right = run_turbo(&mut turbo, engine.get(), 2);
++    packed_pair_host_state(0, false);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 2);
++    assert_eq!(engine.get().stats.retired, 1);
++    assert_eq!(engine.get().stats.general_steps, 1);
++    assert_eq!(turbo.state.rip, CODE + 6);
++    let sse = &turbo.fp.as_ref().unwrap().sse;
++    assert_eq!(
++        sse.xmm[0],
++        <[u8; 16]>::try_from(1.0f32.to_le_bytes().repeat(4)).unwrap()
++    );
++    assert_eq!(sse.xmm[5], [0x55; 16]);
++    assert_eq!(sse.xmm[6], [0x66; 16]);
++    assert_ne!(sse.mxcsr & 0x20, 0, "replay must commit prior sticky PE");
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_or22_movups_helper_recommits_pe_and_dirty_homes() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1, pending IXC
++        0x0f, 0x10, 0x2b, // MOVUPS xmm5,[rbx], cold helper fill
++        0x0f, 0x5c, 0xc3, // SUBPS xmm0,xmm3, replay after helper
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        m.state.gpr[RBX as usize] = DATA;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x3380_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[3] = 1u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[6] = [0x66; 16];
++        fp.sse.xmm[7] = [0x77; 16];
++        put(&m.bus, DATA, &[0x5a; 16]);
++    };
++    let mut reference = Machine::user(0xa22);
++    let mut turbo = Machine::user(0xa22);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let left = run_reference(&mut reference, 3);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    engine.get().test_clobber_xmm_homes_on_mem_helper = true;
++    packed_pair_host_state(0, true);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    packed_pair_host_state(0, false);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.helper_reads, 1);
++    assert_eq!(engine.get().stats.retired, 2);
++    assert_eq!(engine.get().stats.general_steps, 1);
++    assert_eq!(turbo.state.rip, CODE + 9);
++    let sse = &turbo.fp.as_ref().unwrap().sse;
++    assert_eq!(sse.xmm[5], [0x5a; 16]);
++    assert_eq!(sse.xmm[6], [0x66; 16]);
++    assert_eq!(sse.xmm[7], [0x77; 16]);
++    assert_ne!(sse.mxcsr & 0x20, 0);
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_or22_rechecks_same_register_pair_after_exact_boundary_exit() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x5c, 0xc1, // strict in-range inputs yield exact -2 ulp, outside range
++        0x0f, 0x5c, 0xc1, // same pair now requires replay and returns to near-boundary range
++        0x0f, 0x5c, 0xc1, // dynamic check commits again after replay
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x2080_0001u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x2080_0003u32.to_le_bytes().repeat(4).try_into().unwrap();
++    };
++    let mut reference = Machine::user(0xa22);
++    let mut turbo = Machine::user(0xa22);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let left = run_reference(&mut reference, 3);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    packed_pair_host_state(0, true);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    packed_pair_host_state(0, false);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.retired, 2);
++    assert_eq!(engine.get().stats.general_steps, 1);
++    assert_eq!(turbo.state.rip, CODE + 9);
++    assert_eq!(
++        turbo.fp.as_ref().unwrap().sse.xmm[0],
++        <[u8; 16]>::try_from(0xa100_0004u32.to_le_bytes().repeat(4)).unwrap()
++    );
++    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, 0x9fc0);
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_or22_mixed_lane_pending_pe_survives_mxcsr_change() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1 with one inexact lane
++        0x0f, 0xae, 0x53, 0x20, // LDMXCSR [rbx+0x20], clear DAZ but retain PE
++        0x0f, 0x5c, 0xc2, // SUBPS xmm0,xmm2
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        m.state.gpr[RBX as usize] = DATA;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        for (lane, bits) in [0x3380_0000u32, 0x3f80_0000, 0x4000_0000, 0]
++            .into_iter()
++            .enumerate()
++        {
++            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_le_bytes());
++        }
++        fp.sse.xmm[2] = [0; 16];
++        put(&m.bus, DATA + 0x20, &0x9fa0u32.to_le_bytes());
++    };
++    let mut reference = Machine::user(0xa22);
++    let mut turbo = Machine::user(0xa22);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let left = run_reference(&mut reference, 3);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    packed_pair_host_state(0, true);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    packed_pair_host_state(0, false);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.retired, 2);
++    assert_eq!(engine.get().stats.general_steps, 1);
++    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, 0x9fa0);
++    let sse = &turbo.fp.as_ref().unwrap().sse;
++    assert_eq!(&sse.xmm[0][..4], &0x3f80_0000u32.to_le_bytes());
++    assert_eq!(&sse.xmm[0][4..8], &0x4000_0000u32.to_le_bytes());
++    assert_eq!(&sse.xmm[0][8..12], &0x4040_0000u32.to_le_bytes());
++    assert_eq!(&sse.xmm[0][12..], &0x3f80_0000u32.to_le_bytes());
++    assert_eq!(
++        &turbo.fp.as_ref().unwrap().sse.xmm[0][..4],
++        &0x3f80_0000u32.to_le_bytes()
++    );
++}
++
+ #[test]
+ fn object_remover_single32_gates_user_tso_and_faults_match_general() {
+     for (prefix, opcode) in [

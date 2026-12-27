@@ -1,0 +1,2474 @@
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -40406,8 +40406,14 @@
+                                 | Operation::VexSse41Widen { .. }
+                                 | Operation::VexCross { .. }
+                                 | Operation::VexAvx2 { .. }
++                                | Operation::VexGather { .. }
+                                 | Operation::VexShiftImm { .. }
++                                | Operation::VexPinsrd { .. }
+                                 | Operation::VexPextrd { .. }
++                                | Operation::VexInsertElement { .. }
++                                | Operation::VexExtractElement { .. }
++                                | Operation::VexInsertps { .. }
++                                | Operation::VexExtractps { .. }
+                                 | Operation::Xsave { .. }
+                                 | Operation::Xrstor { .. }
+                                 | Operation::Xgetbv
+@@ -46663,7 +46669,7 @@
+         };
+         let leaf = state.gpr[Register::Rax as usize] as u32;
+         let subleaf = state.gpr[Register::Rcx as usize] as u32;
+-        let result = cpuid_state_result(state, leaf, cpuid.query(leaf, subleaf));
++        let result = cpuid_state_result(state, leaf, subleaf, cpuid.query(leaf, subleaf));
+         state.gpr[Register::Rax as usize] = u64::from(result.eax);
+         state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
+         state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
+@@ -50374,7 +50380,7 @@
+         // S2-56 slice A: POPCNT (`F3 0F B8`) and CRC32 (`F2 0F 38 F0/F1`) are general-register forms with
+         // no CR0/CR4 gate in the SDM. Admitted exactly like CMPXCHG16B: in the CPL0 set at Ring0 and Ring3
+         // (ADR-0023 slice C2a) and in the bare run (no CR profile, no CPL0 set).
+-        Operation::Popcnt { .. } | Operation::Crc32 { .. } => {
++        Operation::Popcnt { .. } | Operation::Crc32 { .. } | Operation::Movbe { .. } => {
+             if control_policy.is_some() {
+                 set_cpl
+             } else {
+@@ -51309,14 +51315,21 @@
+         | Operation::VexSse41Widen { .. }
+         | Operation::VexCross { .. }
+         | Operation::VexAvx2 { .. }
++        | Operation::VexGather { .. }
+         | Operation::VexPinsrd { .. }
+         | Operation::VexPextrd { .. }
++        | Operation::VexInsertElement { .. }
++        | Operation::VexExtractElement { .. }
++        | Operation::VexInsertps { .. }
++        | Operation::VexExtractps { .. }
+         | Operation::VexShiftImm { .. }
+         | Operation::Fma { .. }
+         | Operation::Pclmulqdq { .. }
+         | Operation::Aes { .. }
+         | Operation::Vpdpbusd { .. }
+         | Operation::Vpdpbusds { .. }
++        | Operation::Vpdpwssd { .. }
++        | Operation::Vpdpwssds { .. }
+         | Operation::F16c { .. }
+         | Operation::Sha { .. }
+         | Operation::Evex { .. }
+@@ -51551,6 +51564,26 @@
+         }
+         return Ok(outcome);
+     }
++    if let Operation::Movbe {
++        to_register,
++        register,
++        memory: operand,
++    } = instruction.operation
++    {
++        let outcome = step_movbe(
++            state,
++            memory,
++            context,
++            to_register,
++            register,
++            operand,
++            next_rip,
++        )?;
++        if matches!(outcome, StepOutcome::Advanced) {
++            *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
++        }
++        return Ok(outcome);
++    }
+     // S2-37: the general floating-point arithmetic commits here as well (it neither reads nor writes RFLAGS).
+     if let Operation::SseFpArith {
+         kind,
+@@ -51739,6 +51772,45 @@
+             next_rip,
+         );
+     }
++    // VEX VPDPWSSD/S shares the lane and accumulation rules with the
++    // unmasked EVEX word-dot implementation, while using VEX state gates.
++    if let Operation::Vpdpwssd {
++        bits,
++        destination,
++        src1,
++        source,
++    }
++    | Operation::Vpdpwssds {
++        bits,
++        destination,
++        src1,
++        source,
++    } = instruction.operation
++    {
++        let kind = if matches!(instruction.operation, Operation::Vpdpwssd { .. }) {
++            crate::long_decode::EvexKind::Vpdpwssd
++        } else {
++            crate::long_decode::EvexKind::Vpdpwssds
++        };
++        return step_evex(
++            state,
++            memory,
++            context,
++            (
++                kind,
++                bits,
++                destination,
++                Some(src1),
++                source,
++                0,
++                0,
++                false,
++                false,
++            ),
++            false,
++            next_rip,
++        );
++    }
+     // TURBO_NEON_DIRECT N4: AES forms (legacy and VEX).
+     if let Operation::Aes {
+         kind,
+@@ -52035,6 +52107,28 @@
+             next_rip,
+         );
+     }
++    if let Operation::VexGather {
++        kind,
++        bits,
++        destination,
++        mask,
++        index,
++        memory: operand,
++    } = instruction.operation
++    {
++        return step_vex_gather(
++            state,
++            memory,
++            context,
++            kind,
++            bits,
++            destination,
++            mask,
++            index,
++            operand,
++            next_rip,
++        );
++    }
+     if let Operation::VexPinsrd {
+         destination,
+         src1,
+@@ -52064,6 +52158,84 @@
+             next_rip,
+         );
+     }
++    if let Operation::VexInsertElement {
++        element_bytes,
++        destination,
++        src1,
++        source,
++        immediate,
++    } = instruction.operation
++    {
++        return step_vex_element(
++            state,
++            memory,
++            context,
++            true,
++            element_bytes,
++            destination,
++            src1,
++            source,
++            immediate,
++            next_rip,
++        );
++    }
++    if let Operation::VexExtractElement {
++        element_bytes,
++        source_xmm,
++        destination,
++        immediate,
++    } = instruction.operation
++    {
++        return step_vex_element(
++            state,
++            memory,
++            context,
++            false,
++            element_bytes,
++            source_xmm,
++            0,
++            destination,
++            immediate,
++            next_rip,
++        );
++    }
++    if let Operation::VexInsertps {
++        destination,
++        src1,
++        source,
++        immediate,
++    } = instruction.operation
++    {
++        return step_vex_insertps(
++            state,
++            memory,
++            context,
++            destination,
++            src1,
++            source,
++            immediate,
++            next_rip,
++        );
++    }
++    if let Operation::VexExtractps {
++        source_xmm,
++        destination,
++        immediate,
++    } = instruction.operation
++    {
++        return step_vex_element(
++            state,
++            memory,
++            context,
++            false,
++            4,
++            source_xmm,
++            0,
++            destination,
++            immediate,
++            next_rip,
++        );
++    }
+     // TURBO_AVX (remaining forms): VEX shifts by imm8.
+     if let Operation::VexShiftImm {
+         kind,
+@@ -53031,6 +53203,9 @@
+         Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. } => {
+             unreachable!("VEX VPDPBUSD/S commits in step_vpdpbusd above")
+         }
++        Operation::Vpdpwssd { .. } | Operation::Vpdpwssds { .. } => {
++            unreachable!("VEX VPDPWSSD/S commits in step_evex above")
++        }
+         Operation::F16c { .. } => unreachable!("F16C forms commit in step_f16c above"),
+         Operation::Sha { .. } => unreachable!("SHA forms commit in step_sha above"),
+         Operation::Evex { .. } => unreachable!("EVEX forms commit in step_evex above"),
+@@ -63831,6 +64006,7 @@
+         | Operation::SseCvtToInt { .. }
+         | Operation::Popcnt { .. }
+         | Operation::Crc32 { .. }
++        | Operation::Movbe { .. }
+         | Operation::FisttpMemory { .. } => {
+             unreachable!(
+                 "S2-33, S2-54 slice C and D, S2-55 slice A and B, S2-56 slice A, S2-37 and S2-38 forms commit before dispatch"
+@@ -66506,8 +66682,13 @@
+         | Operation::VexSse41Widen { .. }
+         | Operation::VexCross { .. }
+         | Operation::VexAvx2 { .. }
++        | Operation::VexGather { .. }
+         | Operation::VexPinsrd { .. }
+         | Operation::VexPextrd { .. }
++        | Operation::VexInsertElement { .. }
++        | Operation::VexExtractElement { .. }
++        | Operation::VexInsertps { .. }
++        | Operation::VexExtractps { .. }
+         | Operation::VexShiftImm { .. } => {
+             unreachable!("VEX operations commit in the VEX steps")
+         }
+@@ -70832,7 +71013,12 @@
+ /// Apply state-dependent CPUID.1:ECX.OSXSAVE to any profile template.
+ /// Intel SDM Vol. 1 CPUID feature flags: ECX[27] reflects CR4.OSXSAVE;
+ /// XSAVE capability ECX[26] remains profile-owned.
+-fn cpuid_state_result(state: &LongModeState, leaf: u32, mut result: CpuidResult) -> CpuidResult {
++fn cpuid_state_result(
++    state: &LongModeState,
++    leaf: u32,
++    subleaf: u32,
++    mut result: CpuidResult,
++) -> CpuidResult {
+     if leaf == 1 {
+         if result.ecx & (1 << 26) != 0 && state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0) {
+             result.ecx |= 1 << 27;
+@@ -70840,13 +71026,16 @@
+             result.ecx &= !(1 << 27);
+         }
+     }
++    if leaf == 0x0d && subleaf == 0 && result.eax & 0b100 != 0 {
++        result.ebx = xsave_area_bytes(state) as u32;
++    }
+     result
+ }
+ 
+ fn execute_cpuid_leaf(state: &mut LongModeState, profile: CpuidProfile, next_rip: u64) {
+     let leaf = state.gpr[Register::Rax as usize] as u32;
+     let subleaf = state.gpr[Register::Rcx as usize] as u32;
+-    let result = cpuid_state_result(state, leaf, profile.query(leaf, subleaf));
++    let result = cpuid_state_result(state, leaf, subleaf, profile.query(leaf, subleaf));
+     state.gpr[Register::Rax as usize] = u64::from(result.eax);
+     state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
+     state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
+@@ -74862,6 +75051,25 @@
+                     chunk.copy_from_slice(&raw[..elem_bytes]);
+                 }
+                 src_lanes = vec![lane; lane_count];
++            } else if !evex_encoding && matches!(kind, K::Vpdpwssd | K::Vpdpwssds) {
++                // The unmasked VEX word-dot forms use a full-width source
++                // access. Preflight the complete 128/256-bit range before any
++                // chunk is read, just like the VEX byte-dot path. EVEX keeps
++                // its mask-aware per-element fault suppression above.
++                let raw = match read_sse_fp_memory_wide(
++                    state,
++                    memory,
++                    context,
++                    operand,
++                    ((bits / 8) as u64, false),
++                    next_rip,
++                ) {
++                    Ok(raw) => raw,
++                    Err(done) => return done,
++                };
++                for lane in 0..lane_count {
++                    src_lanes.push(raw[lane * 16..lane * 16 + 16].try_into().unwrap());
++                }
+             } else if mask_bits.is_some() && kind != K::Vpclmulqdq {
+                 // Fault suppression: read only enabled elements.
+                 for lane in 0..lane_count {
+@@ -75834,30 +76042,17 @@
+             }
+             let sse = state.sse.as_mut().expect("checked above");
+             let d = usize::from(xmm);
+-            // The memory adapter performs translation and permission checks for
+-            // each actual access. Keep the existing two-lane behavior for reads
+-            // and unaligned stores; aligned 256-bit stores use one full-width
+-            // GuestMemory write below.
++            // Stage and issue each packed store as one operand write. This keeps
++            // a second-lane translation fault from committing the first lane.
+             if store {
+-                if bits == 256 && aligned {
+-                    // Aligned 256-bit stores are issued as one operand write.
+-                    // The address-width check above is not a page preflight;
+-                    // GuestMemory validates translation/permissions and commits
+-                    // this operand without partial data. This does not promise
+-                    // inter-CPU 32-byte atomic visibility.
+-                    let mut bytes = [0; 32];
+-                    bytes[..16].copy_from_slice(&sse.xmm[d]);
++                let mut bytes = [0; 32];
++                bytes[..16].copy_from_slice(&sse.xmm[d]);
++                let width = if bits == 256 { 32 } else { 16 };
++                if bits == 256 {
+                     bytes[16..].copy_from_slice(&sse.ymm_hi[d]);
+-                    if let Err(error) = memory.write(address, context, &bytes) {
+-                        return report_memory_error(error);
+-                    }
+-                } else if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
+-                    return report_memory_error(error);
+                 }
+-                if bits == 256 && !(store && aligned) {
+-                    if let Err(error) = memory.write(address + 16, context, &sse.ymm_hi[d]) {
+-                        return report_memory_error(error);
+-                    }
++                if let Err(error) = memory.write(address, context, &bytes[..width]) {
++                    return report_memory_error(error);
+                 }
+             } else {
+                 // Both lanes are staged before either commits, so a fault on
+@@ -75924,7 +76119,12 @@
+         use crate::sse2_int::Sse2IntKind as K;
+         if matches!(
+             kind,
+-            K::MovdLoad | K::MovqFromGeneral | K::MovdStore | K::MovqToGeneral | K::MovqLoad
++            K::MovdLoad
++                | K::MovqFromGeneral
++                | K::MovdStore
++                | K::MovqToGeneral
++                | K::MovqLoad
++                | K::MovqStore
+         ) {
+             let length = kind.memory_bytes();
+             let mut address = 0;
+@@ -75992,6 +76192,28 @@
+                     sse.xmm[usize::from(destination)][..8].copy_from_slice(&low.to_le_bytes());
+                     sse.ymm_hi[usize::from(destination)] = [0; 16];
+                 }
++                K::MovqStore => {
++                    let low: [u8; 8] = state
++                        .sse
++                        .as_ref()
++                        .expect("VEX int state was prevalidated")
++                        .xmm[usize::from(destination)][..8]
++                        .try_into()
++                        .unwrap();
++                    match source {
++                        Sse3Source::Register(index) => {
++                            let sse = state.sse.as_mut().expect("VEX int state was prevalidated");
++                            sse.xmm[usize::from(index)] = [0; 16];
++                            sse.xmm[usize::from(index)][..8].copy_from_slice(&low);
++                            sse.ymm_hi[usize::from(index)] = [0; 16];
++                        }
++                        Sse3Source::Memory(_) => {
++                            if let Err(error) = memory.write(address, context, &low) {
++                                return report_memory_error(error);
++                            }
++                        }
++                    }
++                }
+                 K::MovdStore | K::MovqToGeneral => {
+                     let mut bytes = [0u8; 8];
+                     bytes.copy_from_slice(
+@@ -76371,7 +76593,12 @@
+     };
+     let result_low = sse41_vector_result(kind, first_low, second_low, mask_low, immediate);
+     let result_high = if wide {
+-        sse41_vector_result(kind, first_high, second_high, mask_high, immediate)
++        let lane_immediate = if kind == Sse41Kind::Mpsadbw {
++            immediate >> 3
++        } else {
++            immediate
++        };
++        sse41_vector_result(kind, first_high, second_high, mask_high, lane_immediate)
+     } else {
+         [0; 16]
+     };
+@@ -76574,6 +76801,9 @@
+         crate::long_decode::VexAvx2Kind::Pmulld
+         | crate::long_decode::VexAvx2Kind::Pmuldq
+         | crate::long_decode::VexAvx2Kind::Psllvd
++        | crate::long_decode::VexAvx2Kind::Psllvq
++        | crate::long_decode::VexAvx2Kind::Psrlvd
++        | crate::long_decode::VexAvx2Kind::Psrlvq
+         | crate::long_decode::VexAvx2Kind::Psravd => bits as usize / 8,
+     };
+     let mut raw = [0u8; 32];
+@@ -76586,6 +76816,9 @@
+                 crate::long_decode::VexAvx2Kind::Pmulld
+                     | crate::long_decode::VexAvx2Kind::Pmuldq
+                     | crate::long_decode::VexAvx2Kind::Psllvd
++                    | crate::long_decode::VexAvx2Kind::Psllvq
++                    | crate::long_decode::VexAvx2Kind::Psrlvd
++                    | crate::long_decode::VexAvx2Kind::Psrlvq
+                     | crate::long_decode::VexAvx2Kind::Psravd
+             ) && wide
+             {
+@@ -76648,17 +76881,38 @@
+                 out[lane * 8..lane * 8 + 8].copy_from_slice(&a.wrapping_mul(b).to_le_bytes());
+             }
+         }
+-        crate::long_decode::VexAvx2Kind::Psllvd => {
+-            for lane in 0..bits as usize / 32 {
+-                let start = lane * 4;
+-                let value = u32::from_le_bytes(if lane < 4 {
+-                    first_low[start..start + 4].try_into().unwrap()
++        crate::long_decode::VexAvx2Kind::Psllvd
++        | crate::long_decode::VexAvx2Kind::Psllvq
++        | crate::long_decode::VexAvx2Kind::Psrlvd
++        | crate::long_decode::VexAvx2Kind::Psrlvq => {
++            let qword = matches!(
++                kind,
++                crate::long_decode::VexAvx2Kind::Psllvq | crate::long_decode::VexAvx2Kind::Psrlvq
++            );
++            let left = matches!(
++                kind,
++                crate::long_decode::VexAvx2Kind::Psllvd | crate::long_decode::VexAvx2Kind::Psllvq
++            );
++            let lane_bytes = if qword { 8 } else { 4 };
++            let lane_bits = (lane_bytes * 8) as u64;
++            for lane in 0..bits as usize / (lane_bytes * 8) {
++                let start = lane * lane_bytes;
++                let offset = if start < 16 { start } else { start - 16 };
++                let source = if start < 16 { &first_low } else { &first_high };
++                let mut value_bytes = [0; 8];
++                let mut count_bytes = [0; 8];
++                value_bytes[..lane_bytes].copy_from_slice(&source[offset..offset + lane_bytes]);
++                count_bytes[..lane_bytes].copy_from_slice(&raw[start..start + lane_bytes]);
++                let value = u64::from_le_bytes(value_bytes);
++                let count = u64::from_le_bytes(count_bytes);
++                let result = if count >= lane_bits {
++                    0
++                } else if left {
++                    value << count
+                 } else {
+-                    first_high[start - 16..start - 12].try_into().unwrap()
+-                });
+-                let count = u32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
+-                let result = if count >= 32 { 0 } else { value << count };
+-                out[start..start + 4].copy_from_slice(&result.to_le_bytes());
++                    value >> count
++                };
++                out[start..start + lane_bytes].copy_from_slice(&result.to_le_bytes()[..lane_bytes]);
+             }
+         }
+         crate::long_decode::VexAvx2Kind::Psravd => {
+@@ -76691,6 +76945,134 @@
+     Ok(StepOutcome::Advanced)
+ }
+ 
++/// AVX2 VEX gather. A successful element is committed together with its cleared
++/// completion-mask lane, so a later lane fault can restart from the unchanged RIP.
++/// VSIB indices are signed; inactive lanes do not calculate or validate an address.
++fn step_vex_gather(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    context: AccessContext,
++    kind: crate::long_decode::VexGatherKind,
++    bits: u32,
++    destination: u8,
++    mask_register: u8,
++    index_register: u8,
++    operand: crate::long_decode::MemoryOperand,
++    next_rip: u64,
++) -> Result<StepOutcome, MemoryError> {
++    use crate::long_decode::VexGatherKind as K;
++    if let Some(outcome) = vex_osxsave_gate(state) {
++        return Ok(outcome);
++    }
++    if let Some(outcome) = vex_xcr0_gate(state, bits) {
++        return Ok(outcome);
++    }
++    if let Some(outcome) = sse_fp_gate(state) {
++        return Ok(outcome);
++    }
++
++    let index_bytes = match kind {
++        K::Vgatherdps | K::Vgatherdpd | K::Vpgatherdd | K::Vpgatherdq => 4usize,
++        K::Vgatherqps | K::Vgatherqpd | K::Vpgatherqd | K::Vpgatherqq => 8usize,
++    };
++    let element_bytes = match kind {
++        K::Vgatherdps | K::Vgatherqps | K::Vpgatherdd | K::Vpgatherqd => 4usize,
++        K::Vgatherdpd | K::Vgatherqpd | K::Vpgatherdq | K::Vpgatherqq => 8usize,
++    };
++    let lane_bytes = index_bytes.max(element_bytes);
++    let lanes = (bits as usize / 8) / lane_bytes;
++    let vector_bytes = (bits as usize) / 8;
++    let index_register = usize::from(index_register);
++    let mut indices = [0u8; 32];
++    let mut masks = [0u8; 32];
++    let mut destination_bytes = [0u8; 32];
++    {
++        let sse = state.sse.as_ref().expect("VEX gather state was gated");
++        indices[..16].copy_from_slice(&sse.xmm[index_register]);
++        masks[..16].copy_from_slice(&sse.xmm[usize::from(mask_register)]);
++        destination_bytes[..16].copy_from_slice(&sse.xmm[usize::from(destination)]);
++        if bits == 256 {
++            indices[16..].copy_from_slice(&sse.ymm_hi[index_register]);
++            masks[16..].copy_from_slice(&sse.ymm_hi[usize::from(mask_register)]);
++            destination_bytes[16..].copy_from_slice(&sse.ymm_hi[usize::from(destination)]);
++        }
++    }
++    // Canonicalize mask elements before accesses. On a fault, uncompleted active
++    // lanes remain all ones and completed or inactive lanes are already zero.
++    for lane in 0..lanes {
++        let mask_start = lane * element_bytes;
++        let active = masks[mask_start + element_bytes - 1] & 0x80 != 0;
++        masks[mask_start..mask_start + element_bytes].fill(if active { 0xff } else { 0 });
++    }
++    masks[lanes * element_bytes..vector_bytes].fill(0);
++    {
++        let sse = state.sse.as_mut().expect("VEX gather state was gated");
++        sse.xmm[usize::from(mask_register)].copy_from_slice(&masks[..16]);
++        sse.ymm_hi[usize::from(mask_register)] = if bits == 256 {
++            masks[16..].try_into().unwrap()
++        } else {
++            [0; 16]
++        };
++    }
++
++    for lane in 0..lanes {
++        let mask_start = lane * element_bytes;
++        if masks[mask_start + element_bytes - 1] == 0 {
++            continue;
++        }
++        let index_start = lane * index_bytes;
++        let signed_index = if index_bytes == 4 {
++            i64::from(i32::from_le_bytes(
++                indices[index_start..index_start + 4].try_into().unwrap(),
++            ))
++        } else {
++            i64::from_le_bytes(indices[index_start..index_start + 8].try_into().unwrap())
++        };
++        let mut lane_operand = operand;
++        lane_operand.index = None;
++        lane_operand.displacement = lane_operand
++            .displacement
++            .wrapping_add(signed_index.wrapping_mul(i64::from(operand.scale)));
++        let address = match lane_operand.access_range_address_48(state, next_rip, element_bytes) {
++            Ok(address) => address,
++            Err(error) => return report_memory_error(error),
++        };
++        let mut value = [0u8; 8];
++        if let Err(error) = memory.read(address, context, &mut value[..element_bytes]) {
++            return report_memory_error(error);
++        }
++        let data_start = lane * element_bytes;
++        destination_bytes[data_start..data_start + element_bytes]
++            .copy_from_slice(&value[..element_bytes]);
++        {
++            let sse = state.sse.as_mut().expect("VEX gather state was gated");
++            sse.xmm[usize::from(destination)].copy_from_slice(&destination_bytes[..16]);
++            if bits == 256 {
++                sse.ymm_hi[usize::from(destination)] = destination_bytes[16..].try_into().unwrap();
++            }
++            if mask_start < 16 {
++                sse.xmm[usize::from(mask_register)][mask_start..mask_start + element_bytes].fill(0);
++            } else {
++                sse.ymm_hi[usize::from(mask_register)]
++                    [mask_start - 16..mask_start - 16 + element_bytes]
++                    .fill(0);
++            }
++        }
++    }
++    destination_bytes[lanes * element_bytes..vector_bytes].fill(0);
++    let sse = state.sse.as_mut().expect("VEX gather state was gated");
++    sse.xmm[usize::from(destination)].copy_from_slice(&destination_bytes[..16]);
++    sse.ymm_hi[usize::from(destination)] = if bits == 256 {
++        destination_bytes[16..].try_into().unwrap()
++    } else {
++        [0; 16]
++    };
++    sse.xmm[usize::from(mask_register)] = [0; 16];
++    sse.ymm_hi[usize::from(mask_register)] = [0; 16];
++    state.rip = next_rip;
++    Ok(StepOutcome::Advanced)
++}
++
+ /// TURBO_AVX A4b: a VEX cross-lane form. Memory operands: the full source width
+ /// (32 bytes at 256 bits for permute-index/source forms, the element for
+ /// broadcasts, 16 bytes for INSERT/EXTRACT's 128-bit operand), read/written with
+@@ -76721,7 +77103,14 @@
+     }
+     if matches!(
+         kind,
+-        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore
++        K::MaskmovpsLoad
++            | K::MaskmovpdLoad
++            | K::MaskmovpsStore
++            | K::MaskmovpdStore
++            | K::MaskmovdLoad
++            | K::MaskmovqLoad
++            | K::MaskmovdStore
++            | K::MaskmovqStore
+     ) {
+         return step_vex_maskmov(
+             state,
+@@ -76739,6 +77128,8 @@
+     // Source bytes: register form lanes, or memory of the operand width.
+     let src_bytes_len = match kind {
+         K::Broadcastss | K::Broadcastd => 4,
++        K::Broadcastb => 1,
++        K::Broadcastw => 2,
+         K::Broadcastq => 8,
+         K::Broadcastsd => 8,
+         K::Broadcastf128
+@@ -76908,16 +77299,15 @@
+                 put32(&mut out, lane, get32(&perm_data, sel));
+             }
+         }
+-        K::Permpd => {
+-            // VPERMPD dst, src(raw), imm8: imm8[2*lane+1:2*lane] selects each
+-            // destination qword (little-endian field order, Intel SDM Vol. 2B).
+-            for lane in 0..if wide { 4 } else { 2 } {
+-                let field = usize::from((immediate >> (2 * lane)) & 3);
+-                let sel = if wide { field } else { (field & 1) + lane * 2 };
++        K::Permpd | K::Permq => {
++            // Both 256-bit forms select each destination qword using the
++            // corresponding two-bit immediate field (Intel SDM Vol. 2B).
++            for lane in 0..4 {
++                let sel = usize::from((immediate >> (lane * 2)) & 3);
+                 put64(&mut out, lane, get64(&perm_data, sel));
+             }
+         }
+-        K::Blendps => {
++        K::Blendps | K::Blendd => {
+             for lane in 0..if wide { 8 } else { 4 } {
+                 let source = if immediate & (1 << lane) != 0 {
+                     &perm_data[..]
+@@ -77057,6 +77447,14 @@
+                 put32(&mut out, lane, v);
+             }
+         }
++        K::Broadcastb => {
++            out[..if wide { 32 } else { 16 }].fill(raw[0]);
++        }
++        K::Broadcastw => {
++            for lane in 0..if wide { 16 } else { 8 } {
++                out[lane * 2..lane * 2 + 2].copy_from_slice(&raw[..2]);
++            }
++        }
+         K::Broadcastsd => {
+             let v = get64(&raw, 0);
+             for lane in 0..4 {
+@@ -77108,7 +77506,14 @@
+         }
+         K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
+         K::Vtestps | K::Vtestpd => unreachable!("VTEST returned after updating RFLAGS above"),
+-        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore => {
++        K::MaskmovpsLoad
++        | K::MaskmovpdLoad
++        | K::MaskmovpsStore
++        | K::MaskmovpdStore
++        | K::MaskmovdLoad
++        | K::MaskmovqLoad
++        | K::MaskmovdStore
++        | K::MaskmovqStore => {
+             unreachable!("VMASKMOV returned through the sparse lane executor above")
+         }
+     }
+@@ -77143,6 +77548,10 @@
+         K::MaskmovpdLoad => (true, 8usize),
+         K::MaskmovpsStore => (false, 4usize),
+         K::MaskmovpdStore => (false, 8usize),
++        K::MaskmovdLoad => (true, 4usize),
++        K::MaskmovqLoad => (true, 8usize),
++        K::MaskmovdStore => (false, 4usize),
++        K::MaskmovqStore => (false, 8usize),
+         _ => unreachable!("only VMASKMOV forms use the sparse lane executor"),
+     };
+     let Sse3Source::Memory(operand) = source else {
+@@ -77235,13 +77644,10 @@
+                 as u32
+         }
+         Operand::Memory(operand) => {
+-            let address = match operand.linear_address_48(state, next_rip) {
++            let address = match operand.access_range_address_48(state, next_rip, 4) {
+                 Ok(address) => address,
+-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
++                Err(error) => return report_memory_error(error),
+             };
+-            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
+-                return report_memory_error(error);
+-            }
+             if let Some(fault) = alignment_check_fault(state, context, address, 4) {
+                 return Ok(StepOutcome::Fault(fault));
+             }
+@@ -77297,13 +77703,10 @@
+                 u64::from(value);
+         }
+         Operand::Memory(operand) => {
+-            let address = match operand.linear_address_48(state, next_rip) {
++            let address = match operand.access_range_address_48(state, next_rip, 4) {
+                 Ok(address) => address,
+-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
++                Err(error) => return report_memory_error(error),
+             };
+-            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
+-                return report_memory_error(error);
+-            }
+             if let Some(fault) = alignment_check_fault(state, context, address, 4) {
+                 return Ok(StepOutcome::Fault(fault));
+             }
+@@ -77318,6 +77721,141 @@
+ }
+ 
+ /// TURBO_AVX (remaining forms): a VEX shift by imm8, lane-wise through the SSE2
++fn step_vex_element(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    context: AccessContext,
++    insert: bool,
++    element_bytes: u8,
++    xmm: u8,
++    src1: u8,
++    operand: crate::long_decode::Sse41Operand,
++    immediate: u8,
++    next_rip: u64,
++) -> Result<StepOutcome, MemoryError> {
++    use crate::long_decode::Sse41Operand as O;
++    if let Some(outcome) = vex_osxsave_gate(state) {
++        return Ok(outcome);
++    }
++    if let Some(outcome) = vex_xcr0_gate(state, 128) {
++        return Ok(outcome);
++    }
++    if let Some(outcome) = sse_fp_gate(state) {
++        return Ok(outcome);
++    }
++    let n = usize::from(element_bytes);
++    let sse = state.sse.as_ref().expect("VEX state was gated");
++    let lane = usize::from(immediate) % (16 / n);
++    if insert {
++        let value = match operand {
++            O::Gpr(r) => state.gpr[Register::from_encoding(r).expect("valid GPR") as usize],
++            O::Memory(op) => {
++                let a = match op.access_range_address_48(state, next_rip, n) {
++                    Ok(a) => a,
++                    Err(e) => return report_memory_error(e),
++                };
++                if let Some(f) = alignment_check_fault(state, context, a, element_bytes) {
++                    return Ok(StepOutcome::Fault(f));
++                }
++                let mut b = [0u8; 8];
++                if let Err(e) = memory.read(a, context, &mut b[..n]) {
++                    return report_memory_error(e);
++                }
++                u64::from_le_bytes(b)
++            }
++            O::Xmm(_) => unreachable!("element insert r/m source is GPR or memory"),
++        };
++        let mut result = sse.xmm[usize::from(src1)];
++        result[lane * n..(lane + 1) * n].copy_from_slice(&value.to_le_bytes()[..n]);
++        let sse = state.sse.as_mut().expect("VEX state was gated");
++        sse.xmm[usize::from(xmm)] = result;
++        sse.ymm_hi[usize::from(xmm)] = [0; 16];
++    } else {
++        let mut bytes = [0u8; 8];
++        bytes[..n].copy_from_slice(&sse.xmm[usize::from(xmm)][lane * n..lane * n + n]);
++        let raw = u64::from_le_bytes(bytes);
++        match operand {
++            O::Gpr(r) => state.gpr[Register::from_encoding(r).expect("valid GPR") as usize] = raw,
++            O::Memory(op) => {
++                let a = match op.access_range_address_48(state, next_rip, n) {
++                    Ok(a) => a,
++                    Err(e) => return report_memory_error(e),
++                };
++                if let Some(f) = alignment_check_fault(state, context, a, element_bytes) {
++                    return Ok(StepOutcome::Fault(f));
++                }
++                if let Err(e) = memory.write(a, context, &raw.to_le_bytes()[..n]) {
++                    return report_memory_error(e);
++                }
++            }
++            O::Xmm(_) => unreachable!("element extract destination is GPR or memory"),
++        }
++    }
++    state.rip = next_rip;
++    Ok(StepOutcome::Advanced)
++}
++
++fn step_vex_insertps(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    context: AccessContext,
++    destination: u8,
++    src1: u8,
++    source: crate::long_decode::Sse41Operand,
++    immediate: u8,
++    next_rip: u64,
++) -> Result<StepOutcome, MemoryError> {
++    use crate::long_decode::Sse41Operand as O;
++    if let Some(o) = vex_osxsave_gate(state) {
++        return Ok(o);
++    }
++    if let Some(o) = vex_xcr0_gate(state, 128) {
++        return Ok(o);
++    }
++    if let Some(o) = sse_fp_gate(state) {
++        return Ok(o);
++    }
++    let (raw, register_source) = match source {
++        O::Xmm(r) => (state.sse.as_ref().unwrap().xmm[usize::from(r)], true),
++        O::Memory(op) => {
++            let a = match op.access_range_address_48(state, next_rip, 4) {
++                Ok(a) => a,
++                Err(e) => return report_memory_error(e),
++            };
++            if let Some(f) = alignment_check_fault(state, context, a, 4) {
++                return Ok(StepOutcome::Fault(f));
++            }
++            let mut b = [0; 4];
++            if let Err(e) = memory.read(a, context, &mut b) {
++                return report_memory_error(e);
++            }
++            let mut v = [0; 16];
++            v[..4].copy_from_slice(&b);
++            (v, false)
++        }
++        O::Gpr(_) => unreachable!("INSERTPS sources XMM or m32"),
++    };
++    let mut out = state.sse.as_ref().unwrap().xmm[usize::from(src1)];
++    let from = if register_source {
++        usize::from((immediate >> 6) & 3) * 4
++    } else {
++        0
++    };
++    let to = usize::from((immediate >> 4) & 3) * 4;
++    out[to..to + 4].copy_from_slice(&raw[from..from + 4]);
++    for i in 0..4 {
++        if immediate & (1 << i) != 0 {
++            out[i * 4..i * 4 + 4].fill(0);
++        }
++    }
++    let s = state.sse.as_mut().unwrap();
++    s.xmm[usize::from(destination)] = out;
++    s.ymm_hi[usize::from(destination)] = [0; 16];
++    state.rip = next_rip;
++    Ok(StepOutcome::Advanced)
++}
++
++/// TURBO_AVX (remaining forms): a VEX shift by imm8, lane-wise through the SSE2
+ /// integer kernels (element shifts run `sse2_int::apply` with the count in the
+ /// low quadword, which the kernels threshold exactly like the immediate forms;
+ /// byte shifts move bytes within each lane).
+@@ -78109,6 +78647,50 @@
+     Ok(StepOutcome::Advanced)
+ }
+ 
++/// Long64 MOVBE performs one naturally sized memory transfer, reversing the bytes in the value
++/// transferred. It has no flag effects and commits RIP/register state only after the access works.
++fn step_movbe(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    context: AccessContext,
++    to_register: bool,
++    register: RegisterView,
++    operand: crate::long_decode::MemoryOperand,
++    next_rip: u64,
++) -> Result<StepOutcome, MemoryError> {
++    let address = match operand.access_address_48(state, next_rip) {
++        Ok(address) => address,
++        Err(error) => return report_memory_error(error),
++    };
++    let length = operand.size.bytes() as u8;
++    if let Some(fault) = alignment_check_fault(state, context, address, length) {
++        return Ok(StepOutcome::Fault(fault));
++    }
++    if to_register {
++        let value = match memory.read_integer(address, context, operand.size) {
++            Ok(value) => value,
++            Err(error) => return report_memory_error(error),
++        };
++        state.write(register, movbe_reverse(value, operand.size));
++    } else {
++        let value = movbe_reverse(state.read(register), operand.size);
++        if let Err(error) = memory.write_integer(address, context, operand.size, value) {
++            return report_memory_error(error);
++        }
++    }
++    state.rip = next_rip;
++    Ok(StepOutcome::Advanced)
++}
++
++fn movbe_reverse(value: u64, size: OperandSize) -> u64 {
++    match size {
++        OperandSize::Word => u64::from((value as u16).swap_bytes()),
++        OperandSize::Dword => u64::from((value as u32).swap_bytes()),
++        OperandSize::Qword => value.swap_bytes(),
++        _ => unreachable!("MOVBE only has 16-, 32- and 64-bit operands"),
++    }
++}
++
+ /// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). These
+ /// forms touch no vector state and do not require CR4.OSXSAVE.
+ /// The source operand and `aux` are read completely before any write, so a memory fault
+--- a/crates/od-isa/src/long_decode.rs
++++ b/crates/od-isa/src/long_decode.rs
+@@ -1539,6 +1539,8 @@
+     Permd,
+     /// `66 0F3A.W1 01` VPERMPD ymm, ymm/m256, imm8 (qword selects in imm8).
+     Permpd,
++    /// `66 0F3A.W1 00` VPERMQ ymm, ymm/m256, imm8 (qword selects in imm8).
++    Permq,
+     /// `66 0F3A.W0 06` VPERM2F128 (256-bit only; imm8 lane selects, bits 3/7 zero
+     /// the respective destination half).
+     Perm2f128,
+@@ -1558,6 +1560,10 @@
+     Broadcastsd,
+     /// `66 0F38.W0 58` VPBROADCASTD xmm/ymm, xmm/m32.
+     Broadcastd,
++    /// `66 0F38.W0 78` VPBROADCASTB xmm/ymm, xmm/m8.
++    Broadcastb,
++    /// `66 0F38.W0 79` VPBROADCASTW xmm/ymm, xmm/m16.
++    Broadcastw,
+     /// `66 0F38 1A` VBROADCASTF128 (128-bit source register or memory).
+     Broadcastf128,
+     /// `66 0F38.W0 59` VPBROADCASTQ from a register low qword or memory qword.
+@@ -1566,6 +1572,8 @@
+     Blendps,
+     /// `66 0F3A 0D /r ib` VBLENDPD: imm8 bit per qword selects src2 when set.
+     Blendpd,
++    /// `66 0F3A.W0 02 /r ib` VPBLENDD: imm8 bit per dword selects src2 when set.
++    Blendd,
+     /// `66 0F3A.W0 4A /r /is4` VBLENDVPS: imm8[7:4] selects a vector mask register.
+     Blendvps,
+     /// `66 0F3A.W0 4B /r /is4` VBLENDVPD: imm8[7:4] selects a vector mask register.
+@@ -1584,6 +1592,14 @@
+     MaskmovpsStore,
+     /// `66 0F38.W0 2F /r` VMASKMOVPD store; r/m is a sparse memory destination.
+     MaskmovpdStore,
++    /// AVX2 `VPMASKMOVD` load; ModRM.r/m is sparse memory.
++    MaskmovdLoad,
++    /// AVX2 `VPMASKMOVQ` load; ModRM.r/m is sparse memory.
++    MaskmovqLoad,
++    /// AVX2 `VPMASKMOVD` store; ModRM.r/m is sparse memory.
++    MaskmovdStore,
++    /// AVX2 `VPMASKMOVQ` store; ModRM.r/m is sparse memory.
++    MaskmovqStore,
+     /// `66 0F38 5A` VBROADCASTI128.
+     Broadcasti128,
+     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
+@@ -1609,9 +1625,26 @@
+     Pmulld,
+     Pmuldq,
+     Psllvd,
++    Psllvq,
++    Psrlvd,
++    Psrlvq,
+     Psravd,
+ }
+ 
++/// The eight AVX2 VEX gather forms. Opcode parity selects dword/qword VSIB
++/// indices; opcode family and W select packed floating/integer data width.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum VexGatherKind {
++    Vgatherdps,
++    Vgatherdpd,
++    Vgatherqps,
++    Vgatherqpd,
++    Vpgatherdd,
++    Vpgatherdq,
++    Vpgatherqd,
++    Vpgatherqq,
++}
++
+ /// TURBO_AVX (remaining forms): a VEX shift-by-immediate (`66 0F 71/72/73` groups):
+ /// the ModRM.reg digit selects the shift, the destination is VEX.vvvv (inverted),
+ /// the source is the r/m operand and imm8 the count (assembler-verified encodings:
+@@ -1633,6 +1666,13 @@
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Operation {
++    /// Long64 MOVBE `r16/32/64,m16/32/64` or `m16/32/64,r16/32/64`.
++    /// The memory operand is mandatory; byte order is reversed on the transfer.
++    Movbe {
++        to_register: bool,
++        register: RegisterView,
++        memory: MemoryOperand,
++    },
+     /// Bare Long64 HLT; execution requires the explicit HLT profile.
+     Hlt,
+     /// Bare Long64 CLI; execution requires the explicit non-PVI profile.
+@@ -3624,6 +3664,20 @@
+         src1: u8,
+         source: Sse3Source,
+     },
++    /// VEX AVX-VNNI signed word dot product with wrapping dword accumulation.
++    Vpdpwssd {
++        bits: u32,
++        destination: u8,
++        src1: u8,
++        source: Sse3Source,
++    },
++    /// VEX AVX-VNNI signed word dot product with signed-saturating dword accumulation.
++    Vpdpwssds {
++        bits: u32,
++        destination: u8,
++        src1: u8,
++        source: Sse3Source,
++    },
+     /// VEX F16C conversions. For narrowing with a memory destination,
+     /// `destination` names the source register and `source` carries the memory
+     /// destination. All register forms use `destination` and `source` normally.
+@@ -3926,6 +3980,15 @@
+         src1: u8,
+         source: Sse3Source,
+     },
++    /// AVX2 gather with a VSIB vector index and an in/out completion mask.
++    VexGather {
++        kind: VexGatherKind,
++        bits: u32,
++        destination: u8,
++        mask: u8,
++        index: u8,
++        memory: MemoryOperand,
++    },
+     /// VEX.128 VPINSRD: insert a dword from r/m32 into a copy of vvvv,
+     /// then zero the destination's upper YMM half.
+     VexPinsrd {
+@@ -3940,6 +4003,30 @@
+         destination: Sse41Operand,
+         immediate: u8,
+     },
++    VexInsertElement {
++        element_bytes: u8,
++        destination: u8,
++        src1: u8,
++        source: Sse41Operand,
++        immediate: u8,
++    },
++    VexExtractElement {
++        element_bytes: u8,
++        source_xmm: u8,
++        destination: Sse41Operand,
++        immediate: u8,
++    },
++    VexInsertps {
++        destination: u8,
++        src1: u8,
++        source: Sse41Operand,
++        immediate: u8,
++    },
++    VexExtractps {
++        source_xmm: u8,
++        destination: Sse41Operand,
++        immediate: u8,
++    },
+     /// TURBO_AVX (remaining forms): a VEX shift by imm8 (`VPSLLW xmm1, xmm2, imm8`
+     /// and the like): `destination` is VEX.vvvv, count in `immediate`; lane-wise
+     /// (byte shifts shift within each 128-bit lane).
+@@ -5654,6 +5741,25 @@
+         prefixes: Prefixes,
+         size: OperandSize,
+     ) -> Result<Operand, DecodeError> {
++        self.rm_operand_impl(modrm, prefixes, size, false)
++    }
++
++    fn vsib_operand(
++        &mut self,
++        modrm: u8,
++        prefixes: Prefixes,
++        size: OperandSize,
++    ) -> Result<Operand, DecodeError> {
++        self.rm_operand_impl(modrm, prefixes, size, true)
++    }
++
++    fn rm_operand_impl(
++        &mut self,
++        modrm: u8,
++        prefixes: Prefixes,
++        size: OperandSize,
++        vsib: bool,
++    ) -> Result<Operand, DecodeError> {
+         let compat32 = self.context.mode == InstructionMode::Compatibility32;
+         let mode = modrm >> 6;
+         let rm = modrm & 7;
+@@ -5671,7 +5777,7 @@
+             let sib = self.byte()?;
+             scale = 1 << (sib >> 6);
+             let index_encoding = ((sib >> 3) & 7) | ((rex & 2) << 2);
+-            if index_encoding != 4 {
++            if vsib || index_encoding != 4 {
+                 index = Register::from_encoding(index_encoding);
+             }
+             if mode == 0 && sib & 7 == 5 {
+@@ -14756,10 +14862,10 @@
+         })
+     }
+ 
+-    /// Address-size override is enabled only for VEX-VNNI dot-product forms whose current
+-    /// memory implementation calculates one full linear address before splitting a wide read.
+-    /// Other VEX memory readers still resolve the upper half by adding 16 to the displacement,
+-    /// which is incorrect at the 32-bit wrap boundary.
++    /// Address-size override is enabled only for VEX forms whose current memory implementation
++    /// calculates one full linear address before splitting a wide read. Other VEX memory readers
++    /// still resolve the upper half by adding 16 to the displacement, which is incorrect at the
++    /// 32-bit wrap boundary.
+     fn decode_vex_with_address_override(
+         &mut self,
+         first: u8,
+@@ -15139,6 +15245,72 @@
+             },
+             byte: opcode_byte,
+         };
++        let invalid = |length: u8| DecodeError::Invalid { opcode, length };
++        // The only defined VEX map-0F AE forms are VLDMXCSR/VSTMXCSR, both
++        // with pp=00. Reject a different mandatory prefix before the generic
++        // VEX dispatch can misreport this known opcode group as unsupported.
++        if vex.map == 1 && opcode_byte == 0xae && vex.pp != 0 {
++            return Err(invalid(self.length));
++        }
++        if vex.map == 2 && (0x90..=0x93).contains(&opcode_byte) {
++            if vex.pp != 1
++                || (self.context.mode == InstructionMode::Compatibility32 && address_override)
++            {
++                return Err(invalid(self.length));
++            }
++            let kind = match (opcode_byte, vex.w) {
++                (0x90, false) => VexGatherKind::Vpgatherdd,
++                (0x90, true) => VexGatherKind::Vpgatherdq,
++                (0x91, false) => VexGatherKind::Vpgatherqd,
++                (0x91, true) => VexGatherKind::Vpgatherqq,
++                (0x92, false) => VexGatherKind::Vgatherdps,
++                (0x92, true) => VexGatherKind::Vgatherdpd,
++                (0x93, false) => VexGatherKind::Vgatherqps,
++                (0x93, true) => VexGatherKind::Vgatherqpd,
++                _ => unreachable!(),
++            };
++            let modrm = self.byte()?;
++            if modrm >> 6 == 3 || modrm & 7 != 4 {
++                return Err(invalid(self.length));
++            }
++            let size = if vex.w {
++                OperandSize::Qword
++            } else {
++                OperandSize::Dword
++            };
++            let Operand::Memory(mut memory) = self.vsib_operand(modrm, prefixes, size)? else {
++                unreachable!("memory VSIB encoding produces a memory operand")
++            };
++            let destination = ((modrm >> 3) & 7) | (u8::from(!vex.re) << 3);
++            let index = memory
++                .index
++                .expect("VSIB always has an index register, including encoding 4")
++                as u8;
++            memory.index = None;
++            if destination == vex.src1 || destination == index || vex.src1 == index {
++                return Err(invalid(self.length));
++            }
++            return Ok(Instruction {
++                vex: Some(vex),
++                length: self.length,
++                opcode,
++                prefixes,
++                operand_size: size,
++                address_size: if address_override {
++                    OperandSize::Dword
++                } else {
++                    OperandSize::Qword
++                },
++                operation: Operation::VexGather {
++                    kind,
++                    bits: vex.bits(),
++                    destination,
++                    mask: vex.src1,
++                    index,
++                    memory,
++                },
++            });
++        }
+         // VUNPCKL/HPS and the AND/ANDN/OR/XOR family use pp=00 for PS and
+         // pp=01 for PD. Intel SDM rev. 090 Appendix B lists no matching VEX
+         // opcodes at pp=10 (F3) or pp=11 (F2), and §2.3.7 requires #UD for an
+@@ -15430,113 +15602,125 @@
+                 length: self.length,
+             });
+         }
+-        // VEX.128.66.0F3A 22 /r ib: VPINSRD. VEX.W and VEX.L are reserved
+-        // for this form; unlike the legacy encoding, vvvv supplies the merge
+-        // source and the destination's upper YMM half is cleared on commit.
+-        if vex.map == 3 && opcode_byte == 0x22 {
++        // VEX element insertion/extraction forms share ModRM and imm8 decoding.
++        let element_form = (vex.map == 3 && matches!(opcode_byte, 0x14..=0x17 | 0x20..=0x22))
++            || (vex.map == 1 && matches!(opcode_byte, 0xc4 | 0xc5));
++        if element_form {
+             if vex.pp != 1 || vex.l {
+-                return Err(DecodeError::Invalid {
+-                    opcode,
+-                    length: self.length,
+-                });
++                return Err(invalid(self.length));
+             }
+-            // W=1 selects the valid but not-yet-implemented VPINSRQ sibling;
+-            // keep it Unsupported instead of turning it into a guest #UD.
+-            if vex.w {
+-                return Err(DecodeError::Unsupported {
+-                    opcode,
+-                    length: self.length,
+-                });
++            let map1_extract_w = vex.map == 1 && opcode_byte == 0xc5;
++            let is_extract = map1_extract_w || matches!(opcode_byte, 0x14 | 0x15 | 0x16 | 0x17);
++            if is_extract && vex.src1 != 0 {
++                return Err(invalid(self.length));
+             }
+             let modrm = self.byte()?;
+-            let rex = prefixes.rex.unwrap_or(0);
+-            let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+-            let source = if modrm >> 6 == 3 {
+-                Sse41Operand::Gpr((modrm & 7) | ((rex & 1) << 3))
++            let reg = ((modrm >> 3) & 7) | (u8::from(!vex.re) << 3);
++            let rm = (modrm & 7) | (u8::from(!vex.b) << 3);
++            let mod_is_register = modrm >> 6 == 3;
++            if map1_extract_w && !mod_is_register {
++                return Err(invalid(self.length));
++            }
++            let element_bytes = match (vex.map, opcode_byte) {
++                (3, 0x14 | 0x20) => 1,
++                (1, 0xc4 | 0xc5) | (3, 0x15) => 2,
++                (3, 0x22 | 0x16) if vex.w => 8,
++                (3, 0x22 | 0x16) => 4,
++                _ => 4,
++            };
++            let insertps = vex.map == 3 && opcode_byte == 0x21;
++            let memory_size = match element_bytes {
++                1 => OperandSize::Byte,
++                2 => OperandSize::Word,
++                4 => OperandSize::Dword,
++                8 => OperandSize::Qword,
++                _ => unreachable!(),
++            };
++            let rm_operand = if mod_is_register {
++                if insertps {
++                    Sse41Operand::Xmm(rm)
++                } else {
++                    Sse41Operand::Gpr(rm)
++                }
+             } else {
+-                let Operand::Memory(memory) =
+-                    self.rm_operand(modrm, prefixes, OperandSize::Dword)?
+-                else {
+-                    unreachable!("memory ModRM decodes a memory operand")
++                let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, memory_size)? else {
++                    unreachable!()
+                 };
+                 Sse41Operand::Memory(memory)
+             };
+             let immediate = self.byte()?;
+-            return Ok(Instruction {
+-                vex: Some(vex),
+-                length: self.length,
+-                opcode,
+-                prefixes,
+-                operand_size: OperandSize::Dword,
+-                address_size: if prefixes.address_override {
+-                    OperandSize::Dword
+-                } else {
+-                    OperandSize::Qword
++            let operation = match (vex.map, opcode_byte) {
++                (3, 0x20) | (1, 0xc4) => Operation::VexInsertElement {
++                    element_bytes,
++                    destination: reg,
++                    src1: vex.src1,
++                    source: rm_operand,
++                    immediate,
+                 },
+-                operation: Operation::VexPinsrd {
+-                    destination,
++                (3, 0x14 | 0x15) => Operation::VexExtractElement {
++                    element_bytes,
++                    source_xmm: reg,
++                    destination: rm_operand,
++                    immediate,
++                },
++                (1, 0xc5) => Operation::VexExtractElement {
++                    element_bytes,
++                    source_xmm: rm,
++                    destination: Sse41Operand::Gpr(reg),
++                    immediate,
++                },
++                (3, 0x21) => Operation::VexInsertps {
++                    destination: reg,
+                     src1: vex.src1,
+-                    source,
++                    source: rm_operand,
+                     immediate,
+                 },
+-            });
+-        }
+-        // VEX.128.66.0F3A.W0 16 /r ib: VPEXTRD. vvvv is reserved and
+-        // ModRM.reg names the XMM source; ModRM.r/m names an r32 or m32 output.
+-        if vex.map == 3 && opcode_byte == 0x16 {
+-            if vex.pp != 1 || vex.l {
+-                return Err(DecodeError::Invalid {
+-                    opcode,
+-                    length: self.length,
+-                });
+-            }
+-            if vex.src1 != 0 {
+-                return Err(DecodeError::Invalid {
+-                    opcode,
+-                    length: self.length,
+-                });
+-            }
+-            // W=1 is the distinct VPEXTRQ encoding; leave it fail-closed.
+-            if vex.w {
+-                return Err(DecodeError::Unsupported {
+-                    opcode,
+-                    length: self.length,
+-                });
+-            }
+-            let modrm = self.byte()?;
+-            let rex = vex.legacy_prefixes().rex.unwrap_or(0);
+-            let source_xmm = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+-            let destination = if modrm >> 6 == 3 {
+-                Sse41Operand::Gpr((modrm & 7) | ((rex & 1) << 3))
+-            } else {
+-                let Operand::Memory(memory) =
+-                    self.rm_operand(modrm, prefixes, OperandSize::Dword)?
+-                else {
+-                    unreachable!("memory ModRM decodes a memory operand")
+-                };
+-                Sse41Operand::Memory(memory)
++                (3, 0x17) => Operation::VexExtractps {
++                    source_xmm: reg,
++                    destination: rm_operand,
++                    immediate,
++                },
++                (3, 0x22) if vex.w => Operation::VexInsertElement {
++                    element_bytes,
++                    destination: reg,
++                    src1: vex.src1,
++                    source: rm_operand,
++                    immediate,
++                },
++                (3, 0x22) => Operation::VexPinsrd {
++                    destination: reg,
++                    src1: vex.src1,
++                    source: rm_operand,
++                    immediate,
++                },
++                (3, 0x16) if vex.w => Operation::VexExtractElement {
++                    element_bytes,
++                    source_xmm: reg,
++                    destination: rm_operand,
++                    immediate,
++                },
++                (3, 0x16) => Operation::VexPextrd {
++                    source_xmm: reg,
++                    destination: rm_operand,
++                    immediate,
++                },
++                _ => unreachable!("element_form covers each listed opcode"),
+             };
+-            let immediate = self.byte()?;
+             return Ok(Instruction {
+                 vex: Some(vex),
+                 length: self.length,
+                 opcode,
+                 prefixes,
+-                operand_size: OperandSize::Dword,
++                operand_size: memory_size,
+                 address_size: if prefixes.address_override {
+                     OperandSize::Dword
+                 } else {
+                     OperandSize::Qword
+                 },
+-                operation: Operation::VexPextrd {
+-                    source_xmm,
+-                    destination,
+-                    immediate,
+-                },
++                operation,
+             });
+         }
+         let unsupported = |length: u8| DecodeError::Unsupported { opcode, length };
+-        let invalid = |length: u8| DecodeError::Invalid { opcode, length };
+         // Maps 2 (0F38) and 3 (0F3A) carry only the cross-lane forms of A4b; the
+         // arith/misc/logic/move tables below are map-1 forms and simply won't match
+         // their opcodes there (the cross table is consulted first when it matches).
+@@ -15678,26 +15862,27 @@
+         } else {
+             None
+         };
+-        // AVX-VNNI byte dot products (map 2, pp=66, W=0). VEX opcode 50 wraps;
+-        // opcode 51 saturates. The word-dword forms remain separate EVEX operations.
+-        // Opcode 51 is a defined VEX VPDPBUSDS form only with pp=66 and W=0;
+-        // reject the recognized opcode's other prefix encodings as #UD before
+-        // ModRM operands can trigger guest-memory access.
+-        if (vex.map == 2 && opcode_byte == 0x51 && (vex.pp != 1 || vex.w))
+-            || (vex.map == 3 && opcode_byte == 0x51)
+-        {
++        // AVX-VNNI dot products (map 2, pp=66, W=0). Reject malformed forms
++        // before decoding/accessing ModRM operands.
++        if vex.map == 2 && (0x50..=0x53).contains(&opcode_byte) && (vex.pp != 1 || vex.w) {
++            return Err(invalid(self.length));
++        }
++        if vex.map == 3 && opcode_byte == 0x51 {
++            return Err(invalid(self.length));
++        }
++        if vex.map == 2 && vex.pp == 1 && vex.w && matches!(opcode_byte, 0x58 | 0x59) {
+             return Err(invalid(self.length));
+         }
+-        let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && (0x50..=0x53).contains(&opcode_byte);
++        let vnni = vex.map == 2 && (0x50..=0x53).contains(&opcode_byte);
+         // VPMULDQ (28) and VPMULLD (40) are VEX.66.0F38 forms. A different
+         // mandatory prefix in this map is an illegal encoding; reject before
+         // reading ModRM operands. The same opcode numbers in 0F3A are distinct.
+         if vex.map == 2 && matches!(opcode_byte, 0x28 | 0x40) && vex.pp != 1 {
+             return Err(invalid(self.length));
+         }
+-        // Opcode 47 has only the 66-prefixed VEX variable-left-shift forms;
++        // Opcodes 45 and 47 have only the 66-prefixed VEX variable-shift forms;
+         // other pp values are reserved encodings, not a generic unsupported op.
+-        if vex.map == 2 && opcode_byte == 0x47 && vex.pp != 1 {
++        if vex.map == 2 && matches!(opcode_byte, 0x45 | 0x47) && vex.pp != 1 {
+             return Err(invalid(self.length));
+         }
+         let avx2 = if vex.map == 2 && vex.pp == 1 {
+@@ -15706,17 +15891,17 @@
+                 0x25 => Some(VexAvx2Kind::Pmovsxdq),
+                 0x28 => Some(VexAvx2Kind::Pmuldq),
+                 0x40 => Some(VexAvx2Kind::Pmulld),
++                0x45 if !vex.w => Some(VexAvx2Kind::Psrlvd),
++                0x45 if vex.w => Some(VexAvx2Kind::Psrlvq),
+                 0x46 if !vex.w => Some(VexAvx2Kind::Psravd),
+                 0x47 if !vex.w => Some(VexAvx2Kind::Psllvd),
++                0x47 if vex.w => Some(VexAvx2Kind::Psllvq),
+                 _ => None,
+             }
+         } else {
+             None
+         };
+-        // These VEX.128 SSSE3 forms are AVX-owned. Their valid VEX.256
+-        // siblings require AVX2; VPSHUFB, VPALIGNR, VPHADDW/D/SW, VPHSUBW/D/SW,
+-        // PMADDUBSW and PSIGNB/W/D wide forms are admitted here, while the
+-        // remaining wide forms stay Unsupported.
++        // VEX.128 SSSE3 forms are AVX-owned. The full VEX.256 set is AVX2.
+         let vex_ssse3 = match (vex.map, vex.pp, opcode_byte) {
+             (2, 1, 0x00) => Some(Ssse3IntKind::Pshufb),
+             (2, 1, 0x01) => Some(Ssse3IntKind::Phaddw),
+@@ -15925,7 +16110,7 @@
+                 0x28 | 0x29 => {
+                     let aligned = match (prefixes.group1, prefixes.operand_override) {
+                         (None, false) | (None, true) => true,
+-                        _ => return Err(unsupported(self.length)),
++                        _ => return Err(invalid(self.length)),
+                     };
+                     Some((opcode_byte == 0x29, aligned))
+                 }
+@@ -15934,7 +16119,7 @@
+                     let aligned = match (prefixes.operand_override, prefixes.group1) {
+                         (true, None) => true,
+                         (false, Some(0xf3)) => false,
+-                        _ => return Err(unsupported(self.length)),
++                        _ => return Err(invalid(self.length)),
+                     };
+                     Some((opcode_byte == 0x7f, aligned))
+                 }
+@@ -16024,17 +16209,13 @@
+         };
+         // VLDMXCSR/VSTMXCSR (VEX.128.0F AE /2, /3, pp=00): decoded to the legacy
+         // MXCSR operations below.
+-        let mxcsr_vex = vex.map == 1
+-            && opcode_byte == 0xae
+-            && prefixes.group1.is_none()
+-            && !prefixes.operand_override
+-            && !vex.l;
++        let mxcsr_vex_opcode = vex.map == 1 && opcode_byte == 0xae;
+         // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77): no ModRM byte.
+         let zero_upper = if vex.map == 1 && opcode_byte == 0x77 {
+-            match (prefixes.group1, prefixes.operand_override) {
+-                (None, false) => Some(vex.l),
+-                _ => return Err(unsupported(self.length)),
++            if prefixes.group1.is_some() || prefixes.operand_override {
++                return Err(invalid(self.length));
+             }
++            Some(vex.l)
+         } else {
+             None
+         };
+@@ -16088,18 +16269,30 @@
+             if vex.map == 1 { pfx } else { None }.and_then(|pfx| {
+                 crate::sse2_int::Sse2IntKind::decode(pfx, opcode_byte, true, vex.w).filter(|k| {
+                     sse2_vex_lane_local(*k)
+-                        || (!vex.l
+-                            && matches!(
+-                                *k,
+-                                crate::sse2_int::Sse2IntKind::MovdLoad
+-                                    | crate::sse2_int::Sse2IntKind::MovqFromGeneral
+-                                    | crate::sse2_int::Sse2IntKind::MovdStore
+-                                    | crate::sse2_int::Sse2IntKind::MovqToGeneral
+-                                    | crate::sse2_int::Sse2IntKind::MovqLoad
+-                            ))
++                        || matches!(
++                            *k,
++                            crate::sse2_int::Sse2IntKind::MovdLoad
++                                | crate::sse2_int::Sse2IntKind::MovqFromGeneral
++                                | crate::sse2_int::Sse2IntKind::MovdStore
++                                | crate::sse2_int::Sse2IntKind::MovqToGeneral
++                                | crate::sse2_int::Sse2IntKind::MovqLoad
++                                | crate::sse2_int::Sse2IntKind::MovqStore
++                        )
+                 })
+             })
+         };
++        // These move opcodes have only the listed mandatory-prefix forms. Keep
++        // malformed pp values architectural #UD instead of falling through to
++        // the generic unsupported-instruction path.
++        if vex.map == 1
++            && matches!(opcode_byte, 0x6e | 0x7e | 0xd6)
++            && !((prefixes.operand_override && prefixes.group1.is_none())
++                || (opcode_byte == 0x7e
++                    && !prefixes.operand_override
++                    && prefixes.group1 == Some(0xf3)))
++        {
++            return Err(invalid(self.length));
++        }
+         // AVX memory-source VBROADCAST floating forms require pp=66. Treat the
+         // same map/opcode with another mandatory prefix as architectural #UD,
+         // rather than letting the unmatched prefix fall through to Unsupported.
+@@ -16112,6 +16305,14 @@
+         if vex.map == 1 && opcode_byte == 0x50 && prefixes.group1.is_some() {
+             return Err(invalid(self.length));
+         }
++        // VPOR is the VEX form of 66 0F EB (the no-prefix opcode is MMX POR).
++        // A malformed VEX pp must not fall through to the legacy MMX decoder.
++        if vex.map == 1
++            && opcode_byte == 0xeb
++            && (!prefixes.operand_override || prefixes.group1.is_some())
++        {
++            return Err(invalid(self.length));
++        }
+         // VPBROADCASTD is only `66.0F38.W0 58 /r`; reject other pp/W forms
+         // before decoding the source operand so malformed m32 forms cannot
+         // fall through to an internal Unsupported result.
+@@ -16159,6 +16360,12 @@
+         // with imm8 selects; VPERM2F128 is 0F3A 06 (66); VBROADCASTSS is 66 0F38 18 (any L);
+         // VBROADCASTSD/I128 0F38 19/5A 66; VBROADCASTF128 0F38 1A 66;
+         // VINSERTF128/VEXTRACTF128 are 0F3A 18/19 66.
++        if !prefixes.operand_override
++            && ((vex.map == 2 && matches!(opcode_byte, 0x78 | 0x79 | 0x8c | 0x8e))
++                || (vex.map == 3 && matches!(opcode_byte, 0x00 | 0x02)))
++        {
++            return Err(invalid(self.length));
++        }
+         let cross = if vex.map == 2 {
+             match (opcode_byte, prefixes.operand_override, vex.w) {
+                 (0x0c, true, false) => Some(VexCrossKind::PermilpsReg),
+@@ -16174,6 +16381,8 @@
+                 (0x59, true, false) => Some(VexCrossKind::Broadcastq),
+                 (0x5a, true, _) => Some(VexCrossKind::Broadcasti128),
+                 (0x58, true, false) => Some(VexCrossKind::Broadcastd),
++                (0x78, true, _) => Some(VexCrossKind::Broadcastb),
++                (0x79, true, _) => Some(VexCrossKind::Broadcastw),
+                 (0x1c, true, _) => Some(VexCrossKind::Pabsb),
+                 (0x1d, true, _) => Some(VexCrossKind::Pabsw),
+                 (0x1e, true, _) => Some(VexCrossKind::Pabsd),
+@@ -16181,11 +16390,17 @@
+                 (0x2d, true, false) => Some(VexCrossKind::MaskmovpdLoad),
+                 (0x2e, true, false) => Some(VexCrossKind::MaskmovpsStore),
+                 (0x2f, true, false) => Some(VexCrossKind::MaskmovpdStore),
++                (0x8c, true, false) => Some(VexCrossKind::MaskmovdLoad),
++                (0x8c, true, true) => Some(VexCrossKind::MaskmovqLoad),
++                (0x8e, true, false) => Some(VexCrossKind::MaskmovdStore),
++                (0x8e, true, true) => Some(VexCrossKind::MaskmovqStore),
+                 _ => None,
+             }
+         } else if vex.map == 3 {
+             match (opcode_byte, prefixes.operand_override) {
++                (0x00, true) => Some(VexCrossKind::Permq),
+                 (0x01, true) if vex.w => Some(VexCrossKind::Permpd),
++                (0x02, true) => Some(VexCrossKind::Blendd),
+                 (0x0c, true) => Some(VexCrossKind::Blendps),
+                 (0x0d, true) => Some(VexCrossKind::Blendpd),
+                 (0x4a, true) if !vex.w => Some(VexCrossKind::Blendvps),
+@@ -16436,7 +16651,7 @@
+             } else {
+                 SseFpShape::Scalar32
+             }
+-        } else if zero_upper.is_some() || mxcsr_vex {
++        } else if zero_upper.is_some() || mxcsr_vex_opcode {
+             SseFpShape::Packed64
+         } else if let Some((_, _, shape)) = fma {
+             shape
+@@ -16514,25 +16729,6 @@
+                 immediate,
+             }
+         } else if let Some(kind) = vex_ssse3 {
+-            if vex.l
+-                && !matches!(
+-                    kind,
+-                    Ssse3IntKind::Pshufb
+-                        | Ssse3IntKind::Palignr
+-                        | Ssse3IntKind::Phaddw
+-                        | Ssse3IntKind::Phaddd
+-                        | Ssse3IntKind::Phaddsw
+-                        | Ssse3IntKind::Phsubw
+-                        | Ssse3IntKind::Phsubd
+-                        | Ssse3IntKind::Phsubsw
+-                        | Ssse3IntKind::Pmaddubsw
+-                        | Ssse3IntKind::Psignb
+-                        | Ssse3IntKind::Psignw
+-                        | Ssse3IntKind::Psignd
+-                )
+-            {
+-                return Err(unsupported(self.length));
+-            }
+             let immediate = if kind == Ssse3IntKind::Palignr {
+                 self.byte()?
+             } else {
+@@ -16588,9 +16784,6 @@
+                 immediate,
+             }
+         } else if let Some(kind) = vex_sse41_mpsadbw {
+-            if vex.l {
+-                return Err(unsupported(self.length));
+-            }
+             let immediate = self.byte()?;
+             Operation::VexSse41Binary {
+                 kind,
+@@ -16632,11 +16825,6 @@
+                     length: self.length,
+                 });
+             }
+-            if vex.l && !matches!(opcode_byte, 0x20 | 0x30) {
+-                // The byte-to-word pair is admitted at AVX2 width; other
+-                // widening siblings stay fail-closed until their own slices.
+-                return Err(unsupported(self.length));
+-            }
+             Operation::VexSse41Widen {
+                 sign_extend,
+                 source_element_bytes,
+@@ -16676,23 +16864,19 @@
+                 src1,
+                 source,
+             }
+-        } else if vnni && opcode_byte != 0x50 {
+-            let kind = match opcode_byte {
+-                0x51 => EvexKind::Vpdpbusds,
+-                0x52 => EvexKind::Vpdpwssd,
+-                0x53 => EvexKind::Vpdpwssds,
+-                _ => unreachable!(),
+-            };
+-            Operation::Evex {
+-                kind,
++        } else if vnni && opcode_byte == 0x52 {
++            Operation::Vpdpwssd {
+                 bits,
+                 destination,
+-                src1: Some(src1),
++                src1,
++                source,
++            }
++        } else if vnni && opcode_byte == 0x53 {
++            Operation::Vpdpwssds {
++                bits,
++                destination,
++                src1,
+                 source,
+-                immediate: 0,
+-                writemask: 0,
+-                zeroing: false,
+-                broadcast: false,
+             }
+         } else if vnni {
+             Operation::Vpdpbusd {
+@@ -16807,11 +16991,7 @@
+             }
+         } else if let Some((store, aligned)) = move128 {
+             if src1 != 0 {
+-                return if matches!(opcode_byte, 0xf0 | 0x2b | 0xe7) {
+-                    Err(invalid(self.length))
+-                } else {
+-                    Err(unsupported(self.length))
+-                };
++                return Err(invalid(self.length));
+             }
+             // Loads take the register field as destination; stores invert it.
+             // A register r/m operand is the register-copy form.
+@@ -16904,22 +17084,25 @@
+             }
+         } else if let Some(all) = zero_upper {
+             if src1 != 0 {
+-                return Err(unsupported(self.length));
++                return Err(invalid(self.length));
+             }
+             Operation::VexZeroUpper { all }
+-        } else if mxcsr_vex {
+-            if src1 != 0 {
++        } else if mxcsr_vex_opcode {
++            if !matches!((modrm >> 3) & 7, 2 | 3) {
+                 return Err(unsupported(self.length));
+             }
++            if prefixes.group1.is_some() || prefixes.operand_override || vex.l || src1 != 0 {
++                return Err(invalid(self.length));
++            }
+             let Sse3Source::Memory(mut mem) = source else {
+-                return Err(unsupported(self.length));
++                return Err(invalid(self.length));
+             };
+             // The MXCSR operand is m32; the VEX source stamp above is Qword.
+             mem.size = OperandSize::Dword;
+             match (modrm >> 3) & 7 {
+                 2 => Operation::LdmxcsrMemory { source: mem },
+                 3 => Operation::Stmxcsr(mem),
+-                _ => return Err(unsupported(self.length)),
++                _ => unreachable!("MXCSR VEX extension was checked above"),
+             }
+         } else if let Some(kind) = sse2_kind {
+             let immediate = if matches!(
+@@ -16944,10 +17127,24 @@
+                     | crate::sse2_int::Sse2IntKind::MovdStore
+                     | crate::sse2_int::Sse2IntKind::MovqToGeneral
+                     | crate::sse2_int::Sse2IntKind::MovqLoad
++                    | crate::sse2_int::Sse2IntKind::MovqStore
+             ) && src1 != 0
+             {
+                 return Err(invalid(self.length));
+             }
++            if vex.l
++                && matches!(
++                    kind,
++                    crate::sse2_int::Sse2IntKind::MovdLoad
++                        | crate::sse2_int::Sse2IntKind::MovqFromGeneral
++                        | crate::sse2_int::Sse2IntKind::MovdStore
++                        | crate::sse2_int::Sse2IntKind::MovqToGeneral
++                        | crate::sse2_int::Sse2IntKind::MovqLoad
++                        | crate::sse2_int::Sse2IntKind::MovqStore
++                )
++            {
++                return Err(invalid(self.length));
++            }
+             Operation::VexSse2Int {
+                 kind,
+                 bits,
+@@ -16966,6 +17163,9 @@
+                 VexAvx2Kind::Pmulld
+                 | VexAvx2Kind::Pmuldq
+                 | VexAvx2Kind::Psllvd
++                | VexAvx2Kind::Psllvq
++                | VexAvx2Kind::Psrlvd
++                | VexAvx2Kind::Psrlvq
+                 | VexAvx2Kind::Psravd => (bits / 8) as u64,
+             };
+             let source = match source {
+@@ -16993,8 +17193,10 @@
+                 VexCrossKind::PermilpsImm
+                     | VexCrossKind::PermilpdImm
+                     | VexCrossKind::Permpd
++                    | VexCrossKind::Permq
+                     | VexCrossKind::Blendps
+                     | VexCrossKind::Blendpd
++                    | VexCrossKind::Blendd
+                     | VexCrossKind::Blendvps
+                     | VexCrossKind::Blendvpd
+                     | VexCrossKind::Perm2f128
+@@ -17016,6 +17218,7 @@
+                 VexCrossKind::PermilpsImm
+                     | VexCrossKind::PermilpdImm
+                     | VexCrossKind::Permpd
++                    | VexCrossKind::Permq
+                     | VexCrossKind::Extractf128
+                     | VexCrossKind::Extracti128
+                     | VexCrossKind::Broadcastss
+@@ -17023,6 +17226,8 @@
+                     | VexCrossKind::Broadcastf128
+                     | VexCrossKind::Broadcastq
+                     | VexCrossKind::Broadcastd
++                    | VexCrossKind::Broadcastb
++                    | VexCrossKind::Broadcastw
+                     | VexCrossKind::Broadcasti128
+                     | VexCrossKind::Pabsb
+                     | VexCrossKind::Pabsw
+@@ -17041,6 +17246,15 @@
+             // F128 additionally require L=1; their L=0 encodings are #UD.
+             // VBROADCASTF128 has no AVX register-source encoding (the
+             // register-source broadcast forms belong to AVX2 where defined).
++            if matches!(kind, VexCrossKind::Permq) && (bits == 128 || !vex.w) {
++                return Err(invalid(self.length));
++            }
++            if kind == VexCrossKind::Blendd && vex.w {
++                return Err(invalid(self.length));
++            }
++            if matches!(kind, VexCrossKind::Broadcastb | VexCrossKind::Broadcastw) && vex.w {
++                return Err(invalid(self.length));
++            }
+             if matches!(
+                 kind,
+                 VexCrossKind::Broadcastss | VexCrossKind::Broadcastsd | VexCrossKind::Broadcastf128
+@@ -17051,6 +17265,11 @@
+             {
+                 return Err(invalid(self.length));
+             }
++            if kind == VexCrossKind::Broadcasti128
++                && (bits != 256 || vex.w || matches!(source, Sse3Source::Register(_)))
++            {
++                return Err(invalid(self.length));
++            }
+             // The AVX cross-lane F128 forms exist only as VEX.256.W0.
+             if matches!(
+                 kind,
+@@ -17082,6 +17301,10 @@
+                     | VexCrossKind::MaskmovpdLoad
+                     | VexCrossKind::MaskmovpsStore
+                     | VexCrossKind::MaskmovpdStore
++                    | VexCrossKind::MaskmovdLoad
++                    | VexCrossKind::MaskmovqLoad
++                    | VexCrossKind::MaskmovdStore
++                    | VexCrossKind::MaskmovqStore
+             ) && matches!(source, Sse3Source::Register(_))
+             {
+                 return Err(invalid(self.length));
+@@ -17099,11 +17322,17 @@
+                 Sse3Source::Memory(mut mem) => {
+                     let bytes = match kind {
+                         VexCrossKind::Broadcastd => 4,
++                        VexCrossKind::Broadcastb => 1,
++                        VexCrossKind::Broadcastw => 2,
+                         VexCrossKind::Perm2i128 | VexCrossKind::Inserti128 => 16,
+                         _ => 0,
+                     };
+                     if bytes == 4 {
+                         mem.size = OperandSize::Dword;
++                    } else if bytes == 1 {
++                        mem.size = OperandSize::Byte;
++                    } else if bytes == 2 {
++                        mem.size = OperandSize::Word;
+                     } else if bytes == 16 {
+                         mem.size = OperandSize::Qword;
+                     }
+@@ -19078,13 +19307,13 @@
+         if first != 0x0f {
+             return Ok(None);
+         }
+-        let (opcode, mandatory) = match self.byte()? {
++        let (opcode, popcnt) = match self.byte()? {
+             0xb8 => (
+                 Opcode {
+                     map: OpcodeMap::Escape0f,
+                     byte: 0xb8,
+                 },
+-                0xf3,
++                true,
+             ),
+             0x38 => match self.byte()? {
+                 byte @ (0xf0 | 0xf1) => (
+@@ -19092,18 +19321,73 @@
+                         map: OpcodeMap::Escape0f38,
+                         byte,
+                     },
+-                    0xf2,
++                    false,
+                 ),
+                 _ => return Ok(None),
+             },
+             _ => return Ok(None),
+         };
+-        if prefixes.group1 != Some(mandatory) || matches!(prefixes.segment, Some(0x64 | 0x65)) {
+-            return Ok(None);
+-        }
+         let rex = prefixes.rex.unwrap_or(0);
+         let wide = rex & 8 != 0;
++        if matches!(prefixes.segment, Some(0x64 | 0x65)) {
++            return Ok(None);
++        }
++        if popcnt && prefixes.group1 != Some(0xf3) {
++            return Ok(None);
++        }
++        // F3-prefixed 0F 38 F0/F1 stays outside this bounded MOVBE profile.
++        if !popcnt && prefixes.group1 == Some(0xf3) {
++            return Ok(None);
++        }
++        let is_movbe = !popcnt && prefixes.group1 != Some(0xf2);
++        if is_movbe && prefixes.group1.is_some() {
++            return Err(DecodeError::Invalid {
++                opcode,
++                length: self.length,
++            });
++        }
+         let modrm = self.byte()?;
++
++        if is_movbe {
++            if locked {
++                return Err(DecodeError::Invalid {
++                    opcode,
++                    length: self.length,
++                });
++            }
++            let size = prefixes.operand_size();
++            if modrm >> 6 == 3 {
++                return Err(DecodeError::Invalid {
++                    opcode,
++                    length: self.length,
++                });
++            }
++            let register = RegisterView::low(
++                Register::from_encoding(((modrm >> 3) & 7) | ((rex & 4) << 1)).unwrap(),
++                size,
++            );
++            let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, size)? else {
++                unreachable!("MOVBE register form rejected above")
++            };
++            return Ok(Some(Instruction {
++                vex: None,
++                length: self.length,
++                opcode,
++                prefixes,
++                operand_size: size,
++                address_size: if prefixes.address_override {
++                    OperandSize::Dword
++                } else {
++                    OperandSize::Qword
++                },
++                operation: Operation::Movbe {
++                    to_register: opcode.byte == 0xf0,
++                    register,
++                    memory,
++                },
++            }));
++        }
++
+         if locked {
+             return Err(DecodeError::Invalid {
+                 opcode,
+@@ -19152,7 +19436,7 @@
+             } else {
+                 OperandSize::Qword
+             },
+-            operation: if mandatory == 0xf3 {
++            operation: if popcnt {
+                 Operation::Popcnt { dst, src }
+             } else {
+                 Operation::Crc32 { dst, src }
+@@ -19663,7 +19947,13 @@
+ fn vex_addr32_form_is_audited(operation: &Operation) -> bool {
+     matches!(
+         operation,
+-        Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. } | Operation::Sse2Maskmov { .. }
++        Operation::VexLogicPermute { .. }
++            | Operation::Vpdpbusd { .. }
++            | Operation::Vpdpbusds { .. }
++            | Operation::Vpdpwssd { .. }
++            | Operation::Vpdpwssds { .. }
++            | Operation::Sse2Maskmov { .. }
++            | Operation::VexGather { .. }
+     )
+ }
+ 
+@@ -19689,7 +19979,7 @@
+     match opcode.map {
+         OpcodeMap::Primary => matches!(
+             opcode.byte,
+-            0x00..=0x3f | 0x63 | 0x69 | 0x6b | 0x80..=0x8f | 0xa0..=0xa3 | 0xc0 | 0xc1 | 0xc6 | 0xc7
++            0x00..=0x3f | 0x63 | 0x69 | 0x6b | 0x80..=0x8f | 0xa0..=0xa3 | 0xc0 | 0xc1 | 0xc4 | 0xc5 | 0xc6 | 0xc7
+                 | 0xd0..=0xd3 | 0xd8..=0xdf | 0xf6 | 0xf7 | 0xfe | 0xff
+         ),
+         OpcodeMap::Escape0f => matches!(
+@@ -20336,6 +20626,17 @@
+                     visit(memory);
+                 }
+             }
++            Self::VexInsertElement { source, .. } | Self::VexInsertps { source, .. } => {
++                if let Sse41Operand::Memory(memory) = source {
++                    visit(memory);
++                }
++            }
++            Self::VexExtractElement { destination, .. }
++            | Self::VexExtractps { destination, .. } => {
++                if let Sse41Operand::Memory(memory) = destination {
++                    visit(memory);
++                }
++            }
+             Self::Sse2Int { operand, .. } => {
+                 if let Sse41Operand::Memory(memory) = operand {
+                     visit(memory);
+@@ -20365,6 +20666,7 @@
+                     visit(memory);
+                 }
+             }
++            Self::VexGather { memory, .. } => visit(memory),
+             Self::Pclmulqdq { src, .. } => {
+                 if let Sse3Source::Memory(memory) = src {
+                     visit(memory);
+@@ -20373,6 +20675,8 @@
+             Self::Aes { source, .. }
+             | Self::Vpdpbusd { source, .. }
+             | Self::Vpdpbusds { source, .. }
++            | Self::Vpdpwssd { source, .. }
++            | Self::Vpdpwssds { source, .. }
+             | Self::F16c { source, .. }
+             | Self::Sha { source, .. }
+             | Self::Fma4 { source, .. }
+@@ -20427,6 +20731,7 @@
+                     visit(memory);
+                 }
+             }
++            Self::Movbe { memory, .. } => visit(memory),
+             Self::FisttpMemory { memory, .. } => {
+                 visit(memory);
+             }
+@@ -21073,6 +21378,7 @@
+             | Self::SseCvtFromInt { .. }
+             | Self::SseCvtToInt { .. }
+             | Self::SseLogicPermute { .. }
++            | Self::VexGather { .. }
+             // CLFLUSH checks its operand as a read of one byte (SDM Vol. 3 §5.3.1).
+             | Self::Xrstor { .. }
+             | Self::Clflush { .. }
+@@ -21112,6 +21418,9 @@
+                 }
+             }
+             Self::Sse2Maskmov { .. } => Write,
++            Self::Movbe { to_register, .. } => {
++                if *to_register { Read } else { Write }
++            }
+             Self::Sse128MemoryMove { store, .. } => {
+                 if *store {
+                     Write
+@@ -21181,6 +21490,7 @@
+             | Operation::ConditionalMove { src, .. }
+             | Operation::Popcnt { src, .. }
+             | Operation::Crc32 { src, .. } => operand(src, visit),
++            Operation::Movbe { memory, .. } => visit(memory),
+             Operation::Mul { operand: value, .. }
+             | Operation::IndirectJump { operand: value }
+             | Operation::IndirectCall { operand: value } => operand(value, visit),
+@@ -21215,6 +21525,7 @@
+             | Operation::MovssLoadMemory { source, .. }
+             | Operation::LdmxcsrMemory { source } => visit(source),
+             Operation::Stmxcsr(memory) => visit(memory),
++            Operation::VexGather { memory, .. } => visit(memory),
+             // S7-32 W4: the 512-byte area (`size` is not its width; the executor checks the range).
+             // The exact kernel forms too: without the override they are those operations, and the
+             // FP member runs every FXSAVE/FXRSTOR through one executor that adds the base.
+@@ -25837,7 +26148,7 @@
+         ] {
+             let mut memory = Memory::new(bytes);
+             assert!(
+-                matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
++                matches!(memory.decode(), Err(DecodeError::Invalid { .. })),
+                 "{bytes:02x?}"
+             );
+         }
+@@ -36825,10 +37136,10 @@
+                 ..
+             }
+         ));
+-        // VEX.W=1 is not a VPDPBUSD spelling.
++        // A reserved W bit on a recognized AVX-VNNI opcode is an invalid encoding.
+         assert!(matches!(
+             Memory::new(&[0xc4, 0xe2, 0xf1, 0x50, 0xc2]).decode(),
+-            Err(DecodeError::Unsupported { .. })
++            Err(DecodeError::Invalid { .. })
+         ));
+     }
+ 
+--- a/crates/od-isa/src/cpuid.rs
++++ b/crates/od-isa/src/cpuid.rs
+@@ -138,12 +138,14 @@
+ /// OSXSAVE [27] is state-dependent: the CPUID instruction path reflects
+ /// LongModeState.CR4.OSXSAVE, while this query is the profile template. Bit numbers
+ /// from the Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in ECX"). Not declared:
+-/// MONITOR [3], VMX [5], the hypervisor bit [31] and every other bit (ADR-0013,
++/// MONITOR [3], VMX [5], the hypervisor bit [31] and every other bit except the separately owned
++/// MOVBE [22] (ADR-0013,
+ /// decisions 3 and 4).
+ /// TURBO_NEON_DIRECT N9 (owner decision 2026-12-11, the Windows profile edited in
+ /// place): PCLMULQDQ [1], FMA [12], AES [25] and F16C [29] join the word (the
+ /// interpreter/Turbo execute those families since N2/N3/N4/N6; FMA's AVX/OSXSAVE
+ /// prerequisites are already declared above).
++/// S2-56 MOVBE [22] is now declared for the Windows profile.
+ const WINDOWS_LEAF1_ECX: u32 = (1 << 0)
+     | (1 << 1)
+     | (1 << 9)
+@@ -151,6 +153,7 @@
+     | (1 << 13)
+     | (1 << 19)
+     | (1 << 20)
++    | (1 << 22)
+     | (1 << 23)
+     | (1 << 25)
+     | (1 << 26)
+@@ -249,9 +252,10 @@
+ /// 0xB, 0xD, 0x15, ...) stay four zeros, which is not the SDM's "data for the highest basic
+ /// information leaf" (Vol. 1, 21.1.3): see [`windows_query`].
+ /// TURBO_AVX A5: raised to 0xD for leaf 0xD (XSAVE state features): subleaf 0 reports
+-/// XCR0[0..2] support (x87|SSE|YMM = 7), the 832-byte save area (512 FXSAVE + 64 header
+-/// + 256 YMM-upper) and the 576-byte area for XCR0=0; subleaf 1 declares no XSAVEOPT/
+-/// XSAVEC/XGETBV-ECX1/XSS features (EAX=0, none implemented) with EBX the full area size;
++/// XCR0[0..2] support (x87|SSE|YMM = 7), the maximum 832-byte save area (512 FXSAVE + 64 header
++/// + 256 YMM-upper) in subleaf 0 ECX; its EBX is the enabled-state size (576 without YMM, 832
++/// with YMM). Subleaf 1 declares no XSAVEOPT/XSAVEC/XGETBV-ECX1/XSS features (EAX=0, none
++/// implemented; EBX=0);
+ /// subleaf 2 describes the YMM-upper component (size 256 at offset 576, matching the
+ /// executor layout); higher subleaves zero.
+ const WINDOWS_MAX_BASIC_LEAF: u32 = 0xd;
+@@ -389,12 +393,12 @@
+             0 => CpuidResult {
+                 eax: 7,
+                 ebx: 832,
+-                ecx: 576,
++                ecx: 832,
+                 edx: 0,
+             },
+             1 => CpuidResult {
+                 eax: 0,
+-                ebx: 832,
++                ebx: 0,
+                 ecx: 0,
+                 edx: 0,
+             },
+@@ -1193,8 +1197,10 @@
+ 
+     /// S2-57. Oracles written by hand from the Intel SDM tables (Vol. 1, chapter "Processor
+     /// identification and feature determination"): GenuineIntel in EBX, EDX, ECX order; the
+-    /// signature of family 6 model 0x9C stepping 0; ECX bits 0, 9, 13, 19, 20, 23 (0x982201)
+-    /// plus, since TURBO_NEON_DIRECT N9, PCLMULQDQ/FMA/AES/F16C (0x3E983203 in all);
++    /// signature of family 6 model 0x9C stepping 0; ECX bits 0, 9, 13, 19, 20, 23 (0x982201),
++    /// MOVBE [22] from S2-56, and, since TURBO_NEON_DIRECT N9, PCLMULQDQ/FMA/AES/F16C
++    /// (0x3ED83203 in the profile template; CPUID execution masks OSXSAVE [27] when
++    /// CR4.OSXSAVE is clear);
+     /// EDX the target table `0x0781A379` (S7-32 decision); 80000001H ECX bits 0, 5 and 8 (0x121) and
+     /// EDX bits 11, 20, 29 (0x20100800).
+     #[test]
+@@ -1220,6 +1226,7 @@
+                 + 0x2000
+                 + 0x8_0000
+                 + 0x10_0000
++                + 0x40_0000
+                 + 0x80_0000
+                 + 0x200_0000
+                 + 0x400_0000
+@@ -1227,7 +1234,10 @@
+                 + 0x1000_0000
+                 + 0x2000_0000
+         );
+-        assert_eq!(leaf1.ecx, 0x3e98_3203, "incl. PCLMULQDQ/FMA/AES/F16C (N9)");
++        assert_eq!(
++            leaf1.ecx, 0x3ed8_3203,
++            "incl. MOVBE (S2-56) and N9 features"
++        );
+         // FPU 0, DE 2, PSE 3, TSC 4, MSR 5, PAE 6, MCE 7, CX8 8, APIC 9, MTRR 12, PGE 13, MCA 14,
+         // CMOV 15, PAT 16, CLFSH 19, MMX 23, FXSR 24, SSE 25, SSE2 26, by hand from the Intel SDM.
+         assert_eq!(
+--- a/crates/od-isa/src/cpl3_class.rs
++++ b/crates/od-isa/src/cpl3_class.rs
+@@ -608,13 +608,18 @@
+         | Operation::VexSse41Widen { .. }
+         | Operation::VexCross { .. }
+         | Operation::VexAvx2 { .. }
++        | Operation::VexGather { .. }
+         | Operation::VexPinsrd { .. }
++        | Operation::VexInsertElement { .. }
++        | Operation::VexInsertps { .. }
+         | Operation::VexShiftImm { .. }
+         | Operation::Fma { .. }
+         | Operation::Pclmulqdq { .. }
+         | Operation::Aes { .. }
+         | Operation::Vpdpbusd { .. }
+         | Operation::Vpdpbusds { .. }
++        | Operation::Vpdpwssd { .. }
++        | Operation::Vpdpwssds { .. }
+         | Operation::F16c { .. }
+         | Operation::Sha { .. }
+         | Operation::Evex { .. }
+@@ -625,7 +630,8 @@
+         | Operation::SseLogicPermute { .. }
+         | Operation::SseMovmsk { .. }
+         | Operation::Popcnt { .. }
+-        | Operation::Crc32 { .. } => Cpl3Class::Neutral,
++        | Operation::Crc32 { .. }
++        | Operation::Movbe { .. } => Cpl3Class::Neutral,
+         // Neutral (Vol. 3A §5.6.1: explicit accesses with the privilege of the context, implicit
+         // descriptor-table accesses as supervisor) — MMX.
+         Operation::MmxSsse3 { .. }
+@@ -739,6 +745,8 @@
+         | Operation::X87 { .. }
+         | Operation::X87Image { .. }
+         | Operation::VexPextrd { .. }
++        | Operation::VexExtractElement { .. }
++        | Operation::VexExtractps { .. }
+         | Operation::FnsaveMemory { .. } => Cpl3Class::Neutral,
+     }
+ }
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -3562,6 +3562,30 @@
+                 src: source,
+             })
+         }
++        // The legacy VEX decode used the shared EVEX form for opcode 52;
++        // keep its existing direct template while the interpreter now has a
++        // distinct VEX operation variant. Opcode 53 intentionally falls back.
++        Operation::Vpdpwssd {
++            bits,
++            destination,
++            src1,
++            source,
++        } => {
++            if let Sse3Source::Memory(mem) = source
++                && !mem_ok(&mem)
++            {
++                return None;
++            }
++            Some(SseForm::Evex {
++                kind: od_isa::long_decode::EvexKind::Vpdpwssd,
++                bits,
++                evex_encoding: false,
++                dst: destination,
++                src1: Some(src1),
++                src: source,
++                immediate: 0,
++            })
++        }
+         // TURBO_NEON_DIRECT N5: SHA-NI forms (legacy only).
+         Operation::Sha {
+             kind,
+--- a/crates/od-machine/src/page_walk.rs
++++ b/crates/od-machine/src/page_walk.rs
+@@ -1626,11 +1626,12 @@
+     };
+     let length = match &access {
+         VectorRamAccess::Read(_) | VectorRamAccess::Write(_) => 16,
+-        VectorRamAccess::Write256(_) => {
+-            debug_assert_eq!(address.get() & 31, 0);
+-            debug_assert!((address.get() & 0xfff) + 32 <= 0x1000);
+-            32
+-        }
++        VectorRamAccess::Write256(_) => 32,
++    };
++    let write_source = match &access {
++        VectorRamAccess::Write(source) => Some(&source[..]),
++        VectorRamAccess::Write256(source) => Some(&source[..]),
++        VectorRamAccess::Read(_) => None,
+     };
+     let first = (4096 - (address.get() as usize & 0xfff)).min(length);
+     let mut spans = [None, None];
+@@ -1697,7 +1698,8 @@
+             }
+             *destination = bytes;
+         }
+-        VectorRamAccess::Write(source) => {
++        VectorRamAccess::Write(_) | VectorRamAccess::Write256(_) => {
++            let source = write_source.expect("vector write source was captured");
+             for (translation, _, _) in spans.iter().flatten() {
+                 commit_leaf_dirty(
+                     memory,
+@@ -1741,50 +1743,6 @@
+                     })?;
+             }
+         }
+-        VectorRamAccess::Write256(source) => {
+-            for (translation, _, _) in spans.iter().flatten() {
+-                commit_leaf_dirty(
+-                    memory,
+-                    &mut compare_replace_table_entry,
+-                    committed_write,
+-                    translation.leaf_level,
+-                    translation.leaf_address,
+-                    translation.leaf_value,
+-                )?;
+-            }
+-            for (translation, _, region) in spans.iter().flatten() {
+-                if *region != MemoryRegionKind::Ram {
+-                    continue;
+-                }
+-                let physical = translation.physical;
+-                let generation = memory.code_page_generation(physical).map_err(|source| {
+-                    TrackedAccessError::OperandPhysical {
+-                        address: physical,
+-                        source,
+-                    }
+-                })?;
+-                if generation.checked_add(1).is_none() {
+-                    return Err(TrackedAccessError::OperandPhysical {
+-                        address: physical,
+-                        source: MemoryAccessError::CodeGenerationExhausted,
+-                    });
+-                }
+-            }
+-            debug_assert!(
+-                spans[1].is_none(),
+-                "aligned 32-byte store stays in one page"
+-            );
+-            let Some((translation, _, _)) = &spans[0] else {
+-                unreachable!("non-empty vector store has a validated page span")
+-            };
+-            let physical = translation.physical;
+-            memory
+-                .store_bytes(physical, source, &mut *committed_write)
+-                .map_err(|source| TrackedAccessError::OperandPhysical {
+-                    address: physical,
+-                    source,
+-                })?;
+-        }
+     }
+     Ok(())
+ }
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -6643,7 +6643,7 @@
+     }
+ 
+     /// Explicit vector operands of the large-RAM CPL0 set, at any CPL: 16-byte SSE accesses
+-    /// since CPL3 glibc TLS vector operations (stage 6), plus aligned 32-byte VEX stores.
++    /// since CPL3 glibc TLS vector operations (stage 6), plus 32-byte VEX stores.
+     /// CPL0 support dates from S7-32 (`bootmgfw.efi` loads XMM registers from its data at CPL0).
+     fn supports_vector(&self, context: AccessContext) -> bool {
+         self.large_ram_profile
+@@ -7700,7 +7700,6 @@
+         }
+         if let Ok(vector) = <&[u8; 32]>::try_from(source)
+             && self.supports_vector(context)
+-            && address & 31 == 0
+         {
+             return self.access_vector(address, context, VectorRamAccess::Write256(vector));
+         }
+@@ -9630,6 +9629,102 @@
+     }
+ 
+     #[test]
++    fn cpl3_vector_32_byte_store_splits_unaligned_and_cross_page_spans() {
++        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9007)]);
++        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
++        let user = AccessContext {
++            privilege: PrivilegeLevel::Ring3,
++            ..context()
++        };
++        let mut writes = Vec::new();
++        let mut committed = |range| writes.push(range);
++        let mut memory = set_loop_adapter(
++            &physical,
++            None,
++            paging,
++            0x400000,
++            &mut committed,
++            None,
++            None,
++        );
++        let source: [u8; 32] = core::array::from_fn(|index| index as u8 ^ 0x6d);
++
++        // Unaligned within one page remains a single tracked operand.
++        GuestMemory::write(&mut memory, DATA_LINEAR + 0x81, user, &source).unwrap();
++        let mut actual = [0; 32];
++        physical
++            .load_bytes(GuestPhysicalAddress::new(0x7081), &mut actual)
++            .unwrap();
++        assert_eq!(actual, source);
++
++        // The guest pages map to nonadjacent physical frames; split only after
++        // both translations and permission checks have succeeded.
++        GuestMemory::write(&mut memory, DATA_LINEAR + 0xff0, user, &source).unwrap();
++        let mut first = [0; 16];
++        let mut second = [0; 16];
++        physical
++            .load_bytes(GuestPhysicalAddress::new(0x7ff0), &mut first)
++            .unwrap();
++        physical
++            .load_bytes(GuestPhysicalAddress::new(0x9000), &mut second)
++            .unwrap();
++        assert_eq!(first, source[..16]);
++        assert_eq!(second, source[16..]);
++        drop(memory);
++        assert!(writes.contains(
++            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7081), 32).unwrap()
++        ));
++        assert!(writes.contains(
++            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7ff0), 16).unwrap()
++        ));
++        assert!(writes.contains(
++            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x9000), 16).unwrap()
++        ));
++    }
++
++    #[test]
++    fn cpl3_vector_32_byte_store_second_page_fault_commits_no_operand_bytes() {
++        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9003)]);
++        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
++        let user = AccessContext {
++            privilege: PrivilegeLevel::Ring3,
++            ..context()
++        };
++        let mut committed = |_| {};
++        let mut memory = set_loop_adapter(
++            &physical,
++            None,
++            paging,
++            0x400000,
++            &mut committed,
++            None,
++            None,
++        );
++        physical
++            .store_bytes(GuestPhysicalAddress::new(0x7ff0), &[0xc3; 16], |_| {})
++            .unwrap();
++        let result = GuestMemory::write(&mut memory, DATA_LINEAR + 0xff0, user, &[0x5a; 32]);
++        assert_eq!(
++            result,
++            Err(MemoryError::Architectural(ArchitecturalFault {
++                vector: 14,
++                error_code: Some(7),
++                linear_address: Some(DATA_LINEAR + 0x1000),
++            }))
++        );
++        let mut first = [0; 16];
++        physical
++            .load_bytes(GuestPhysicalAddress::new(0x7ff0), &mut first)
++            .unwrap();
++        assert_eq!(first, [0xc3; 16]);
++        let mut second = [0; 16];
++        physical
++            .load_bytes(GuestPhysicalAddress::new(0x9000), &mut second)
++            .unwrap();
++        assert_eq!(second, [0; 16]);
++    }
++
++    #[test]
+     fn cpl3_vector_checks_both_pages_before_operand_commit() {
+         let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9003)]);
+         let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();

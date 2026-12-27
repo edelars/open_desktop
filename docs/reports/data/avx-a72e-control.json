@@ -1,0 +1,254 @@
+{
+  "baseline": "rev3",
+  "candidate": "rev4",
+  "host_and_vm_configuration": "As in avx-a72e-movbe.json, with the VM4 GPR and SSE workloads",
+  "iterations_per_repeat": "16777216 per worker, 134217728 in groups ending in _long",
+  "workers": "One per boot except for GPR_parallel, which uses four. All four CPL3 counts checked. Rows retain the vCPU 0 count.",
+  "repeats": 4,
+  "excluded_attempts": [
+    {
+      "series": "gprp1",
+      "sequence": "AP BP BP AP BP AP AP BP",
+      "reason": "Boot 5 joined the PASS record to an ACPI S5 message. Excluded the full series.",
+      "com1_sha256": "e3ceec0416d4082d77cc11ce9b9945a084b43782700e27f480eab43d9d366448",
+      "partial_jsonl_sha256": "dd095ba32761eafc9141ce928df0bf3cec74b2176eed23d1d88a869f482de55e"
+    }
+  ],
+  "requirements": "UID and RUID 501, nice -5, four online vCPUs, successful guest checksums and completed Shutdown",
+  "columns": [
+    "series",
+    "index",
+    "build",
+    "warm_start_to_last_D_ms",
+    "runner_wall_ms",
+    "vcpu0_cpl3_retired"
+  ],
+  "GPR": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "e9642443a3112797ab84987429dc01bb0c3c93d938e5ffa3cb4388ec9d5a7f55",
+        "init": "62a45e040aefc9fda416c6c3e97835078c7b028692fb302dd511e4fb07ba7a9d",
+        "init.c": "c314e21c1dfd3278a034c1db051d87e29608e2a667b9ac3fadb5b6655cad5a22",
+        "initrd.img": "d0b2672a80cb985ecfd58123aacbe9a316ff459e8a9433cd17bfa8a9458e2495",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "gpr1": "1ceab2858ec6c643551fe797f11eea04ae34ee088b64ab13be6e16a6366f6852",
+      "gpr2": "0ebf62b19bf54512354060f0b8727217293b3062487ee97d1c2c16e3d0b1f035"
+    },
+    "runs": [
+      ["gpr1",1,"rev3",244.08154,2217.21504,1275105959],
+      ["gpr1",2,"rev4",237.913,2132.23263,1275106409],
+      ["gpr1",3,"rev4",242.63508,2061.40704,1275106934],
+      ["gpr1",4,"rev3",240.8325,2059.31221,1275114085],
+      ["gpr1",5,"rev4",241.272,2062.49287,1275105865],
+      ["gpr1",6,"rev3",239.23363,2079.10167,1275105659],
+      ["gpr1",7,"rev3",239.35412,2058.42304,1275106154],
+      ["gpr1",8,"rev4",239.72,2041.14267,1275106754],
+      ["gpr2",1,"rev4",264.02875,2165.06317,1275121175],
+      ["gpr2",2,"rev3",238.44946,2097.60621,1275106469],
+      ["gpr2",3,"rev3",259.17296,2074.13275,1275110594],
+      ["gpr2",4,"rev4",238.22896,2065.48058,1275106499],
+      ["gpr2",5,"rev3",254.61713,2065.58417,1275106510],
+      ["gpr2",6,"rev4",239.56175,2061.68567,1275122780],
+      ["gpr2",7,"rev4",242.54025,2049.31896,1275105944],
+      ["gpr2",8,"rev3",238.72904,2021.09633,1275105925]
+    ]
+  },
+  "SSE": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "0971bd699dfa67cf89baf30f14f7e70ef60d65b0b49373b25e3bb36ffaaa52f1",
+        "init": "ff46390096f72761a0473826be1332c51896276edf428a7a95505c21bc70832e",
+        "init.c": "85497f5ee29685201475574e09cd61bfb20e722a57cb8df06f01f0cc389671ae",
+        "initrd.img": "e87da7991c49246c4c6aada98e15bc4249c1385f248a4a7146ffd84caeb20c8d",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "sse1": "b30f19304444624997e5c9c047c2a4855a8dbe429d140c26b457c0f4ad2c329b",
+      "sse2": "2396e46f4de3346ebe5b2687ab2593983a0144a4cce5623c3e87cc6218a5e7b7"
+    },
+    "runs": [
+      ["sse1",1,"rev3",245.66225,2163.43608,1275106096],
+      ["sse1",2,"rev4",247.86225,2199.94725,1275105691],
+      ["sse1",3,"rev4",241.81925,2149.2705,1275105897],
+      ["sse1",4,"rev3",241.20388,2085.10217,1275106306],
+      ["sse1",5,"rev4",246.9005,2122.38463,1275125977],
+      ["sse1",6,"rev3",241.23742,2070.4695,1275108271],
+      ["sse1",7,"rev3",237.87483,2070.92708,1275106197],
+      ["sse1",8,"rev4",241.64104,2093.24467,1275106546],
+      ["sse2",1,"rev4",236.51217,2100.92767,1275106137],
+      ["sse2",2,"rev3",234.09042,2043.82042,1275105916],
+      ["sse2",3,"rev3",236.94483,2060.10896,1275121598],
+      ["sse2",4,"rev4",240.27608,2079.69125,1275127400],
+      ["sse2",5,"rev3",237.3325,2077.34904,1275106887],
+      ["sse2",6,"rev4",237.14458,2050.43933,1275106441],
+      ["sse2",7,"rev4",241.98137,2096.37212,1275106861],
+      ["sse2",8,"rev3",254.39567,2070.28038,1275105691]
+    ]
+  },
+  "GPR_repeat": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "e9642443a3112797ab84987429dc01bb0c3c93d938e5ffa3cb4388ec9d5a7f55",
+        "init": "62a45e040aefc9fda416c6c3e97835078c7b028692fb302dd511e4fb07ba7a9d",
+        "init.c": "c314e21c1dfd3278a034c1db051d87e29608e2a667b9ac3fadb5b6655cad5a22",
+        "initrd.img": "d0b2672a80cb985ecfd58123aacbe9a316ff459e8a9433cd17bfa8a9458e2495",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "gpr3": "3c545bc32218ba9698a6fac4087c858a670bac641d0876703108f6189d73c673",
+      "gpr4": "6599a87d79a5b543888a0e82f9cf02db6931968753737c097bb17cacba95472b"
+    },
+    "runs": [
+      ["gpr3",1,"rev3",237.28833,2093.30537,1275106139],
+      ["gpr3",2,"rev4",248.12488,2075.00296,1275120776],
+      ["gpr3",3,"rev4",250.79988,2079.61404,1275105749],
+      ["gpr3",4,"rev3",235.99942,2062.52183,1275105940],
+      ["gpr3",5,"rev4",242.32029,2094.53908,1275106544],
+      ["gpr3",6,"rev3",236.74646,2062.29367,1275105670],
+      ["gpr3",7,"rev3",235.20308,2077.37908,1275105659],
+      ["gpr3",8,"rev4",237.256,2035.00671,1275106439],
+      ["gpr4",1,"rev4",243.7355,2092.02742,1275106289],
+      ["gpr4",2,"rev3",256.37413,2151.652,1275106570],
+      ["gpr4",3,"rev3",244.8535,2122.75688,1275106184],
+      ["gpr4",4,"rev4",256.97437,2146.85762,1275124061],
+      ["gpr4",5,"rev3",235.23067,2064.94087,1275106274],
+      ["gpr4",6,"rev4",234.14263,2053.71558,1275105659],
+      ["gpr4",7,"rev4",235.01887,2040.96129,1275106360],
+      ["gpr4",8,"rev3",234.80771,2062.78779,1275105659]
+    ]
+  },
+  "GPR_long": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "41ed60e50d185e1857640b833464da454b0936006de411d92fdae12600204b4b",
+        "init": "bb9da48adfbd1e1f55616085976663f8c883c2e985222a8692fc4b01da3e90f3",
+        "init.c": "8d59d48a4627bf6aba6c988421ad7395a43bb97408d1faa48ceccc35c56e18bb",
+        "initrd.img": "88ff31a7b0d843b3715f8ecff852050f86c6fffc822b543f4ab3c24d3ea55751",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "longgpr1": "41fcef6f2867182624b3ba2e4a445b5c976dc4e9a6371e330b758dd535d2a161",
+      "longgpr2": "a9334ab5d61cae5c81101181757879d8f5fdc47ec88cd87c5337545701119361"
+    },
+    "runs": [
+      ["longgpr1",1,"rev3",1900.38542,3707.88379,10200585182],
+      ["longgpr1",2,"rev4",1951.96825,3779.37954,10200584571],
+      ["longgpr1",3,"rev4",1868.87079,3688.63363,10200585081],
+      ["longgpr1",4,"rev3",1934.80867,3821.58117,10200601608],
+      ["longgpr1",5,"rev4",1904.84208,3763.68154,10200584571],
+      ["longgpr1",6,"rev3",1881.01592,3715.21008,10200585257],
+      ["longgpr1",7,"rev3",1974.58333,3831.53037,10200587856],
+      ["longgpr1",8,"rev4",1888.40696,3725.91529,10200586337],
+      ["longgpr2",1,"rev4",1886.08646,3686.58783,10200585096],
+      ["longgpr2",2,"rev3",1863.27958,3659.94267,10200585666],
+      ["longgpr2",3,"rev3",1865.7595,3681.2515,10200601824],
+      ["longgpr2",4,"rev4",1896.91321,3722.28079,10200604029],
+      ["longgpr2",5,"rev3",1863.06575,3651.50458,10200585242],
+      ["longgpr2",6,"rev4",1862.30817,3707.37683,10200587856],
+      ["longgpr2",7,"rev4",1951.36687,3790.38208,10200589292],
+      ["longgpr2",8,"rev3",1948.44117,3740.12442,10200587271]
+    ]
+  },
+  "SSE_long": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "0a22ef45d9c1fb751c0479934a6e79c80700d60e38fc683bdc1b628bf3484930",
+        "init": "278095e3296018e766a8d04fffd6f2d386c703b72277255c24f05dcda4786fb4",
+        "init.c": "5a627a42790223bfedca5d19251786eef011bee0f8cab581563c2d5b455e400d",
+        "initrd.img": "89f99a868d1645b3a00fbf89eb069cd158ddcc1fb356903939bd695a35272962",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "longsse1": "89c67bb1c94c62051ce843beb8e4edf35d7c72d8eae640ec2ff213e78972742a",
+      "longsse2": "6cdaef3f79cfd589f478d45fcfc6e9caa715a3267ce149971e34c06cb53d73c5"
+    },
+    "runs": [
+      ["longsse1",1,"rev3",1841.26171,3670.37162,10200589504],
+      ["longsse1",2,"rev4",1872.21762,3700.47521,10200602988],
+      ["longsse1",3,"rev4",1834.95746,3611.91729,10200585113],
+      ["longsse1",4,"rev3",1836.7905,3587.462,10200584824],
+      ["longsse1",5,"rev4",1868.98633,3697.47329,10200585698],
+      ["longsse1",6,"rev3",1863.01417,3693.35083,10200584603],
+      ["longsse1",7,"rev3",1866.11933,3637.11408,10200585019],
+      ["longsse1",8,"rev4",1851.03746,3655.30162,10200589583],
+      ["longsse2",1,"rev4",1867.45483,3642.23504,10200584603],
+      ["longsse2",2,"rev3",1843.64492,3661.32754,10200584944],
+      ["longsse2",3,"rev3",1850.14583,3652.06354,10200584989],
+      ["longsse2",4,"rev4",1841.49717,3661.06092,10200602331],
+      ["longsse2",5,"rev3",1839.46029,3683.73746,10200584603],
+      ["longsse2",6,"rev4",1860.45683,3650.02558,10200584963],
+      ["longsse2",7,"rev4",1875.8445,3744.20075,10200584719],
+      ["longsse2",8,"rev3",1837.846,3631.76821,10200584603]
+    ]
+  },
+  "GPR_parallel": {
+    "inputs_sha256": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "guest_inputs": {
+        "esp.raw": "e00d8aa42761fb0e0d5c02b6186ea0e0ef06a6a4979af8166d6a60dc8ef0987e",
+        "init": "c63bb067e50572e04c38649e6486824dd563cbbf67ad4b2bcae6264dbb33f6f2",
+        "init.c": "e134ef24fd244571b41ce8d12e509071e6df99e1578fc8879b4a6290e57a10bc",
+        "initrd.img": "3be888680e1d7f7099aa512031968522099bc3abac28d9b14e1b0fd162b4b282",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+      },
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "runner_a": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "runner_b": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311"
+    },
+    "raw_jsonl_sha256": {
+      "gprp1b": "ff75943134dde5b0c8baf55b3d5d1cb6016fcad0276f999587b1562de37eb44f",
+      "gprp2": "410c7e75daaa3e48fc16ef3ddc7869977054f75a7bebb28bc4b78b0ce7eeb020"
+    },
+    "runs": [
+      ["gprp1b",1,"rev3",275.12292,2208.65508,1275236587],
+      ["gprp1b",2,"rev4",280.43633,2237.84104,1275106958],
+      ["gprp1b",3,"rev4",286.91421,2181.75717,1275163011],
+      ["gprp1b",4,"rev3",288.19246,2180.99246,1275201982],
+      ["gprp1b",5,"rev4",286.965,2175.80592,1275211288],
+      ["gprp1b",6,"rev3",301.8785,2249.8425,1275105770],
+      ["gprp1b",7,"rev3",280.05896,2176.00842,1275279433],
+      ["gprp1b",8,"rev4",282.45546,2195.47887,1275214931],
+      ["gprp2",1,"rev4",284.13883,2155.801,1275220889],
+      ["gprp2",2,"rev3",278.58129,2213.44621,1275254045],
+      ["gprp2",3,"rev3",295.59908,2287.05421,1275207614],
+      ["gprp2",4,"rev4",301.66488,2303.78733,1275105680],
+      ["gprp2",5,"rev3",274.98287,2181.29546,1275105695],
+      ["gprp2",6,"rev4",292.09246,2257.43987,1275225351],
+      ["gprp2",7,"rev4",289.47587,2241.52725,1275118613],
+      ["gprp2",8,"rev3",284.84025,2198.37204,1275120476]
+    ]
+  }
+}

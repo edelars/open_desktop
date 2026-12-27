@@ -288,11 +288,65 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // `0F38 C8-CD` and `0F3A CC` across the generated corpus) and none admitted
     // (`fast_handler` gives `Sha` no class); the admitted set and its hash are
     // unchanged.
+    // MOVBE adds 28 decodes (`0F 38 F1`, memory RIP-relative ModRM plus disp32, across
+    // operand-width/REX and segment-prefix variants); none is admitted by the static rule.
+    // XCR0 startup coverage adds 20 decodes: XSAVE and XRSTOR `[rax]` under FS/GS and each of
+    // the five size/REX prefix combinations; none has a fast-step handler.
+    // RDRAND adds five register decodes (default, operand-size, REX.W, and mixed prefix forms);
+    // none receives a fast-step class because its source/profile contract is handled separately.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (153_952, 32_208, 978, 33_186)
+        (154_005, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
+}
+
+#[test]
+fn xsave_xrstor_startup_prefix_forms_decode_without_fast_handlers() {
+    let prefixes: [&[u8]; 5] = [&[], &[0x67], &[0x40], &[0x48], &[0x67, 0x48]];
+    let segments: [&[u8]; 2] = [&[0x64], &[0x65]];
+    let mut checked = 0;
+    for opcode in [0x20, 0x28] {
+        for prefix in prefixes {
+            for segment in segments {
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(segment);
+                bytes.extend_from_slice(prefix);
+                bytes.extend_from_slice(&[0x0f, 0xae, opcode]);
+                bytes.extend_from_slice(&[0; 16]);
+                let (instruction, consumed) = decode(&bytes).expect("valid XSAVE family form");
+                assert!(
+                    matches!(
+                        (&instruction.operation, opcode),
+                        (Operation::Xsave { .. }, 0x20) | (Operation::Xrstor { .. }, 0x28)
+                    ),
+                    "{consumed:02x?}: {instruction:?}"
+                );
+                assert!(fast_handler(&instruction).is_none(), "{consumed:02x?}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 20);
+}
+
+#[test]
+fn rdrand_static_filter_forms_decode_without_fast_handlers() {
+    let forms: [&[u8]; 5] = [
+        &[0x0f, 0xc7, 0xf1],
+        &[0x66, 0x0f, 0xc7, 0xf1],
+        &[0x40, 0x0f, 0xc7, 0xf1],
+        &[0x48, 0x0f, 0xc7, 0xf1],
+        &[0x66, 0x48, 0x0f, 0xc7, 0xf1],
+    ];
+    for bytes in forms {
+        let (instruction, consumed) = decode(bytes).expect("valid RDRAND register form");
+        assert!(
+            matches!(instruction.operation, Operation::Rdrand { .. }),
+            "{consumed:02x?}: {instruction:?}"
+        );
+        assert!(fast_handler(&instruction).is_none(), "{consumed:02x?}");
+    }
 }
 
 /// Known encodings and whether the rule gives them a class.
@@ -309,6 +363,7 @@ fn the_static_rule_on_known_forms() {
         (&[0xd1, 0x20], false),                        // shl dword [rax], 1
         (&[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8], true), // mov rax, imm64
         (&[0x0f, 0xb6, 0xc0], true),                   // movzx eax, al
+        (&[0x48, 0x0f, 0x38, 0xf0, 0x00], false),      // movbe rax, [rax]
         (&[0x8d, 0x04, 0x24], true),                   // lea eax, [rsp]
         (&[0x50], true),                               // push rax
         (&[0x75, 0xfe], true),                         // jnz -2

@@ -130,7 +130,7 @@ struct Site {
     instruction: Option<Instruction>,
     count: u64,
     nanos: u64,
-    // HDR-only counts of guest MXCSR control state (sticky bits 0..5 removed).
+    // Optional counts of guest MXCSR control state (sticky bits 0..5 removed).
     mxcsr_controls: Option<HashMap<Option<u32>, u64>>,
 }
 
@@ -175,7 +175,7 @@ pub(crate) struct SlowProfile {
     interleaved: bool,
     /// Whether another vCPU can run between this engine's interleaved quanta.
     has_peer_vcpus: bool,
-    hdr_mxcsr: bool,
+    mxcsr_label: Option<&'static str>,
 }
 
 fn nanos(from: Instant, to: Instant) -> u64 {
@@ -186,7 +186,7 @@ impl SlowProfile {
     pub(crate) fn new(has_peer_vcpus: bool) -> Self {
         Self {
             sites: HashMap::default(),
-            hdr_mxcsr: false,
+            mxcsr_label: None,
             pending: None,
             armed: false,
             entered: None,
@@ -299,20 +299,20 @@ impl SlowProfile {
         }
     }
 
-    pub(crate) fn enable_hdr_mxcsr(&mut self) {
-        self.hdr_mxcsr = true;
+    pub(crate) fn enable_mxcsr(&mut self, label: &'static str) {
+        self.mxcsr_label = Some(label);
     }
 
-    /// Only the HDR diagnostic observes this accompanying state; it is not an exit cause.
-    pub(crate) fn wants_hdr_mxcsr(
+    /// The selected window diagnostic observes this accompanying state; it is not an exit cause.
+    pub(crate) fn wants_mxcsr(
         &self,
         slow: Option<(u64, u8, SlowReason, Option<Instruction>)>,
     ) -> bool {
-        self.hdr_mxcsr
+        self.mxcsr_label.is_some()
             && matches!(slow, Some((_, _, SlowReason::Refused(Refusal::Check), Some(insn))) if is_sse_fp_arithmetic(&insn))
     }
 
-    pub(crate) fn record_hdr_mxcsr(
+    pub(crate) fn record_mxcsr(
         &mut self,
         rip: u64,
         cpl: u8,
@@ -538,10 +538,10 @@ impl SlowProfile {
                 let _ = writeln!(out, "    decoded: {instruction:?}");
             }
         }
-        if self.hdr_mxcsr {
+        if let Some(label) = self.mxcsr_label {
             let _ = writeln!(
                 out,
-                "hdr mxcsr controls (sticky bits excluded; accompanying state, not cause): rip cpl control count"
+                "{label} mxcsr controls (sticky bits excluded; accompanying state, not cause): rip cpl control count"
             );
             let mut rows = Vec::new();
             for (&(rip, code), sites) in &self.sites {

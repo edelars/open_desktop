@@ -1,0 +1,234 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29133,6 +29133,231 @@
+ }
+ 
+ #[test]
++#[ignore = "OR21 DAZ/FTZ A/B screening; set OD_OR21_EXPECT_NATIVE=0 or 1 and run under nice -5"]
++fn object_remover_or21_packed_daz_ftz_microbench() {
++    let expected_native = object_remover_or21_expected_native();
++    object_remover_or21_packed_fixture(1_024, 0x9fc0, Some(expected_native), false, true);
++}
++
++#[test]
++#[ignore = "OR21 normal-MXCSR control screening; set OD_OR21_EXPECT_NATIVE=1 and run under nice -5"]
++fn object_remover_or21_packed_normal_mxcsr_microbench() {
++    assert!(
++        object_remover_or21_expected_native(),
++        "normal-MXCSR control must expect native packed arithmetic"
++    );
++    object_remover_or21_packed_fixture(32_000, 0x1f80, Some(true), false, true);
++}
++
++#[test]
++fn object_remover_or21_packed_smoke_matches_general() {
++    object_remover_or21_packed_fixture(2, 0x9fc0, None, true, false);
++}
++
++fn object_remover_or21_expected_native() -> bool {
++    match std::env::var("OD_OR21_EXPECT_NATIVE").as_deref() {
++        Ok("0") => false,
++        Ok("1") => true,
++        _ => panic!("OD_OR21_EXPECT_NATIVE must be exactly 0 or 1"),
++    }
++}
++
++fn object_remover_or21_program(iters: u64) -> (Vec<u8>, u64) {
++    const PACKED_GROUPS: usize = 64;
++    let mut asm = Asm::new(CODE);
++    asm.mov_imm(R9, 0);
++    asm.mov_imm(RDI, iters);
++    let loop_start = asm.bytes.len();
++    for _ in 0..PACKED_GROUPS {
++        for bytes in [
++            &[0x0f, 0x10, 0x03][..],   // movups xmm0,[rbx]
++            &[0x0f, 0x10, 0x4b, 0x10], // movups xmm1,[rbx+16]
++            &[0x0f, 0x5c, 0xc1],       // subps xmm0,xmm1
++            &[0x0f, 0x59, 0xc0],       // mulps xmm0,xmm0
++            &[0x0f, 0x58, 0xe0],       // addps xmm4,xmm0
++        ] {
++            let decoded = decode_all(CODE, bytes).unwrap();
++            assert_eq!(decoded.len(), 1);
++            assert!(super::jit::admitted(&decoded[0], super::CodeMode::User));
++            asm.raw(bytes);
++        }
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]); // jne loop_start
++    asm.raw(&disp.to_le_bytes());
++    let hlt_rip = CODE + asm.bytes.len() as u64;
++    asm.hlt();
++    (asm.bytes, hlt_rip)
++}
++
++fn object_remover_or21_machine(iters: u64, mxcsr: u32) -> Machine {
++    let (code, _) = object_remover_or21_program(iters);
++    let mut machine = Machine::user(0xa91);
++    machine.code(CODE, &code);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[RBX as usize] = DATA;
++    let mut left = Vec::new();
++    for value in [2.0f32, -1.0, 4.0, 0.0] {
++        left.extend_from_slice(&value.to_bits().to_le_bytes());
++    }
++    put(&machine.bus, DATA, &left);
++    put(
++        &machine.bus,
++        DATA + 16,
++        &1.0f32.to_bits().to_le_bytes().repeat(4),
++    );
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = mxcsr;
++    fp.sse.xmm[4] = [0; 16];
++    machine
++}
++
++fn object_remover_or21_packed_fixture(
++    iters: u64,
++    mxcsr: u32,
++    expected_native: Option<bool>,
++    compare_general: bool,
++    measure: bool,
++) {
++    use sha2::Digest;
++    use std::time::Instant;
++
++    const PACKED_GROUPS: u64 = 64;
++    const INSTRUCTIONS_PER_ITERATION: u64 = PACKED_GROUPS * 5 + 3;
++    let (_, hlt_rip) = object_remover_or21_program(iters);
++    let mut machine = object_remover_or21_machine(iters, mxcsr);
++    assert_eq!(
++        machine.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = iters * INSTRUCTIONS_PER_ITERATION + 2;
++
++    let t = measure.then(Instant::now);
++    let cold = run_turbo(&mut machine, engine.get(), budget);
++    let cold_elapsed = t.map(|started| started.elapsed());
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let compiled_cold = cold_stats.compiled_blocks;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
++
++    machine.state = initial_state;
++    machine.fp = initial_fp;
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let t = measure.then(Instant::now);
++    let warm = run_turbo(&mut machine, engine.get(), budget);
++    let warm_elapsed = t.map(|started| started.elapsed());
++    let warm_stats = engine.get().stats.clone();
++
++    assert_eq!(
++        cold.exit,
++        PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++    );
++    assert_eq!(cold.exit, warm.exit);
++    assert_eq!(cold.instructions_executed, budget);
++    assert_eq!(cold.instructions_executed, warm.instructions_executed);
++    assert_eq!(machine.state.rip, hlt_rip);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.defined, cold_defined);
++    assert_eq!(
++        cold_stats.retired + cold_stats.general_steps,
++        cold.instructions_executed
++    );
++    assert_eq!(
++        warm_stats.retired + warm_stats.general_steps,
++        warm.instructions_executed
++    );
++    let all_general = PACKED_GROUPS * 3 * iters;
++    let expected_general = match expected_native {
++        Some(true) => 0,
++        Some(false) => all_general,
++        None => {
++            assert!(cold_stats.general_steps == 0 || cold_stats.general_steps == all_general);
++            cold_stats.general_steps
++        }
++    };
++    assert_eq!(cold_stats.general_steps, expected_general);
++    assert_eq!(warm_stats.general_steps, expected_general);
++    assert!(compiled_cold > 0);
++    if expected_native == Some(true) {
++        assert!(
++            compiled_cold > 4,
++            "the native program must span more than four JIT blocks"
++        );
++    }
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++
++    let fp = machine.fp.as_ref().unwrap();
++    for (lane, square) in [1.0f32, 4.0, 9.0, 1.0].into_iter().enumerate() {
++        let expected = (0..iters).fold(0.0f32, |sum, _| {
++            (0..PACKED_GROUPS).fold(sum, |sum, _| sum + square)
++        });
++        assert_eq!(
++            &fp.sse.xmm[4][lane * 4..lane * 4 + 4],
++            &expected.to_bits().to_le_bytes()
++        );
++    }
++    assert_eq!(
++        fp.sse.mxcsr,
++        if mxcsr == 0x1f80 && iters == 32_000 {
++            0x1fa0
++        } else {
++            mxcsr
++        }
++    );
++    assert_eq!(machine.state.gpr[R9 as usize], iters);
++
++    if compare_general {
++        let mut reference = object_remover_or21_machine(iters, mxcsr);
++        let reference_report = run_reference(&mut reference, budget);
++        assert_eq!(reference_report.exit, cold.exit);
++        assert_eq!(
++            reference_report.instructions_executed,
++            cold.instructions_executed
++        );
++        assert_eq!(reference.state, cold_state);
++        assert_eq!(reference.fp, cold_fp);
++        assert_eq!(reference.defined, cold_defined);
++        assert_eq!(reference.fp.as_ref().unwrap().sse.mxcsr, fp.sse.mxcsr);
++        assert!(cold_stats.general_steps == 0 || cold_stats.general_steps == all_general);
++    }
++
++    if let (Some(cold_elapsed), Some(warm_elapsed)) = (cold_elapsed, warm_elapsed) {
++        let state_debug = format!("{:?}", (&machine.state, &machine.fp, &machine.defined));
++        let state_sha256 = sha2::Sha256::digest(state_debug.as_bytes())
++            .iter()
++            .map(|byte| format!("{byte:02x}"))
++            .collect::<String>();
++        println!(
++            "cold_ns={} warm_ns={} iterations={} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={} state_sha256={}",
++            cold_elapsed.as_nanos(),
++            warm_elapsed.as_nanos(),
++            iters,
++            cold.instructions_executed,
++            cold_stats.retired,
++            warm_stats.retired,
++            cold_stats.general_steps,
++            warm_stats.general_steps,
++            compiled_cold,
++            warm_stats.compiled_blocks,
++            code_bytes,
++            state_sha256
++        );
++    }
++}
++
++#[test]
+ fn object_remover_single32_gates_user_tso_and_faults_match_general() {
+     for (prefix, opcode) in [
+         (&[][..], 0x5c),

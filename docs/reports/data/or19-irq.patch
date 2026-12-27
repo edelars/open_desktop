@@ -1,0 +1,98 @@
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index 49c84b1..b269c92 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -65,7 +65,6 @@ pub(crate) struct BootProcessorSource<'a> {
+     board: &'a mut dyn BoardIrqSource,
+     lapic: LapicIrqSource,
+     selected_board_vector: Cell<Option<u8>>,
+-    board_stable: Cell<Option<bool>>,
+ }
+ 
+ impl<'a> BootProcessorSource<'a> {
+@@ -74,7 +73,6 @@ impl<'a> BootProcessorSource<'a> {
+             board,
+             lapic,
+             selected_board_vector: Cell::new(None),
+-            board_stable: Cell::new(None),
+         }
+     }
+ }
+@@ -82,7 +80,6 @@ impl<'a> BootProcessorSource<'a> {
+ impl BoardIrqSource for BootProcessorSource<'_> {
+     fn pending_vector(&self) -> Option<u8> {
+         let board_vector = self.board.pending_vector();
+-        self.board_stable.set(None);
+         self.selected_board_vector.set(board_vector);
+         board_vector.or_else(|| self.lapic.pending_vector())
+     }
+@@ -108,14 +105,7 @@ impl BoardIrqSource for BootProcessorSource<'_> {
+     }
+ 
+     fn stable_between_device_accesses(&self) -> bool {
+-        match self.board_stable.get() {
+-            Some(value) => value,
+-            None => {
+-                let value = self.board.stable_between_device_accesses();
+-                self.board_stable.set(Some(value));
+-                value
+-            }
+-        }
++        self.board.stable_between_device_accesses()
+     }
+ 
+     fn next_deadline_ns(&self) -> Option<u64> {
+@@ -2729,6 +2719,9 @@ mod tests {
+                 self.0.load(Ordering::Acquire).then_some(0x50)
+             }
+             fn acknowledge(&mut self, _: u8) {}
++            fn stable_between_device_accesses(&self) -> bool {
++                !self.0.load(Ordering::Acquire)
++            }
+             fn next_deadline_ns(&self) -> Option<u64> {
+                 None
+             }
+@@ -2787,8 +2780,8 @@ mod tests {
+             &mut async_board,
+             LapicIrqSource::new(lapic).with_epoch(epoch),
+         );
+-        assert_eq!(source.pending_vector_epoch(), None);
+-        assert!(!source.stable_between_device_accesses());
++        assert!(source.pending_vector_epoch().is_some());
++        assert!(source.stable_between_device_accesses());
+         let mut counters = IrqCounters::default();
+         let mut hook = IrqBoundaryHook {
+             source: &mut source,
+@@ -2804,7 +2797,7 @@ mod tests {
+             crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+             None
+         );
+-        assert!(hook.polled.is_none());
++        assert!(hook.polled.is_some());
+         pending.store(true, Ordering::Release);
+         assert_eq!(
+             crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+@@ -2912,7 +2905,6 @@ mod tests {
+             board: &mut ioapic_source,
+             lapic: LapicIrqSource::new(boot_lapic.clone()),
+             selected_board_vector: Cell::new(None),
+-            board_stable: Cell::new(None),
+         };
+         sender.write_icr(1, 0, 0x30).unwrap();
+         assert_eq!(source.pending_vector(), Some(0x30));
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 671a901..7f8bb50 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -176,8 +176,10 @@ impl UartIoapicIrqSource {
+             }
+         }
+         if let Some(com2) = &inner.com2 {
+-            let (level, generation) = com2.uart.irq_snapshot();
+             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
++            // Serialize the snapshot with its application, as for COM1, so concurrent
++            // samplers cannot apply an older level after a newer one.
++            let (level, generation) = com2.uart.irq_snapshot();
+             Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin3(level));
+             if state.level == level {
+                 inner

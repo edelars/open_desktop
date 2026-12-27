@@ -1,0 +1,227 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3636,7 +3636,26 @@
+     ) -> Option<usize> {
+         let page = physical.get() >> 12;
+         let mode = env.mode;
+-        let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
++        let packed32_mxcsr_hint = if env.fp_sse_declared {
++            env.fp
++                .map(|fp| {
++                    // SAFETY: `RunEnv::fp` points to the live FP member borrowed for this run. This
++                    // call is synchronous inside the run, and no other vCPU mutates this member.
++                    unsafe { (*fp).sse.mxcsr & !0x3f == 0x9fc0 }
++                })
++                .unwrap_or(false)
++        } else {
++            false
++        };
++        let compiled = jit::compile(
++            self,
++            rip,
++            page,
++            host_page as *const u8,
++            env.context,
++            mode,
++            packed32_mxcsr_hint,
++        );
+         let rip_candidates = match &compiled {
+             jit::Compiled::Block(_, instructions, _) => {
+                 self.compiled_rip_candidates(host_page, *instructions)
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5653,6 +5653,7 @@
+     insns: &'e [(u64, Instruction, Plan)],
+     memory_order: super::MemoryOrder,
+     mode: CodeMode,
++    or21_packed32_hint: bool,
+     gpr: u32,
+     fs_base: u32,
+     gs_base: u32,
+@@ -8365,6 +8366,18 @@
+         )
+     }
+ 
++    fn or21_packed32_target(form: SseForm) -> bool {
++        matches!(
++            form,
++            SseForm::FpArith {
++                kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
++                shape: SseFpShape::Packed32,
++                src: Sse3Source::Register(_),
++                ..
++            }
++        )
++    }
++
+     // Sum adjacent unsigned byte distances into halfwords. The maximum
+     // difference is 255, so MAX - MIN fits in a byte without saturation.
+     // v3/v4 are scratch, leaving the high VEX lane intact (v1/v2 or v2/v6).
+@@ -8845,7 +8858,8 @@
+ 
+     fn emit_sse(&mut self, form: SseForm) -> bool {
+         let bounded_fma = Self::bounded_fma(form);
+-        let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
++        let or21_packed32 = self.or21_packed32_hint && Self::or21_packed32_target(form);
++        let bounded_packed = !or21_packed32 && (Self::bounded_sse(form) || bounded_fma.is_some());
+         // An isolated approximation before other arithmetic is cheaper with
+         // immediate restore: a live IXC can force the following ADD onto its full path.
+         let defer_approx = matches!(form, SseForm::FpApprox { .. })
+@@ -8955,6 +8969,19 @@
+             self.vex_fmadd231ps256(dst, src1, r);
+             return true;
+         }
++        if or21_packed32 {
++            let SseForm::FpArith {
++                kind,
++                dst,
++                src: Sse3Source::Register(src),
++                ..
++            } = form
++            else {
++                unreachable!();
++            };
++            self.or21_packed32_arith(kind, dst, src);
++            return true;
++        }
+         match form {
+             SseForm::Pcmpistri {
+                 xmm,
+@@ -12611,6 +12638,58 @@
+         }
+     }
+ 
++    /// OR21: independently guarded legacy packed single-precision add/sub/mul.
++    /// This path never publishes a packed-FP carry to the next instruction.
++    fn or21_packed32_arith(&mut self, kind: SseFpArithKind, dst: u8, src: u8) {
++        let exit = self.exit_before();
++        let done = self.asm.label();
++        // Accept exactly 0x9fc0 (DAZ+FTZ) or 0x1f80 (neither), ignoring sticky flags.
++        self.asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
++        self.asm.emit(a64::ldr_imm(4, 14, 14, 0));
++        self.asm
++            .emit(a64::and_imm(false, 14, 14, 0xffff_ffc0).unwrap());
++        self.asm.emit(a64::movz(false, 15, 0x9fc0, 0));
++        self.asm
++            .emit(a64::eor_reg_shift(false, 13, 14, 15, a64::LSL, 0));
++        self.asm.cbz_to(false, 13, done);
++        self.asm.emit(a64::movz(false, 15, 0x1f80, 0));
++        self.asm
++            .emit(a64::eor_reg_shift(false, 13, 14, 15, a64::LSL, 0));
++        self.asm.cbnz_to(false, 13, exit);
++        self.asm.bind(done);
++
++        self.xmm_ensure(dst);
++        self.xmm_ensure(src);
++        let dreg = Self::xmm_home(dst);
++        let sreg = Self::xmm_home(src);
++        self.packed_fp_bounds(dreg, sreg, false);
++        self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 3, 4, 5));
++        self.asm.emit(a64::umaxv4s(2, 3));
++        self.asm.emit(a64::fmov_w_s(10, 2));
++        self.asm.emit(a64::movz(false, 11, 0xbf00, 1));
++        self.asm.emit(a64::sub_reg(true, 10, 10, 11, a64::LSL, 0));
++        self.asm.tbz_to(10, 63, exit);
++
++        // The bound admits only normal finite nonzero operands: subnormal y is below
++        // 0x01000000, so wrapping -y exceeds 0xbf000000; NaN and infinity exceed it too.
++        // Either signed zero maps to y = 0. ADD/SUB cancellation and MUL zero are exact;
++        // any underflowing nonzero result is replayed by fp_finish.
++
++        self.fp_preserve_home(dst);
++        emit_fp_snapshot(&mut self.asm);
++        self.asm.emit(a64::msr_fpsr(31));
++        self.asm.emit(a64::msr_fpcr(31));
++        self.asm.emit(a64::movz(false, 17, 0, 0));
++        self.asm.emit(Self::fp_arith_word(
++            kind,
++            SseFpShape::Packed32,
++            dreg,
++            dreg,
++            sreg,
++        ));
++        self.fp_finish(dst, false, false, true);
++    }
++
+     fn fp_arith_src1(
+         &mut self,
+         kind: SseFpArithKind,
+@@ -19285,8 +19364,19 @@
+     host_page: *const u8,
+     context: AccessContext,
+     mode: CodeMode,
++    packed32_mxcsr_hint: bool,
+ ) -> Compiled {
+-    compile_limited(engine, rip, page, host_page, context, mode, MAX_BLOCK, None)
++    compile_limited_impl(
++        engine,
++        rip,
++        page,
++        host_page,
++        context,
++        mode,
++        MAX_BLOCK,
++        None,
++        packed32_mxcsr_hint,
++    )
+ }
+ 
+ /// [`compile`] with a possibly tighter instruction limit than [`MAX_BLOCK`].
+@@ -19301,6 +19391,23 @@
+     max: usize,
+     next_host: Option<*const u8>,
+ ) -> Compiled {
++    compile_limited_impl(
++        engine, rip, page, host_page, context, mode, max, next_host, false,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn compile_limited_impl(
++    engine: &mut TurboEngine,
++    rip: u64,
++    page: u64,
++    host_page: *const u8,
++    context: AccessContext,
++    mode: CodeMode,
++    max: usize,
++    next_host: Option<*const u8>,
++    packed32_mxcsr_hint: bool,
++) -> Compiled {
+     let capture_detail = engine
+         .pc_map
+         .as_deref()
+@@ -19392,6 +19499,7 @@
+             capture_detail,
+             fetch.detail_fetches.as_deref(),
+             next_host.is_none() && !engine.guest_rip_hit_diagnostic_enabled(),
++            packed32_mxcsr_hint,
+         ) {
+             Ok(result) => break result,
+             Err(()) if prefix_len > 1 => prefix_len /= 2,
+@@ -19491,6 +19599,7 @@
+     capture_detail: bool,
+     detail_fetches: Option<&[(u64, u8)]>,
+     chain: bool,
++    packed32_mxcsr_hint: bool,
+ ) -> Result<Compiled, ()> {
+     let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
+     let terminated = insns
+@@ -19536,6 +19645,17 @@
+         insns: &insns,
+         memory_order: engine.memory_order,
+         mode,
++        or21_packed32_hint: packed32_mxcsr_hint
++            && mode == CodeMode::User
++            && engine.memory_order == super::MemoryOrder::Relaxed
++            && insns
++                .iter()
++                .any(|(_, _, plan)| plan.sse.is_some_and(Ctx::or21_packed32_target))
++            && insns.iter().all(|(_, _, plan)| match plan.sse {
++                Some(SseForm::Fma { .. } | SseForm::Fma4 { .. }) => false,
++                Some(form) if Ctx::bounded_sse(form) => Ctx::or21_packed32_target(form),
++                _ => true,
++            }),
+         gpr: offsets.gpr,
+         fs_base: offsets.fs_base,
+         gs_base: offsets.gs_base,

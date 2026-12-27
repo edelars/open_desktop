@@ -453,6 +453,254 @@ fn bzhi_register_and_memory_dispatch_at_both_privileges() {
     }
 }
 
+/// MOVBE is emitted as one segmented load/store plus a native byte reversal. Cover every
+/// architectural width in both directions, including a destination that aliases the address
+/// base, against both memory models. The flags are deliberately nontrivial and must survive.
+#[test]
+fn movbe_widths_directions_and_aliases_run_directly() {
+    for (size, prefix, rex, opcode) in [
+        (2u8, vec![0x66], vec![], 0xf0u8),
+        (4, vec![], vec![], 0xf0),
+        (8, vec![], vec![0x48], 0xf0),
+    ] {
+        for to_register in [false, true] {
+            for alias in [false, true] {
+                let register = if alias { 6 } else { 0 }; // RSI aliases [RSI], otherwise RAX/[RDI].
+                let rm = if alias { 6 } else { 7 };
+                let modrm = (register << 3) | rm;
+                let op = if to_register { opcode } else { 0xf1 };
+                let mut code = prefix.clone();
+                code.extend_from_slice(&rex);
+                code.extend_from_slice(&[0x0f, 0x38, op, modrm, 0xf4]);
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &code);
+                    machine.state.rflags = CF | PF | AF | ZF | SF | OF | 2;
+                    machine.state.gpr[RDI as usize] = DATA_PTR;
+                    machine.state.gpr[RSI as usize] = DATA_PTR;
+                    machine.state.gpr[RAX as usize] = 0x8877_6655_4433_2211;
+                    put_qword(&machine.bus, DATA_PTR, 0x0123_4567_89ab_cdef);
+                };
+                let label = format!("MOVBE size={size} load={to_register} alias={alias}");
+                let (relaxed, tso) = Case::new(&label, 0x906, &prepare)
+                    .program(&code)
+                    .budget(1)
+                    .calls(1)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    assert_eq!(
+                        outcome.stats.general_steps, 0,
+                        "{label}: {:?}",
+                        outcome.stats
+                    );
+                    assert_eq!(
+                        outcome.state.rflags,
+                        CF | PF | AF | ZF | SF | OF | 2,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A REP prefix on MOVBE is invalid. The decoder and general path retain the architectural
+/// #UD outcome instead of letting the native template ignore the prefix.
+#[test]
+fn movbe_invalid_prefix_stays_on_general_step() {
+    let code = [0xf3, 0x0f, 0x38, 0xf0, 0x07];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gpr[RDI as usize] = DATA_PTR;
+    };
+    let (relaxed, tso) = Case::new("MOVBE invalid REP prefix", 0x906, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+    }
+}
+
+/// FS/GS bases are added after 32-bit address truncation when `67` is present. Exercise both
+/// segment bases with a nonzero base and both MOVBE directions.
+#[test]
+fn movbe_fs_gs_addr32_uses_segment_base() {
+    for (segment_prefix, is_fs) in [(0x64u8, true), (0x65, false)] {
+        for to_register in [false, true] {
+            let code = [
+                segment_prefix,
+                0x67,
+                0x0f,
+                0x38,
+                if to_register { 0xf0 } else { 0xf1 },
+                0x07,
+            ];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                if is_fs {
+                    machine.state.fs_base = DATA;
+                } else {
+                    machine.state.gs_base = DATA;
+                }
+                machine.state.gpr[RDI as usize] = 0x1_0000_0100;
+                machine.state.gpr[RAX as usize] = 0x1122_3344;
+                put_qword(&machine.bus, DATA + 0x100, 0x8877_6655_4433_2211);
+            };
+            let label = format!("MOVBE segment={segment_prefix:#x} addr32 load={to_register}");
+            let (relaxed, tso) = Case::new(&label, 0x906, &prepare)
+                .program(&code)
+                .budget(1)
+                .calls(1)
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(
+                    outcome.stats.general_steps, 0,
+                    "{label}: {:?}",
+                    outcome.stats
+                );
+            }
+        }
+    }
+}
+
+/// A miss/fault while loading MOVBE must leave the destination and flags uncommitted and report
+/// the fault at the instruction's RIP, identically through the general step and Turbo.
+#[test]
+fn movbe_load_fault_preserves_state() {
+    let code = [0x48, 0x0f, 0x38, 0xf0, 0x07]; // movbe rax, [rdi]
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.idt();
+        machine.state.gpr[RDI as usize] = UNMAPPED;
+        machine.state.gpr[RAX as usize] = 0xdead_beef_cafe_babe;
+        machine.state.rflags = CF | ZF | 2;
+    };
+    let (relaxed, tso) = Case::new("MOVBE fault", 0x906, &prepare)
+        .program(&code)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let (_, rip, cr2) = delivered_page_fault(outcome);
+        assert_eq!(rip, CODE);
+        assert_eq!(cr2, Some(UNMAPPED));
+        assert_eq!(outcome.state.gpr[RAX as usize], 0xdead_beef_cafe_babe);
+    }
+}
+
+/// The native scalar store path must reject a TLB hit that crosses into an absent page before
+/// writing any fragment. The fault is delivered at MOVBE and matches the general step in Relaxed
+/// and TSO modes.
+#[test]
+fn movbe_cross_page_store_fault_matches_general_step() {
+    let code = [0x48, 0x0f, 0x38, 0xf1, 0x07]; // movbe [rdi], rax
+    let address = DATA + 0x2ffc;
+    let second_page = DATA + 0x3000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.idt();
+        let second_page_pte = PT_A + (second_page >> 12) * 8;
+        put_qword(&machine.bus, second_page_pte, 0);
+        machine.state.gpr[RDI as usize] = address;
+        machine.state.gpr[RAX as usize] = 0x0123_4567_89ab_cdef;
+    };
+    let (relaxed, tso) = Case::new("MOVBE cross-page store fault", 0x906, &prepare)
+        .program(&code)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let (_, rip, cr2) = delivered_page_fault(outcome);
+        assert_eq!(rip, CODE);
+        assert_eq!(cr2, Some(second_page));
+        assert_eq!(outcome.state.gpr[RAX as usize], 0x0123_4567_89ab_cdef);
+    }
+}
+
+/// MOVBE and ordinary MOV dword/qword loads share the GPR scalar span. This mixed pair verifies
+/// that a byte reversal happens after each load and before its destination commits.
+#[test]
+fn movbe_mixed_with_mov_uses_scalar_load_span() {
+    let code = [
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0x48, 0x0f, 0x38, 0xf0, 0x4f, 0x08, // movbe rcx, [rdi+8]
+        0xf4,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gpr[RDI as usize] = DATA_PTR;
+        put_qword(&machine.bus, DATA_PTR, 0x7654_3210_fedc_ba98);
+        put_qword(&machine.bus, DATA_PTR + 8, 0x0123_4567_89ab_cdef);
+    };
+    let (relaxed, tso) = Case::new("MOV/MOVBE shared scalar span", 0x906, &prepare)
+        .program(&code)
+        .budget(2)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[RAX as usize], 0x7654_3210_fedc_ba98);
+        assert_eq!(outcome.state.gpr[RCX as usize], 0xefcd_ab89_6745_2301);
+    }
+}
+
+/// A span that reaches an absent second page must fall back before the pair loads; the first MOV
+/// retires, then the MOVBE faults on its own RIP without changing its destination.
+#[test]
+fn movbe_scalar_span_second_page_fault_matches_general_step() {
+    let code = [
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0x48, 0x0f, 0x38, 0xf0, 0x4f, 0x08, // movbe rcx, [rdi+8]
+    ];
+    let address = DATA + 0x2ff8;
+    let second_page = DATA + 0x3000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.idt();
+        put_qword(&machine.bus, PT_A + (second_page >> 12) * 8, 0);
+        machine.state.gpr[RDI as usize] = address;
+        machine.state.gpr[RCX as usize] = 0xdead_beef_cafe_babe;
+        put_qword(&machine.bus, address, 0x7654_3210_fedc_ba98);
+    };
+    let (relaxed, tso) = Case::new("MOVBE scalar span second page fault", 0x906, &prepare)
+        .program(&code)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let (_, rip, cr2) = delivered_page_fault(outcome);
+        assert_eq!(rip, CODE + 3);
+        assert_eq!(cr2, Some(second_page));
+        assert_eq!(outcome.state.gpr[RAX as usize], 0x7654_3210_fedc_ba98);
+        assert_eq!(outcome.state.gpr[RCX as usize], 0xdead_beef_cafe_babe);
+    }
+}
+
+/// An aliasing MOVBE load cannot join the following load: the first instruction changes RDI,
+/// which is the base of the second instruction. Check the resulting second address and value.
+#[test]
+fn movbe_alias_load_refuses_scalar_span() {
+    let code = [
+        0x48, 0x0f, 0x38, 0xf0, 0x3f, // movbe rdi, [rdi]
+        0x48, 0x8b, 0x4f, 0x08, // mov rcx, [rdi+8]
+    ];
+    let target = DATA + 0x4000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gpr[RDI as usize] = DATA_PTR;
+        put_qword(&machine.bus, DATA_PTR, target.swap_bytes());
+        put_qword(&machine.bus, target + 8, 0x1122_3344_5566_7788);
+    };
+    let (relaxed, tso) = Case::new("MOVBE alias span refusal", 0x906, &prepare)
+        .program(&code)
+        .budget(2)
+        .calls(1)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[RDI as usize], target);
+        assert_eq!(outcome.state.gpr[RCX as usize], 0x1122_3344_5566_7788);
+    }
+}
+
 /// TURBO_NEON_DIRECT N2: the seed-0x10003 lane pattern (denormal multiplicands; lane 0
 /// sums to an inexact denormal, so the host UFC bails the whole form to the general step
 /// by the FpArith policy — states still compare equal).
@@ -850,8 +1098,251 @@ fn evex_forms_match_the_general_step() {
 }
 
 #[test]
+fn vex_vpdpwssd_uses_native_template_at_both_widths_and_memory_orders() {
+    fn dwords(values: [i32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, value) in values.into_iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn words(values: [i16; 8]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, value) in values.into_iter().enumerate() {
+            bytes[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    for (bits, p1) in [(128, 0x71), (256, 0x75)] {
+        let code = [0xc4, 0xe2, p1, 0x52, 0xc2]; // vpdpwssd xmm/ymm0, xmm/ymm1, xmm/ymm2
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(0x52);
+            machine.state.xcr0 = Some(0b110); // SSE + YMM only; no AVX-512 state
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[0] = dwords([1, 2, 3, 4]);
+            fp.sse.xmm[1] = words([2, 3, 2, 3, 2, 3, 2, 3]);
+            fp.sse.xmm[2] = words([4, 5, 4, 5, 4, 5, 4, 5]);
+            if bits == 256 {
+                fp.sse.ymm_hi[0] = dwords([11, 12, 13, 14]);
+                fp.sse.ymm_hi[1] = words([6, 7, 6, 7, 6, 7, 6, 7]);
+                fp.sse.ymm_hi[2] = words([8, 9, 8, 9, 8, 9, 8, 9]);
+            }
+        };
+        let (relaxed, tso) = Case::new(format!("VEX VPDPWSSD {bits}"), 0x52, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.retired, 1, "{bits} {:?}", outcome.stats);
+            assert_eq!(outcome.stats.retired, 1, "{bits} {:?}", outcome.stats);
+            assert_eq!(
+                outcome.stats.general_steps, 0,
+                "native template required: {bits} {:?}",
+                outcome.stats
+            );
+            assert_eq!(
+                outcome.turbo.fp.as_ref().unwrap().sse.xmm[0],
+                dwords([24, 25, 26, 27])
+            );
+            if bits == 256 {
+                assert_eq!(
+                    outcome.turbo.fp.as_ref().unwrap().sse.ymm_hi[0],
+                    dwords([122, 123, 124, 125])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_logic_permute_addr32_matches_general_step_in_native_code() {
+    let code = [0x67, 0xc5, 0xf4, 0x57, 0x02]; // vxorps ymm0, ymm1, [edx]
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x904);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[RDX as usize] = 0xdead_beef_0002_0400;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.xmm[0] = [0x31; 16];
+        fp.sse.ymm_hi[0] = [0x42; 16];
+        fp.sse.xmm[1] = [0x11; 16];
+        fp.sse.ymm_hi[1] = [0x22; 16];
+        put(&machine.bus, DATA + 0x400, &[0x5a; 32]);
+    };
+    let (relaxed, tso) = Case::new("VEX VXORPS addr32 memory", 0x904, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.retired, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "native template required");
+        let fp = outcome.turbo.fp.as_ref().unwrap();
+        assert_eq!(fp.sse.xmm[0], [0x4b; 16]);
+        assert_eq!(fp.sse.ymm_hi[0], [0x78; 16]);
+    }
+}
+
+#[test]
+fn vex_wide_groups_addr32_match_general_step_in_both_memory_orders() {
+    let cases: [(&str, &[u8], u64); 4] = [
+        ("VexSse3Duplicate", &[0x67, 0xc4, 0xe1, 0x7e, 0x12, 0x02], 1),
+        ("VexSsse3Int", &[0x67, 0xc4, 0xe2, 0x75, 0x00, 0x02], 1),
+        ("VexSse41Binary", &[0x67, 0xc4, 0xe2, 0x75, 0x39, 0x02], 1),
+        ("VexAvx2", &[0x67, 0xc4, 0xe2, 0x75, 0x40, 0x02], 0),
+    ];
+    for (name, code, expected_general_steps) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(0x905);
+            machine.state.xcr0 = Some(0b110);
+            machine.state.gpr[RDX as usize] = 0xdead_beef_0002_0500;
+            put(&machine.bus, DATA + 0x500, &[0x5a; 32]);
+            if name == "VexAvx2" {
+                let fp = &mut machine.fp.as_mut().unwrap().sse;
+                for (lane, value) in [1u32, 2, 3, 4].into_iter().enumerate() {
+                    fp.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                for (lane, value) in [9u32, 10, 11, 12].into_iter().enumerate() {
+                    fp.ymm_hi[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        };
+        let (relaxed, tso) = Case::new(name, 0x905, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.retired, 1, "{name}: {:?}", outcome.stats);
+            assert_eq!(
+                outcome.stats.general_steps, expected_general_steps,
+                "{name}: expected {expected_general_steps} general steps; {:?}",
+                outcome.stats
+            );
+            if name == "VexAvx2" {
+                let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+                let expected = |values: [u32; 4]| {
+                    let mut bytes = [0; 16];
+                    for (lane, value) in values.into_iter().enumerate() {
+                        bytes[lane * 4..lane * 4 + 4]
+                            .copy_from_slice(&value.wrapping_mul(0x5a5a_5a5a).to_le_bytes());
+                    }
+                    bytes
+                };
+                assert_eq!(fp.xmm[0], expected([1, 2, 3, 4]));
+                assert_eq!(fp.ymm_hi[0], expected([9, 10, 11, 12]));
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_addr32_sse2_int_and_shift_match_general_step_in_both_orders() {
+    let cases: [(&str, &[u8], u8, u8); 3] = [
+        ("VPADDD xmm m128", &[0x67, 0xc5, 0xf1, 0xfe, 0x02], 0x05, 0),
+        (
+            "VPADDD ymm m256",
+            &[0x67, 0xc5, 0xf5, 0xfe, 0x02],
+            0x05,
+            0x05,
+        ),
+        // VPSLLW ymm0, ymm2, xmmword ptr [edx]; the variable count operand is exactly m128.
+        (
+            "VPSLLW ymm m128 count",
+            &[0x67, 0xc5, 0xed, 0xf1, 0x02],
+            0x10,
+            0x10,
+        ),
+    ];
+    for (name, code, expected_byte, expected_high_byte) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(0x906);
+            machine.state.xcr0 = Some(0b110);
+            machine.state.gpr[RDX as usize] = 0xdead_beef_0002_0600;
+            let fp = machine.fp.as_mut().unwrap();
+            if name.starts_with("VPADDD") {
+                fp.sse.xmm[1] = [1; 16];
+                fp.sse.ymm_hi[1] = [1; 16];
+                put(&machine.bus, DATA + 0x600, &[0x04; 32]);
+            } else {
+                fp.sse.xmm[2] = [1; 16];
+                fp.sse.ymm_hi[2] = [1; 16];
+                let mut count = [0; 16];
+                count[0] = 4;
+                put(&machine.bus, DATA + 0x600, &count);
+            }
+        };
+        let (relaxed, tso) = Case::new(name, 0x906, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.retired, 1, "{name}: {:?}", outcome.stats);
+            assert_eq!(
+                outcome.stats.general_steps, 0,
+                "{name}: expected direct Turbo step"
+            );
+            let fp = outcome.turbo.fp.as_ref().unwrap();
+            assert_eq!(fp.sse.xmm[0], [expected_byte; 16], "{name}");
+            assert_eq!(fp.sse.ymm_hi[0], [expected_high_byte; 16], "{name}");
+        }
+    }
+}
+
+#[test]
 fn fma4_forms_match_the_general_step() {
     check_templates(&["fma4"], 32);
+}
+
+#[test]
+fn addr32_vex_fp_and_fma_memory_match_in_relaxed_and_tso_orders() {
+    let cases: [(&str, &[u8]); 4] = [
+        ("VADDPS ymm m256", &[0x67, 0xc5, 0xf4, 0x58, 0x02]),
+        (
+            "VDPPS ymm m256",
+            &[0x67, 0xc4, 0xe3, 0x7d, 0x40, 0x02, 0xff],
+        ),
+        ("FMA3 ymm m256", &[0x67, 0xc4, 0xe2, 0x75, 0x98, 0x02]),
+        ("FMA4 xmm m128", &[0x67, 0xc4, 0xe3, 0x69, 0x68, 0x0a, 0x40]),
+    ];
+    for (name, code) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(0x90a);
+            machine.state.xcr0 = Some(0b110);
+            machine.state.gpr[RDX as usize] = 0xdead_beef_0002_0800;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = [0x11; 16];
+            fp.sse.ymm_hi[0] = [0x22; 16];
+            fp.sse.xmm[1] = [0x33; 16];
+            fp.sse.ymm_hi[1] = [0x44; 16];
+            fp.sse.xmm[2] = [0x55; 16];
+            fp.sse.ymm_hi[2] = [0x66; 16];
+            fp.sse.xmm[4] = [0x77; 16];
+            put(&machine.bus, DATA + 0x800, &[0x88; 32]);
+        };
+        let (relaxed, tso) = Case::new(name, 0x90a, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.retired, 1, "{name}: {:?}", outcome.stats);
+        }
+    }
 }
 
 #[test]
@@ -871,13 +1362,13 @@ fn vnni_forms_match_the_general_step() {
     check_templates_at_order(&["vnni"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
 }
 
-/// AVX2 and AVX-VNNI kernel forms remain on the interpreter fallback until a
-/// separate template and full-profile certification stage admits them.
+/// The measured forms stay direct while the register widening neighbors remain general.
 #[test]
-fn geekbench_avx2_vnni_kernel_forms_fall_back_to_general_step() {
+fn geekbench_avx2_vnni_kernel_forms_use_measured_subset_and_keep_neighbors_general() {
     let code = [
         0xc4, 0xe2, 0x7d, 0x21, 0xc2, // vpmovsxbd ymm0, xmm2
-        0xc4, 0xe2, 0x7d, 0x25, 0xdb, // vpmovsxdq ymm3, xmm3
+        0xc4, 0xe2, 0x7d, 0x25, 0x18, // vpmovsxdq ymm3, m128 [rax]
+        0xc4, 0xe2, 0x7d, 0x25, 0xdb, // vpmovsxdq ymm3, xmm3 (outside admission)
         0xc4, 0xe2, 0x4d, 0x40, 0xe7, // vpmulld ymm4, ymm6, ymm7
         0xc4, 0xe2, 0x4d, 0x28, 0xc2, // vpmuldq ymm0, ymm6, ymm2
         0xc4, 0xe2, 0x4d, 0x47, 0xc2, // vpsllvd ymm0, ymm6, ymm2
@@ -890,16 +1381,1036 @@ fn geekbench_avx2_vnni_kernel_forms_fall_back_to_general_step() {
         machine.code(CODE, &code);
         machine.sse(0x861);
         machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = DATA + 0x1000;
+        put(&machine.bus, DATA + 0x1000, &[0xff; 16]);
     };
-    let outcome = Case::new("Geekbench AVX2/VNNI kernel fallback", 0x861, &prepare)
+    let (relaxed, tso) = Case::new("Geekbench AVX2/VNNI kernel fallback", 0x861, &prepare)
+        .program(&code)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 8, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 2, "{:?}", outcome.stats);
+    }
+}
+
+#[test]
+fn measured_vex256_avx2_forms_execute_without_general_step() {
+    let mut cases = Vec::new();
+    for immediate in 0u8..=u8::MAX {
+        cases.push((
+            format!("VPERM2I128 imm={immediate:#04x}"),
+            vec![0xc4, 0xe3, 0x75, 0x46, 0xca, immediate],
+        ));
+    }
+    cases.extend([
+        (
+            "VINSERTI128 low".to_string(),
+            vec![0xc4, 0xe3, 0x5d, 0x38, 0xdd, 0x00],
+        ),
+        (
+            "VINSERTI128 high".to_string(),
+            vec![0xc4, 0xe3, 0x5d, 0x38, 0xdd, 0x01],
+        ),
+        (
+            "VPMULDQ signed even dwords".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x28, 0xc2],
+        ),
+        (
+            "VPSLLVD full unsigned counts".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x47, 0xc2],
+        ),
+        (
+            "VPMOVSXDQ unaligned m128".to_string(),
+            vec![0xc4, 0xe2, 0x7d, 0x25, 0x18],
+        ),
+        (
+            "VPMULDQ destination aliases src1".to_string(),
+            vec![0xc4, 0xe2, 0x0d, 0x28, 0xf2],
+        ),
+        (
+            "VPMULDQ destination aliases src2".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x28, 0xd2],
+        ),
+        (
+            "VINSERTI128 destination aliases src1".to_string(),
+            vec![0xc4, 0xe3, 0x25, 0x38, 0xdd, 1],
+        ),
+        (
+            "VINSERTI128 destination aliases src2".to_string(),
+            vec![0xc4, 0xe3, 0x5d, 0x38, 0xed, 1],
+        ),
+        (
+            "VPERM2I128 destination aliases src2".to_string(),
+            vec![0xc4, 0xe3, 0x75, 0x46, 0xd2, 0x21],
+        ),
+        (
+            "VPSLLVD destination aliases src1".to_string(),
+            vec![0xc4, 0xe2, 0x0d, 0x47, 0xf2],
+        ),
+        (
+            "VPSLLVD destination aliases src2".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x47, 0xd2],
+        ),
+        (
+            "VPMULLD wide modulo".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x40, 0xc2],
+        ),
+        (
+            "VPMULLD destination aliases src1".to_string(),
+            vec![0xc4, 0xe2, 0x7d, 0x40, 0xc2],
+        ),
+        (
+            "VPMULLD destination aliases src2".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x40, 0xc0],
+        ),
+        (
+            "VPMULLD exact unaligned m256".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x40, 0x00],
+        ),
+        (
+            "VPMULLD m256 destination aliases src1".to_string(),
+            vec![0xc4, 0xe2, 0x4d, 0x40, 0x30],
+        ),
+        (
+            "VPMULLD address override m256".to_string(),
+            vec![0x67, 0xc4, 0xe2, 0x4d, 0x40, 0x00],
+        ),
+        (
+            "VPMOVSXBD exact unaligned m64".to_string(),
+            vec![0xc4, 0xe2, 0x7d, 0x21, 0x00],
+        ),
+        (
+            "VPBROADCASTD register".to_string(),
+            vec![0xc4, 0x62, 0x7d, 0x58, 0xe0],
+        ),
+        (
+            "VPBROADCASTD destination aliases source".to_string(),
+            vec![0xc4, 0xe2, 0x7d, 0x58, 0xc0],
+        ),
+    ]);
+    for (index, (name, code)) in cases.into_iter().enumerate() {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(0xa730 + index as u64);
+            machine.state.xcr0 = Some(0b110);
+            machine.state.gpr[Register::Rax as usize] = DATA + 0x1003;
+            let fp = &mut machine.fp.as_mut().unwrap().sse;
+            for reg in 0..16 {
+                for lane in 0..4 {
+                    let value = ((reg as u32) << 24) | ((lane as u32) << 16) | 0x807f_0102;
+                    fp.xmm[reg][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                    let high = value.rotate_left(11);
+                    fp.ymm_hi[reg][lane * 4..lane * 4 + 4].copy_from_slice(&high.to_le_bytes());
+                }
+            }
+            // VPMULDQ observes signed even dwords from both source operands.
+            for (reg, low, high) in [(6, i32::MIN, -3), (2, -2, i32::MAX)] {
+                fp.xmm[reg][..4].copy_from_slice(&low.to_le_bytes());
+                fp.xmm[reg][8..12].copy_from_slice(&high.to_le_bytes());
+                fp.ymm_hi[reg][..4].copy_from_slice(&high.to_le_bytes());
+                fp.ymm_hi[reg][8..12].copy_from_slice(&low.to_le_bytes());
+            }
+            // Shift counts exercise 0, 31 and unsigned values with bit 31 set.
+            for (lane, count) in [32u32, 33, 0x100, 0x8000_0000].into_iter().enumerate() {
+                fp.xmm[2][lane * 4..lane * 4 + 4].copy_from_slice(&count.to_le_bytes());
+            }
+            for (lane, count) in [0u32, 31, 0xffff_ffff, 0].into_iter().enumerate() {
+                fp.ymm_hi[2][lane * 4..lane * 4 + 4].copy_from_slice(&count.to_le_bytes());
+            }
+            if name.contains("VPMULDQ") {
+                fp.xmm[2][..4].copy_from_slice(&(-2i32).to_le_bytes());
+                fp.xmm[2][8..12].copy_from_slice(&i32::MAX.to_le_bytes());
+                fp.ymm_hi[2][..4].copy_from_slice(&i32::MIN.to_le_bytes());
+                fp.ymm_hi[2][8..12].copy_from_slice(&3i32.to_le_bytes());
+            }
+            put(
+                &machine.bus,
+                DATA + 0x1003,
+                &[
+                    0x80, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x7f, 0, 0, 0, 3, 4, 5, 6, 7, 8, 9,
+                    10, 11, 12, 13, 14, 15, 16, 17, 18,
+                ],
+            );
+        };
+        let (relaxed, tso) = Case::new(name.clone(), 0xa730 + index as u64, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.stats.retired, 1, "{}: {:?}", name, outcome.stats);
+            assert_eq!(
+                outcome.stats.general_steps, 0,
+                "{}: {:?}",
+                name, outcome.stats
+            );
+        }
+    }
+}
+
+#[test]
+fn measured_vex256_avx2_forms_keep_xcr0_before_ts_gate() {
+    let forms: [(&str, &[u8]); 9] = [
+        ("VPERM2I128", &[0xc4, 0xe3, 0x75, 0x46, 0xca, 0x21]),
+        ("VINSERTI128", &[0xc4, 0xe3, 0x5d, 0x38, 0xdd, 1]),
+        ("VPMULDQ", &[0xc4, 0xe2, 0x4d, 0x28, 0xc2]),
+        ("VPSLLVD", &[0xc4, 0xe2, 0x4d, 0x47, 0xc2]),
+        ("VPMOVSXDQ m128", &[0xc4, 0xe2, 0x7d, 0x25, 0x18]),
+        ("VPMULLD register", &[0xc4, 0xe2, 0x4d, 0x40, 0xc2]),
+        ("VPMULLD m256", &[0xc4, 0xe2, 0x4d, 0x40, 0x00]),
+        ("VPMOVSXBD m64", &[0xc4, 0xe2, 0x7d, 0x21, 0x00]),
+        ("VPBROADCASTD register", &[0xc4, 0x62, 0x7d, 0x58, 0xe0]),
+    ];
+    for (form_index, (name, bytes)) in forms.into_iter().enumerate() {
+        for (xcr0, vector) in [(1, 6), (6, 7)] {
+            let code = bytes.to_vec();
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(0xa740 + form_index as u64);
+                machine.idt();
+                machine.state.xcr0 = Some(xcr0);
+                machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | (1 << 3));
+                machine.state.gpr[Register::Rax as usize] = DATA + 0x1000;
+                let handler = CODE + 0x200;
+                let mut gate = [0u8; 16];
+                gate[..2].copy_from_slice(&(handler as u16).to_le_bytes());
+                gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+                gate[5] = 0x8e;
+                gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+                gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
+                put(&machine.bus, IDT + vector * 16, &gate);
+                put(&machine.bus, handler, &[0xf4]);
+            };
+            let (relaxed, tso) = Case::new(name, 0xa740 + form_index as u64, &prepare)
+                .program(&code)
+                .budget(8)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{name} xcr0={xcr0}");
+                assert_eq!(outcome.report.delivered.0, 1, "{name} xcr0={xcr0}");
+                assert_eq!(outcome.reference_rip, CODE + 0x201, "{name} xcr0={xcr0}");
+                assert_eq!(outcome.stats.retired, 0, "{name} xcr0={xcr0}");
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_vex256_avx2_warm_block_rechecks_osxsave_and_xcr0() {
+    let code = [0xc4, 0xe3, 0x75, 0x46, 0xca, 0x21]; // vperm2i128 ymm1, ymm1, ymm2, 0x21
+    for (missing_osxsave, xcr0) in [(true, 6), (false, 1)] {
+        for order in [
+            crate::turbo::MemoryOrder::Relaxed,
+            crate::turbo::MemoryOrder::Tso,
+        ] {
+            let mut machine = Machine::new(0xa748);
+            machine.code(CODE, &code);
+            machine.sse(0xa748);
+            machine.state.xcr0 = Some(6);
+            let mut engine = Engine::fresh(&machine, order);
+            let warm = run_turbo(&mut machine, engine.get(), 1);
+            assert_eq!(warm.instructions_executed, 1);
+            assert_eq!(engine.get().stats.retired, 1);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            assert!(engine.get().stats.compiled_blocks > 0);
+
+            machine.state.rip = CODE;
+            machine.state.xcr0 = Some(xcr0);
+            machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | (1 << 3));
+            if missing_osxsave {
+                machine.state.cr4 = machine.state.cr4.map(|cr4| cr4 & !(1 << 18));
+            }
+            machine.idt();
+            let handler = CODE + 0x200;
+            let mut gate = [0u8; 16];
+            gate[..2].copy_from_slice(&(handler as u16).to_le_bytes());
+            gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+            gate[5] = 0x8e;
+            gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+            gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
+            put(&machine.bus, IDT + 6 * 16, &gate);
+            put(&machine.bus, handler, &[0xf4]);
+            engine.get().stats = crate::turbo::TurboStats::default();
+            let gated = run_turbo(&mut machine, engine.get(), 8);
+            assert!(format!("{:?}", gated.exit).contains("Halted"));
+            assert_eq!(gated.delivered_exceptions, 1);
+            assert_eq!(machine.state.rip, handler + 1);
+            assert_eq!(engine.get().stats.retired, 0);
+            assert_eq!(
+                engine.get().stats.compiled_blocks,
+                0,
+                "warm block should be reused"
+            );
+        }
+    }
+}
+
+#[test]
+fn measured_gemm_avx2_bytes_execute_directly_at_the_observed_kernel_sites() {
+    // Exact instruction bytes from kernel-j.asm at 0x546c10..0x546c5c.
+    let code = [
+        0xc4, 0xe2, 0x7d, 0x25, 0x1c, 0x8a, // vpmovsxdq ymm3, [rdx+rcx*4]
+        0xc4, 0xe2, 0x7d, 0x25, 0x64, 0x8a, 0x10, // vpmovsxdq ymm4, [rdx+rcx*4+0x10]
+        0xc4, 0xc2, 0x7d, 0x25, 0x2c, 0x8f, // vpmovsxdq ymm5, [r15+rcx*4]
+        0xc4, 0xe2, 0x55, 0x28, 0xdb, // vpmuldq ymm3, ymm5, ymm3
+        0xc4, 0xc2, 0x7d, 0x25, 0x6c, 0x8f, 0x10, // vpmovsxdq ymm5, [r15+rcx*4+0x10]
+        0xc4, 0xe2, 0x55, 0x28, 0xe4, // vpmuldq ymm4, ymm5, ymm4
+        0xc4, 0xe3, 0x65, 0x46, 0xec, 0x31, // vperm2i128 ymm5, ymm3, ymm4, 0x31
+        0xc4, 0xe3, 0x65, 0x38, 0xdc, 0x01, // vinserti128 ymm3, ymm3, xmm4, 1
+        0xc4, 0xe2, 0x6d, 0x47, 0xe6, // vpsllvd ymm4, ymm2, ymm6
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa74a);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rdx as usize] = DATA + 0x1000;
+        machine.state.gpr[Register::Rcx as usize] = 1;
+        machine.state.gpr[Register::R15 as usize] = DATA + 0x1100;
+        for address in [DATA + 0x1004, DATA + 0x1014, DATA + 0x1104, DATA + 0x1114] {
+            put(
+                &machine.bus,
+                address,
+                &[
+                    0x80, 0xff, 0xff, 0x7f, 0, 0, 0, 0x80, 7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+                ],
+            );
+        }
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        fp.xmm[1] = [0x31; 16];
+        fp.ymm_hi[1] = [0x32; 16];
+        fp.xmm[2] = [0x42; 16];
+        fp.ymm_hi[2] = [0x43; 16];
+        for (lane, count) in [0u32, 31, 0x100, 0x8000_0000].into_iter().enumerate() {
+            fp.xmm[6][lane * 4..lane * 4 + 4].copy_from_slice(&count.to_le_bytes());
+            fp.ymm_hi[6][lane * 4..lane * 4 + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+    };
+    let (relaxed, tso) = Case::new("measured GEMM exact VEX bytes", 0xa74a, &prepare)
         .program(&code)
         .budget(9)
         .calls(1)
         .fresh()
-        .run()
-        .expect("Turbo must match the general interpreter");
-    assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.general_steps, 9, "{:?}", outcome.stats);
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 9, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+    }
+}
+
+#[test]
+fn selected_observed_avx2_sites_execute_exact_bytes_in_one_block() {
+    // These four exact kernel sites are combined into one block; they were not
+    // adjacent in the observed function.
+    let code = [
+        0xc4, 0x82, 0x7d, 0x21, 0x64, 0x1a, 0xe8, // vpmovsxbd ymm4, [r10+r11-0x18]
+        0xc4, 0x62, 0x7d, 0x58, 0xe0, // vpbroadcastd ymm12, xmm0
+        0xc4, 0xe2, 0x75, 0x40, 0xdb, // vpmulld ymm3, ymm1, ymm3
+        0xc4, 0xe2, 0x1d, 0x40, 0x3c, 0x8b, // vpmulld ymm7, ymm12, [rbx+rcx*4]
+    ];
+    let movsx_address = DATA + 0x1009;
+    let mul_address = DATA + 0x110c;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa757);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::R10 as usize] = DATA + 0x1000;
+        machine.state.gpr[Register::R11 as usize] = 0x21;
+        machine.state.gpr[Register::Rbx as usize] = DATA + 0x1100;
+        machine.state.gpr[Register::Rcx as usize] = 3;
+        put(
+            &machine.bus,
+            movsx_address,
+            &[0x80, 0x7f, 0xff, 1, 0xfe, 2, 0, 0x40],
+        );
+        put(
+            &machine.bus,
+            mul_address,
+            &[
+                2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0,
+                9, 0, 0, 0,
+            ],
+        );
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        fp.xmm[0][..4].copy_from_slice(&3u32.to_le_bytes());
+        for (lane, value) in [2u32, 3, 4, 5].into_iter().enumerate() {
+            fp.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (lane, value) in [6u32, 7, 8, 9].into_iter().enumerate() {
+            fp.ymm_hi[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (lane, value) in [10u32, 11, 12, 13].into_iter().enumerate() {
+            fp.xmm[3][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (lane, value) in [20u32, 21, 22, 23].into_iter().enumerate() {
+            fp.ymm_hi[3][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    let (relaxed, tso) = Case::new("selected observed AVX2 sites", 0xa757, &prepare)
+        .program(&code)
+        .budget(4)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.retired, 4, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert_eq!(outcome.reference_rip, CODE + 23);
+        assert_eq!(outcome.state.rip, CODE + 23);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(
+            fp.xmm[4],
+            [
+                0x80, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0
+            ]
+        );
+        assert_eq!(
+            fp.ymm_hi[4],
+            [
+                0xfe, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0
+            ]
+        );
+        assert_eq!(
+            fp.xmm[3],
+            [20, 0, 0, 0, 33, 0, 0, 0, 48, 0, 0, 0, 65, 0, 0, 0]
+        );
+        assert_eq!(
+            fp.ymm_hi[3],
+            [120, 0, 0, 0, 147, 0, 0, 0, 176, 0, 0, 0, 207, 0, 0, 0]
+        );
+        assert_eq!(
+            fp.xmm[7],
+            [6, 0, 0, 0, 9, 0, 0, 0, 12, 0, 0, 0, 15, 0, 0, 0]
+        );
+        assert_eq!(
+            fp.ymm_hi[7],
+            [18, 0, 0, 0, 21, 0, 0, 0, 24, 0, 0, 0, 27, 0, 0, 0]
+        );
+    }
+}
+
+#[test]
+fn vpmovsxdq_m128_cross_page_fault_preserves_ymm_destination() {
+    let code = [0xc4, 0xe2, 0x7d, 0x25, 0x18]; // vpmovsxdq ymm3, [rax]
+    let address = DATA + 0xff8;
+    let missing_page = DATA + 0x1000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa73f);
+        machine.idt();
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = address;
+        machine.fp.as_mut().unwrap().sse.xmm[3] = [0x93; 16];
+        machine.fp.as_mut().unwrap().sse.ymm_hi[3] = [0x94; 16];
+        put_qword(&machine.bus, PT_A + (missing_page >> 12) * 8, 0);
+        put(&machine.bus, address, &[0x5a; 8]);
+    };
+    let (relaxed, tso) = Case::new("VPMOVSXDQ m128 second page fault", 0xa73f, &prepare)
+        .program(&code)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(delivered_page_fault(outcome), (0, CODE, Some(missing_page)));
+        assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(fp.xmm[3], [0x93; 16]);
+        assert_eq!(fp.ymm_hi[3], [0x94; 16]);
+    }
+}
+
+#[test]
+fn vpmovsxdq_m128_warm_single_page_tlb_checks_crossing_and_translation() {
+    let code = [
+        0xc4, 0xe3, 0x65, 0x46, 0xdb,
+        0x00, // vperm2i128 ymm3, ymm3, ymm3, 0 (dirty destination)
+        0x8b, 0x08, // mov ecx, [rax] (warm the first page in the TLB)
+        0x48, 0x83, 0xc0, 0x08, // add rax, 8 -> DATA+0xff8
+        0xc4, 0xe2, 0x7d, 0x25, 0x18, // vpmovsxdq ymm3, [rax]
+    ];
+    let first_address = DATA + 0xff0;
+    let second_linear_page = DATA + 0x1000;
+    let nonadjacent_physical_page = DATA + 0x6000;
+    let fault_prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa750);
+        machine.idt();
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = first_address;
+        machine.fp.as_mut().unwrap().sse.xmm[3] = [0x91; 16];
+        machine.fp.as_mut().unwrap().sse.ymm_hi[3] = [0x92; 16];
+        put(
+            &machine.bus,
+            first_address + 8,
+            &[0x80, 0xff, 0xff, 0x7f, 0xaa, 0xbb, 0xcc, 0xdd],
+        );
+        put_qword(&machine.bus, PT_A + (second_linear_page >> 12) * 8, 0);
+    };
+    let (relaxed, tso) = Case::new(
+        "VPMOVSXDQ warm TLB missing second page",
+        0xa750,
+        &fault_prepare,
+    )
+    .program(&code)
+    .budget(8)
+    .calls(1)
+    .fresh()
+    .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(
+            delivered_page_fault(outcome),
+            (0, CODE + 12, Some(second_linear_page))
+        );
+        assert_eq!(outcome.state.gpr[Register::Rax as usize], DATA + 0xff8);
+        assert_eq!(outcome.stats.retired, 3, "{:?}", outcome.stats);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(fp.xmm[3], [0x91; 16]);
+        assert_eq!(fp.ymm_hi[3], [0x91; 16]);
+    }
+
+    let translated_prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa751);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = first_address;
+        put(
+            &machine.bus,
+            first_address + 8,
+            &[0x80, 0xff, 0xff, 0x7f, 1, 0, 0, 0],
+        );
+        put(
+            &machine.bus,
+            nonadjacent_physical_page,
+            &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0],
+        );
+        put_qword(
+            &machine.bus,
+            PT_A + (second_linear_page >> 12) * 8,
+            nonadjacent_physical_page | 3,
+        );
+    };
+    let (relaxed, tso) = Case::new(
+        "VPMOVSXDQ warm TLB nonadjacent page",
+        0xa751,
+        &translated_prepare,
+    )
+    .program(&code)
+    .budget(4)
+    .calls(1)
+    .fresh()
+    .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 3, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[Register::Rax as usize], DATA + 0xff8);
+        assert_eq!(outcome.reference_rip, CODE + code.len() as u64);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(
+            fp.xmm[3],
+            [
+                0x80, 0xff, 0xff, 0x7f, 0, 0, 0, 0, // 0x000000007fffff80
+                1, 0, 0, 0, 0, 0, 0, 0, // 1
+            ]
+        );
+        assert_eq!(
+            fp.ymm_hi[3],
+            [
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // -1
+                0, 0, 0, 0, 0, 0, 0, 0, // 0
+            ]
+        );
+    }
+}
+
+#[test]
+fn vpmulld_m256_warm_tlb_crossing_and_nonadjacent_translation_stay_exact() {
+    let code = [
+        0x8b, 0x08, // mov ecx, [rax] (warm first page)
+        0x48, 0x83, 0xc0, 0x08, // add rax, 8
+        0xc4, 0xe2, 0x4d, 0x40, 0x00, // vpmulld ymm0, ymm6, [rax]
+    ];
+    let start = DATA + 0xff0;
+    let second_linear_page = DATA + 0x1000;
+    let nonadjacent_physical_page = DATA + 0x6000;
+    let fault_prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa752);
+        machine.idt();
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = start;
+        machine.fp.as_mut().unwrap().sse.xmm[0] = [0x91; 16];
+        machine.fp.as_mut().unwrap().sse.ymm_hi[0] = [0x92; 16];
+        put(&machine.bus, start, &[0; 16]);
+        put_qword(&machine.bus, PT_A + (second_linear_page >> 12) * 8, 0);
+    };
+    let (relaxed, tso) = Case::new(
+        "VPMULLD warm TLB missing second page",
+        0xa752,
+        &fault_prepare,
+    )
+    .program(&code)
+    .budget(8)
+    .calls(1)
+    .fresh()
+    .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(
+            delivered_page_fault(outcome),
+            (0, CODE + 6, Some(second_linear_page))
+        );
+        assert_eq!(outcome.stats.retired, 2, "{:?}", outcome.stats);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(fp.xmm[0], [0x91; 16]);
+        assert_eq!(fp.ymm_hi[0], [0x92; 16]);
+    }
+
+    let translated_prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa753);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = start;
+        put(&machine.bus, start, &[1; 16]);
+        put(&machine.bus, nonadjacent_physical_page, &[2; 24]);
+        put_qword(
+            &machine.bus,
+            PT_A + (second_linear_page >> 12) * 8,
+            nonadjacent_physical_page | 3,
+        );
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        fp.xmm[6] = [3; 16];
+        fp.ymm_hi[6] = [4; 16];
+    };
+    let (relaxed, tso) = Case::new(
+        "VPMULLD nonadjacent second page",
+        0xa753,
+        &translated_prepare,
+    )
+    .program(&code)
+    .budget(3)
+    .calls(1)
+    .fresh()
+    .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.reference_rip, CODE + 11);
+        assert_eq!(outcome.state.rip, CODE + 11);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(&fp.xmm[0][..8], &[3, 6, 9, 12, 3, 6, 9, 12]);
+        assert_eq!(&fp.xmm[0][8..], &[6, 12, 18, 24, 6, 12, 18, 24]);
+        assert_eq!(
+            fp.ymm_hi[0],
+            [8, 16, 24, 32, 8, 16, 24, 32, 8, 16, 24, 32, 8, 16, 24, 32]
+        );
+    }
+}
+
+#[test]
+fn vpmulld_memory_destination_aliases_dirty_src1() {
+    let code = [
+        0xc4, 0xe2, 0x4d, 0x40, 0xf7, // vpmulld ymm6, ymm6, ymm7
+        0xc4, 0xe2, 0x4d, 0x40, 0x30, // vpmulld ymm6, ymm6, [rax]
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa755);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = DATA + 0x1003;
+        put(&machine.bus, DATA + 0x1003, &[2; 32]);
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        fp.xmm[6] = [3; 16];
+        fp.ymm_hi[6] = [4; 16];
+        fp.xmm[7] = [5; 16];
+        fp.ymm_hi[7] = [6; 16];
+    };
+    let (relaxed, tso) = Case::new("VPMULLD memory dst aliases dirty src1", 0xa755, &prepare)
+        .program(&code)
+        .budget(2)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 2, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert_eq!(outcome.reference_rip, CODE + 10);
+    }
+}
+
+#[test]
+fn vpmovsxbd_m64_warm_tlb_crossing_fault_preserves_destination() {
+    let code = [
+        0x8b, 0x08, // mov ecx, [rax] (warm first page)
+        0x48, 0x83, 0xc0, 0x0c, // add rax, 12 -> DATA+0xffc
+        0xc4, 0xe2, 0x7d, 0x21, 0x00, // vpmovsxbd ymm0, [rax]
+    ];
+    let start = DATA + 0xff0;
+    let second_linear_page = DATA + 0x1000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa754);
+        machine.idt();
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = start;
+        machine.fp.as_mut().unwrap().sse.xmm[0] = [0x91; 16];
+        machine.fp.as_mut().unwrap().sse.ymm_hi[0] = [0x92; 16];
+        put(&machine.bus, start, &[0; 16]);
+        put_qword(&machine.bus, PT_A + (second_linear_page >> 12) * 8, 0);
+    };
+    let (relaxed, tso) = Case::new("VPMOVSXBD warm TLB second page fault", 0xa754, &prepare)
+        .program(&code)
+        .budget(8)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(
+            delivered_page_fault(outcome),
+            (0, CODE + 6, Some(second_linear_page))
+        );
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(fp.xmm[0], [0x91; 16]);
+        assert_eq!(fp.ymm_hi[0], [0x92; 16]);
+    }
+}
+
+#[test]
+fn vpmovsxbd_m64_warm_tlb_nonadjacent_page_executes_exact_bytes() {
+    let code = [
+        0x8b, 0x08, // mov ecx, [rax] (warm first page)
+        0x48, 0x83, 0xc0, 0x0c, // add rax, 12 -> DATA+0xffc
+        0xc4, 0xe2, 0x7d, 0x21, 0x00, // vpmovsxbd ymm0, [rax]
+    ];
+    let start = DATA + 0xff0;
+    let second_linear_page = DATA + 0x1000;
+    let nonadjacent_physical_page = DATA + 0x6000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xa756);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[Register::Rax as usize] = start;
+        put(&machine.bus, start, &[0; 16]);
+        put(&machine.bus, start + 12, &[0x80, 0x7f, 0xff, 1]);
+        put(&machine.bus, nonadjacent_physical_page, &[2, 0xfe, 0x80, 0]);
+        put_qword(
+            &machine.bus,
+            PT_A + (second_linear_page >> 12) * 8,
+            nonadjacent_physical_page | 3,
+        );
+    };
+    let (relaxed, tso) = Case::new("VPMOVSXBD m64 nonadjacent second page", 0xa756, &prepare)
+        .program(&code)
+        .budget(3)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 3, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.cross_page_accesses > 0, "{:?}", outcome.stats);
+        assert_eq!(outcome.reference_rip, CODE + 11);
+        assert_eq!(outcome.state.rip, CODE + 11);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(
+            fp.xmm[0],
+            [
+                0x80, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0
+            ]
+        );
+        assert_eq!(
+            fp.ymm_hi[0],
+            [
+                2, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0xff, 0, 0, 0, 0
+            ]
+        );
+    }
+}
+
+#[test]
+fn vpdpbusds_xmm_and_memory_ymm_keep_general_fallback() {
+    for (name, code, memory_source) in [
+        (
+            "XMM register form",
+            &[0xc4, 0xe2, 0x71, 0x51, 0xc2][..],
+            false,
+        ),
+        ("YMM m256 form", &[0xc4, 0xe2, 0x75, 0x51, 0x00][..], true),
+    ] {
+        let bytes = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &bytes);
+            machine.sse(0x51c0);
+            machine.state.xcr0 = Some(0b110);
+            if memory_source {
+                machine.state.gpr[Register::Rax as usize] = DATA;
+                put(&machine.bus, DATA, &[0x7fu8; 32]);
+            }
+        };
+        let (relaxed, tso) = Case::new(name, 0x51c0, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.stats.retired, 0, "{name}: {:?}", outcome.stats);
+            assert_eq!(
+                outcome.stats.general_steps, 1,
+                "{name}: {:?}",
+                outcome.stats
+            );
+        }
+    }
+}
+
+#[test]
+fn vex256_vpdpbusds_register_prototype_saturates_and_matches_step() {
+    fn put_dwords(machine: &mut Machine, reg: usize, values: [i32; 8]) {
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        for (i, value) in values.into_iter().enumerate() {
+            let lane = if i < 4 {
+                &mut fp.xmm[reg]
+            } else {
+                &mut fp.ymm_hi[reg]
+            };
+            lane[(i % 4) * 4..(i % 4) * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    fn get_dwords(machine: &Machine, reg: usize) -> [i32; 8] {
+        std::array::from_fn(|i| {
+            let fp = &machine.fp.as_ref().unwrap().sse;
+            let lane = if i < 4 { &fp.xmm[reg] } else { &fp.ymm_hi[reg] };
+            i32::from_le_bytes(lane[(i % 4) * 4..(i % 4) * 4 + 4].try_into().unwrap())
+        })
+    }
+
+    let cases: [(&[u8], usize, usize, usize, bool); 4] = [
+        (&[0xc4, 0x42, 0x1d, 0x51, 0xce], 9, 12, 14, true),
+        (&[0xc4, 0x42, 0x15, 0x51, 0xcf], 9, 13, 15, false),
+        (&[0xc4, 0xe2, 0x7d, 0x51, 0xc2], 0, 0, 2, true), // dst aliases src1
+        (&[0xc4, 0xe2, 0x75, 0x51, 0xc0], 0, 1, 0, false), // dst aliases src2
+    ];
+    for (index, (code, dst, src1, src2, positive)) in cases.into_iter().enumerate() {
+        let bytes = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &bytes);
+            machine.sse(0x51d0 + index as u64);
+            machine.state.xcr0 = Some(0b110);
+            let initial = if positive {
+                i32::MAX - 100
+            } else {
+                i32::MIN + 100
+            };
+            put_dwords(machine, dst, [initial; 8]);
+            machine.fp.as_mut().unwrap().sse.xmm[src1] = [0xff; 16];
+            machine.fp.as_mut().unwrap().sse.ymm_hi[src1] = [0xff; 16];
+            machine.fp.as_mut().unwrap().sse.xmm[src2] =
+                if positive { [0x7f; 16] } else { [0x80; 16] };
+            machine.fp.as_mut().unwrap().sse.ymm_hi[src2] =
+                if positive { [0x7f; 16] } else { [0x80; 16] };
+        };
+        let (relaxed, tso) = Case::new(
+            "VEX VPDPBUSDS register prototype",
+            0x51d0 + index as u64,
+            &prepare,
+        )
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.stats.retired, 1, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+            if index < 2 {
+                let expected = if positive { i32::MAX } else { i32::MIN };
+                assert_eq!(get_dwords(&outcome.turbo, dst), [expected; 8]);
+            }
+        }
+    }
+
+    // Mixed lanes include an unsaturated result and a near-MAX compensated dot:
+    // the first two positive products alone cross i32::MAX, but the full four-byte
+    // sum is negative and must be added before the single final saturation.
+    let code = [0xc4, 0x42, 0x1d, 0x51, 0xce];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x51d3);
+        machine.state.xcr0 = Some(0b110);
+        put_dwords(
+            machine,
+            9,
+            [
+                i32::MAX - 100,
+                33,
+                i32::MIN + 100,
+                -44,
+                77,
+                -99,
+                i32::MAX - 3,
+                i32::MIN + 4,
+            ],
+        );
+        machine.fp.as_mut().unwrap().sse.xmm[12] = [0xff; 16];
+        machine.fp.as_mut().unwrap().sse.ymm_hi[12] = [0xff; 16];
+        let signed = [
+            127, 127, 0x80, 0x80, 1, 2, 3, 4, 0x80, 0x80, 0x80, 0x80, 0x7f, 0x7f, 0x7f, 0x7f, 0x80,
+            0x80, 0x80, 0x80, 0x7f, 0x7f, 0x7f, 0x7f, 1, 2, 3, 4, 0x80, 0x80, 0x80, 0x80,
+        ];
+        machine.fp.as_mut().unwrap().sse.xmm[14].copy_from_slice(&signed[..16]);
+        machine.fp.as_mut().unwrap().sse.ymm_hi[14].copy_from_slice(&signed[16..]);
+    };
+    let (relaxed, tso) = Case::new("VEX VPDPBUSDS mixed dot lanes", 0x51d3, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    let expected = [
+        i32::MAX - 610,
+        2_583,
+        i32::MIN,
+        129_496,
+        77 - 130_560,
+        -99 + 129_540,
+        i32::MAX,
+        i32::MIN,
+    ];
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        assert_eq!(get_dwords(&outcome.turbo, 9), expected);
+    }
+
+    // The same direct VEX shape must still raise #NM when CR0.TS is set.
+    let code = [0xc4, 0x42, 0x1d, 0x51, 0xce, 0xf4];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x51d4);
+        machine.idt();
+        let handler = CODE + 0x300;
+        let mut gate = [0u8; 16];
+        gate[..2].copy_from_slice(&(handler as u16).to_le_bytes());
+        gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+        gate[5] = 0x8e;
+        gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+        gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
+        put(&machine.bus, IDT + 7 * 16, &gate);
+        put(&machine.bus, handler, &[0xf4]);
+        machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | (1 << 3));
+        machine.state.xcr0 = Some(0b110);
+    };
+    let (relaxed, tso) = Case::new("VEX VPDPBUSDS TS gate", 0x51d4, &prepare)
+        .program(&code)
+        .budget(2)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.general_steps >= 1, "{:?}", outcome.stats);
+    }
+
+    // XCR0 rejection precedes TS for VEX forms just as it does in step().
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x51d5);
+        machine.idt();
+        let handler = CODE + 0x200;
+        let mut gate = [0u8; 16];
+        gate[..2].copy_from_slice(&(handler as u16).to_le_bytes());
+        gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+        gate[5] = 0x8e;
+        gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+        gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
+        put(&machine.bus, IDT + 6 * 16, &gate);
+        put(&machine.bus, handler, &[0xf4]);
+        machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | (1 << 3));
+        machine.state.xcr0 = Some(1);
+    };
+    let (relaxed, tso) = Case::new("VEX VPDPBUSDS XCR0 before TS", 0x51d5, &prepare)
+        .program(&code)
+        .budget(2)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.general_steps >= 1, "{:?}", outcome.stats);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_vpdpbusds_saturation_budget_cold_and_warm() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0x0f, 0x58, 0xe5, // ADDPS xmm4,xmm5 opens deferred FPSR
+        0xc4, 0xe2, 0x75, 0x51, 0xc2, // VPDPBUSDS ymm0,ymm1,ymm2
+        0x0f, 0x58, 0xe5, // ADDPS opens a fresh deferred slot
+        0xf4,
+    ];
+    for order in [
+        crate::turbo::MemoryOrder::Relaxed,
+        crate::turbo::MemoryOrder::Tso,
+    ] {
+        for host_seed in [0u64, 1 << 27] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(0x51f0 + host_seed);
+                machine.fp_sse_declared = true;
+                machine.state.xcr0 = Some(0b110);
+                let fp = &mut machine.fp.as_mut().unwrap().sse;
+                fp.mxcsr = 0x1fa0; // guest PE is already sticky
+                fp.xmm[4] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                fp.xmm[5] = 0x3440_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                fp.xmm[0] = (i32::MAX - 10).to_le_bytes().repeat(4).try_into().unwrap();
+                fp.ymm_hi[0] = fp.xmm[0];
+                for (reg, value) in [(1, [0xff; 16]), (2, [0x7f; 16])] {
+                    fp.xmm[reg] = value;
+                    fp.ymm_hi[reg] = value;
+                }
+            };
+            let mut reference = Machine::new(0x51f0 + host_seed);
+            let mut turbo = Machine::new(0x51f0 + host_seed);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let initial_state = turbo.state.clone();
+            let initial_fp = turbo.fp.clone();
+            let initial_defined = turbo.defined;
+            let mut engine = Engine::fresh(&turbo, order);
+            for phase in 0..2 {
+                reference.state = initial_state.clone();
+                reference.fp = initial_fp.clone();
+                reference.defined = initial_defined;
+                turbo.state = initial_state.clone();
+                turbo.fp = initial_fp.clone();
+                turbo.defined = initial_defined;
+                engine.get().stats = crate::turbo::TurboStats::default();
+                let left = run_reference(&mut reference, 3);
+                packed_pair_host_state(host_seed, true);
+                let right = run_turbo(&mut turbo, engine.get(), 3);
+                packed_pair_host_state(host_seed | (1 << 27), false);
+                assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} seed={host_seed:#x} phase={phase}"
+                );
+                assert_eq!(engine.get().stats.retired, 3);
+                assert_eq!(engine.get().stats.general_steps, 0);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0x20);
+                if phase == 0 {
+                    assert!(engine.get().stats.compiled_blocks > 0);
+                } else {
+                    assert_eq!(engine.get().stats.compiled_blocks, 0);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1636,6 +3147,380 @@ fn tbb_wait_loop_next_forms_match_the_general_step() {
             .user()
             .budget(budget)
             .check_both_orders();
+        }
+    }
+}
+#[test]
+fn vmovss_addr64_scaled_r8_store_matches_general_step_and_preserves_neighbors() {
+    let vmovss_xmm4 = [0xc4, 0xa1, 0x7a, 0x11, 0x24, 0x83]; // [rbx+r8*4], xmm4
+    let vmovss_xmm5 = [0xc4, 0xa1, 0x7a, 0x11, 0x2c, 0x83]; // [rbx+r8*4], xmm5
+    let vmovss_xmm6 = [0xc4, 0xa1, 0x7a, 0x11, 0x34, 0x83]; // [rbx+r8*4], xmm6
+    for initial_index in [0u32, 2] {
+        let mut code = vec![0x41, 0x89, 0xf0]; // mov r8d, esi
+        code.extend_from_slice(&vmovss_xmm4);
+        code.extend_from_slice(&[0x41, 0x83, 0xc0, 0x01]); // add r8d, 1
+        code.extend_from_slice(&vmovss_xmm5);
+        code.extend_from_slice(&[0x41, 0x83, 0xc0, 0x01]); // add r8d, 1
+        code.extend_from_slice(&vmovss_xmm6);
+        code.push(0xf4);
+
+        let base = DATA + 0x1000;
+        let rax_base = DATA + 0x1800;
+        let values = [0x3f80_0001u32, 0x4000_0002, 0x4040_0003];
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(0x90b);
+            machine.state.xcr0 = Some(0b110);
+            machine.state.gpr[Register::Rbx as usize] = base;
+            machine.state.gpr[Register::Rax as usize] = rax_base;
+            machine.state.gpr[Register::R8 as usize] = 0xfeed_beef_0000_0009;
+            machine.state.gpr[Register::Rsi as usize] = initial_index as u64;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[4][..4].copy_from_slice(&values[0].to_le_bytes());
+            fp.sse.xmm[5][..4].copy_from_slice(&values[1].to_le_bytes());
+            fp.sse.xmm[6][..4].copy_from_slice(&values[2].to_le_bytes());
+            fp.sse.ymm_hi[4] = [0x94; 16];
+            fp.sse.ymm_hi[5] = [0x95; 16];
+            fp.sse.ymm_hi[6] = [0x96; 16];
+            put(&machine.bus, base, &[0xcc; 64]);
+            put(&machine.bus, rax_base, &[0xa7; 64]);
+        };
+        let (relaxed, tso) = Case::new("VMOVSS [rbx+r8*4], xmm", 0x90b, &prepare)
+            .program(&code)
+            .budget(6)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(
+                outcome.report.exit, "Run(InstructionBudgetExhausted)",
+                "index={initial_index}"
+            );
+            assert_eq!(
+                outcome.stats.retired, 6,
+                "index={initial_index}: {:?}",
+                outcome.stats
+            );
+            assert_eq!(
+                outcome.stats.general_steps, 0,
+                "VMOVSS native path required"
+            );
+            assert_eq!(outcome.state.gpr[Register::Rbx as usize], base);
+            assert_eq!(outcome.state.gpr[Register::Rax as usize], rax_base);
+            assert_eq!(
+                outcome.state.gpr[Register::Rsi as usize],
+                initial_index as u64
+            );
+            assert_eq!(
+                outcome.state.gpr[Register::R8 as usize],
+                (initial_index + 2) as u64
+            );
+            let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(&fp.xmm[4][..4], &values[0].to_le_bytes());
+            assert_eq!(&fp.xmm[5][..4], &values[1].to_le_bytes());
+            assert_eq!(&fp.xmm[6][..4], &values[2].to_le_bytes());
+            assert_eq!(
+                fp.ymm_hi[4], [0x94; 16],
+                "store preserves source ymm4 high half"
+            );
+            assert_eq!(
+                fp.ymm_hi[5], [0x95; 16],
+                "store preserves source ymm5 high half"
+            );
+            assert_eq!(
+                fp.ymm_hi[6], [0x96; 16],
+                "store preserves source ymm6 high half"
+            );
+            assert_eq!(fp.mxcsr, 0x1f80, "store preserves MXCSR");
+
+            let mut expected = [0xcc; 64];
+            for (step, value) in values.into_iter().enumerate() {
+                let offset = (initial_index as usize + step) * 4;
+                expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut stored = [0; 64];
+            outcome
+                .turbo
+                .bus
+                .physical_memory()
+                .load_bytes(at(base), &mut stored)
+                .unwrap();
+            assert_eq!(stored, expected, "exact m32 writes and neighboring bytes");
+            let mut rax_bytes = [0; 64];
+            outcome
+                .turbo
+                .bus
+                .physical_memory()
+                .load_bytes(at(rax_base), &mut rax_bytes)
+                .unwrap();
+            assert_eq!(rax_bytes, [0xa7; 64], "RAX must not be used as the base");
+        }
+    }
+}
+
+#[test]
+fn vmovss_addr64_scaled_r8_cross_page_store_fault_preserves_memory() {
+    let code = [
+        0x41, 0x89, 0xf0, // mov r8d, esi
+        0xc4, 0xa1, 0x7a, 0x11, 0x24, 0x83, // vmovss [rbx+r8*4], xmm4
+    ];
+    let address = DATA + 0x2ffe;
+    let second_page = DATA + 0x3000;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x90c);
+        machine.idt();
+        machine.state.xcr0 = Some(0b110);
+        put_qword(&machine.bus, PT_A + (second_page >> 12) * 8, 0);
+        machine.state.gpr[Register::Rbx as usize] = address;
+        machine.state.gpr[Register::Rax as usize] = DATA + 0x1800;
+        machine.state.gpr[Register::R8 as usize] = 0xfeed_beef_0000_0007;
+        machine.state.gpr[Register::Rsi as usize] = 0;
+        let fp = &mut machine.fp.as_mut().unwrap().sse;
+        fp.xmm[4][..4].copy_from_slice(&0x4123_4567u32.to_le_bytes());
+        fp.ymm_hi[4] = [0x97; 16];
+        put(&machine.bus, address - 4, &[0xcc; 8]);
+    };
+    let (relaxed, tso) = Case::new("VMOVSS scaled R8 cross-page fault", 0x90c, &prepare)
+        .program(&code)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let (error_code, rip, cr2) = delivered_page_fault(outcome);
+        assert_eq!(error_code, 2, "supervisor write to a non-present page");
+        assert_eq!(rip, CODE + 3, "VMOVSS faulting RIP");
+        assert_eq!(
+            cr2,
+            Some(second_page),
+            "CR2 must identify the first unmapped byte"
+        );
+        assert_eq!(outcome.stats.retired, 1, "only MOV R8D,ESI retires");
+        assert_eq!(outcome.state.gpr[Register::R8 as usize], 0);
+        assert_eq!(outcome.state.gpr[Register::Rbx as usize], address);
+        assert_eq!(outcome.state.gpr[Register::Rax as usize], DATA + 0x1800);
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(&fp.xmm[4][..4], &0x4123_4567u32.to_le_bytes());
+        assert_eq!(
+            fp.ymm_hi[4], [0x97; 16],
+            "fault preserves YMM high source state"
+        );
+        assert_eq!(fp.mxcsr, 0x1f80, "fault preserves MXCSR");
+        let mut stored = [0; 8];
+        outcome
+            .turbo
+            .bus
+            .physical_memory()
+            .load_bytes(at(address - 4), &mut stored)
+            .unwrap();
+        assert_eq!(
+            stored, [0xcc; 8],
+            "cross-page m32 store must not partially commit"
+        );
+    }
+}
+
+#[test]
+fn vex_addr32_maskmov_matches_general_step_in_both_memory_orders() {
+    let code = [0x67, 0xc4, 0xe2, 0x71, 0x8c, 0x00]; // VPMASKMOVD xmm0, [eax], xmm1
+    let address = DATA + 0x700;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x907);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.gpr[RAX as usize] = 0xdead_beef_0000_0000 | address;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.xmm[1][3] = 0x80;
+        fp.sse.xmm[1][11] = 0x80;
+        put(&machine.bus, address, &[0x21; 4]);
+        put(&machine.bus, address + 8, &[0x43; 4]);
+    };
+    let (relaxed, tso) = Case::new("VEX VMASKMOVD addr32", 0x907, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.retired, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        let fp = outcome.turbo.fp.as_ref().unwrap();
+        assert_eq!(&fp.sse.xmm[0][..4], &[0x21; 4]);
+        assert_eq!(&fp.sse.xmm[0][4..8], &[0; 4]);
+        assert_eq!(&fp.sse.xmm[0][8..12], &[0x43; 4]);
+        assert_eq!(&fp.sse.xmm[0][12..16], &[0; 4]);
+    }
+}
+
+#[test]
+fn vex_segmented_addr32_load_store_and_gpr_conversion_use_fs_gs_bases() {
+    let code = [
+        0x64, 0x67, 0xc5, 0xfc, 0x10, 0x02, // vmovups ymm0, fs:[edx]
+        0x65, 0x67, 0xc5, 0xfc, 0x11, 0x02, // vmovups gs:[edx], ymm0
+        0x64, 0x67, 0xc4, 0xe1, 0xf2, 0x2a, 0x02, // vcvtsi2ss xmm0,xmm1,fs:[edx]
+        0xf4,
+    ];
+    let fs_base = DATA + 0x1000;
+    let gs_base = DATA + 0x2000;
+    let effective_offset = 0x100;
+    let fs_address = fs_base + effective_offset;
+    let gs_address = gs_base + effective_offset;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x908);
+        machine.state.xcr0 = Some(0b110);
+        machine.state.fs_base = fs_base;
+        machine.state.gs_base = gs_base;
+        // The upper 32 bits are discarded by 67 before FS/GS is added.
+        machine.state.gpr[RDX as usize] = 0xdead_beef_0000_0100;
+        machine.fp.as_mut().unwrap().sse.xmm[1] = [0x77; 16];
+        let mut source = [0x5a; 32];
+        source[..8].copy_from_slice(&2u64.to_le_bytes());
+        put(&machine.bus, fs_address, &source);
+        put(&machine.bus, gs_address, &[0xcc; 32]);
+    };
+    let (relaxed, tso) = Case::new("VEX FS/GS addr32 operands", 0x908, &prepare)
+        .program(&code)
+        .budget(8)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let mut stored = [0; 32];
+        outcome
+            .turbo
+            .bus
+            .physical_memory()
+            .load_bytes(at(gs_address), &mut stored)
+            .unwrap();
+        assert_eq!(stored, {
+            let mut expected = [0x5a; 32];
+            expected[..8].copy_from_slice(&2u64.to_le_bytes());
+            expected
+        });
+        let fp = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(&fp.xmm[0][..4], &2.0f32.to_le_bytes());
+        assert_eq!(&fp.xmm[0][4..], &[0x77; 12]);
+        assert_eq!(fp.ymm_hi[0], [0; 16]);
+    }
+}
+
+#[test]
+fn vex_and_legacy_sse_controls_follow_table_2_18_in_both_memory_orders() {
+    const UD_HANDLER: u64 = CODE + 0x200;
+    const NM_HANDLER: u64 = CODE + 0x300;
+    const VEX_XORPS: &[u8] = &[0xc5, 0xf8, 0x57, 0xc0, 0xf4];
+    const LEGACY_XORPS: &[u8] = &[0x0f, 0x57, 0xc0, 0xf4];
+
+    fn handler(machine: &mut Machine, vector: u64, target: u64) {
+        let mut gate = [0u8; 16];
+        gate[..2].copy_from_slice(&(target as u16).to_le_bytes());
+        gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+        gate[5] = 0x8e;
+        gate[6..8].copy_from_slice(&((target >> 16) as u16).to_le_bytes());
+        gate[8..12].copy_from_slice(&((target >> 32) as u32).to_le_bytes());
+        put(&machine.bus, IDT + vector * 16, &gate);
+        put(&machine.bus, target, &[0xf4]);
+    }
+
+    // (label, bytes, EM, TS, OSFXSR, OSXSAVE, XCR0, expected handler)
+    let cases: [(&str, &[u8], bool, bool, bool, bool, u64, Option<u64>); 6] = [
+        (
+            "VEX ignores EM and OSFXSR",
+            VEX_XORPS,
+            true,
+            false,
+            false,
+            true,
+            7,
+            None,
+        ),
+        (
+            "legacy SSE rejects EM and missing OSFXSR",
+            LEGACY_XORPS,
+            true,
+            false,
+            false,
+            true,
+            7,
+            Some(UD_HANDLER),
+        ),
+        (
+            "VEX TS raises NM",
+            VEX_XORPS,
+            false,
+            true,
+            true,
+            true,
+            7,
+            Some(NM_HANDLER),
+        ),
+        (
+            "legacy SSE TS raises NM",
+            LEGACY_XORPS,
+            false,
+            true,
+            true,
+            true,
+            7,
+            Some(NM_HANDLER),
+        ),
+        (
+            "VEX OSXSAVE UD precedes TS",
+            VEX_XORPS,
+            false,
+            true,
+            true,
+            false,
+            7,
+            Some(UD_HANDLER),
+        ),
+        (
+            "VEX XCR0 UD precedes TS",
+            VEX_XORPS,
+            false,
+            true,
+            true,
+            true,
+            1,
+            Some(UD_HANDLER),
+        ),
+    ];
+    for (label, code, em, ts, osfxsr, osxsave, xcr0, expected_handler) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(0x2_180);
+            machine.idt();
+            machine.state.cr0 = machine.state.cr0.map(|cr0| {
+                (cr0 & !((1 << 2) | (1 << 3))) | (u64::from(em) << 2) | (u64::from(ts) << 3)
+            });
+            machine.state.cr4 = machine.state.cr4.map(|cr4| {
+                (cr4 & !(CR4_OSFXSR | (1 << 18)))
+                    | (u64::from(osfxsr) * CR4_OSFXSR)
+                    | (u64::from(osxsave) << 18)
+            });
+            machine.state.xcr0 = Some(xcr0);
+            handler(machine, 6, UD_HANDLER);
+            handler(machine, 7, NM_HANDLER);
+        };
+        let (relaxed, tso) = Case::new(label, 0x2_180, &prepare)
+            .program(code)
+            .budget(8)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.report.exit, "Run(Halted)", "{label}");
+            match expected_handler {
+                None => {
+                    assert_eq!(outcome.report.delivered.0, 0, "{label}");
+                    assert_eq!(outcome.reference_rip, CODE + code.len() as u64, "{label}");
+                }
+                Some(target) => {
+                    assert_eq!(outcome.report.delivered.0, 1, "{label}");
+                    assert_eq!(outcome.reference_rip, target + 1, "{label}");
+                }
+            }
         }
     }
 }

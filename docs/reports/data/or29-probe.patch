@@ -1,0 +1,442 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5732,6 +5732,13 @@
+     /// dirtiness at each emission point decide the lazy loads and the flush stores.
+     home_valid: [bool; 16],
+     home_dirty: [bool; 16],
++    /// XMM loads and internal invalidations for the Object Remover tail diagnostic.
++    xmm_tail_first_segment: bool,
++    xmm_tail_ctx_load: u16,
++    xmm_tail_invalidations: u16,
++    xmm_tail_inner_pairs: u16,
++    xmm_tail_ensure_loads: u16,
++    xmm_tail_dirty_saves: u16,
+ }
+ 
+ const T0: u32 = 9;
+@@ -7997,8 +8004,20 @@
+     /// whose snapshot the binding flushes while the homes are still resident).
+     fn xmm_flush_invalidate(&mut self) {
+         let flushed = self.home_dirty_mask() != 0;
++        let dirty = self.home_dirty_mask();
++        self.xmm_tail_invalidations = self.xmm_tail_invalidations.saturating_add(1);
++        self.xmm_tail_dirty_saves = self
++            .xmm_tail_dirty_saves
++            .saturating_add(dirty.count_ones() as u16);
++        let mut remaining = dirty;
++        while remaining & (remaining >> 1) != 0 {
++            let first = (remaining & (remaining >> 1)).trailing_zeros();
++            remaining &= !(0b11u16 << first);
++            self.xmm_tail_inner_pairs = self.xmm_tail_inner_pairs.saturating_add(1);
++        }
+         self.xmm_flush();
+         self.home_valid = [false; 16];
++        self.xmm_tail_first_segment = false;
+         if flushed {
+             self.exit_here = None;
+         }
+@@ -8014,6 +8033,11 @@
+ 
+     fn xmm_ensure_with_scratch(&mut self, xmm: u8, base: u32) {
+         if !self.home_valid[usize::from(xmm)] {
++            let bit = 1u16 << xmm;
++            self.xmm_tail_ensure_loads = self.xmm_tail_ensure_loads.saturating_add(1);
++            if self.xmm_tail_first_segment {
++                self.xmm_tail_ctx_load |= bit;
++            }
+             let asm = &mut self.asm;
+             asm.emit(a64::ldr_imm(8, base, 21, super::CTX_XMM));
+             asm.emit(a64::ldr_q(Self::xmm_home(xmm), base, 16 * u32::from(xmm)));
+@@ -8907,6 +8931,7 @@
+ 
+         // Read the guest MXCSR after the instruction and ignore its six sticky status bits.
+         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MXCSR));
++        self.asm.cbz_to(true, 16, done);
+         self.asm.emit(a64::ldr_imm(4, 16, 16, 0));
+         self.asm.emit(
+             a64::and_imm(false, 16, 16, 0xffff_ffc0).expect("MXCSR control mask is encodable"),
+@@ -8933,6 +8958,32 @@
+         self.asm.emit(a64::ldp_post(16, 17, a64::SP, 16));
+     }
+ 
++    fn emit_object_remover_xmm_tail_counter(
++        &mut self,
++        rip: u64,
++        end_rip: u64,
++        block_bytes: &[u8],
++        terminator: bool,
++    ) {
++        let Some((enabled, counters)) = self.engine.object_remover_xmm_tail_counter(
++            rip,
++            end_rip,
++            block_bytes,
++            self.len,
++            terminator,
++            self.home_dirty_mask(),
++            xmm_home_mask(&self.home_valid),
++            self.xmm_tail_ctx_load,
++            self.xmm_tail_invalidations,
++            self.xmm_tail_inner_pairs,
++            self.xmm_tail_ensure_loads,
++            self.xmm_tail_dirty_saves,
++        ) else {
++            return;
++        };
++        self.emit_object_remover_sse_counter(enabled, counters);
++    }
++
+     fn emit_sse(&mut self, form: SseForm) -> bool {
+         let bounded_fma = Self::bounded_fma(form);
+         let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
+@@ -19760,6 +19811,12 @@
+         links,
+         home_valid: [false; 16],
+         home_dirty: [false; 16],
++        xmm_tail_first_segment: true,
++        xmm_tail_ctx_load: 0,
++        xmm_tail_invalidations: 0,
++        xmm_tail_inner_pairs: 0,
++        xmm_tail_ensure_loads: 0,
++        xmm_tail_dirty_saves: 0,
+     };
+     // Prologue: the budget.
+     let budget_exit = ctx.asm.label();
+@@ -19837,6 +19894,11 @@
+             true
+         } else if plan.role == Role::Terminator {
+             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
++            if mode == CodeMode::User
++                && let Some(block_bytes) = detail_guest_bytes.as_deref()
++            {
++                ctx.emit_object_remover_xmm_tail_counter(rip, end_rip, block_bytes, true);
++            }
+             ctx.xmm_flush();
+             // The terminator's definedness is applied before it (none of them change it).
+             ctx.defined = ctx.defined.then(effects_of(insn));
+@@ -19854,6 +19916,7 @@
+                         ..
+                     }
+                 );
++                // Counter-key bits 2-3 classify scalar inheritance and block entry at compile time.
+                 let scalar_inherited = scalar32 && ctx.scalar_fp_next == Some((ctx.k, *insn_rip));
+                 let block_entry = scalar32 && index == 0;
+                 let ok = ctx.emit_sse(form);
+@@ -19901,6 +19964,11 @@
+     }
+     if !terminated {
+         // TURBO_SSE S3: the fallthrough leaves the block; its homes are flushed.
++        if mode == CodeMode::User
++            && let Some(block_bytes) = detail_guest_bytes.as_deref()
++        {
++            ctx.emit_object_remover_xmm_tail_counter(rip, end_rip, block_bytes, false);
++        }
+         ctx.xmm_flush();
+         let defined = ctx.defined;
+         ctx.emit_defined(defined);
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -96,6 +96,25 @@
+ struct ObjectRemoverSseCounters {
+     enabled: AtomicU64,
+     sites: std::cell::RefCell<std::collections::BTreeMap<(u64, Vec<u8>, u8), Box<[AtomicU64; 3]>>>,
++    xmm_tails: std::cell::RefCell<
++        std::collections::BTreeMap<ObjectRemoverXmmTailEvent, Box<[AtomicU64; 3]>>,
++    >,
++}
++
++#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
++struct ObjectRemoverXmmTailEvent {
++    rip: u64,
++    end: u64,
++    block_bytes: Vec<u8>,
++    len: u8,
++    terminator: bool,
++    dirty: u16,
++    valid: u16,
++    ctx_load: u16,
++    invalidations: u16,
++    inner_pairs: u16,
++    ensure_loads: u16,
++    dirty_saves: u16,
+ }
+ 
+ impl ObjectRemoverSseCounters {
+@@ -109,6 +128,11 @@
+                 counter.store(0, Ordering::Relaxed);
+             }
+         }
++        for counters in self.xmm_tails.borrow().values() {
++            for counter in counters.iter() {
++                counter.store(0, Ordering::Relaxed);
++            }
++        }
+         self.enabled.store(1, Ordering::Release);
+     }
+ 
+@@ -128,6 +152,17 @@
+         ))
+     }
+ 
++    fn xmm_tail_counter_addresses(&self, event: ObjectRemoverXmmTailEvent) -> (usize, usize) {
++        let mut events = self.xmm_tails.borrow_mut();
++        let counters = events
++            .entry(event)
++            .or_insert_with(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
++        (
++            std::ptr::addr_of!(self.enabled) as usize,
++            counters.as_ptr() as usize,
++        )
++    }
++
+     fn counts(&self, rip: u64, bytes: &[u8], hint_bits: u8) -> Option<[u64; 3]> {
+         let sites = self.sites.borrow();
+         let counters = sites.get(&(rip, bytes.to_vec(), hint_bits))?;
+@@ -156,6 +191,34 @@
+                 ));
+             }
+         }
++        for (event, counters) in self.xmm_tails.borrow().iter() {
++            let counts =
++                std::array::from_fn::<_, 3, _>(|index| counters[index].load(Ordering::Relaxed));
++            for (mxcsr, count) in ["0x9fc0", "0x1f80", "other"].into_iter().zip(counts) {
++                if count == 0 {
++                    continue;
++                }
++                output.push_str(&format!(
++                    "\nxmm_tail rip=0x{:016x} end=0x{:016x} len={} terminator={} dirty=0x{:04x} valid=0x{:04x} ctx_load=0x{:04x} invalidations={} inner_pairs={} ensure_loads={} dirty_saves={} mxcsr_controls={mxcsr} count={count} block_bytes={}",
++                    event.rip,
++                    event.end,
++                    event.len,
++                    u8::from(event.terminator),
++                    event.dirty,
++                    event.valid,
++                    event.ctx_load,
++                    event.invalidations,
++                    event.inner_pairs,
++                    event.ensure_loads,
++                    event.dirty_saves,
++                    event
++                        .block_bytes
++                        .iter()
++                        .map(|byte| format!("{byte:02x}"))
++                        .collect::<String>(),
++                ));
++            }
++        }
+         output
+     }
+ }
+@@ -4122,6 +4185,52 @@
+             .counter_addresses(diagnostic_rip, bytes, hint_bits)
+     }
+ 
++    pub(crate) fn object_remover_xmm_tail_counter(
++        &self,
++        rip: u64,
++        end: u64,
++        block_bytes: &[u8],
++        len: usize,
++        terminator: bool,
++        dirty: u16,
++        valid: u16,
++        ctx_load: u16,
++        invalidations: u16,
++        inner_pairs: u16,
++        ensure_loads: u16,
++        dirty_saves: u16,
++    ) -> Option<(usize, usize)> {
++        let mut diagnostic_rip = rip;
++        #[cfg(test)]
++        {
++            diagnostic_rip = diagnostic_rip.wrapping_add_signed(self.test_object_remover_rip_bias);
++        }
++        if !(0x5555_558e_978e..0x5555_558e_9c76).contains(&diagnostic_rip) {
++            return None;
++        }
++        if block_bytes.len() != usize::try_from(end.wrapping_sub(rip)).ok()? {
++            return None;
++        }
++        Some(
++            self.object_remover_sse_counters
++                .as_deref()?
++                .xmm_tail_counter_addresses(ObjectRemoverXmmTailEvent {
++                    rip: diagnostic_rip,
++                    end: diagnostic_rip.wrapping_add(end.wrapping_sub(rip)),
++                    block_bytes: block_bytes.to_vec(),
++                    len: u8::try_from(len).ok()?,
++                    terminator,
++                    dirty,
++                    valid,
++                    ctx_load,
++                    invalidations,
++                    inner_pairs,
++                    ensure_loads,
++                    dirty_saves,
++                }),
++        )
++    }
++
+     pub(crate) fn object_remover_sse_counters_armed(&self) -> bool {
+         self.object_remover_sse_counters.as_deref().is_some()
+     }
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29504,6 +29504,158 @@
+ }
+ 
+ #[test]
++fn or29_xmm_tail_counts_context_loads_and_dirty_homes_on_real_exit() {
++    let code = [
++        0x0f, 0x28, 0xc1, // MOVAPS xmm0,xmm1: load XMM1, define dirty XMM0.
++        0x0f, 0x58, 0xc2, // ADDPS xmm0,xmm2: load XMM2, update XMM0.
++    ];
++    let mut reference = Machine::user(0xa29);
++    let mut turbo = Machine::user(0xa29);
++    or23_prepare(&mut reference, &code, 0x1f80);
++    or23_prepare(&mut turbo, &code, 0x1f80);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    or23_configure_counters(&mut engine, OR23_PACKED_RIP);
++    engine.get().enable_object_remover_sse_counters_for_test();
++
++    let left = run_reference(&mut reference, 3);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.compiled_blocks, 1);
++    let expected = format!(
++        "xmm_tail rip=0x{OR23_PACKED_RIP:016x} end=0x{:016x} len=3 terminator=1 dirty=0x0001 valid=0x0007 ctx_load=0x0006 invalidations=0 inner_pairs=0 ensure_loads=2 dirty_saves=0 mxcsr_controls=0x1f80 count=1 block_bytes=0f28c10f58c2eb00",
++        OR23_PACKED_RIP + 8,
++    );
++    assert!(
++        engine
++            .get()
++            .object_remover_sse_counters
++            .as_deref()
++            .unwrap()
++            .report()
++            .lines()
++            .any(|line| line == expected)
++    );
++
++    // A second full pass exercises the already-published block warm.
++    engine.get().enable_object_remover_sse_counters_for_test();
++    reference.state.rip = CODE;
++    turbo.state.rip = CODE;
++    let left = run_reference(&mut reference, 3);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.compiled_blocks, 1);
++    assert!(
++        engine
++            .get()
++            .object_remover_sse_counters
++            .as_deref()
++            .unwrap()
++            .report()
++            .lines()
++            .any(|line| line == expected)
++    );
++
++    // The cached full block cannot reach its original tail with only two instructions of budget.
++    engine.get().enable_object_remover_sse_counters_for_test();
++    reference.state.rip = CODE;
++    turbo.state.rip = CODE;
++    let left = run_reference(&mut reference, 2);
++    let right = run_turbo(&mut turbo, engine.get(), 2);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 2);
++    let report = engine
++        .get()
++        .object_remover_sse_counters
++        .as_deref()
++        .unwrap()
++        .report();
++    let original_tail = format!(
++        "xmm_tail rip=0x{OR23_PACKED_RIP:016x} end=0x{:016x} len=3 ",
++        OR23_PACKED_RIP + 8
++    );
++    assert!(!report.lines().any(|line| line.starts_with(&original_tail)));
++}
++
++#[test]
++fn or29_xmm_tail_counter_skips_a_closed_fp_gate() {
++    let mut turbo = Machine::user(0xa29);
++    turbo.code(CODE, &[0x90, 0xeb, 0x00]);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    or23_configure_counters(&mut engine, OR23_PACKED_RIP);
++    engine.get().enable_object_remover_sse_counters_for_test();
++    assert!(turbo.fp.is_none());
++
++    let right = run_turbo(&mut turbo, engine.get(), 2);
++    assert_eq!(right.instructions_executed, 2);
++    assert!(
++        !engine
++            .get()
++            .object_remover_sse_counters
++            .as_deref()
++            .unwrap()
++            .report()
++            .lines()
++            .any(|line| line.starts_with("xmm_tail "))
++    );
++}
++
++#[test]
++fn or29_xmm_fallthrough_counts_odd_pair_on_movups_invalidation() {
++    let mut code = vec![
++        0x0f, 0x28, 0xca, // MOVAPS xmm1,xmm2.
++        0x0f, 0x28, 0xd3, // MOVAPS xmm2,xmm3; dirty XMM1/XMM2 form one odd-start pair.
++        0x0f, 0x11, 0x13, // MOVUPS [rbx],xmm2; flush and invalidate the homes.
++        0x0f, 0x28, 0xe5, // MOVAPS xmm4,xmm5 after the invalidation.
++    ];
++    code.resize(code.len() + 60, 0x90);
++    let mut reference = Machine::user(0xa29);
++    let mut turbo = Machine::user(0xa29);
++    or23_prepare(&mut reference, &code, 0x1f80);
++    or23_prepare(&mut turbo, &code, 0x1f80);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    or23_configure_counters(&mut engine, OR23_PACKED_RIP);
++    engine.get().enable_object_remover_sse_counters_for_test();
++
++    let left = run_reference(&mut reference, 64);
++    let right = run_turbo(&mut turbo, engine.get(), 64);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 64);
++    assert_eq!(engine.get().stats.compiled_blocks, 1);
++    let block_bytes = code
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    let expected = format!(
++        "xmm_tail rip=0x{OR23_PACKED_RIP:016x} end=0x{:016x} len=64 terminator=0 dirty=0x0010 valid=0x0030 ctx_load=0x000c invalidations=2 inner_pairs=1 ensure_loads=3 dirty_saves=2 mxcsr_controls=0x1f80 count=1 block_bytes={block_bytes}",
++        OR23_PACKED_RIP + code.len() as u64
++    );
++    assert!(
++        engine
++            .get()
++            .object_remover_sse_counters
++            .as_deref()
++            .unwrap()
++            .report()
++            .lines()
++            .any(|line| line == expected)
++    );
++}
++
++#[test]
+ fn or23_fresh_and_continuing_packed_sites_have_distinct_hint_bits() {
+     let first = [0x0f, 0x58, 0xc1]; // ADDPS xmm0,xmm1
+     let second = [0x0f, 0x59, 0xc2]; // MULPS xmm0,xmm2

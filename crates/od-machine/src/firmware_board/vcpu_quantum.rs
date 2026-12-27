@@ -65,7 +65,6 @@ pub(crate) struct BootProcessorSource<'a> {
     board: &'a mut dyn BoardIrqSource,
     lapic: LapicIrqSource,
     selected_board_vector: Cell<Option<u8>>,
-    board_stable: Cell<Option<bool>>,
 }
 
 impl<'a> BootProcessorSource<'a> {
@@ -74,7 +73,6 @@ impl<'a> BootProcessorSource<'a> {
             board,
             lapic,
             selected_board_vector: Cell::new(None),
-            board_stable: Cell::new(None),
         }
     }
 }
@@ -82,7 +80,6 @@ impl<'a> BootProcessorSource<'a> {
 impl BoardIrqSource for BootProcessorSource<'_> {
     fn pending_vector(&self) -> Option<u8> {
         let board_vector = self.board.pending_vector();
-        self.board_stable.set(None);
         self.selected_board_vector.set(board_vector);
         board_vector.or_else(|| self.lapic.pending_vector())
     }
@@ -108,14 +105,7 @@ impl BoardIrqSource for BootProcessorSource<'_> {
     }
 
     fn stable_between_device_accesses(&self) -> bool {
-        match self.board_stable.get() {
-            Some(value) => value,
-            None => {
-                let value = self.board.stable_between_device_accesses();
-                self.board_stable.set(Some(value));
-                value
-            }
-        }
+        self.board.stable_between_device_accesses()
     }
 
     fn next_deadline_ns(&self) -> Option<u64> {
@@ -200,6 +190,7 @@ struct QuantumEnv<'a> {
     /// The gate of the split `LOCK` of a vCPU thread of the parallel mode.
     gate: Option<&'a dyn SplitLockGate>,
     rdtsc_clock: Option<&'a VirtualClockHandle>,
+    rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
     parallel_time: Option<&'a crate::clock_owner::ParallelTimeDomain>,
     check_acpi_stop: bool,
     stop_after_mmio: bool,
@@ -260,6 +251,7 @@ fn quantum_loop(
         board_source,
         gate,
         rdtsc_clock,
+        rdrand_source,
         parallel_time,
         check_acpi_stop,
         stop_after_mmio,
@@ -312,6 +304,10 @@ fn quantum_loop(
             clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
         }
     });
+    // Keep the ISA's FnMut interface while borrowing the board-owned host callback. Preserve
+    // `None` so the interpreter still treats an absent host source as unsupported.
+    let mut rdrand_callback = || rdrand_source.and_then(|source| source());
+    let rdrand = rdrand_source.map(|_| &mut rdrand_callback as &mut dyn FnMut() -> Option<u64>);
     let mut time_run = parallel_time.map(crate::clock_owner::ParallelTimeRun::new);
     let mut time_error = None;
     let mut parallel_read = |prefix| match time_run
@@ -386,7 +382,7 @@ fn quantum_loop(
     let report = if let Some(hook) = turbo.as_mut() {
         let stop_with_turbo =
             || stop_without_turbo() || turbo_rdtsc_tick.load(std::sync::atomic::Ordering::Relaxed);
-        crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
+        crate::paged_memory_adapter::run_cpl0_set_loop_turbo_with_rdrand(
             &mut vcpu.state,
             bus,
             gate,
@@ -402,6 +398,7 @@ fn quantum_loop(
             INTEGER_FLAGS,
             &set,
             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+            rdrand,
             stop_with_turbo,
             |_| {},
             false,
@@ -425,7 +422,7 @@ fn quantum_loop(
             page_fault_signature,
         )
     } else {
-        run_cpl0_set_loop(
+        crate::paged_memory_adapter::run_cpl0_set_loop_with_rdrand(
             &mut vcpu.state,
             bus,
             gate,
@@ -441,6 +438,7 @@ fn quantum_loop(
             INTEGER_FLAGS,
             &set,
             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+            rdrand,
             stop_without_turbo,
             |_| {},
             false,
@@ -609,6 +607,7 @@ impl LoadedFirmwareBoard {
                 board_source: &mut *self.irq_source,
                 gate: None,
                 rdtsc_clock: linux.then_some(&self.clock),
+                rdrand_source: self.rdrand_source.as_deref(),
                 parallel_time: None,
                 check_acpi_stop: linux,
                 stop_after_mmio: service_nvme,
@@ -696,6 +695,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
+    pub(crate) rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
     pub(crate) parallel_time: Option<std::sync::Arc<crate::clock_owner::ParallelTimeDomain>>,
     /// The COM1 log. The lock is taken for the whole pump (it is above the UART lock: the pump
     /// takes the UART's lock under it, nothing takes this one under the UART's).
@@ -973,6 +973,7 @@ pub(crate) fn run_shared_set_quantum(
             board_source,
             gate,
             rdtsc_clock: env.rdtsc_clock,
+            rdrand_source: env.rdrand_source,
             parallel_time: env.parallel_time.as_deref(),
             check_acpi_stop: true,
             stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some() || env.nic.is_some(),
@@ -1520,6 +1521,7 @@ mod tests {
                 uart_irq_source: Some(&$pic_source),
                 uart_ioapic_source: Some(&$io_source),
                 rdtsc_clock: None,
+                rdrand_source: None,
                 parallel_time: None,
                 com1: &$com1,
                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
@@ -2729,6 +2731,9 @@ mod tests {
                 self.0.load(Ordering::Acquire).then_some(0x50)
             }
             fn acknowledge(&mut self, _: u8) {}
+            fn stable_between_device_accesses(&self) -> bool {
+                !self.0.load(Ordering::Acquire)
+            }
             fn next_deadline_ns(&self) -> Option<u64> {
                 None
             }
@@ -2787,8 +2792,8 @@ mod tests {
             &mut async_board,
             LapicIrqSource::new(lapic).with_epoch(epoch),
         );
-        assert_eq!(source.pending_vector_epoch(), None);
-        assert!(!source.stable_between_device_accesses());
+        assert!(source.pending_vector_epoch().is_some());
+        assert!(source.stable_between_device_accesses());
         let mut counters = IrqCounters::default();
         let mut hook = IrqBoundaryHook {
             source: &mut source,
@@ -2804,7 +2809,7 @@ mod tests {
             crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
             None
         );
-        assert!(hook.polled.is_none());
+        assert!(hook.polled.is_some());
         pending.store(true, Ordering::Release);
         assert_eq!(
             crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
@@ -2912,7 +2917,6 @@ mod tests {
             board: &mut ioapic_source,
             lapic: LapicIrqSource::new(boot_lapic.clone()),
             selected_board_vector: Cell::new(None),
-            board_stable: Cell::new(None),
         };
         sender.write_icr(1, 0, 0x30).unwrap();
         assert_eq!(source.pending_vector(), Some(0x30));

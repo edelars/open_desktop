@@ -115,17 +115,58 @@ Geekbench той же `setarch` command. Если bias различается, �
 в ELF (координата `PT_LOAD.p_vaddr`), а runtime guest RIP вычисляется как
 `load_bias + elf_vaddr`.
 
-Режим `geekbench-rip-hit` — отдельный диагностический запуск, не score run.
-Он требует свежий `--rip-hit-spec`, 4 vCPU и firmware route. В госте Geekbench
-запускается внутри `unshare --net` как
-`setarch --addr-no-randomize ./geekbench6 --multi-core`; режим находит точный
-процесс `/opt/geekbench/geekbench_x86_64`, проверяет personality и печатает
-`ELF_MAP`. Если start mapping не совпадает с load bias из spec, процесс
-останавливается до проверки целевых участков. Line-buffered журнал принимается
-только при точной последовательности `Multi-Core` → `Running Object Detection`
-→ `Running Background Blur`; Single-Core граница игнорируется. Host проверяет
-эту последовательность вместе с section-qualified stop marker. Процесс
-останавливается до завершения Multi-Core набора. Сетевая namespace изоляция
+Режим `geekbench-rip-hit` предназначен для диагностики. Нужны свежий
+`--rip-hit-spec`, 4 vCPU и загрузка через firmware. Образ должен содержать
+обновлённый [сценарий запуска](../../tools/build/make_debian_bench.py).
+Старая версия запрашивала доступный только в Pro режим `--multi-core`.
+В госте выполняется `setarch --addr-no-randomize ./geekbench6 --cpu`
+внутри `unshare --net`. Сначала идёт однопоточный набор.
+
+По SHA-256 из spec [раннер стенда](../../tools/bench/debian_bench.py)
+выбирает в `manifest.json` ровно одну из двух записей
+`geekbench.x86_64_sha256` или `geekbench.avx2_sha256`.
+Гость проверяет хеш файла и ищет точный
+путь `/opt/geekbench/geekbench_x86_64` либо `/opt/geekbench/geekbench_avx2`.
+При неверном хеше запуск отменяется. Проверка `ELF_MAP` требует совпадения
+пути, начального адреса отображения с нулевым смещением и флага отключения
+ASLR в personality. При несовпадении адреса с load bias процесс останавливается.
+
+С 27 декабря [профиль Windows](../decisions/ADR-0013-windows-cpu-profile.md#a74-windows)
+объявляет AVX2 и AVX-VNNI также при запуске Debian с `--guest windows`.
+Выбор ELF зависит от гостевой программы. Сверяйте имя и SHA-256 с её
+фактическим выбором. Для `geekbench_avx2`, как в экспериментальной
+сборке J, копируйте в новый каталог запуска
+[список адресов AVX2](../reports/data/avx-a73-rip-hit-avx2.json)
+вместо списка для x86_64 ниже. Для короткой проверки запуска есть
+[отдельный список со входом ELF](../reports/data/avx-a73-entry-avx2.json).
+Успешный вход в ELF сам по себе не подтверждает выбор ветки AVX-VNNI.
+
+Для [проверки сбоя Ray Tracer](../KNOWN_ISSUES.md#issue-914) используйте
+[отдельный список адресов](../reports/data/avx-a73-ray-rip-hit.json)
+с тем же хешем ELF и адресом загрузки. Сопоставьте число проверок
+`device-check-isa` с исходами `device-isa-ok` и `device-isa-error`.
+Проверьте попадания в `buffer-null-geometry`, `buffer-return-zero`
+и `mesh-store-x`. Счётчик записи растёт после успешного исполнения.
+При ошибке страницы на первой записи он может остаться нулевым.
+В случае аварии сверяйте журнал ядра с PID из `ELF_MAP`, последним
+разделом полного журнала и статусом гостевого скрипта. Очередь COM1
+может задержать очередное уведомление о ходе теста.
+
+Для завершённой диагностики требуется последовательность
+`Multi-Core` → `Running Object Detection` → `Running Background Blur`.
+Одноимённые строки из Single-Core пропускаются.
+
+Во время ожидания гость раз в секунду гостевого времени проверяет
+последнюю секцию в журнале и при изменении печатает `RIP_HIT_PROGRESS`
+в `com1-live.txt`. Число проверок ограничено 36 000. Быстрые смены
+секций могут попасть в один интервал опроса. Для решения об остановке
+гость проверяет полную последовательность в журнале, затем выводит
+весь журнал и итоговый `RIP_HIT_STOP`. Ошибка чтения журнала завершает
+проверку с ошибкой.
+
+Хост проверяет полную последовательность и завершающую отметку
+с указанием секции. После обнаружения границы гость останавливает
+процесс до завершения Multi-Core набора. Сетевая namespace изоляция
 действует только на Geekbench и не даёт отправить оценку даже при пропуске
 маркера. Если `unshare --net` не сработает или целевой процесс не появится,
 режим завершается ошибкой без запуска Geekbench вне namespace.
@@ -141,7 +182,7 @@ retire; результат не объявляется benchmark completion. `ri
 `capture_status=not_observed` означает, что static candidate не был динамически
 доказан.
 
-Текущий ELF `work/debian-bench/geekbench/geekbench_x86_64` имеет SHA-256
+В контрольном профиле ELF `work/debian-bench/geekbench/geekbench_x86_64` имеет SHA-256
 `b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa`.
 Два map probes подтвердили no-ASLR bias `0x555555400000` для этого payload;
 для другого ELF или изменившегося payload сначала повторить mapping probe.
@@ -216,7 +257,10 @@ sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.
 ### Single-vCPU same-process Background Blur PC snapshot
 
 `geekbench-pc-snapshot` — отдельный диагностический режим для одного
-Single-Core Background Blur sample и карты публикаций Turbo в том же запуске.
+снимка Single-Core и карты публикаций Turbo в том же запуске.
+По умолчанию целевая секция — Background Blur. Для Object Remover задайте
+`OD_BACKGROUND_PC_SECTION=object_remover` вместе с
+`OD_BACKGROUND_PC_WALL_OFFSET=60` в окружении помощника.
 Он требует firmware/unified, ровно один vCPU, quantum `65536`, budget
 `3e12`, `--turbo-profile`, `--runner tools/bench/background_pc_snapshot_runner.py`,
 `OD_SECTION_RUNNER` с фактическим native runner и
@@ -230,8 +274,8 @@ setarch --addr-no-randomize ./geekbench6 --cpu`. Режим сканирует `
 точный executable `/opt/geekbench/geekbench_x86_64`, пока найденный PID жив,
 проверяет его `personality`, executable offset-zero mapping и SHA-256
 `/proc/PID/exe`, затем передаёт один `ELF_MAP` в COM1. После этого гостевой
-процесс продолжает работу: существующий host helper ожидает Background Blur и
-создаёт sample и causal publication map примерно на 315-й секунде этой секции.
+процесс продолжает работу. В стандартном режиме помощник ожидает Background
+Blur и создаёт sample и карту публикаций примерно на 315-й секунде этой секции.
 Запуск не прекращается на маркере и не пытается загрузить score через сеть.
 
 Host считает PC snapshot пригодным только при совпадении ELF SHA с
@@ -263,12 +307,110 @@ sudo -n nice -n -5 su "$USER" -c "cd '$L' && \
     --turbo-profile --out-dir '$run'"
 ```
 
-The command is for a later bounded diagnostic run; the source manifest must be
-prepared from the exact runner and `turbo_pc_map.py` inputs. Summary field
-`pc_snapshot_usable=true` is the only acceptance signal. No VM or Geekbench run
-is part of this implementation check.
+При `pc_snapshot_usable=true` можно повторно разобрать исходный снимок.
+В сборках с `turbo-frame-pointer` адрес JIT может находиться внутри стека.
+В таком случае поле `mapped` прямых ветвей в исходном JSON может быть нулём.
+Следующая команда считает собственный вес каждого кадра главного потока
+за вычетом его непосредственных потомков. Исходный снимок не изменяется.
+
+```sh
+python3 -B tools/bench/turbo_pc_map.py "$run/background-pc.map" \
+  "$run/background-pc-sample.txt" "$run/background-pc-bounds.json" \
+  --strict-provenance --exclusive-main-pcs
+```
+
+Без `--exclusive-main-pcs` учитываются только прямые ветви главного потока.
+Для Object Remover обязательна проверка `--strict-provenance`.
+[Методика и результаты OR19](../reports/GEEKBENCH_OBJECT_REMOVER_OR19_2026-12-25.md).
+
+### Медленные выходы в Single-Core Object Remover
+
+Для измерения времени между выходами из Turbo и следующими входами
+используйте отдельный запуск `tools/bench/background_slow_window_runner.py`
+с `OD_BACKGROUND_SLOW_SECTION=object_remover` и `OD_SECTION_RUNNER`,
+указывающим на release-сборку. Возьмите свежую копию `firmware-disk.raw`
+и исходный `seed.nv` от того же образа `geekbench-pc-snapshot`. Этот seed
+выбирает в госте изолированный запуск с записью `ELF_MAP`. Передавайте
+помощнику аргументы `boot-firmware` с `--com1-live` в новом каталоге.
+Нужны один vCPU, unified, обычный пользователь и проверенный nice −5.
+Исключите `--turbo-profile`, запись PC map, LF trace и другие профили.
+
+После последовательности Object Detection → Background Blur → Horizon
+Detection → Object Remover плата включает профиль на +55 с и отключает
+на +65 с. Допускается опоздание каждой границы до 3 с. Помощник сверяет
+время, PID, имя каталога, позицию LF, счётчики инструкций и порядок
+полных строк COM1. При успешном захвате в `section-observation.txt` есть
+`stop_reason=report_ready`, совпадающие SHA-256 раннера и хеш отчёта
+`background-slow-window.txt` с заголовком `object-remover-slow-window-v1`.
+Штатная остановка по SIGTERM даёт код 143. Сам по себе код завершения
+не подтверждает пригодность данных. Перед пересчётом RIP в смещения
+проверьте гостевой `ELF_MAP` по манифесту образа.
+
+Время `after slow exits` включает общий шаг и возврат к следующему входу.
+Проценты форм и адресов рассчитаны от этого интервала и описывают одну
+и ту же работу. Гистограмма MXCSR для SSE `Refused:Check` исключает
+флаги 0–5 и показывает состояние при выходе. Установить точную причину
+отказа по одной этой гистограмме нельзя.
+В [отчёте OR20](../reports/GEEKBENCH_OBJECT_REMOVER_OR20_2026-12-25.md#запуск-и-проверка)
+есть команда для запуска и контрольные хеши образа.
+
+При сравнении версий Turbo сверяйте границы окна по числу завершённых
+инструкций. После [OR22](../reports/GEEKBENCH_OBJECT_REMOVER_OR22_2026-12-25.md)
+та же отметка в секундах может соответствовать другому участку гостевого
+кода. Для измерения времени на одинаковой работе используйте отдельные
+запуски с LF-трассой от маркера секции до фиксированного бюджета.
+
+#### Профиль на фиксированном числе инструкций
+
+Чтобы сравнить сами выходы с OR20, добавьте в окружение
+`background_slow_window_runner.py` к `OD_BACKGROUND_SLOW_SECTION=object_remover`
+следующую переменную. При вызове через `env -i` передайте её после
+`env -i` вместе с остальными параметрами запуска.
+
+```sh
+OD_OBJECT_REMOVER_SLOW_RETIRED=1264842239298:1277876989780:1282381769763
+```
+
+Три абсолютных значения `marker:start:end` задают счётчик платы на LF
+Object Remover, начало и конец наблюдения. Используйте от 1 до 20
+десятичных цифр ASCII в каждом поле и `0 < marker < start < end` в
+пределах u64. Значения берите из отчёта совместимого запуска на тех же
+входах. Сохраните достаточный запас бюджета после конца профиля, чтобы
+контроллер успел проверить отчёт и остановить VM.
+
+Маркер должен совпасть точно. Плата включает и выключает профиль на
+первых штатных границах квантов, достигших соответствующих порогов.
+Она сообщает фактические значения в `object-remover-slow-retired-v1`.
+При несовпадении маркера или пропуске всего интервала отчёт не публикуется.
+Контроллер отклоняет несовпадающие границы, в том числе при превышении
+порога на одну инструкцию. Проверяйте `stop_reason=report_ready`,
+контрольные суммы и совпадение гостевого вывода. Само наличие файла
+недостаточно. Предел ожидания после маркера остаётся 180 секунд.
+Без переменной сохраняется обычное окно +55…65 секунд.
 
 ### Чистое окно Object Detection → Background Blur
+
+Для A7.4 в `section-window.json` добавлено отдельное окно Multi-Core
+от `Running Asset Compression` до `Running Object Detection`.
+Поле `markers.multi_asset_compression` содержит начало, а
+`markers.multi_asset_elapsed_ns` — разность времени приёма в наносекундах.
+Поле `markers.elapsed_ns` по-прежнему относится к следующему интервалу
+Object Detection → Background Blur. Для анализа A7.4 требуется полная
+запись всех 32 секций и корректный порядок отметок. Отсутствующий
+интервал нельзя подменять нулём.
+
+`--section-window-elf` задаёт ожидаемый файл, который выберет
+`geekbench6 --cpu`. Для профиля I используется значение по умолчанию
+`geekbench_x86_64`, для экспериментального J укажите `geekbench_avx2`.
+Проверку выполняют на одинаковых образах с новым сценарием запуска.
+Хост получает ожидаемый SHA-256 из манифеста. Гость сверяет хеш
+`/proc/<pid>/exe`, путь, personality и отображение процесса.
+Сопоставьте `section_window_elf` в `summary.json` с `elf` в
+`section-window.json`. Для сравнения A7.4 нужны совпадающие ожидаемые
+и фактические хеши в каждом запуске, статус `captured` и подтверждённый
+адрес загрузки. Результат старого образа со статусом
+`legacy-unverified` не подходит. Оба исполняемых файла могут начинаться
+с одного адреса. См. [проверку загрузчика](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#bounded-guest-observations).
 
 `geekbench-section-window` измеряет интервал между первыми полученными
 host reader полными COM1-строками `Running Object Detection` и

@@ -1,0 +1,110 @@
+ /* Four independent byte-reversed loads per turn. CPUID selects one loop once. */
+ struct __attribute__((aligned(16))) input_block {
+  u32 word[2];
+  u64 wide[2];
+ } input = {
+  {0xf1827315U,0x8ac2d749U},
+  {0xf123456789abcde1UL,0x8ac2d74913579bdfUL}
+ };
+ u64 totals[4]={0,0,0,0};
+ const void *base=&input;
+ u32 cpuid_leaf=1, cpuid_subleaf=0, cpuid_a, cpuid_b, cpuid_c, cpuid_d;
+ __asm__ volatile("cpuid" : "=a"(cpuid_a), "=b"(cpuid_b), "=c"(cpuid_c), "=d"(cpuid_d)
+                  : "a"(cpuid_leaf), "c"(cpuid_subleaf) : "memory");
+ int has_movbe=(cpuid_c & (1U<<22))!=0;
+ SAY("AVX-A72E CPUID.1.ECX[22]=");
+ if(has_movbe) SAY("1 path=MOVBE\n"); else SAY("0 path=MOV+BSWAP\n");
+ u32 bad_fp=0;
+ if(id==0) {
+  SAY("AVX-A72E path=A edge=B worker=0\n");
+ }
+ for (u64 repeat=0;repeat<4;repeat++) {
+  u64 count=0, limit=ITERATIONS-1+2*(repeat&1);
+  u64 a0=0,a1=0,a2=0,a3=0;
+  u64 expected[4]={
+   (u64)__builtin_bswap32(input.word[0])*(u64)limit,
+   (u64)__builtin_bswap32(input.word[1])*(u64)limit,
+   __builtin_bswap64(input.wide[0])*(u64)limit,
+   __builtin_bswap64(input.wide[1])*(u64)limit
+  };
+  if(has_movbe) {
+   __asm__ volatile(
+                  "1:\n\t"
+                  "movbel 0(%[base]), %%eax\n\t"
+                  "movbel 4(%[base]), %%ecx\n\t"
+                  "movbeq 8(%[base]), %%rdx\n\t"
+                  "movbeq 16(%[base]), %%r8\n\t"
+                  "addq %%rax, %[a0]\n\t"
+                  "addq %%rcx, %[a1]\n\t"
+                  "addq %%rdx, %[a2]\n\t"
+                  "addq %%r8, %[a3]\n\t"
+                  "incq %[count]\n\t"
+                  "cmpq %[limit], %[count]\n\t"
+                  "jne 1b\n\t"
+                  : [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3), [count] "+&r"(count)
+                  : [limit] "r"(limit), [base] "r"(base)
+                  : "rax", "rcx", "rdx", "r8", "cc", "memory");
+  } else {
+   __asm__ volatile(
+                  "1:\n\t"
+                  "movl 0(%[base]), %%eax\n\t"
+                  "bswapl %%eax\n\t"
+                  "movl 4(%[base]), %%ecx\n\t"
+                  "bswapl %%ecx\n\t"
+                  "movq 8(%[base]), %%rdx\n\t"
+                  "bswapq %%rdx\n\t"
+                  "movq 16(%[base]), %%r8\n\t"
+                  "bswapq %%r8\n\t"
+                  "addq %%rax, %[a0]\n\t"
+                  "addq %%rcx, %[a1]\n\t"
+                  "addq %%rdx, %[a2]\n\t"
+                  "addq %%r8, %[a3]\n\t"
+                  "incq %[count]\n\t"
+                  "cmpq %[limit], %[count]\n\t"
+                  "jne 1b\n\t"
+                  : [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3), [count] "+&r"(count)
+                  : [limit] "r"(limit), [base] "r"(base)
+                  : "rax", "rcx", "rdx", "r8", "cc", "memory");
+  }
+  totals[0]=a0; totals[1]=a1; totals[2]=a2; totals[3]=a3;
+  for(u32 g=0;g<4;g++) if(totals[g]!=expected[g]) bad_fp=1;
+  if(count!=limit) bad_fp=1;
+ }
+ if(id==0) {
+  SAY("AVX-A72E path=A edge=E worker=0\n");
+  SAY("AVX-A72E path=B edge=B worker=0\n");
+ }
+ for (u64 repeat=0;repeat<4;repeat++) {
+  u64 count=0, limit=ITERATIONS-1+2*(repeat&1);
+  u64 a0=0,a1=0,a2=0,a3=0;
+  u64 expected[4]={
+   (u64)__builtin_bswap32(input.word[0])*(u64)limit,
+   (u64)__builtin_bswap32(input.word[1])*(u64)limit,
+   __builtin_bswap64(input.wide[0])*(u64)limit,
+   __builtin_bswap64(input.wide[1])*(u64)limit
+  };
+  __asm__ volatile(
+                  "1:\n\t"
+                  "movl 0(%[base]), %%eax\n\t"
+                  "bswapl %%eax\n\t"
+                  "movl 4(%[base]), %%ecx\n\t"
+                  "bswapl %%ecx\n\t"
+                  "movq 8(%[base]), %%rdx\n\t"
+                  "bswapq %%rdx\n\t"
+                  "movq 16(%[base]), %%r8\n\t"
+                  "bswapq %%r8\n\t"
+                  "addq %%rax, %[a0]\n\t"
+                  "addq %%rcx, %[a1]\n\t"
+                  "addq %%rdx, %[a2]\n\t"
+                  "addq %%r8, %[a3]\n\t"
+                  "incq %[count]\n\t"
+                  "cmpq %[limit], %[count]\n\t"
+                  "jne 1b\n\t"
+                  : [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3), [count] "+&r"(count)
+                  : [limit] "r"(limit), [base] "r"(base)
+                  : "rax", "rcx", "rdx", "r8", "cc", "memory");
+  totals[0]=a0; totals[1]=a1; totals[2]=a2; totals[3]=a3;
+  for(u32 g=0;g<4;g++) if(totals[g]!=expected[g]) bad_fp=1;
+  if(count!=limit) bad_fp=1;
+ }
+ if(id==0) SAY("AVX-A72E path=B edge=E worker=0\n");

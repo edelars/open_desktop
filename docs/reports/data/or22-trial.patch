@@ -1,0 +1,274 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3636,7 +3636,26 @@
+     ) -> Option<usize> {
+         let page = physical.get() >> 12;
+         let mode = env.mode;
+-        let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
++        let packed32_mxcsr_hint = if env.fp_sse_declared {
++            env.fp
++                .map(|fp| {
++                    // SAFETY: `RunEnv::fp` points to the live FP member borrowed for this run. This
++                    // call is synchronous inside the run, and no other vCPU mutates this member.
++                    unsafe { (*fp).sse.mxcsr & !0x3f == 0x9fc0 }
++                })
++                .unwrap_or(false)
++        } else {
++            false
++        };
++        let compiled = jit::compile(
++            self,
++            rip,
++            page,
++            host_page as *const u8,
++            env.context,
++            mode,
++            packed32_mxcsr_hint,
++        );
+         let rip_candidates = match &compiled {
+             jit::Compiled::Block(_, instructions, _) => {
+                 self.compiled_rip_candidates(host_page, *instructions)
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5653,6 +5653,7 @@
+     insns: &'e [(u64, Instruction, Plan)],
+     memory_order: super::MemoryOrder,
+     mode: CodeMode,
++    packed32_chain_hint: bool,
+     gpr: u32,
+     fs_base: u32,
+     gs_base: u32,
+@@ -8365,6 +8366,46 @@
+         )
+     }
+ 
++    fn packed32_chain_target(form: SseForm) -> bool {
++        matches!(
++            form,
++            SseForm::FpArith {
++                kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
++                shape: SseFpShape::Packed32,
++                src: Sse3Source::Register(_),
++                ..
++            }
++        )
++    }
++
++    fn packed32_chain_mxcsr_gate(&mut self, exit: Label) {
++        let accepted = self.asm.label();
++        self.asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
++        self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        self.asm
++            .emit(a64::and_imm(false, 13, 12, 0xffff_ffc0).unwrap());
++        self.asm.emit(a64::movz(false, 10, 0x9fc0, 0));
++        self.asm
++            .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
++        self.asm.cbz_to(false, 11, accepted);
++        self.asm.emit(a64::movz(false, 10, 0x1f80, 0));
++        self.asm
++            .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
++        self.asm.cbnz_to(false, 11, exit);
++        self.asm.bind(accepted);
++    }
++
++    fn packed32_chain_strict_range(asm: &mut Asm, outside: Label) {
++        // v4/v5 contain each lane's max(y, -y). Keep them intact for the normal
++        // packed bounds path and reduce only through v2/x10.
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 5));
++        asm.emit(a64::umaxv4s(2, 2));
++        asm.emit(a64::fmov_w_s(10, 2));
++        asm.emit(a64::movz(false, 11, 0xbf00, 1));
++        asm.emit(a64::sub_reg(true, 10, 10, 11, a64::LSL, 0));
++        asm.tbz_to(10, 63, outside);
++    }
++
+     // Sum adjacent unsigned byte distances into halfwords. The maximum
+     // difference is 255, so MAX - MIN fits in a byte without saturation.
+     // v3/v4 are scratch, leaving the high VEX lane intact (v1/v2 or v2/v6).
+@@ -12429,6 +12470,13 @@
+         bounded_packed: bool,
+     ) {
+         // emit_sse has already checked XMM access or proved it via a resident home.
++        let packed32_chain = self.packed32_chain_hint
++            && matches!(shape, SseFpShape::Packed32)
++            && matches!(
++                kind,
++                SseFpArithKind::Add | SseFpArithKind::Sub | SseFpArithKind::Mul
++            )
++            && matches!(src, Sse3Source::Register(_));
+         if Self::scalar_add_mul_sub(kind, shape) {
+             self.fp_env_next = None;
+             self.scalar_fp_arith(kind, shape, dst, src);
+@@ -12439,15 +12487,27 @@
+         let reuse_admission = bounded_packed && previous.is_some();
+         self.fp_env_next = None;
+         if !reuse_admission {
+-            self.fp_mxcsr_gate(exit);
++            if packed32_chain {
++                self.packed32_chain_mxcsr_gate(exit);
++            } else {
++                self.fp_mxcsr_gate(exit);
++            }
+         }
+-        let next = bounded_packed.then(|| {
++        let mut next = bounded_packed.then(|| {
+             let preserved = !matches!(src, Sse3Source::Register(reg) if reg == dst);
+             self.packed_fp_successor(
+                 preserved.then_some(src),
+                 (kind != SseFpArithKind::Mul).then_some(dst),
+             )
+         });
++        if packed32_chain {
++            if let Some(next) = &mut next {
++                next.reuse_add_sub = false;
++                next.reuse_m128 = false;
++                next.m128_add_sub_pair = false;
++                next.sse_source = None;
++            }
++        }
+         let (dreg, sreg) = match (src, next) {
+             (Sse3Source::Memory(mem), Some(next)) => {
+                 self.packed_fp_load(dst, &mem, previous, next);
+@@ -12468,10 +12528,17 @@
+         let bounded_done = if let Some(next) = next {
+             let slow = self.asm.label();
+             let done = self.asm.label();
+-            let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
+-            let reuse_cutoff = previous.is_some_and(|prior| prior.reuse_add_sub);
+-            let memory_pair = previous.is_some_and(|prior| prior.m128_add_sub_pair);
+-            let hit = (memory_pair || (reuse && reuse_cutoff)).then(|| self.asm.label());
++            let carry = previous.is_some_and(|prior| prior.carry);
++            let add_sub = kind != SseFpArithKind::Mul;
++            let outside = if carry { self.asm.label() } else { slow };
++            let range_miss = packed32_chain.then(|| self.asm.label());
++            let reuse =
++                !packed32_chain && previous.is_some_and(|prior| prior.sse_source == Some(sreg));
++            let reuse_cutoff = !packed32_chain && previous.is_some_and(|prior| prior.reuse_add_sub);
++            let memory_pair =
++                !packed32_chain && previous.is_some_and(|prior| prior.m128_add_sub_pair);
++            let hit = (!packed32_chain && (memory_pair || (reuse && reuse_cutoff)))
++                .then(|| self.asm.label());
+             if let Some(hit) = hit {
+                 if memory_pair {
+                     Self::packed_m128_hit(&mut self.asm, hit);
+@@ -12480,11 +12547,13 @@
+                 }
+             }
+             self.packed_fp_bounds(dreg, sreg, reuse);
+-            let carry = previous.is_some_and(|prior| prior.carry);
+-            let add_sub = kind != SseFpArithKind::Mul;
++            if packed32_chain {
++                Self::packed32_chain_strict_range(&mut self.asm, range_miss.unwrap());
++            }
+             let reenter = self.bounded_fp_env(slow, carry, add_sub);
+-            let outside = if carry { self.asm.label() } else { slow };
+-            let retry = if memory_pair || next.m128_add_sub_pair {
++            let retry = if packed32_chain {
++                None
++            } else if memory_pair || next.m128_add_sub_pair {
+                 Self::packed_m128_range_gate(
+                     &mut self.asm,
+                     outside,
+@@ -12495,7 +12564,7 @@
+             } else {
+                 self.packed_fp_range_gate(kind, dreg == sreg, outside, reuse_cutoff)
+             };
+-            if next.reuse_add_sub && next.sse_source.is_some() {
++            if !packed32_chain && next.reuse_add_sub && next.sse_source.is_some() {
+                 // The common gate leaves x13 = max(y, -y) - 0xfe000000.
+                 // A successful retry leaves x13 nonnegative.
+                 Self::packed_run_bound(&mut self.asm, 13);
+@@ -12506,6 +12575,14 @@
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+             self.finish_bounded_fp(done, next);
++            if let Some(range_miss) = range_miss {
++                self.asm.bind(range_miss);
++                if carry {
++                    Self::packed_commit_pending(&mut self.asm, false);
++                    emit_fp_restore(&mut self.asm);
++                }
++                self.asm.b_to(exit);
++            }
+             if let Some((fresh, ready)) = reenter {
+                 self.readmit_packed(fresh, ready, add_sub);
+                 self.asm.b_to(slow);
+@@ -19285,8 +19362,19 @@
+     host_page: *const u8,
+     context: AccessContext,
+     mode: CodeMode,
++    packed32_mxcsr_hint: bool,
+ ) -> Compiled {
+-    compile_limited(engine, rip, page, host_page, context, mode, MAX_BLOCK, None)
++    compile_limited_impl(
++        engine,
++        rip,
++        page,
++        host_page,
++        context,
++        mode,
++        MAX_BLOCK,
++        None,
++        packed32_mxcsr_hint,
++    )
+ }
+ 
+ /// [`compile`] with a possibly tighter instruction limit than [`MAX_BLOCK`].
+@@ -19301,6 +19389,23 @@
+     max: usize,
+     next_host: Option<*const u8>,
+ ) -> Compiled {
++    compile_limited_impl(
++        engine, rip, page, host_page, context, mode, max, next_host, false,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn compile_limited_impl(
++    engine: &mut TurboEngine,
++    rip: u64,
++    page: u64,
++    host_page: *const u8,
++    context: AccessContext,
++    mode: CodeMode,
++    max: usize,
++    next_host: Option<*const u8>,
++    packed32_mxcsr_hint: bool,
++) -> Compiled {
+     let capture_detail = engine
+         .pc_map
+         .as_deref()
+@@ -19392,6 +19497,7 @@
+             capture_detail,
+             fetch.detail_fetches.as_deref(),
+             next_host.is_none() && !engine.guest_rip_hit_diagnostic_enabled(),
++            packed32_mxcsr_hint,
+         ) {
+             Ok(result) => break result,
+             Err(()) if prefix_len > 1 => prefix_len /= 2,
+@@ -19491,6 +19597,7 @@
+     capture_detail: bool,
+     detail_fetches: Option<&[(u64, u8)]>,
+     chain: bool,
++    packed32_mxcsr_hint: bool,
+ ) -> Result<Compiled, ()> {
+     let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
+     let terminated = insns
+@@ -19536,6 +19643,17 @@
+         insns: &insns,
+         memory_order: engine.memory_order,
+         mode,
++        packed32_chain_hint: packed32_mxcsr_hint
++            && mode == CodeMode::User
++            && engine.memory_order == super::MemoryOrder::Relaxed
++            && insns
++                .iter()
++                .any(|(_, _, plan)| plan.sse.is_some_and(Ctx::packed32_chain_target))
++            && insns.iter().all(|(_, _, plan)| match plan.sse {
++                Some(SseForm::Fma { .. } | SseForm::Fma4 { .. }) => false,
++                Some(form) if Ctx::bounded_sse(form) => Ctx::packed32_chain_target(form),
++                _ => true,
++            }),
+         gpr: offsets.gpr,
+         fs_base: offsets.fs_base,
+         gs_base: offsets.gs_base,

@@ -1,0 +1,13 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -31353,6 +31353,10 @@
+     assert_eq!(turbo.state, reference.state);
+     assert_eq!(turbo.fp, reference.fp);
+     assert_eq!(turbo.defined, reference.defined);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&expected), &view(&actual)),
++        None
++    );
+     assert_eq!(engine.get().stats.general_steps, 0);
+     assert_eq!(engine.get().stats.compiled_blocks, 6);
+     assert_eq!(turbo.state.gpr[R15 as usize], 0);

@@ -95,6 +95,9 @@ pub enum CpuidProfile {
     /// Since S7-32 slice O the maximum basic leaf is 6: leaves 2..=6 are defined (`windows_query`),
     /// leaf 6 declares ARAT only.
     OdX8664V2Windows,
+    /// Unit-test-only profile with CPUID.01H:ECX.RDRAND enabled for interpreter coverage.
+    #[cfg(test)]
+    RdrandTestV1,
 }
 
 /// CPUID.01H:EDX bit 9 (APIC), declared by `X8664V1Stage4AApic` since S4-38L8d. From the Intel SDM,
@@ -138,12 +141,14 @@ const WINDOWS_LEAF1_EAX: u32 = 0x0009_06C0;
 /// OSXSAVE [27] is state-dependent: the CPUID instruction path reflects
 /// LongModeState.CR4.OSXSAVE, while this query is the profile template. Bit numbers
 /// from the Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in ECX"). Not declared:
-/// MONITOR [3], VMX [5], the hypervisor bit [31] and every other bit (ADR-0013,
+/// MONITOR [3], VMX [5], the hypervisor bit [31] and every other bit except the separately owned
+/// MOVBE [22] (ADR-0013,
 /// decisions 3 and 4).
 /// TURBO_NEON_DIRECT N9 (owner decision 2026-12-11, the Windows profile edited in
 /// place): PCLMULQDQ [1], FMA [12], AES [25] and F16C [29] join the word (the
 /// interpreter/Turbo execute those families since N2/N3/N4/N6; FMA's AVX/OSXSAVE
 /// prerequisites are already declared above).
+/// S2-56 MOVBE [22] is now declared for the Windows profile.
 const WINDOWS_LEAF1_ECX: u32 = (1 << 0)
     | (1 << 1)
     | (1 << 9)
@@ -151,6 +156,7 @@ const WINDOWS_LEAF1_ECX: u32 = (1 << 0)
     | (1 << 13)
     | (1 << 19)
     | (1 << 20)
+    | (1 << 22)
     | (1 << 23)
     | (1 << 25)
     | (1 << 26)
@@ -195,14 +201,12 @@ const WINDOWS_LEAF1_EBX: u32 = 8 << 8;
 /// [8] (S2-53), from the Intel SDM (Vol. 1, "Leaf 80000001H").
 /// TURBO_NEON_DIRECT N9 (owner decision 2026-12-11): LZCNT [5] joins the word.
 const WINDOWS_EXT1_ECX: u32 = (1 << 0) | (1 << 5) | (1 << 8);
-/// CPUID.07H subleaf 0 of the Windows profile (TURBO_NEON_DIRECT N9, owner decision
-/// 2026-12-11): EBX BMI1 [3], BMI2 [8], SHA [29]. Subleaf 1 stays zero: Geekbench's
-/// AVX-VNNI kernel dispatch checks AVX-VNNI and XCR0 but its kernel also uses AVX2 forms,
-/// while this profile intentionally does not declare AVX2.
+/// CPUID.07H subleaf 0 of the Windows profile: EBX BMI1 [3], AVX2 [5], BMI2 [8], SHA [29].
+/// The paired AVX2 and AVX-VNNI bits are enabled for the Windows manual validation profile.
 /// Subleaf 0 EAX reports 1; other feature bits and subleaves above 1 stay 0. Bit numbers from the Intel SDM
 /// (Vol. 1, "Leaf 07H"). The maximum basic leaf already covers 7 (0xD, XSAVE).
-const WINDOWS_LEAF7_EBX: u32 = (1 << 3) | (1 << 8) | (1 << 29);
-const WINDOWS_LEAF7_1_EAX: u32 = 0;
+const WINDOWS_LEAF7_EBX: u32 = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 29);
+const WINDOWS_LEAF7_1_EAX: u32 = 1 << 4;
 /// CPUID.80000001H:EDX of the Windows profile: SYSCALL [11], NX [20] and LM [29] (`0x20100800`, the
 /// target table's; bit numbers from the Intel SDM rev. 093, Vol. 1, Table 21-90). NX was deferred by
 /// the owner until S4-10 was accepted (2026-11-21), and S4-10 was accepted by the owner on
@@ -249,9 +253,10 @@ const fn windows_brand_leaf(part: usize) -> CpuidResult {
 /// 0xB, 0xD, 0x15, ...) stay four zeros, which is not the SDM's "data for the highest basic
 /// information leaf" (Vol. 1, 21.1.3): see [`windows_query`].
 /// TURBO_AVX A5: raised to 0xD for leaf 0xD (XSAVE state features): subleaf 0 reports
-/// XCR0[0..2] support (x87|SSE|YMM = 7), the 832-byte save area (512 FXSAVE + 64 header
-/// + 256 YMM-upper) and the 576-byte area for XCR0=0; subleaf 1 declares no XSAVEOPT/
-/// XSAVEC/XGETBV-ECX1/XSS features (EAX=0, none implemented) with EBX the full area size;
+/// XCR0[0..2] support (x87|SSE|YMM = 7), the maximum 832-byte save area (512 FXSAVE + 64 header
+/// + 256 YMM-upper) in subleaf 0 ECX; its EBX is the enabled-state size (576 without YMM, 832
+/// with YMM). Subleaf 1 declares no XSAVEOPT/XSAVEC/XGETBV-ECX1/XSS features (EAX=0, none
+/// implemented; EBX=0);
 /// subleaf 2 describes the YMM-upper component (size 256 at offset 576, matching the
 /// executor layout); higher subleaves zero.
 const WINDOWS_MAX_BASIC_LEAF: u32 = 0xd;
@@ -389,12 +394,12 @@ const fn windows_query(leaf: u32, subleaf: u32) -> CpuidResult {
             0 => CpuidResult {
                 eax: 7,
                 ebx: 832,
-                ecx: 576,
+                ecx: 832,
                 edx: 0,
             },
             1 => CpuidResult {
                 eax: 0,
-                ebx: 832,
+                ebx: 0,
                 ecx: 0,
                 edx: 0,
             },
@@ -505,6 +510,29 @@ impl CpuidProfile {
     /// CPUID.07H/0x0DH subleaf selection of the Windows profile; every other leaf of every
     /// profile ignores it.
     pub const fn query(self, leaf: u32, subleaf: u32) -> CpuidResult {
+        #[cfg(test)]
+        if matches!(self, Self::RdrandTestV1) {
+            return match leaf {
+                0 => CpuidResult {
+                    eax: 1,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+                1 => CpuidResult {
+                    eax: 0x600,
+                    ebx: 0,
+                    ecx: 1 << 30,
+                    edx: 0,
+                },
+                _ => CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            };
+        }
         if matches!(self, Self::OdX8664V2Windows) {
             return windows_query(leaf, subleaf);
         }
@@ -535,6 +563,8 @@ impl CpuidProfile {
             }
             Self::OdX8664V1Neutral => NEUTRAL_LEAF1_EDX,
             Self::OdX8664V2Windows => WINDOWS_LEAF1_EDX,
+            #[cfg(test)]
+            Self::RdrandTestV1 => 0,
         };
         match leaf {
             0 => CpuidResult {
@@ -1193,8 +1223,10 @@ mod tests {
 
     /// S2-57. Oracles written by hand from the Intel SDM tables (Vol. 1, chapter "Processor
     /// identification and feature determination"): GenuineIntel in EBX, EDX, ECX order; the
-    /// signature of family 6 model 0x9C stepping 0; ECX bits 0, 9, 13, 19, 20, 23 (0x982201)
-    /// plus, since TURBO_NEON_DIRECT N9, PCLMULQDQ/FMA/AES/F16C (0x3E983203 in all);
+    /// signature of family 6 model 0x9C stepping 0; ECX bits 0, 9, 13, 19, 20, 23 (0x982201),
+    /// MOVBE [22] from S2-56, and, since TURBO_NEON_DIRECT N9, PCLMULQDQ/FMA/AES/F16C
+    /// (0x3ED83203 in the profile template; CPUID execution masks OSXSAVE [27] when
+    /// CR4.OSXSAVE is clear);
     /// EDX the target table `0x0781A379` (S7-32 decision); 80000001H ECX bits 0, 5 and 8 (0x121) and
     /// EDX bits 11, 20, 29 (0x20100800).
     #[test]
@@ -1220,6 +1252,7 @@ mod tests {
                 + 0x2000
                 + 0x8_0000
                 + 0x10_0000
+                + 0x40_0000
                 + 0x80_0000
                 + 0x200_0000
                 + 0x400_0000
@@ -1227,7 +1260,10 @@ mod tests {
                 + 0x1000_0000
                 + 0x2000_0000
         );
-        assert_eq!(leaf1.ecx, 0x3e98_3203, "incl. PCLMULQDQ/FMA/AES/F16C (N9)");
+        assert_eq!(
+            leaf1.ecx, 0x3ed8_3203,
+            "incl. MOVBE (S2-56) and N9 features"
+        );
         // FPU 0, DE 2, PSE 3, TSC 4, MSR 5, PAE 6, MCE 7, CX8 8, APIC 9, MTRR 12, PGE 13, MCA 14,
         // CMOV 15, PAT 16, CLFSH 19, MMX 23, FXSR 24, SSE 25, SSE2 26, by hand from the Intel SDM.
         assert_eq!(
@@ -1267,14 +1303,13 @@ mod tests {
             0x1 + 0x20 + 0x100,
             "LAHF/SAHF, LZCNT (N9), PREFETCHW"
         );
-        // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 declares BMI1/BMI2/SHA (EBX).
-        // AVX-VNNI remains clear in subleaf 1 because its available kernel also requires
-        // AVX2, which this profile does not advertise; subleaf 0 ECX[4] (OSPKE) stays clear.
+        // Windows manual-validation profile: leaf 7.0 declares BMI1/AVX2/BMI2/SHA and leaf
+        // 7.1 declares AVX-VNNI. INT8/INT16 remain clear; subleaf 0 ECX[4] (OSPKE) stays clear.
         assert_eq!(
             p.query(7, 0),
             CpuidResult {
                 eax: 1,
-                ebx: (1 << 3) | (1 << 8) | (1 << 29),
+                ebx: 0x2000_0128,
                 ecx: 0,
                 edx: 0,
             }
@@ -1282,7 +1317,7 @@ mod tests {
         assert_eq!(
             p.query(7, 1),
             CpuidResult {
-                eax: 0,
+                eax: 0x10,
                 ..CpuidResult::default()
             }
         );

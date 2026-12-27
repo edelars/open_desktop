@@ -3636,7 +3636,28 @@ impl TurboEngine {
     ) -> Option<usize> {
         let page = physical.get() >> 12;
         let mode = env.mode;
-        let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
+        let packed32_mxcsr_hint = if env.fp_sse_declared {
+            env.fp
+                .map(|fp| {
+                    // SAFETY: `RunEnv::fp` points to the live `GuestFpState` at its stable address
+                    // for this run. No active `Ref`/`RefMut` borrow spans this synchronous read,
+                    // and no other vCPU mutates the object concurrently. Only the copied boolean
+                    // hint escapes; the raw pointer is not retained by the compiler.
+                    unsafe { (*fp).sse.mxcsr & !0x3f == 0x9fc0 }
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let compiled = jit::compile(
+            self,
+            rip,
+            page,
+            host_page as *const u8,
+            env.context,
+            mode,
+            packed32_mxcsr_hint,
+        );
         let rip_candidates = match &compiled {
             jit::Compiled::Block(_, instructions, _) => {
                 self.compiled_rip_candidates(host_page, *instructions)
@@ -3981,7 +4002,14 @@ impl TurboEngine {
     pub(crate) fn enable_hdr_window_profile(&mut self) {
         self.enable_profile(false);
         if let Some(profile) = self.profile.as_deref_mut() {
-            profile.enable_hdr_mxcsr();
+            profile.enable_mxcsr("hdr");
+        }
+    }
+
+    pub(crate) fn enable_object_remover_window_profile(&mut self) {
+        self.enable_profile(false);
+        if let Some(profile) = self.profile.as_deref_mut() {
+            profile.enable_mxcsr("object-remover");
         }
     }
 
@@ -4795,7 +4823,7 @@ impl TurboEngine {
                 (state.rip, cpl_of(state), reason, instruction)
             });
             if let Some(profile) = self.profile.as_deref_mut() {
-                let observe = profile.wants_hdr_mxcsr(slow);
+                let observe = profile.wants_mxcsr(slow);
                 let mxcsr = if observe {
                     // SAFETY: RunEnv::fp points to the live FP member for this run and is
                     // not borrowed while generated code executes; the run has now returned.
@@ -4807,7 +4835,7 @@ impl TurboEngine {
                 };
                 profile.leave(exit, slow);
                 if observe && let Some((rip, cpl, _, Some(instruction))) = slow {
-                    profile.record_hdr_mxcsr(rip, cpl, instruction, mxcsr);
+                    profile.record_mxcsr(rip, cpl, instruction, mxcsr);
                 }
             }
         }

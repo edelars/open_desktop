@@ -1,0 +1,124 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -764,6 +764,26 @@
+ /// pairwise product folding).
+ pub fn uzp1_4s(rd: u32, rn: u32, rm: u32) -> u32 {
+     0x4E80_1800 | (rm << 16) | (rn << 5) | rd
++}
++
++/// `SMULL Vd.2D, Vn.2S, Vm.2S` (signed widening dword multiply).
++pub fn smull2d(rd: u32, rn: u32, rm: u32) -> u32 {
++    0x0EA0_C000 | (rm << 16) | (rn << 5) | rd
++}
++
++/// `USHL Vd.4S, Vn.4S, Vm.4S` (per-lane variable shift).
++pub fn ushl4s(rd: u32, rn: u32, rm: u32) -> u32 {
++    0x6EA0_4400 | (rm << 16) | (rn << 5) | rd
++}
++
++/// `SSHLL Vd.2D, Vn.2S, #0` (signed widening of the lower two dwords).
++pub fn sshll2d(rd: u32, rn: u32) -> u32 {
++    0x0F20_A400 | (rn << 5) | rd
++}
++
++/// `SSHLL2 Vd.2D, Vn.4S, #0` (signed widening of the upper two dwords).
++pub fn sshll2d2(rd: u32, rn: u32) -> u32 {
++    0x4F20_A400 | (rn << 5) | rd
+ }
+ 
+ /// TURBO_EVEX E2: `SQADD Vd.4S, Vn.4S, Vm.4S` (signed saturating dword adds;
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -13837,47 +13837,36 @@
+                 let Sse3Source::Register(r) = src else {
+                     unreachable!()
+                 };
+-                if kind == K::ShiftLeftD {
+-                    self.asm.emit(a64::mrs_nzcv(12));
+-                }
+                 self.xmm_ensure(src1);
+                 self.xmm_ensure(r);
+                 self.vex_load_hi(1, src1);
+                 self.vex_load_hi(2, r);
+-                let (a, b) = (src1, r);
+-                let (lo, hi) = (Self::xmm_home(dst), 5u32);
+-                for (first_vec, second_vec, out, is_hi) in [
+-                    (Self::xmm_home(a), Self::xmm_home(b), lo, false),
+-                    (1, 2, hi, true),
+-                ] {
+-                    for pair in 0..if kind == K::MulDq { 2 } else { 4 } {
+-                        let element = if kind == K::MulDq { pair * 2 } else { pair };
+-                        self.asm.emit(a64::dup_elem4s(3, first_vec, element));
+-                        self.asm.emit(a64::fmov_w_s(T0, 3));
+-                        self.asm.emit(a64::dup_elem4s(4, second_vec, element));
+-                        self.asm.emit(a64::fmov_w_s(T1, 4));
+-                        let asm = &mut self.asm;
+-                        if kind == K::MulDq {
+-                            asm.emit(a64::smull(T2, T0, T1));
+-                            asm.emit(a64::fmov_d_x(3, T2));
+-                            asm.emit(a64::ins_d(out, 3, pair));
+-                        } else {
+-                            asm.emit(a64::lslv(false, T2, T0, T1));
+-                            asm.emit(a64::subs_imm(false, T1, T1, 32, false));
+-                            asm.emit(a64::csel(true, T2, T2, a64::XZR, a64::Cond::Lo));
+-                            asm.emit(a64::fmov_s_w(3, T2));
+-                            asm.emit(a64::ins_s(out, 3, pair));
+-                        }
+-                    }
+-                    if is_hi {
+-                        self.vex_store_hi(out, dst);
+-                    } else {
+-                        self.xmm_mark_dirty(dst);
+-                    }
+-                }
+-                if kind == K::ShiftLeftD {
+-                    self.asm.emit(a64::msr_nzcv(12));
+-                }
++                let low_a = Self::xmm_home(src1);
++                let low_b = Self::xmm_home(r);
++                let low_out = Self::xmm_home(dst);
++                if kind == K::MulDq {
++                    // UZP1 duplicates the even dwords into the low two lanes;
++                    // SMULL widens those signed lanes to the two qword results.
++                    self.asm.emit(a64::uzp1_4s(3, low_a, low_a));
++                    self.asm.emit(a64::uzp1_4s(4, low_b, low_b));
++                    self.asm.emit(a64::smull2d(low_out, 3, 4));
++                    self.asm.emit(a64::uzp1_4s(3, 1, 1));
++                    self.asm.emit(a64::uzp1_4s(4, 2, 2));
++                    self.asm.emit(a64::smull2d(5, 3, 4));
++                } else {
++                    // Clamp unsigned counts before USHL: counts >= 32 become
++                    // 32, whose signed-shift interpretation produces zero.
++                    self.asm.emit(a64::movz(false, T0, 32, 0));
++                    self.asm.emit(a64::fmov_s_w(3, T0));
++                    self.asm.emit(a64::dup4s(3, 3));
++                    self.asm
++                        .emit(a64::vec3(a64::VecOp::Umin, 2, 4, low_b, 3));
++                    self.asm.emit(a64::ushl4s(low_out, low_a, 4));
++                    self.asm.emit(a64::vec3(a64::VecOp::Umin, 2, 4, 2, 3));
++                    self.asm.emit(a64::ushl4s(5, 1, 4));
++                }
++                self.xmm_mark_dirty(dst);
++                self.vex_store_hi(5, dst);
+             }
+             K::SignExtendDqMemory => {
+                 let Sse3Source::Memory(mem) = src else {
+@@ -13898,15 +13887,10 @@
+                     self.asm.emit(0xD503_39BF);
+                 }
+                 let low = Self::xmm_home(dst);
+-                for (index, output, pair) in [(0, low, 0), (1, low, 1), (2, 0, 0), (3, 0, 1)] {
+-                    self.asm.emit(a64::dup_elem4s(2, 1, index));
+-                    self.asm.emit(a64::fmov_w_s(T0, 2));
+-                    self.asm.emit(a64::sxtw(T0, T0));
+-                    self.asm.emit(a64::fmov_d_x(3, T0));
+-                    self.asm.emit(a64::ins_d(output, 3, pair));
+-                }
++                self.asm.emit(a64::sshll2d(low, 1));
++                self.asm.emit(a64::sshll2d2(5, 1));
+                 self.xmm_mark_dirty(dst);
+-                self.vex_store_hi(0, dst);
++                self.vex_store_hi(5, dst);
+             }
+         }
+     }

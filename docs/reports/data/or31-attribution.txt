@@ -1,0 +1,34 @@
+start=0x4e978e hint=0 len=64 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x0000 invalidations=33 dirty_saves=18 ensure_loads=11 inner_pairs=5
+  cause=fp_arith events=1 valid_or=0x0006 dirty_or=0x0006 masks=[0006/0006x1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=28 valid_or=0x001f dirty_or=0x001f masks=[0000/0000x22,0002/0002x1,0011/0011x1,0012/0012x1,0014/0014x1,001f/001ex1,001f/001fx1] saves=16 pairs=4 reloads=2 dirty_reloads=2 overwritten=0x001f unknown_overwrites=0 uncertain_reloads=0
+  cause=other_non_sse events=4 valid_or=0x0000 dirty_or=0x0000 masks=[0000/0000x4] saves=0 pairs=0 reloads=0 dirty_reloads=0 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+start=0x4e978e hint=1 len=64 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x0000 invalidations=33 dirty_saves=18 ensure_loads=11 inner_pairs=5
+  cause=fp_arith events=1 valid_or=0x0006 dirty_or=0x0006 masks=[0006/0006x1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=28 valid_or=0x001f dirty_or=0x001f masks=[0000/0000x22,0002/0002x1,0011/0011x1,0012/0012x1,0014/0014x1,001f/001ex1,001f/001fx1] saves=16 pairs=4 reloads=2 dirty_reloads=2 overwritten=0x001f unknown_overwrites=0 uncertain_reloads=0
+  cause=other_non_sse events=4 valid_or=0x0000 dirty_or=0x0000 masks=[0000/0000x4] saves=0 pairs=0 reloads=0 dirty_reloads=0 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+start=0x4e988b hint=0 len=64 exit_valid=0x0008 exit_dirty=0x0008 ctx_load=0x0000 invalidations=34 dirty_saves=32 ensure_loads=21 inner_pairs=7
+  cause=fp_arith events=2 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx2] saves=4 pairs=2 reloads=3 dirty_reloads=3 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=32 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x21,0004/0004x2,001f/001dx1,0021/0021x1,0022/0022x1,0024/0024x2,0028/0028x2,003d/003dx1,003e/003ex1] saves=28 pairs=5 reloads=4 dirty_reloads=4 overwritten=0x003e unknown_overwrites=0 uncertain_reloads=0
+start=0x4e988b hint=1 len=64 exit_valid=0x0008 exit_dirty=0x0008 ctx_load=0x0000 invalidations=34 dirty_saves=32 ensure_loads=21 inner_pairs=7
+  cause=fp_arith events=2 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx2] saves=4 pairs=2 reloads=3 dirty_reloads=3 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=32 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x21,0004/0004x2,001f/001dx1,0021/0021x1,0022/0022x1,0024/0024x2,0028/0028x2,003d/003dx1,003e/003ex1] saves=28 pairs=5 reloads=4 dirty_reloads=4 overwritten=0x003e unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9988 hint=0 len=64 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x000f invalidations=27 dirty_saves=22 ensure_loads=16 inner_pairs=6
+  cause=fp_arith events=1 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=26 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x19,0004/0004x1,001f/001dx1,001f/001ex1,0021/0021x1,0024/0024x1,0028/0028x1,003d/003dx1] saves=20 pairs=5 reloads=2 dirty_reloads=2 overwritten=0x003f unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9988 hint=1 len=64 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x000f invalidations=27 dirty_saves=22 ensure_loads=16 inner_pairs=6
+  cause=fp_arith events=1 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=26 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x19,0004/0004x1,001f/001dx1,001f/001ex1,0021/0021x1,0024/0024x1,0028/0028x1,003d/003dx1] saves=20 pairs=5 reloads=2 dirty_reloads=2 overwritten=0x003f unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9a86 hint=0 len=64 exit_valid=0x000c exit_dirty=0x000c ctx_load=0x0000 invalidations=35 dirty_saves=30 ensure_loads=20 inner_pairs=7
+  cause=fp_arith events=1 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=34 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x23,0004/0004x2,001f/001ex1,0021/0021x1,0022/0022x1,0024/0024x2,0028/0028x2,003d/003dx1,003e/003ex1] saves=28 pairs=6 reloads=4 dirty_reloads=4 overwritten=0x003d unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9a86 hint=1 len=64 exit_valid=0x000c exit_dirty=0x000c ctx_load=0x0000 invalidations=35 dirty_saves=30 ensure_loads=20 inner_pairs=7
+  cause=fp_arith events=1 valid_or=0x000c dirty_or=0x000c masks=[000c/000cx1] saves=2 pairs=1 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=34 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x23,0004/0004x2,001f/001ex1,0021/0021x1,0022/0022x1,0024/0024x2,0028/0028x2,003d/003dx1,003e/003ex1] saves=28 pairs=6 reloads=4 dirty_reloads=4 overwritten=0x003d unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9b83 hint=0 len=63 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x0000 invalidations=24 dirty_saves=22 ensure_loads=16 inner_pairs=6
+  cause=fp_arith events=2 valid_or=0x000a dirty_or=0x000a masks=[0000/0000x1,000a/000ax1] saves=2 pairs=0 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=20 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x14,0002/0002x1,0021/0021x1,0022/0022x1,0028/0028x1,003b/003bx1,003f/003cx1] saves=16 pairs=4 reloads=2 dirty_reloads=2 overwritten=0x003b unknown_overwrites=0 uncertain_reloads=0
+  cause=other_non_sse events=2 valid_or=0x001f dirty_or=0x001b masks=[0000/0000x1,001f/001bx1] saves=4 pairs=2 reloads=0 dirty_reloads=0 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+start=0x4e9b83 hint=1 len=63 exit_valid=0x0000 exit_dirty=0x0000 ctx_load=0x0000 invalidations=24 dirty_saves=22 ensure_loads=16 inner_pairs=6
+  cause=fp_arith events=2 valid_or=0x000a dirty_or=0x000a masks=[0000/0000x1,000a/000ax1] saves=2 pairs=0 reloads=2 dirty_reloads=2 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0
+  cause=movups_load events=20 valid_or=0x003f dirty_or=0x003f masks=[0000/0000x14,0002/0002x1,0021/0021x1,0022/0022x1,0028/0028x1,003b/003bx1,003f/003cx1] saves=16 pairs=4 reloads=2 dirty_reloads=2 overwritten=0x003b unknown_overwrites=0 uncertain_reloads=0
+  cause=other_non_sse events=2 valid_or=0x001f dirty_or=0x001b masks=[0000/0000x1,001f/001bx1] saves=4 pairs=2 reloads=0 dirty_reloads=0 overwritten=0x0000 unknown_overwrites=0 uncertain_reloads=0

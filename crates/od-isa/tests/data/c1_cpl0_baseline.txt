@@ -2,10 +2,16 @@
 # Written on G0 = ad625e3 (before any C1 change of src/) by `write_cpl0_baseline`; the machine of the sweep
 # has on-demand mapping ON (part of the frozen `machine()`). Variants: CPL0 x IOPL {0, 3} x CR4 {0x6f8, 0x6f8 & !DE}.
 # Updated for new-forms (da76ed8 plus reviewed fixes) for Windows TZCNT/LZCNT,
-# AES, SHA and PCLMULQDQ. Only VEX F16C is valid in this decoder.
+# AES, SHA and PCLMULQDQ. Only VEX F16C was valid in the original decoder.
+# 2026-12-26: added only the audited MOVBE groups relative to d6d50b5.
+# 2026-12-26: added the two audited 67-prefixed VEX C5 move-store forms, VMOVUPS and VMOVUPD;
+# both retain their CPL0 OSXSAVE #UD outcome before retirement.
+# A7.3: added FS/GS XSAVE and XRSTOR, FS/GS VMOVUPS and VMOVUPD stores, and
+# VZEROALL with FS, GS or 67. All 23 additions raise #UD with OSXSAVE clear.
+# d6d50b5 already had 160820 encodings after the two L=1 VMOVSD exclusions.
 # Line: group (map opcode [prefix set]) | encodings | FNV-1a 64 fold of the outcome digests; the encodings of
 # INTENTIONAL_ENCODINGS (c1_cpl0_baseline.rs) are excluded from both and counted in `# intentional`.
-# encodings 160822
+# encodings 161439
 # intentional 3493
 0F 00 [47]|28|ca9d18dd80c8ee24
 0F 00 [48]|18|8149881fb1c476db
@@ -214,15 +220,17 @@
 0F 33 [67]|1|6430ce37c73fea83
 0F 33 []|1|6430ce37c73fea83
 0F 34 []|1|6d0150d308fe7516
-0F 38 [47]|5|390f05b404ca8222
-0F 38 [48]|5|851d1d3916839cd0
-0F 38 [4F]|5|390f05b404ca8222
-0F 38 [66 48]|11|44f857e8cce5ed38
-0F 38 [66]|11|36b5c36576d5c65c
-0F 38 [67]|5|851d1d3916839cd0
+0F 38 [47]|7|1e2159cf11f56145
+0F 38 [48]|7|8e066cc469e10b0c
+0F 38 [4F]|7|c4807ed60ef27544
+0F 38 [64]|2|636cad6a44bd8abd
+0F 38 [65]|2|566a02a8ef7cb58e
+0F 38 [66 48]|13|c443b313947bc8d4
+0F 38 [66]|13|2e74f2847e117f9c
+0F 38 [67]|7|23485b574048c85d
 0F 38 [F2 48]|2|e86a727632d5e6dd
 0F 38 [F2]|2|555639c5bb8be793
-0F 38 []|5|8d34da9e79d3e991
+0F 38 []|7|d245f803f10151c8
 0F 3A [47]|1|7dd674e61b82edd0
 0F 3A [48]|1|7dd674e61b82edd0
 0F 3A [4F]|1|7dd674e61b82edd0
@@ -1048,8 +1056,8 @@
 0F AE [47]|28|b618f045cba1b3be
 0F AE [48]|20|b80d7f80654ebad4
 0F AE [4F]|20|d5fd208e8f016c14
-0F AE [64]|16|3e8e300b2a606ff2
-0F AE [65]|16|0b21ec6b7317bed9
+0F AE [64]|24|db8eed4a34789362
+0F AE [65]|24|d6d4cf53a3418f29
 0F AE [67]|24|fe2714a546510653
 0F AE []|31|38317500eabeb397
 0F AF [47]|56|719500740082fdeb
@@ -1749,10 +1757,28 @@
 0F38 DE [66]|56|9218f8881c48cc21
 0F38 DF [66 48]|56|17d2eeef927c38c0
 0F38 DF [66]|56|b0a02178741a9f51
+0F38 F0 [47]|32|c719010b79c67870
+0F38 F0 [48]|32|484c7abf2ecbe313
+0F38 F0 [4F]|32|5ebfde498ddb5e9a
+0F38 F0 [64]|32|586d545be3aa46d3
+0F38 F0 [65]|32|586d545be3aa46d3
+0F38 F0 [66 48]|32|3fde7e8cdc9525f8
+0F38 F0 [66]|32|ff20b1b233b1c915
+0F38 F0 [67]|32|586d545be3aa46d3
 0F38 F0 [F2 48]|56|3af5560d9360e3fb
 0F38 F0 [F2]|56|132e0459d8ef32cd
+0F38 F0 []|32|85183fe45c9fed53
+0F38 F1 [47]|32|bf4d193238a18f54
+0F38 F1 [48]|32|34a076343890c1fd
+0F38 F1 [4F]|32|99ca6a0cf9291f73
+0F38 F1 [64]|32|b19cb70cb35d1bcd
+0F38 F1 [65]|32|1470fb3ce5f7042d
+0F38 F1 [66 48]|32|6f52370eb29402e6
+0F38 F1 [66]|32|8c0671cbef527eb2
+0F38 F1 [67]|32|9401d70721cffa3f
 0F38 F1 [F2 48]|56|711c9562fec0e758
 0F38 F1 [F2]|56|c463706ef72075a8
+0F38 F1 []|32|2530c62c35e01cdb
 0F3A 08 [66 48]|56|38e3689368d8b6bd
 0F3A 08 [66]|56|7a2cfb0f56bd4c3f
 0F3A 09 [66 48]|56|45ac9ba536b48e95
@@ -3397,6 +3423,9 @@ P C2 []|56|4c36d453f362a975
 P C3 [66]|1|6430ce37c73fea83
 P C3 [F3]|1|6430ce37c73fea83
 P C3 []|1|6430ce37c73fea83
+P C5 [64]|3|2412e2c1c1aa27c3
+P C5 [65]|3|2412e2c1c1aa27c3
+P C5 [67]|3|2412e2c1c1aa27c3
 P C5 []|5|c0986a2c5a776b83
 P C6 [47]|7|99146ff330a4a454
 P C6 [48]|7|57317f6740851274

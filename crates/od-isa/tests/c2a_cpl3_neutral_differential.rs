@@ -35,9 +35,10 @@ const SUPPLEMENT: &str = concat!(
     "/tests/data/c2a_neutral_supplement.txt"
 );
 
-/// The `Neutral` variants of `cpl3_class` (517 on the code of slice C1, plan appendix A, extracted
-/// from `crates/od-isa/src/cpl3_class.rs`, the arms `=> Cpl3Class::Neutral`; 419 after the 98 of
-/// [`MOVED_TO_NOT_AT_CPL3`] left the class).
+/// The `Neutral` variants of `cpl3_class`, extracted from the arms
+/// `=> Cpl3Class::Neutral` in `crates/od-isa/src/cpl3_class.rs`. The C1 slice
+/// had 517 before 98 forms moved to [`MOVED_TO_NOT_AT_CPL3`]; the live list is
+/// kept in sync with the current classifier below.
 const NEUTRAL_VARIANTS: &[&str] = &[
     "AddFsLoad",
     "AddFsMem",
@@ -325,6 +326,7 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "MmxShiftImmediate",
     "MmxSsse3",
     "Mov",
+    "Movbe",
     "MovFsLoad",
     "MovFsLoadD",
     "MovFsLoadQ",
@@ -478,6 +480,7 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "RepMovs",
     "RepScas",
     "RepStos",
+    "Rdrand",
     "RepneCmps",
     "RepneCmpsWdqAddr32",
     "RepneCmpsbAddr32",
@@ -517,13 +520,24 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "SseFpArith",
     "SseFpMisc",
     "SseLogicPermute",
+    "VexExtractElement",
+    "VexExtractps",
     "VexFpArith",
     "VexFpMisc",
+    "VexGather",
+    "VexInsertElement",
+    "VexInsertps",
     "VexLogicPermute",
     "VexMove128",
     "VexMoveScalar",
     "VexMoveScalarStore",
+    "VexPextrd",
+    "VexPinsrd",
     "VexZeroUpper",
+    "Vpdpbusd",
+    "Vpdpbusds",
+    "Vpdpwssd",
+    "Vpdpwssds",
     "SseMovmsk",
     "Ssse3Int",
     "StackRegister",
@@ -625,7 +639,56 @@ const NARROW_FORMS: &[&[u8]] = &[
     // DS: XADD [RDI], EAX and the qword form (`XaddDsMem`).
     &[0x3e, 0x0f, 0xc1, 0x07],
     &[0x3e, 0x48, 0x0f, 0xc1, 0x07],
+    // VEX.L=0 VMOVSD load and store with memory r/m; their L=1 variants are refused.
+    &[0xc5, 0x7b, 0x10, 0x11],
+    &[0xc5, 0xfb, 0x11, 0x11],
+    // VEX.128 VGATHERDPS xmm0, [rax+xmm2], xmm1 (VSIB index xmm2).
+    &[0xc4, 0xe2, 0x71, 0x92, 0x04, 0x10],
+    // VEX.128 element insert/extract forms, including WIG byte/word and W-selected qword.
+    &[0xc4, 0xe3, 0x71, 0x20, 0xc1, 0x03], // VPINSRB
+    &[0xc4, 0xe3, 0x79, 0x14, 0xc1, 0x03], // VPEXTRB
+    &[0xc5, 0xf1, 0xc4, 0xc1, 0x03],       // VPINSRW
+    &[0xc4, 0xe3, 0x71, 0x22, 0xc1, 0x03], // VPINSRD
+    &[0xc4, 0xe3, 0xf1, 0x22, 0xc1, 0x03], // VPINSRQ
+    &[0xc4, 0xe3, 0x79, 0x16, 0xc1, 0x03], // VPEXTRD
+    &[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 0x03], // VPEXTRQ
+    &[0xc4, 0xe3, 0x79, 0x15, 0xc1, 0x03], // VPEXTRW map-3
+    &[0xc5, 0xf9, 0xc5, 0xc1, 0x03],       // VPEXTRW register-only alias
+    &[0xc4, 0x41, 0x79, 0xc5, 0xc1, 0x03], // VPEXTRW extended register-only alias
+    &[0xc4, 0xe3, 0x71, 0x21, 0xc1, 0x93], // VINSERTPS
+    &[0xc4, 0xe3, 0x79, 0x17, 0xc1, 0x03], // VEXTRACTPS
+    // AVX-VNNI VEX.128 byte and word dot products, all with valid pp=66/W=0.
+    &[0xc4, 0xe2, 0x71, 0x50, 0xc2], // VPDPBUSD
+    &[0xc4, 0xe2, 0x71, 0x51, 0xc2], // VPDPBUSDS
+    &[0xc4, 0xe2, 0x71, 0x52, 0xc2], // VPDPWSSD
+    &[0xc4, 0xe2, 0x71, 0x53, 0xc2], // VPDPWSSDS
 ];
+
+#[test]
+fn vex_scalar_memory_moves_reject_l1_and_execute_l0() {
+    use od_isa::long_decode::{DecodeError, Operation};
+
+    for bytes in [&[0xc5, 0x7f, 0x10, 0x11][..], &[0xc5, 0xff, 0x11, 0x11][..]] {
+        assert!(
+            matches!(decode(bytes), Err(DecodeError::Unsupported { .. })),
+            "L=1 scalar form must remain refused: {:02x?}",
+            bytes
+        );
+    }
+
+    let store = [0xc5, 0xfb, 0x11, 0x11];
+    let instruction = decode(&store).expect("L=0 VMOVSD memory store decodes");
+    assert!(matches!(
+        instruction.operation,
+        Operation::VexMoveScalarStore { .. }
+    ));
+    assert_eq!(cpl3_class(&instruction.operation), Cpl3Class::Neutral);
+    let (_, cpl0) = differences(&store, DIFF_INPUTS[0]);
+    assert!(
+        !unsupported(&cpl0),
+        "L=0 VMOVSD memory store must execute in the CPL0 set"
+    );
+}
 
 /// The result of one encoding: its variant, the differences on every input and whether the set
 /// executes it at CPL0 on some input (not `Unsupported`).
@@ -720,6 +783,10 @@ fn every_neutral_variant_is_covered() {
         (
             "Fyl2xp1",
             "the bounded FYL2XP1 admits |ST0| < 1 - sqrt(2)/2; no input holds such an ST0 (`x87_set`: fyl2xp1_runs_at_cpl0_and_cpl3)",
+        ),
+        (
+            "Rdrand",
+            "the differential sweep uses a CPUID profile with CPUID.1.ECX[30] clear, so RDRAND returns Unsupported before retirement; `disabled_cpuid_rdrand_does_not_call_source_or_change_state` checks the gate and state preservation",
         ),
         (
             "VexFpArith",

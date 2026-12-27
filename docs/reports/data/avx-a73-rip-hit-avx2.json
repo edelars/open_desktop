@@ -1,0 +1,104 @@
+{
+  "elf_path": "../../geekbench/geekbench_avx2",
+  "elf_sha256": "237d0a6de07971dbed166f8173070fefa14aefb19c02d1890c10673b594e4c0d",
+  "load_bias": 93824990838784,
+  "output_path": "rip-hits.json",
+  "candidates": [
+    {
+      "elf_vaddr": 5256832,
+      "expected_bytes": "e80b9b0e00",
+      "form_tag": "call-avxvnni-predicate",
+      "symbol": "convolution_2d_prepare"
+    },
+    {
+      "elf_vaddr": 5256900,
+      "expected_bytes": "488d05256b3804",
+      "form_tag": "avxvnni-handler-vtable",
+      "symbol": "convolution_2d_prepare"
+    },
+    {
+      "elf_vaddr": 5256968,
+      "expected_bytes": "488d05716b3804",
+      "form_tag": "avx2-handler-vtable",
+      "symbol": "convolution_2d_prepare"
+    },
+    {
+      "elf_vaddr": 5277816,
+      "expected_bytes": "e883d00300",
+      "form_tag": "call-gemm-avxvnni",
+      "symbol": "AVXVNNI_WeightsHandler::execute_gemmlp_on_weights"
+    },
+    {
+      "elf_vaddr": 5527808,
+      "expected_bytes": "55",
+      "form_tag": "gemm-entry",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5528224,
+      "expected_bytes": "c4827d21641ae8",
+      "form_tag": "vpmovsxbd-m64",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5528663,
+      "expected_bytes": "c4627d58e0",
+      "form_tag": "vpbroadcastd-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5528955,
+      "expected_bytes": "c4e27540db",
+      "form_tag": "vpmulld-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5528975,
+      "expected_bytes": "c4e21d403c8b",
+      "form_tag": "vpmulld-m256",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5531507,
+      "expected_bytes": "c4421d51ce",
+      "form_tag": "vpdpbusds-first-loop",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532293,
+      "expected_bytes": "c4421551cf",
+      "form_tag": "vpdpbusds-second-loop",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532688,
+      "expected_bytes": "c4e27d251c8a",
+      "form_tag": "vpmovsxdq-m128",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532712,
+      "expected_bytes": "c4e25528db",
+      "form_tag": "vpmuldq-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532737,
+      "expected_bytes": "c4e36546ec31",
+      "form_tag": "vperm2i128-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532748,
+      "expected_bytes": "c4e36538dc01",
+      "form_tag": "vinserti128-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    },
+    {
+      "elf_vaddr": 5532764,
+      "expected_bytes": "c4e26d47e6",
+      "form_tag": "vpsllvd-reg",
+      "symbol": "gemmNT_lowp_avxvnni"
+    }
+  ]
+}

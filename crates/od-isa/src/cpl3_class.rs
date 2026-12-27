@@ -177,6 +177,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         // which the CR4 policy keeps; `const _` with `CR4_CET` in `execute.rs` breaks the build when CET is admitted, and then
         // `CetNop`, `Endbr64Nop`, `RdsspqRax` move to `Cr4Gated`).
         Operation::Cpuid
+        | Operation::Rdrand { .. }
         | Operation::ClearDirectionFlag
         | Operation::SetDirectionFlag
         | Operation::MovImmediate { .. }
@@ -608,13 +609,18 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
+        | Operation::VexGather { .. }
         | Operation::VexPinsrd { .. }
+        | Operation::VexInsertElement { .. }
+        | Operation::VexInsertps { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
         | Operation::Vpdpbusd { .. }
         | Operation::Vpdpbusds { .. }
+        | Operation::Vpdpwssd { .. }
+        | Operation::Vpdpwssds { .. }
         | Operation::F16c { .. }
         | Operation::Sha { .. }
         | Operation::Evex { .. }
@@ -625,7 +631,8 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::SseLogicPermute { .. }
         | Operation::SseMovmsk { .. }
         | Operation::Popcnt { .. }
-        | Operation::Crc32 { .. } => Cpl3Class::Neutral,
+        | Operation::Crc32 { .. }
+        | Operation::Movbe { .. } => Cpl3Class::Neutral,
         // Neutral (Vol. 3A §5.6.1: explicit accesses with the privilege of the context, implicit
         // descriptor-table accesses as supervisor) — MMX.
         Operation::MmxSsse3 { .. }
@@ -739,6 +746,8 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::X87 { .. }
         | Operation::X87Image { .. }
         | Operation::VexPextrd { .. }
+        | Operation::VexExtractElement { .. }
+        | Operation::VexExtractps { .. }
         | Operation::FnsaveMemory { .. } => Cpl3Class::Neutral,
     }
 }

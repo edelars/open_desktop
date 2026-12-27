@@ -1,0 +1,758 @@
+{
+  "purpose": "Local Debian CPL3 packed AVX2 loop only. Durations use host COM1 receipt times, not guest time. First and warm refer to successive calls to the same guest function in one boot.",
+  "cpu": "Apple M3 Max",
+  "host_ram_gib": 36,
+  "os": "macOS 26.7.4",
+  "rustc": "1.99.0",
+  "build": "cargo build --offline --release -p od-runner",
+  "profile": "Jv versus Jp. Same guest and CPUID. Five new VEX.256 forms, nine instructions per iteration.",
+  "inputs_sha256": {
+    "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "guest_inputs": {
+      "esp.raw": "7bb6e8671e5ee8bbaa79770cb13c1e603905186d7be5e38945187ca2196041fe",
+      "init": "bcfa5c2c8fa077fd55052630f648024452215de36682e1e784cd195c9aa672ca",
+      "init.c": "3474d4c562e539d6e77ef28dc10754936ea537755a9100a91f7600a9cd5dc621",
+      "initrd.img": "f4c848d028e579f65a76d7e3f38aae4af15916f28724474a10d92541e5dbb622",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "runner_a": "21462aa114809ba1da9db0583c7543c40c02a49b5679c4f2865822f127b7081b",
+    "runner_b": "23fcced88a69312fbfea272918d08823a5e56a097bddcab28e358cd19087c570"
+  },
+  "driver_sha256": "e6aa68c6e251015c80395a952ac25ace039d4ac93520f3fdf021850c9ed5a60b",
+  "recipe_sha256": "d02f6606b10d3682cc41cdd1b37d285ca7c43a80cc5431af96791dcdbbeb30b6",
+  "vcpus": 4,
+  "workers": 1,
+  "affinity": 0,
+  "memory_order": "TSO",
+  "quantum_instructions": 65536,
+  "ram_mib": 2048,
+  "uid": 501,
+  "real_uid": 501,
+  "nice": -5,
+  "sleep_between_polls_s": 0.0005,
+  "boot": "Fresh boot per point, no RIP instrumentation. A=Jv, B=Jp. control3 is a separate baseline. Consecutive AB or BA are pairs within the four balanced series.",
+  "phases_same_rip": true,
+  "markers": [
+    "PACKED phase=first begin",
+    "PACKED phase=first end",
+    "PACKED phase=warm begin",
+    "PACKED phase=warm end",
+    "PACKED result phase=first hash=0x5e4da10ed4828a06",
+    "PACKED result phase=warm hash=0x5e4da10ed4828a06",
+    "PACKED PASS"
+  ],
+  "rows": [
+    {
+      "series": "control3",
+      "index": 1,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7504462919896469,
+        6.971231042058207,
+        6.971231042058207,
+        12.189683584030718,
+        12.190477209049277,
+        12.190477209049277,
+        12.190477209049277
+      ],
+      "console_sha256": "a686c2ee6636ecbdc89370e611825bd060b291f19ec14db5aa30a276ca0ac060",
+      "peak_rss_bytes": 2490515456,
+      "boot_wall_seconds": 12.235450959065929,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.22078475006856,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3590698753,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.2184525419725105
+    },
+    {
+      "series": "control3",
+      "index": 2,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.8454378750175238,
+        7.15631883405149,
+        7.15631883405149,
+        12.38732554204762,
+        12.388107584090903,
+        12.388107584090903,
+        12.388107584090903
+      ],
+      "console_sha256": "8e7cc0e39983697ef684c8a4c672e2d23aa8beba62906054c4bcb1b1004fa49f",
+      "peak_rss_bytes": 2477834240,
+      "boot_wall_seconds": 12.433975334046409,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.310880959033966,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3308431321,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.23100670799613
+    },
+    {
+      "series": "control3",
+      "index": 3,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7092780839884654,
+        6.8481556250480935,
+        6.8481556250480935,
+        11.959549749968573,
+        11.959549749968573,
+        11.959549749968573,
+        11.959549749968573
+      ],
+      "console_sha256": "dd9422b8798d5774dce586a91d90b913e1a96dc4d04d0b625368e88240cafe09",
+      "peak_rss_bytes": 2486534144,
+      "boot_wall_seconds": 11.999293833971024,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.138877541059628,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3564403498,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.11139412492048
+    },
+    {
+      "series": "abba1",
+      "index": 1,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.6757075419882312,
+        6.872611750033684,
+        6.872611750033684,
+        12.1339549170807,
+        12.1339549170807,
+        12.1339549170807,
+        12.1339549170807
+      ],
+      "console_sha256": "1c0dbf10aa314d2764706ca82aeac2472fb49a27f0b1936e69f69824dd36f9cb",
+      "peak_rss_bytes": 2474688512,
+      "boot_wall_seconds": 12.200833834009245,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.196904208045453,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3507655848,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.261343167047016
+    },
+    {
+      "series": "abba1",
+      "index": 2,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.737569999997504,
+        1.7554797499906272,
+        1.7554797499906272,
+        1.7733749590115622,
+        1.7733749590115622,
+        1.7733749590115622,
+        1.7733749590115622
+      ],
+      "console_sha256": "673b1a363466bfc889fc2a2c886125565e6883191dab058a61a475b371bb3a9b",
+      "peak_rss_bytes": 2446753792,
+      "boot_wall_seconds": 1.8198698749765754,
+      "cpl3_retired": {
+        "0": 28606801,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.017909749993123114,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3315287392,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.017895209020935
+    },
+    {
+      "series": "abba1",
+      "index": 3,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.732809582957998,
+        1.7523350829724222,
+        1.7523350829724222,
+        1.7701963749714196,
+        1.7701963749714196,
+        1.7701963749714196,
+        1.7709856249857694
+      ],
+      "console_sha256": "a5feb0f9fee74e8e6edfb0ce2d80472483deb29173b0f54dcc6cba09695e9726",
+      "peak_rss_bytes": 2502295552,
+      "boot_wall_seconds": 1.812502000015229,
+      "cpl3_retired": {
+        "0": 28606801,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.019525500014424324,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3324800045,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.01786129199899733
+    },
+    {
+      "series": "abba1",
+      "index": 4,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.769868916948326,
+        7.207279541995376,
+        7.207279541995376,
+        12.66940270899795,
+        12.670193542027846,
+        12.670193542027846,
+        12.670193542027846
+      ],
+      "console_sha256": "65e33e735f6ec2383ce4b02ca2b0aead6000d148886ac8fba70e405c86259eb2",
+      "peak_rss_bytes": 2493628416,
+      "boot_wall_seconds": 12.751380999921821,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.43741062504705,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3336740702,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.462123167002574
+    },
+    {
+      "series": "baab1",
+      "index": 1,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.7807759999996051,
+        1.7981900830054656,
+        1.7990013749804348,
+        1.8157076659845188,
+        1.816515582962893,
+        1.816515582962893,
+        1.816515582962893
+      ],
+      "console_sha256": "f721f1cb260a6073bfcfe999003643b3249d1e08e0a40dfe20ef81843f689ca3",
+      "peak_rss_bytes": 2503278592,
+      "boot_wall_seconds": 1.8838865000288934,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 0.017414083005860448,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3335173393,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.01670629100408405
+    },
+    {
+      "series": "baab1",
+      "index": 2,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.834504208061844,
+        7.221096875029616,
+        7.221096875029616,
+        12.478803250007331,
+        12.478803250007331,
+        12.479583999956958,
+        12.479583999956958
+      ],
+      "console_sha256": "c49a1ff7a4f254a916ebadc484d590f9256f804e0aad74a4bb38db04c26b22b0",
+      "peak_rss_bytes": 2505768960,
+      "boot_wall_seconds": 12.532644249964505,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.386592666967772,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3537340238,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.257706374977715
+    },
+    {
+      "series": "baab1",
+      "index": 3,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7145394169492647,
+        6.998781792004593,
+        6.998781792004593,
+        12.219098708010279,
+        12.219878374948166,
+        12.219878374948166,
+        12.219878374948166
+      ],
+      "console_sha256": "9ec13950dc1a20798b9558aff72b9ce654166c6c537d07f8364922614740ef71",
+      "peak_rss_bytes": 2506440704,
+      "boot_wall_seconds": 12.262512957910076,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 5.284242375055328,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3530932047,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.220316916005686
+    },
+    {
+      "series": "baab1",
+      "index": 4,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.6353625829797238,
+        1.653994166990742,
+        1.653994166990742,
+        1.671829832950607,
+        1.6726074169855565,
+        1.6726074169855565,
+        1.6726074169855565
+      ],
+      "console_sha256": "70230744de78c61f1a5fcd656354423edf658894cdfd969db5cdd452fbd87518",
+      "peak_rss_bytes": 2490302464,
+      "boot_wall_seconds": 1.7153158750152215,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 0.018631584011018276,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3293034133,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.017835665959864855
+    },
+    {
+      "series": "abba2",
+      "index": 1,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7183763339417055,
+        6.983707124949433,
+        6.983707124949433,
+        12.182707624975592,
+        12.182707624975592,
+        12.182707624975592,
+        12.182707624975592
+      ],
+      "console_sha256": "0db1944a2b12f6d8d3008cc728e1d1fcad9de4ed41e54537b8953ae579118394",
+      "peak_rss_bytes": 2515566592,
+      "boot_wall_seconds": 12.226192499976605,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.265330791007727,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3317376706,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.199000500026159
+    },
+    {
+      "series": "abba2",
+      "index": 2,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.6387397920479998,
+        1.6573647500481457,
+        1.6573647500481457,
+        1.6752333330223337,
+        1.6760133750503883,
+        1.6760133750503883,
+        1.6760133750503883
+      ],
+      "console_sha256": "a4685ceaa6c0dd517bbf90e99ce7162b5e1984ebe575ed7b32cdcdefc63e1ad3",
+      "peak_rss_bytes": 2489434112,
+      "boot_wall_seconds": 1.7205283329822123,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.018624958000145853,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3377312930,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.01786858297418803
+    },
+    {
+      "series": "abba2",
+      "index": 3,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.6638213329715654,
+        1.6824377910234034,
+        1.6824377910234034,
+        1.7003120830049738,
+        1.7003120830049738,
+        1.7011010829592124,
+        1.7011010829592124
+      ],
+      "console_sha256": "da6c5a8c5dc7d5b2848c98f11188c6ddec4a1201bb4403d000ea522f896d61c9",
+      "peak_rss_bytes": 2488958976,
+      "boot_wall_seconds": 1.7430965410312638,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.01861645805183798,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3365613990,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.017874291981570423
+    },
+    {
+      "series": "abba2",
+      "index": 4,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7669082920765504,
+        6.971744125010446,
+        6.971744125010446,
+        12.188632334000431,
+        12.188632334000431,
+        12.189416459063068,
+        12.189416459063068
+      ],
+      "console_sha256": "3e830ee0037ac00bd141c1f1ac09c08ee2ac4a33130f0808d7a0fced919b1680",
+      "peak_rss_bytes": 2485190656,
+      "boot_wall_seconds": 12.232759042060934,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 86,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 5.204835832933895,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3519989853,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.216888208989985
+    },
+    {
+      "series": "baab2",
+      "index": 1,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.7422321670455858,
+        1.7606000830419362,
+        1.7606000830419362,
+        1.7792583749396726,
+        1.7792583749396726,
+        1.780040125013329,
+        1.780040125013329
+      ],
+      "console_sha256": "6d7a47e4b41311d9a574f355209a45583216175a58b6777205871a30ac757fa5",
+      "peak_rss_bytes": 2480898048,
+      "boot_wall_seconds": 1.8233233749633655,
+      "cpl3_retired": {
+        "0": 28606801,
+        "1": 0,
+        "2": 0,
+        "3": 0
+      },
+      "first_seconds": 0.018367915996350348,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3467587249,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.01865829189773649
+    },
+    {
+      "series": "baab2",
+      "index": 2,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7646876249928027,
+        6.92577808292117,
+        6.92577808292117,
+        12.144995332928374,
+        12.144995332928374,
+        12.1457786669489,
+        12.1457786669489
+      ],
+      "console_sha256": "8955730fb36a9f996689ffaac47e928d4bd845b1c23197408b7707f6ea0bbf81",
+      "peak_rss_bytes": 2484879360,
+      "boot_wall_seconds": 12.204918499919586,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.161090457928367,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3322894729,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.219217250007205
+    },
+    {
+      "series": "baab2",
+      "index": 3,
+      "build": "Jv",
+      "receipt_seconds": [
+        1.7526551249902695,
+        7.011486624949612,
+        7.011486624949612,
+        12.29297516704537,
+        12.293759500025772,
+        12.293759500025772,
+        12.293759500025772
+      ],
+      "console_sha256": "7e2880c78abb926d061b4493e51a9f1746d8cf766ddef83581ef05b749d4c515",
+      "peak_rss_bytes": 2501312512,
+      "boot_wall_seconds": 12.352196124964394,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 86,
+        "3": 0
+      },
+      "first_seconds": 5.258831499959342,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3538983342,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 5.281488542095758
+    },
+    {
+      "series": "baab2",
+      "index": 4,
+      "build": "Jp",
+      "receipt_seconds": [
+        1.9476346250157803,
+        1.967067415942438,
+        1.967067415942438,
+        1.985786332981661,
+        1.985786332981661,
+        1.9866034159203991,
+        1.9866034159203991
+      ],
+      "console_sha256": "11991bb6d96df065aa7dc62fa9f4b1f548c0c5aaeeb891a074f5ef05e3c9125c",
+      "peak_rss_bytes": 2455322624,
+      "boot_wall_seconds": 2.0684464579680935,
+      "cpl3_retired": {
+        "0": 28606715,
+        "1": 0,
+        "2": 0,
+        "3": 86
+      },
+      "first_seconds": 0.019432790926657617,
+      "loop_iterations_per_phase": 1300000,
+      "online_cpus": 4,
+      "packed_forms_per_phase": 11700000,
+      "retired": 3487095139,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "warm_seconds": 0.018718917039223015
+    }
+  ],
+  "summary": {
+    "first_seconds": {
+      "control": [
+        5.22078475006856,
+        5.310880959033966,
+        5.138877541059628
+      ],
+      "Jv": {
+        "min": 5.161090457928367,
+        "median": 5.262081145483535,
+        "max": 5.43741062504705
+      },
+      "Jp": {
+        "min": 0.017414083005860448,
+        "median": 0.018620708025991917,
+        "max": 0.019525500014424324
+      },
+      "median_change_percent": -99.64613415279668,
+      "paired_change_percent": [
+        -99.65537656119587,
+        -99.64090444219016,
+        -99.67671431492029,
+        -99.6474123878388,
+        -99.64627183477334,
+        -99.64232381866799,
+        -99.64410784608253,
+        -99.63047321583116
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    },
+    "warm_seconds": {
+      "control": [
+        5.2184525419725105,
+        5.23100670799613,
+        5.11139412492048
+      ],
+      "Jv": {
+        "min": 5.199000500026159,
+        "median": 5.239011645491701,
+        "max": 5.462123167002574
+      },
+      "Jp": {
+        "min": 0.01670629100408405,
+        "median": 0.017871437477879226,
+        "max": 0.018718917039223015
+      },
+      "median_change_percent": -99.65887769130542,
+      "paired_change_percent": [
+        -99.65987375366396,
+        -99.67299726767605,
+        -99.68225135044452,
+        -99.65834131822189,
+        -99.65630734264984,
+        -99.65737636565092,
+        -99.64250785119721,
+        -99.6455749758799
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    },
+    "peak_rss_bytes": {
+      "control": [
+        2490515456,
+        2477834240,
+        2486534144
+      ],
+      "Jv": {
+        "min": 2474688512,
+        "median": 2497470464.0,
+        "max": 2515566592
+      },
+      "Jp": {
+        "min": 2446753792,
+        "median": 2489196544.0,
+        "max": 2503278592
+      },
+      "median_change_percent": -0.331292006022299,
+      "paired_change_percent": [
+        -1.1288176214720311,
+        0.3475712718217597,
+        -0.09938537988753761,
+        -0.643870807485897,
+        -1.038830778048431,
+        0.1516310223886501,
+        -0.1602215408960538,
+        -1.8386302303036655
+      ],
+      "paired_wins": 6,
+      "below_best_baseline": 2
+    },
+    "boot_wall_seconds": {
+      "control": [
+        12.235450959065929,
+        12.433975334046409,
+        11.999293833971024
+      ],
+      "Jv": {
+        "min": 12.200833834009245,
+        "median": 12.247635999985505,
+        "max": 12.751380999921821
+      },
+      "Jp": {
+        "min": 1.7153158750152215,
+        "median": 1.8161859374959022,
+        "max": 2.0684464579680935
+      },
+      "median_change_percent": -85.17113067780548,
+      "paired_change_percent": [
+        -85.08405327262327,
+        -85.78583762789033,
+        -84.96816424008662,
+        -86.01170999041646,
+        -85.92752131961358,
+        -85.75058549720609,
+        -85.06074927927313,
+        -83.25442344792711
+      ],
+      "paired_wins": 8,
+      "below_best_baseline": 8
+    }
+  }
+}

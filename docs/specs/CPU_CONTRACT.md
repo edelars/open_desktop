@@ -33346,18 +33346,21 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 | `0` | EAX = `0xD` (максимальный базовый лист; до S7-32, срез O — 1, срез O поднял до 6, TURBO_AVX A5 — до 0xD ради листа 0xD XSAVE); EBX/EDX/ECX = `Genu`/`ineI`/`ntel` (`0x756E6547`, `0x49656E69`, `0x6C65746E`) | срез O: наименьший максимум, при котором действителен лист 6 (ARAT), [раздел ниже](#s7-32-срез-o--максимальный-базовый-лист-6-и-листы-26-windows-профиля-issue-703); TURBO_AVX A5: 0xD для листа 0xD; до среза O — как у Linux-цели; порядок регистров — SDM |
 | `1` EAX | `0x000906C0` (family 6, model `0x9C`, stepping 0, type 0) | ADR-0013, UCODE 06-9c-00; раскладка по SDM; `/proc/cpuinfo` внешнего образца (OpenBenchmarking) подтверждает family 6, model 156, stepping 0 |
 | `1` EBX | `0x800` (по vCPU — `query_for_vcpu`, S6-18a: логические процессоры и APIC ID в EBX[23:16], APIC ID в EBX[31:24]) | S7-32, срез I: EBX[15:8] = 8 — размер строки `CLFLUSH` 8·8 = 64 байта (поле действительно при объявленном CLFSH; SDM Vol. 2A CPUID, EBX биты 15–08), индекс бренда 0; до среза I — `0x100` Linux-цели (поле 1 без смысла при CLFSH = 0); базовый ответ N = 1 оставляет HTT clear, а `query_for_vcpu` устанавливает его для Windows при N > 1 |
-| `1` ECX | `0x3E983203` | биты ниже; с TURBO_NEON_DIRECT N9 добавлены PCLMULQDQ [1], FMA [12], AES [25], F16C [29] (решение владельца 2026-12-11, Windows-профиль правится на месте; до N9 — `0x1C982201`, до TURBO_AVX A5 — `0x00982201`) |
+| `1` ECX | `0x3ED83203` | Шаблон с MOVBE [22] с 2026-12-26. При исполнении CPUID бит OSXSAVE [27] отражает CR4.OSXSAVE. При его нулевом значении гость читает `0x36D83203`. До MOVBE шаблон N9 равнялся `0x3E983203`. |
 | `1` EDX | `0x0789F3FD` | FPU, PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, MMX, FXSR, SSE, SSE2 — решение S7-32 от 2026-11-25 ([ADR-0013, дополнение S7-32](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-2026-11-25-весь-edx-целевой-таблицы)); DE, MCE, MTRR, MCA, CLFSH — S7-32, срез I, 2026-11-26 ([ADR-0013, дополнение «S7-32, срез I»](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-срез-i-2026-11-26-признаки-обязательные-для-ядра-windows); ядро требует маску `0x0789F3FD`, иначе bugcheck 0x5D); до среза I `0x0781A379`, до 2026-11-25 `0x00008340` (CX8, CMOV, PAE, APIC) |
 | `2` | EAX = `0x0000FF01`, EBX = ECX = EDX = 0 | срез O: AL = 01H, дескриптор FFH («use CPUID leaf 4»), остальные — нулевые (SDM Vol. 1, Table 21-11, 21-12) |
 | `3` | четыре нуля | срез O: серийного номера нет (Table 21-13: только Pentium III) |
 | `4` | по ECX: 0 — L1D `0x00000121`/`0x01C0003F`/`0x3F`/0; 1 — L1I `0x00000122`/`0x01C0003F`/`0x3F`/0; 2 — L2 `0x00000143`/`0x02C0003F`/`0x7FF`/0; 3 — L3 `0x00000163`/`0x03C0003F`/`0xFFF`/`0x6`; 4 и выше — нули (EAX/EBX/ECX/EDX). Для N > 1 vCPU (`query_for_vcpu`) EAX[31:26] = N − 1, EAX[25:14] = N − 1 у L2/L3, 0 у L1 (N ≤ 4, `MAX_VCPUS`; при N > 1 Windows также объявляет HTT, см. решение M1a-3 ниже) | срез O: кэши идентичности (Table 21-14), единственный лист, читающий ECX |
 | `5` | четыре нуля | срез O: MONITOR (`1` ECX[3]) не объявлен (Table 21-15) |
 | `6` | EAX = `0x4` (ARAT [2]), EBX = ECX = EDX = 0 | срез O, ISSUE-703 (Table 21-16; SDM Vol. 3A §13.5.4) |
+| `0xD, 0` | EAX = 7, EBX = 576 или 832, ECX = 832, EDX = 0 | Поддерживаются x87, SSE и YMM. При исполнении CPUID с включённым XCR0.YMM область занимает 832 байта, без него 576. Шаблон профиля описывает все три включённых компонента. Максимум в ECX от XCR0 не зависит. |
+| `0xD, 1` | четыре нуля | XSAVEOPT, XSAVEC, XGETBV(1) и XSAVES не объявлены. |
+| `0xD, 2` | EAX = 256, EBX = 576, ECX = EDX = 0 | Старшие половины 16 YMM в стандартной области XSAVE. См. [ISSUE-903](../KNOWN_ISSUES.md#issue-903). |
 | `0x80000000` | EAX = `0x80000008` | как у Linux-цели |
 | `0x80000001` | ECX = `0x121`, EDX = `0x20100800`, EAX = EBX = 0 | EDX: SYSCALL [11], NX [20], LM [29] — решение S7-32 от 2026-11-25 (S4-10 принят 2026-11-21); до него EDX = 0; EAX в SDM зарезервирован |
 | `0x80000002..4` | `Intel(R) Celeron(R) N5105 @ 2.00GHz`, добито нулями до 48 байт | ADR-0013; строка подтверждена только внешним `/proc/cpuinfo` (OpenBenchmarking) и страницей Intel ARK (имя и базовая частота 2.00 GHz); строки физического экземпляра нет |
 | `0x80000008` | EAX = `0x3024` (48 бит линейного, 36 бит физического) | как у Linux-цели; значение у настоящего N5105 не сверено (первоисточника нет), совпадает с моделью памяти платы |
-| `7` | подлист 0 возвращает EAX = 1, EBX = 0x20000108 (BMI1, BMI2, SHA), ECX = EDX = 0. Подлист 1 возвращает только EAX[4] (AVX-VNNI). Подлисты выше 1 возвращают нули | TURBO_NEON_DIRECT N9 (2026-12-11): семейства N1/N5/N7, OSPKE не объявлен |
+| `7` | Подлист 0 возвращает EAX = 1, EBX = 0x20000128 (BMI1, AVX2, BMI2, SHA), ECX = EDX = 0. Подлист 1 возвращает EAX = 0x10 (AVX-VNNI), EBX = ECX = EDX = 0. Начиная с подлиста 2 возвращаются нули. | [Решение для ручной проверки Windows](../decisions/ADR-0013-windows-cpu-profile.md#a74-windows). OSPKE, AVX-VNNI-INT8 и AVX-VNNI-INT16 не объявлены. |
 | прочие | четыре нуля при любом ECX (листы `0xB`, `0x15` и любой выше максимального базового, `0x80000007` — инвариантного TSC нет, `0x4000_0000` и выше — гипервизора нет, выше `0x80000008`); лист `0xD` определён TURBO_AVX A5; до среза O нулями были и листы 2–6 | ADR-0013, решения 3–5; отличие от SDM для листа выше максимального — раздел среза O |
 
 | Лист и бит | Функция | Владелец | Состояние | Проверка |
@@ -33367,13 +33370,16 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 | `1` ECX[13] | CX16 | S2-51 | объявлен | `cx16_cmpxchg16b_both_outcomes` |
 | `1` ECX[19] | SSE4_1 | S2-55 (срезы A, B) | объявлен | `sse4_1_pmulld` |
 | `1` ECX[20] | SSE4_2 | S2-56 (срезы A, B) | объявлен | `sse4_2_pcmpgtq_and_crc32` |
+| `1` ECX[22] | MOVBE | [A7.2e](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#a72e-20261226), Long64, обе стороны 16/32/64, память обязательна | объявлен независимо от AVX и OSXSAVE | [s2_56_movbe.rs](../../crates/od-isa/tests/s2_56_movbe.rs), [s2_57_cpuid_windows.rs](../../crates/od-isa/tests/s2_57_cpuid_windows.rs) |
 | `1` ECX[23] | POPCNT | S2-56 (срез A) | объявлен | `popcnt_counts_bits_and_sets_only_zf` |
 | `1` ECX[1] | PCLMULQDQ | TURBO_NEON_DIRECT N6 | объявлен с N9 (2026-12-11) | `pclmulqdq_decodes_assembler_bytes_and_ignores_unused_imm_bits`, семейство `pclmul` |
 | `1` ECX[12] | FMA | TURBO_NEON_DIRECT N2 | объявлен с N9 (2026-12-11) | семейство `fma` |
 | `1` ECX[25] | AES | TURBO_NEON_DIRECT N4 | объявлен с N9 (2026-12-11) | семейства `aes`/`aesimc` |
 | `1` ECX[29] | F16C | TURBO_NEON_DIRECT N3 | объявлен с N9 (2026-12-11) | семейство `f16c` |
+| `1` ECX[30] | RDRAND | Long64, `0F C7 /6`, регистр 16/32/64, общий шаг с источником данных от платы | бит сброшен, включён только в [эксперименте K](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#rdrand-experiment-for-the-isa-check) | `rdrand_tests`, [проверка на четырёх vCPU](../reports/data/avx-a73-rdrand-probe.json) |
 | `80000001` ECX[5] | LZCNT | TURBO_NEON_DIRECT N1 | объявлен с N9 (2026-12-11) | семейство `tzcnt` |
-| `7.0` EBX[3], EBX[8], EBX[29] и `7.1` EAX[4] | BMI1, BMI2, SHA, AVX-VNNI | TURBO_NEON_DIRECT N1/N5/N7 | объявлены с N9 (2026-12-11) | семейства `bmi`, `sha`, `vnni` |
+| `7.0` EBX[3], EBX[8], EBX[29] | BMI1, BMI2, SHA | TURBO_NEON_DIRECT N1/N5 | объявлены с N9 (2026-12-11) | семейства `bmi`, `sha` |
+| `7.0` EBX[5] и `7.1` EAX[4] | AVX2 и AVX-VNNI | [A7.4](../decisions/ADR-0013-windows-cpu-profile.md#a74-windows) | объявлены вместе 2026-12-27 для проверки Windows | [проверка листов CPUID](../../crates/od-isa/tests/s2_57_cpuid_windows.rs), [границы проверки](../plans/TURBO_AVX.md#a74-windows) |
 | `80000001` ECX[0] | LAHF-SAHF | S2-52 | объявлен | `lahf_sahf_in_long64` |
 | `80000001` ECX[8] | PRFCHW | S2-53 | объявлен | `prefetchw_is_a_hint_without_fault` |
 | `1` EDX[8] | CX8 | S2-21i (`CMPXCHG8B`; приёмка S2-21 подтверждена владельцем 2026-11-21) | объявлен срезом C (подтверждено владельцем 2026-11-21) | `cx8_cmpxchg8b_both_outcomes_and_the_register_form_is_ud` |
@@ -33387,7 +33393,27 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 | `1` EDX[3], [13], [16] | PSE, PGE, PAT | задачи нет | объявлен решением S7-32 от 2026-11-25 (было: «не объявлены») | то же |
 | `80000001` EDX[11], [29] | SYSCALL, LM | S2-27, S2-24/S2-25: не приняты | объявлен решением S7-32 от 2026-11-25 (было: «не объявлены, блокеры (срез C)») | то же |
 | `1` EDX[2], [7], [12], [14], [19] | DE, MCE, MTRR, MCA, CLFSH | S7-32, срез I (CR4.DE/MCE и CR0.CD/NW в политике набора CPL0, MSR MTRR и MCA, `CLFLUSH` с W1, на CPL3 со среза I; EBX[15:8] = 8) | объявлены решением S7-32, срез I, 2026-11-26 (ядро требует маску `0x0789F3FD`, иначе bugcheck 0x5D; было: «не объявлены») | `every_declared_bit_is_set`, `mtrr_*`, `mca_*` (`s2_26_msr_windows.rs`), `s7_32_slice_i_*` (`cpl0_profile_set.rs`, `cpl3_profile_set.rs`) |
-| `1` ECX[3], [5], [26], [27], [28], [31] и др. | MONITOR, VMX, XSAVE, OSXSAVE, AVX, гипервизор | ADR-0013, решения 3 и 4; MONITOR/MWAIT не входят в S2-54 | не объявлены | то же; `windows_does_not_copy_the_linux_table_nor_declare_forbidden_bits` |
+| `1` ECX[26], [27], [28] | XSAVE, OSXSAVE, AVX | TURBO_AVX A5 | XSAVE и AVX объявлены с 2026-12-10, OSXSAVE отражает CR4.OSXSAVE | [проверка листов 1, 7, D и XGETBV](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#firmware-guest-probe-and-xsave-size) |
+| `1` ECX[3], [5], [31] | MONITOR, VMX, гипервизор | ADR-0013, решение 3 | не объявлены | `windows_does_not_copy_the_linux_table_nor_declare_forbidden_bits` |
+
+**Состояние AVX в профиле Windows, A7.3.** При включении и сбросе
+каждый vCPU получает XCR0=1, при INIT сохраняет прежнее значение
+([ADR-0013](../decisions/ADR-0013-windows-cpu-profile.md#a73-xcr0)).
+XSETBV принимает для XCR0 значения 1, 3 и 7. Для VEX SIMD нужны
+CR4.OSXSAVE и оба бита XCR0.SSE и XCR0.YMM, в том числе для XMM.
+Если они не установлены, процессор выдаёт #UD. Затем проверяется
+CR0.TS, при установленном бите возникает #NM до обращения к данным.
+CR0.EM и CR4.OSFXSR ограничивают старые формы SSE. Для VEX SIMD,
+включая VLDMXCSR и VSTMXCSR, эти два бита не вызывают #UD.
+[Проверка приоритета исключений](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#vex-and-legacy-sse-exception-conditions)
+различает обработчики #UD и #NM в обеих моделях памяти Turbo.
+
+Для XSAVE и XRSTOR используется [стандартный формат](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#architectural-checks-for-the-standard-xsave-area)
+с выравниванием 64 байта. Маска операции равна пересечению XCR0
+и EDX:EAX. XRSTOR инициализирует выбранный компонент при сброшенном
+бите XSTATE_BV. MXCSR загружается из памяти при выборе SSE или YMM
+независимо от XSTATE_BV. Частичное сохранение не изменяет биты
+невыбранных компонентов в заголовке. См. [ISSUE-908](../KNOWN_ISSUES.md#issue-908).
 
 Условие «принята» для S2-51…S2-56 по плану (S2-54, S2-57 п.1) — приёмка владельцем задачи; чекбоксы родителей S2-51…S2-56 открыты. **Отклонение от плана, подтверждено владельцем 2026-11-21 (вариант «1»):** 8 битов (SSE3, SSSE3, CX16, SSE4.1, SSE4.2, POPCNT, LAHF-SAHF, PRFCHW) объявлены ДО приёмки владельцем S2-51…S2-56 по решению координатора, на основании слияния реализованных и сверенных срезов в `stage8`. Это не приёмка владельцем; если владелец не подтвердит, объявленные биты откатываются. Следствие: профиль объявляет SSE3…SSE4.2 без SSE/SSE2 (EDX[25], [26]): это промежуточное состояние, а не набор x86-64-v2; Windows не должна запускаться на нём до объявления SSE/SSE2, CMOV, CX8, LM и остальных (PAE и APIC объявлены срезом S2-58, NX отложен до приёмки S4-10, см. ниже). *Обновление 2026-11-25 (S7-32):* SSE/SSE2, LM, NX и остальной EDX целевой таблицы объявлены решением S7-32 ([ADR-0013, дополнение S7-32](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-2026-11-25-весь-edx-целевой-таблицы)); профиль используется прогонами `--guest windows`.
 

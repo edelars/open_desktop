@@ -766,6 +766,41 @@ pub fn uzp1_4s(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E80_1800 | (rm << 16) | (rn << 5) | rd
 }
 
+/// `SMULL Vd.2D, Vn.2S, Vm.2S` (signed widening dword multiply).
+pub fn smull2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0EA0_C000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `USHL Vd.4S, Vn.4S, Vm.4S` (per-lane variable shift).
+pub fn ushl4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6EA0_4400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `SSHLL Vd.2D, Vn.2S, #0` (signed widening of the lower two dwords).
+pub fn sshll2d(rd: u32, rn: u32) -> u32 {
+    0x0F20_A400 | (rn << 5) | rd
+}
+
+/// `SSHLL2 Vd.2D, Vn.4S, #0` (signed widening of the upper two dwords).
+pub fn sshll2d2(rd: u32, rn: u32) -> u32 {
+    0x4F20_A400 | (rn << 5) | rd
+}
+
+/// `SSHLL Vd.8H, Vn.8B, #0` (signed widening of eight bytes).
+pub fn sshll8h(rd: u32, rn: u32) -> u32 {
+    0x0F08_A400 | (rn << 5) | rd
+}
+
+/// `SSHLL Vd.4S, Vn.4H, #0` (signed widening of the lower four halfwords).
+pub fn sshll4s(rd: u32, rn: u32) -> u32 {
+    0x0F10_A400 | (rn << 5) | rd
+}
+
+/// `SSHLL2 Vd.4S, Vn.8H, #0` (signed widening of the upper four halfwords).
+pub fn sshll2_4s(rd: u32, rn: u32) -> u32 {
+    0x4F10_A400 | (rn << 5) | rd
+}
+
 /// TURBO_EVEX E2: `SQADD Vd.4S, Vn.4S, Vm.4S` (signed saturating dword adds;
 /// VPDPBUSDS accumulation).
 pub fn sqadd4s(rd: u32, rn: u32, rm: u32) -> u32 {
@@ -1841,6 +1876,18 @@ mod tests {
             (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
             (cnt16b(0, 1), 0x4e205820, "cnt v0.16b, v1.16b"),
             (smull4s(0, 1, 2), 0x0e62c020, "smull v0.4s, v1.4h, v2.4h"),
+            (smull2d(5, 3, 4), 0x0ea4c065, "smull v5.2d, v3.2s, v4.2s"),
+            (ushl4s(5, 1, 4), 0x6ea44425, "ushl v5.4s, v1.4s, v4.4s"),
+            (sshll2d(5, 1), 0x0f20a425, "sshll v5.2d, v1.2s, #0"),
+            (sshll2d2(5, 1), 0x4f20a425, "sshll2 v5.2d, v1.4s, #0"),
+            (sshll8h(1, 1), 0x0f08a421, "sshll v1.8h, v1.8b, #0"),
+            (sshll4s(2, 1), 0x0f10a422, "sshll v2.4s, v1.4h, #0"),
+            (sshll2_4s(5, 1), 0x4f10a425, "sshll2 v5.4s, v1.8h, #0"),
+            (
+                vec3(VecOp::Mul, 2, 5, 3, 4),
+                0x4ea49c65,
+                "mul v5.4s, v3.4s, v4.4s",
+            ),
             (uzp1_4s(0, 1, 2), 0x4e821820, "uzp1 v0.4s, v1.4s, v2.4s"),
             (sqadd4s(0, 1, 2), 0x4ea20c20, "sqadd v0.4s, v1.4s, v2.4s"),
             (uaddlp2d(0, 1), 0x6ea02820, "uaddlp v0.2d, v1.4s"),

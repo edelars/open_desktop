@@ -1,0 +1,114 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -34048,3 +34048,111 @@
+         }
+     }
+ }
++fn xmm_internal_invalidate_program(destinations: &[u8], target: u64, halt: bool) -> (Vec<u8>, u64) {
++    let mut asm = Asm::new(CODE);
++    for (index, &xmm) in destinations.iter().enumerate() {
++        let source = 4 + index as u8;
++        if xmm >= 8 {
++            asm.raw(&[0x44]); // REX.R extends the destination XMM register.
++        }
++        asm.raw(&[0x0F, 0x28, 0xC0 | ((xmm & 7) << 3) | source]); // MOVAPS dst,src
++    }
++    asm.mov_imm(RDI, target);
++    let stored_xmm = destinations[0];
++    let fault_rip = asm.pc();
++    if stored_xmm >= 8 {
++        asm.raw(&[0x44]); // REX.R extends the MOVUPS source XMM register.
++    }
++    asm.raw(&[0x0F, 0x11, ((stored_xmm & 7) << 3) | 7]); // MOVUPS [RDI],src
++    let used = destinations.len() + 2; // MOVAPS writes, MOV imm, MOVUPS store
++    let end = if halt { 63 } else { 64 };
++    for _ in used..end {
++        asm.raw(&[0x90]);
++    }
++    if halt {
++        asm.hlt();
++    } else {
++        asm.raw(&[0xEB, 0x00]); // Follow the exact 64-instruction budget window.
++    }
++    (asm.bytes, fault_rip)
++}
++
++#[test]
++fn user_relaxed_internal_movups_flush_pairs_match_reference_at_budget_64() {
++    for (case, destinations) in [
++        ("odd adjacent XMM1/2", &[1, 2][..]),
++        ("top adjacent XMM14/15", &[14, 15][..]),
++        ("gap keeps XMM1 and XMM3 separate", &[1, 3][..]),
++    ] {
++        let data = DATA + 0x600;
++        let (program, _) = xmm_internal_invalidate_program(destinations, data, false);
++        let prepare = |m: &mut Machine| {
++            m.code(CODE, &program);
++            m.sse(0x0A30);
++            m.fp_sse_declared = true;
++            let sse = &mut m.fp.as_mut().unwrap().sse;
++            sse.xmm[4] = [0x44; 16];
++            sse.xmm[5] = [0x55; 16];
++            put(&m.bus, data, &[0xA5; 16]);
++        };
++        let name = format!("{case} successful internal flush");
++        let outcome = Case::new(&name, 0x0A30, &prepare)
++            .program(&program)
++            .budget(64)
++            .user()
++            .fresh()
++            .check();
++        assert_eq!(
++            outcome.report.exit, "Run(InstructionBudgetExhausted)",
++            "{name}"
++        );
++        assert_eq!(outcome.report.delivered, (0, 0, 0), "{name}: no exception");
++        assert_eq!(outcome.retired, 64, "{name}: exact 64-instruction budget");
++        assert_eq!(outcome.stats.general_steps, 0, "{name}: all code generated");
++        let sse = &outcome.turbo.fp.as_ref().unwrap().sse;
++        assert_ne!(sse.xmm[4], sse.xmm[5], "{name}: source values must differ");
++        for (index, &xmm) in destinations.iter().enumerate() {
++            assert_eq!(
++                sse.xmm[usize::from(xmm)],
++                sse.xmm[4 + index],
++                "{name}, xmm{xmm}"
++            );
++        }
++        let expected = sse.xmm[usize::from(destinations[0])];
++        assert_eq!(
++            &outcome.turbo.ram()[data as usize..data as usize + 16],
++            &expected,
++            "{name}: memory"
++        );
++
++        let fault_address = DATA + DATA_PAGES * 0x1000;
++        let (fault_program, fault_rip) =
++            xmm_internal_invalidate_program(destinations, fault_address, true);
++        let fault_prepare = |m: &mut Machine| {
++            m.code(CODE, &fault_program);
++            m.idt();
++            m.sse(0x0A31);
++            m.fp_sse_declared = true;
++            let sse = &mut m.fp.as_mut().unwrap().sse;
++            sse.xmm[4] = [0x64; 16];
++            sse.xmm[5] = [0x75; 16];
++        };
++        let fault_name = format!("{case} internal flush before page fault");
++        let fault_outcome = Case::new(&fault_name, 0x0A31, &fault_prepare)
++            .program(&fault_program)
++            .budget(64)
++            .user()
++            .fresh()
++            .check();
++        assert_eq!(fault_outcome.report.exit, "Run(Halted)", "{fault_name}");
++        assert_eq!(
++            delivered_page_fault(&fault_outcome),
++            (6, fault_rip, Some(fault_address)),
++            "{fault_name}: exact #PF RIP and CR2"
++        );
++        assert_eq!(
++            fault_outcome.turbo.fp.as_ref().unwrap().sse.xmm[usize::from(destinations[0])],
++            [0x64; 16]
++        );
++    }
++}

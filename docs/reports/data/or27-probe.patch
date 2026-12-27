@@ -1,0 +1,194 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -19847,6 +19847,15 @@
+                 let fresh_packed_admission = ctx.packed32_chain_hint
+                     && Ctx::packed32_chain_target(form)
+                     && ctx.packed_fp_entry().is_none();
++                let scalar32 = matches!(
++                    form,
++                    SseForm::FpArith {
++                        shape: SseFpShape::Scalar32,
++                        ..
++                    }
++                );
++                let scalar_inherited = scalar32 && ctx.scalar_fp_next == Some((ctx.k, *insn_rip));
++                let block_entry = scalar32 && index == 0;
+                 let ok = ctx.emit_sse(form);
+                 if ok
+                     && mode == CodeMode::User
+@@ -19867,7 +19876,10 @@
+                     && let Some((enabled, counters)) = ctx.engine.object_remover_sse_counter(
+                         *insn_rip,
+                         bytes,
+-                        u8::from(ctx.packed32_chain_hint) | (u8::from(fresh_packed_admission) << 1),
++                        u8::from(ctx.packed32_chain_hint)
++                            | (u8::from(fresh_packed_admission) << 1)
++                            | (u8::from(scalar_inherited) << 2)
++                            | (u8::from(block_entry) << 3),
+                     )
+                 {
+                     ctx.emit_object_remover_sse_counter(enabled, counters);
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -148,9 +148,11 @@
+                 .collect::<String>();
+             for (mxcsr, count) in ["0x9fc0", "0x1f80", "other"].into_iter().zip(counts) {
+                 output.push_str(&format!(
+-                    "\nrip=0x{rip:016x} bytes={bytes} packed32_chain_hint={} fresh={} hint_bits={hint_bits} mxcsr_controls={mxcsr} count={count}",
++                    "\nrip=0x{rip:016x} bytes={bytes} packed32_chain_hint={} fresh={} scalar_inherited={} block_entry={} hint_bits={hint_bits} mxcsr_controls={mxcsr} count={count}",
+                     hint_bits & 1,
+-                    (hint_bits >> 1) & 1
++                    (hint_bits >> 1) & 1,
++                    (hint_bits >> 2) & 1,
++                    (hint_bits >> 3) & 1,
+                 ));
+             }
+         }
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29349,8 +29349,8 @@
+ fn or23_packed_and_scalar_sites_count_native_execution() {
+     for (rip, code, mxcsr, hint_bits, expected_bucket) in [
+         (OR23_PACKED_RIP, &[0x0f, 0x58, 0xc1][..], 0x9fc0, 3, 0), // Fresh ADDPS xmm0,xmm1
+-        (OR23_SCALAR_RIP, &[0xf3, 0x0f, 0x58, 0xc1][..], 0x1f80, 0, 1), // ADDSS xmm0,xmm1
+-        (OR23_SCALAR_RIP, &[0xf3, 0x0f, 0x58, 0xc1][..], 0x3f80, 0, 2), // scalar gate accepts another masked rounding mode
++        (OR23_SCALAR_RIP, &[0xf3, 0x0f, 0x58, 0xc1][..], 0x1f80, 8, 1), // Entry ADDSS xmm0,xmm1
++        (OR23_SCALAR_RIP, &[0xf3, 0x0f, 0x58, 0xc1][..], 0x3f80, 8, 2), // scalar gate accepts another masked rounding mode
+     ] {
+         let mut reference = Machine::user(0xa23);
+         let mut turbo = Machine::user(0xa23);
+@@ -29375,6 +29375,134 @@
+     }
+ }
+ 
++#[test]
++fn or27_scalar_counter_distinguishes_adjacent_chain_from_block_entry() {
++    let sub = [0xf3, 0x0f, 0x5c, 0xc0]; // SUBSS xmm0,xmm0
++    let mul = [0xf3, 0x0f, 0x59, 0xc1]; // MULSS xmm0,xmm1
++    for at_block_boundary in [false, true] {
++        let target_offset = if at_block_boundary { 67 } else { 4 };
++        let mut code = if at_block_boundary {
++            vec![0x90; 63]
++        } else {
++            Vec::new()
++        };
++        code.extend_from_slice(&sub);
++        code.extend_from_slice(&mul);
++
++        let mut reference = Machine::user(0xa28);
++        let mut turbo = Machine::user(0xa28);
++        or23_prepare(&mut reference, &code, 0x1f80);
++        or23_prepare(&mut turbo, &code, 0x1f80);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        engine.get().set_object_remover_sse_rip_bias_for_test(
++            OR23_SCALAR_RIP as i64 - (CODE + target_offset) as i64,
++        );
++        engine.get().arm_object_remover_sse_counters_for_test();
++        engine.get().enable_object_remover_sse_counters_for_test();
++
++        if at_block_boundary {
++            let left = run_reference(&mut reference, 64);
++            let right = run_turbo(&mut turbo, engine.get(), 64);
++            assert_eq!(right.instructions_executed, 64);
++            assert_eq!(turbo.state.rip, CODE + target_offset);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None
++            );
++
++            let left = run_reference(&mut reference, 2);
++            let right = run_turbo(&mut turbo, engine.get(), 2);
++            assert_eq!(right.instructions_executed, 2);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None
++            );
++            assert_eq!(
++                or23_counts(&mut engine, OR23_SCALAR_RIP, &mul, 8),
++                [0, 1, 0],
++                "MULSS is the first instruction of the block after 64 retired instructions"
++            );
++            assert!(
++                engine
++                    .get()
++                    .object_remover_sse_counters_for_test(OR23_SCALAR_RIP, &mul, 4)
++                    .is_none(),
++                "a block-entry scalar must not be counted as an inherited scalar chain"
++            );
++
++            let sub_mem = [0xf3, 0x0f, 0x5c, 0x03]; // SUBSS xmm0,[rbx]
++            let mut continuous_code = vec![0x90; 63];
++            continuous_code.extend_from_slice(&sub_mem);
++            continuous_code.extend_from_slice(&mul);
++            let mut continuous_reference = Machine::user(0xa29);
++            let mut continuous_turbo = Machine::user(0xa29);
++            or23_prepare(&mut continuous_reference, &continuous_code, 0x1f80);
++            or23_prepare(&mut continuous_turbo, &continuous_code, 0x1f80);
++            for machine in [&mut continuous_reference, &mut continuous_turbo] {
++                machine.state.gpr[RBX as usize] = DATA;
++                machine.code(DATA, &0x3f80_0000u32.to_le_bytes());
++            }
++            let mut continuous_engine =
++                Engine::fresh(&continuous_turbo, super::MemoryOrder::Relaxed);
++            continuous_engine
++                .get()
++                .set_object_remover_sse_rip_bias_for_test(
++                    OR23_SCALAR_RIP as i64 - (CODE + target_offset) as i64,
++                );
++            continuous_engine
++                .get()
++                .arm_object_remover_sse_counters_for_test();
++            continuous_engine
++                .get()
++                .enable_object_remover_sse_counters_for_test();
++            let continuous_left = run_reference(&mut continuous_reference, 66);
++            let continuous_right = run_turbo(&mut continuous_turbo, continuous_engine.get(), 66);
++            assert_eq!(continuous_right.instructions_executed, 66);
++            assert_eq!(
++                difference(
++                    &continuous_reference,
++                    &continuous_turbo,
++                    &view(&continuous_left),
++                    &view(&continuous_right),
++                ),
++                None
++            );
++            assert_eq!(
++                or23_counts(&mut continuous_engine, OR23_SCALAR_RIP, &mul, 8),
++                [0, 1, 0],
++                "an uninterrupted 66-instruction run still enters a new block at MULSS"
++            );
++            assert!(
++                continuous_engine
++                    .get()
++                    .object_remover_sse_counters_for_test(OR23_SCALAR_RIP, &mul, 4)
++                    .is_none(),
++                "the natural block boundary prevents scalar environment inheritance"
++            );
++        } else {
++            let left = run_reference(&mut reference, 3);
++            let right = run_turbo(&mut turbo, engine.get(), 3);
++            assert_eq!(right.instructions_executed, 3);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None
++            );
++            assert_eq!(
++                or23_counts(&mut engine, OR23_SCALAR_RIP, &mul, 4),
++                [0, 1, 0],
++                "MULSS inherits the adjacent SUBSS environment within one block"
++            );
++            assert!(
++                engine
++                    .get()
++                    .object_remover_sse_counters_for_test(OR23_SCALAR_RIP, &mul, 8)
++                    .is_none(),
++                "an adjacent scalar must not be counted as a block-entry scalar"
++            );
++        }
++    }
++}
++
+ #[test]
+ fn or23_fresh_and_continuing_packed_sites_have_distinct_hint_bits() {
+     let first = [0x0f, 0x58, 0xc1]; // ADDPS xmm0,xmm1

@@ -329,6 +329,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             Operation::Arithmetic { .. }
                 | Operation::Logic { .. }
                 | Operation::Mov { .. }
+                | Operation::Movbe { .. }
                 | Operation::MovImmediate { .. }
                 | Operation::Extend { .. }
                 | Operation::Imul { .. }
@@ -393,6 +394,21 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             ));
     let size = insn.operand_size;
     match insn.operation {
+        // MOVBE's direct path uses the decoded width and segment/address metadata. The
+        // decoder already rejects invalid mandatory prefixes; keep LOCK/REP in the general
+        // step and admit only the actual 16/32/64-bit memory forms here.
+        Operation::Movbe {
+            register, memory, ..
+        } if insn.prefixes.group1.is_none()
+            && mem_ok_seg(&memory)
+            && matches!(
+                memory.size,
+                OperandSize::Word | OperandSize::Dword | OperandSize::Qword
+            )
+            && register.size() == memory.size =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::Arithmetic { kind, dst, src } if fast => {
             let mem = matches!(dst, Operand::Memory(_)) || matches!(src, Operand::Memory(_));
             if let Operand::Memory(m) = dst {
@@ -1767,6 +1783,15 @@ enum SseForm {
     VexBroadcastq { bits: u32, dst: u8, src: Sse3Source },
     /// VBROADCASTSS ymm, m32: one unaligned dword fills all eight lanes.
     VexBroadcastss256 { dst: u8, mem: MemoryOperand },
+    /// The measured VEX.256 AVX2 GEMM register/memory forms. Admission is
+    /// intentionally per-operation and leaves every other VEX AVX2 form general.
+    VexAvx2 {
+        kind: VexAvx2Form,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// TURBO_AVX (SSE2-int): a VEX lane-local binary integer form (VPADDQ and the
     /// like): `dst` := `src1` op `src` per lane through the NEON `VecKind` word.
     VexVector {
@@ -2024,6 +2049,18 @@ enum SseForm {
     MmxMoveXmm { to_xmm: bool, xmm: u8, mm: u8 },
     /// TURBO_SSE S4: EMMS (TOP becomes 0, every tag empty).
     Emms,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VexAvx2Form {
+    Permute128,
+    Insert128,
+    MulD,
+    MulDq,
+    ShiftLeftD,
+    SignExtendBdMemory,
+    SignExtendDqMemory,
+    BroadcastDRegister,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2503,6 +2540,10 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::VexPabs { .. }
             | SseForm::VexBroadcastq { .. }
             | SseForm::VexBroadcastss256 { .. }
+            | SseForm::VexAvx2 {
+                src: Sse3Source::Register(_),
+                ..
+            }
             | SseForm::VexVector { .. }
             | SseForm::ShiftCount { .. }
             | SseForm::VexPack { .. }
@@ -3340,6 +3381,119 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 src: source,
             })
         }
+        Operation::VexCross {
+            kind: od_isa::long_decode::VexCrossKind::Perm2i128,
+            bits: 256,
+            destination,
+            src1,
+            source: source @ Sse3Source::Register(_),
+            immediate,
+        } => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::Permute128,
+            dst: destination,
+            src1,
+            src: source,
+            immediate,
+        }),
+        Operation::VexCross {
+            kind: od_isa::long_decode::VexCrossKind::Inserti128,
+            bits: 256,
+            destination,
+            src1,
+            source: source @ Sse3Source::Register(_),
+            immediate,
+        } => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::Insert128,
+            dst: destination,
+            src1,
+            src: source,
+            immediate,
+        }),
+        Operation::VexCross {
+            kind: od_isa::long_decode::VexCrossKind::Broadcastd,
+            bits: 256,
+            destination,
+            source: source @ Sse3Source::Register(_),
+            ..
+        } => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::BroadcastDRegister,
+            dst: destination,
+            src1: 0,
+            src: source,
+            immediate: 0,
+        }),
+        Operation::VexAvx2 {
+            kind: od_isa::long_decode::VexAvx2Kind::Pmulld,
+            bits: 256,
+            destination,
+            src1,
+            source,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::VexAvx2 {
+                kind: VexAvx2Form::MulD,
+                dst: destination,
+                src1,
+                src: source,
+                immediate: 0,
+            })
+        }
+        Operation::VexAvx2 {
+            kind: od_isa::long_decode::VexAvx2Kind::Pmovsxbd,
+            bits: 256,
+            destination,
+            src1,
+            source: Sse3Source::Memory(mem),
+        } if mem_ok(&mem) => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::SignExtendBdMemory,
+            dst: destination,
+            src1,
+            src: Sse3Source::Memory(mem),
+            immediate: 0,
+        }),
+        Operation::VexAvx2 {
+            kind: od_isa::long_decode::VexAvx2Kind::Pmuldq,
+            bits: 256,
+            destination,
+            src1,
+            source: source @ Sse3Source::Register(_),
+        } => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::MulDq,
+            dst: destination,
+            src1,
+            src: source,
+            immediate: 0,
+        }),
+        Operation::VexAvx2 {
+            kind: od_isa::long_decode::VexAvx2Kind::Psllvd,
+            bits: 256,
+            destination,
+            src1,
+            source: source @ Sse3Source::Register(_),
+        } => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::ShiftLeftD,
+            dst: destination,
+            src1,
+            src: source,
+            immediate: 0,
+        }),
+        Operation::VexAvx2 {
+            kind: od_isa::long_decode::VexAvx2Kind::Pmovsxdq,
+            bits: 256,
+            destination,
+            src1,
+            source: Sse3Source::Memory(mem),
+        } if mem_ok(&mem) => Some(SseForm::VexAvx2 {
+            kind: VexAvx2Form::SignExtendDqMemory,
+            dst: destination,
+            src1,
+            src: Sse3Source::Memory(mem),
+            immediate: 0,
+        }),
         Operation::VexLogicPermute {
             kind,
             bits,
@@ -3560,6 +3714,46 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 dst: destination,
                 src1,
                 src: source,
+            })
+        }
+        // A7.4 prototype: VEX.256 VPDPBUSDS register sources reuse the
+        // saturating two-lane template; keep XMM and memory forms on step().
+        Operation::Vpdpbusds {
+            bits: 256,
+            destination,
+            src1,
+            source: source @ Sse3Source::Register(_),
+        } => Some(SseForm::Evex {
+            kind: od_isa::long_decode::EvexKind::Vpdpbusds,
+            bits: 256,
+            evex_encoding: false,
+            dst: destination,
+            src1: Some(src1),
+            src: source,
+            immediate: 0,
+        }),
+        // The legacy VEX decode used the shared EVEX form for opcode 52;
+        // keep its existing direct template while the interpreter now has a
+        // distinct VEX operation variant. Opcode 53 intentionally falls back.
+        Operation::Vpdpwssd {
+            bits,
+            destination,
+            src1,
+            source,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Evex {
+                kind: od_isa::long_decode::EvexKind::Vpdpwssd,
+                bits,
+                evex_encoding: false,
+                dst: destination,
+                src1: Some(src1),
+                src: source,
+                immediate: 0,
             })
         }
         // TURBO_NEON_DIRECT N5: SHA-NI forms (legacy only).
@@ -5688,6 +5882,7 @@ struct Ctx<'e> {
     insns: &'e [(u64, Instruction, Plan)],
     memory_order: super::MemoryOrder,
     mode: CodeMode,
+    packed32_chain_hint: bool,
     /// The resident FP loop captured the host state once before any XMM home loads.
     resident_fp_snapshot: bool,
     gpr: u32,
@@ -5965,6 +6160,15 @@ fn casal_word(size: u32, expected: u32, replacement: u32, address: u32) -> u32 {
 }
 
 impl<'e> Ctx<'e> {
+    fn emit_movbe_reverse(&mut self, size: OperandSize, reg: u32) {
+        match size {
+            OperandSize::Word => self.asm.emit(a64::rev16(reg, reg)),
+            OperandSize::Dword => self.asm.emit(a64::rev(false, reg, reg)),
+            OperandSize::Qword => self.asm.emit(a64::rev(true, reg, reg)),
+            OperandSize::Byte => unreachable!("MOVBE has no byte form"),
+        }
+    }
+
     fn exit_before(&mut self) -> Label {
         if let Some(label) = self.exit_here {
             return label;
@@ -8407,6 +8611,53 @@ impl<'e> Ctx<'e> {
         )
     }
 
+    fn packed32_chain_target(form: SseForm) -> bool {
+        matches!(
+            form,
+            SseForm::FpArith {
+                kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
+                shape: SseFpShape::Packed32,
+                src: Sse3Source::Register(_),
+                ..
+            }
+        )
+    }
+
+    fn packed32_chain_mxcsr_gate(&mut self, exit: Label) {
+        let accepted = self.asm.label();
+        self.asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+        self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
+        self.asm
+            .emit(a64::and_imm(false, 13, 12, 0xffff_ffc0).unwrap());
+        self.asm.emit(a64::movz(false, 10, 0x9fc0, 0));
+        self.asm
+            .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
+        self.asm.cbz_to(false, 11, accepted);
+        self.asm.emit(a64::movz(false, 10, 0x1f80, 0));
+        self.asm
+            .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
+        self.asm.cbnz_to(false, 11, exit);
+        self.asm.bind(accepted);
+    }
+
+    fn packed32_chain_strict_range(asm: &mut Asm, outside: Label) {
+        // packed_fp_bounds stores max(y, -y) per lane in v4/v5, where y is the
+        // signless bit pattern shifted left once and -y wraps at 32 bits. The
+        // strict limit admits either signed zero or 2^-62 < |x| < 2^64: a
+        // nonzero y must be above 0x41000000 and below 0xbf000000. Thus all
+        // nonzero inputs are normal finite values; subnormals, NaNs, and
+        // infinities fail. Accepted inputs lie on the 2^-85 grid. ADD/SUB
+        // results stay on that grid (or are exact zero); nonzero products are
+        // above 2^-124 and below the finite overflow boundary. Only IXC can
+        // arise, so preserve v4/v5 and reduce through v2/x10 for the check.
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 5));
+        asm.emit(a64::umaxv4s(2, 2));
+        asm.emit(a64::fmov_w_s(10, 2));
+        asm.emit(a64::movz(false, 11, 0xbf00, 1));
+        asm.emit(a64::sub_reg(true, 10, 10, 11, a64::LSL, 0));
+        asm.tbz_to(10, 63, outside);
+    }
+
     // Sum adjacent unsigned byte distances into halfwords. The maximum
     // difference is 255, so MAX - MIN fits in a byte without saturation.
     // v3/v4 are scratch, leaving the high VEX lane intact (v1/v2 or v2/v6).
@@ -8901,12 +9152,18 @@ impl<'e> Ctx<'e> {
                 Operation::Mov {
                     dst: Operand::Register(dst),
                     src: Operand::Memory(mem),
+                }
+                | Operation::Movbe {
+                    to_register: true,
+                    register: dst,
+                    memory: mem,
                 },
                 _,
             ) if matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
                 && mem.size == dst.size()
                 && insn.prefixes.group1.is_none()
-                && !insn.prefixes.operand_override =>
+                && (!matches!(insn.operation, Operation::Mov { .. })
+                    || !insn.prefixes.operand_override) =>
             {
                 if mem.base == AddressBase::Register(dst.register()) {
                     return None;
@@ -8995,7 +9252,7 @@ impl<'e> Ctx<'e> {
                 expected = next;
                 continue;
             }
-            if kind == ScalarSpanKind::Gpr
+            if kind != ScalarSpanKind::Sse
                 || !Self::scalar_span_prefixes_ok(insn, plan)
                 || insn.prefixes.group1.is_some()
             {
@@ -9067,6 +9324,7 @@ impl<'e> Ctx<'e> {
         mem: MemoryOperand,
         gpr_dst: Option<RegisterView>,
         preserve: LoadPreserve,
+        reverse: bool,
     ) -> Option<Label> {
         let kind = if gpr_dst.is_some() {
             ScalarSpanKind::Gpr
@@ -9094,12 +9352,19 @@ impl<'e> Ctx<'e> {
         } else {
             self.asm.cbz_to(true, 17, fallback);
         }
-        let hit_dst = gpr_dst.and_then(|view| self.full_dst(view)).unwrap_or(T0);
+        let hit_dst = if reverse {
+            T0
+        } else {
+            gpr_dst.and_then(|view| self.full_dst(view)).unwrap_or(T0)
+        };
         self.scalar_load_span_hit(span.width, offset, hit_dst);
+        if reverse {
+            self.emit_movbe_reverse(mem.size, T0);
+        }
         if let Some(view) = gpr_dst
             && hit_dst == T0
         {
-            self.store_reg(T0, view, true);
+            self.store_reg(T0, view, mem.size == OperandSize::Dword);
         }
         self.asm.b_to(done);
         self.asm.bind(fallback);
@@ -9112,11 +9377,18 @@ impl<'e> Ctx<'e> {
         width: u32,
         gpr_dst: Option<RegisterView>,
         preserve: LoadPreserve,
+        reverse: bool,
     ) {
-        let done = self.emit_scalar_load_hit(mem, gpr_dst, preserve);
+        let done = self.emit_scalar_load_hit(mem, gpr_dst, preserve, reverse);
         if let Some(view) = gpr_dst {
             self.segmented_address(&mem, mem.segment);
-            self.gpr_mem_load_after_address(view, width);
+            if reverse {
+                self.load_mem(width, T0, &[]);
+                self.emit_movbe_reverse(mem.size, T0);
+                self.store_reg(T0, view, mem.size == OperandSize::Dword);
+            } else {
+                self.gpr_mem_load_after_address(view, width);
+            }
         } else {
             self.address(&mem, false);
             self.load_mem_preserving(width, T0, &[], None, preserve);
@@ -9404,6 +9676,15 @@ impl<'e> Ctx<'e> {
                 if bits == 128 {
                     self.vex_zero_upper(dst);
                 }
+            }
+            SseForm::VexAvx2 {
+                kind,
+                dst,
+                src1,
+                src,
+                immediate,
+            } => {
+                self.vex_avx2(kind, dst, src1, src, immediate);
             }
             SseForm::VexBroadcastss256 { dst, mem } => {
                 self.vex_gate();
@@ -9803,6 +10084,7 @@ impl<'e> Ctx<'e> {
                             } else {
                                 LoadPreserve::None
                             },
+                            false,
                         );
                         if width == 8 && !self.resident_xmm_loop {
                             self.xmm_reload();
@@ -9885,6 +10167,7 @@ impl<'e> Ctx<'e> {
                     } else {
                         LoadPreserve::None
                     },
+                    false,
                 );
                 let home = Self::xmm_home(xmm);
                 if zero_rest {
@@ -12562,18 +12845,26 @@ impl<'e> Ctx<'e> {
         asm.cbnz_to(false, 11, bad);
         let safe = asm.label();
         asm.tbz_to(12, 15, safe);
-        // With DAZ and FTZ enabled reject denormals, NaNs (which suppress
-        // DE), and exponents 0/1 at the x86 tininess boundary.
+        // With DAZ and FTZ enabled reject denormals and NaNs (which suppress
+        // DE). Exponent 0/1 results replay except for exact scalar32 ±0 below.
         asm.tbnz_to(17, 63, bad);
         asm.tbnz_to(10, if wide { 63 } else { 31 }, bad);
         if wide {
             asm.emit(a64::fmov_x_d(11, 2));
             asm.emit(a64::ubfx(true, 11, 11, 53, 10));
+            asm.cbz_to(false, 11, bad);
         } else {
             asm.emit(a64::fmov_w_s(11, 2));
             asm.emit(a64::ubfx(false, 11, 11, 24, 7));
+            asm.cbnz_to(false, 11, safe);
+            // Only an exact bitwise ±0 result is admitted at exponent 0/1, and
+            // only with both DAZ and FTZ enabled. Keep operand and FPSR checks
+            // above and the IDC/sticky commit below on this path.
+            asm.emit(a64::fmov_w_s(11, 2));
+            asm.emit(a64::and_imm(false, 11, 11, 0x7fff_ffff).unwrap());
+            asm.cbnz_to(false, 11, bad);
+            asm.tbz_to(12, 6, bad);
         }
-        asm.cbz_to(false, 11, bad);
         asm.bind(safe);
         asm.tbnz_to(13, 7, bad);
         Self::commit_fp_sticky(asm);
@@ -12744,6 +13035,13 @@ impl<'e> Ctx<'e> {
         bounded_packed: bool,
     ) {
         // emit_sse has already checked XMM access or proved it via a resident home.
+        let packed32_chain = self.packed32_chain_hint
+            && matches!(shape, SseFpShape::Packed32)
+            && matches!(
+                kind,
+                SseFpArithKind::Add | SseFpArithKind::Sub | SseFpArithKind::Mul
+            )
+            && matches!(src, Sse3Source::Register(_));
         if Self::scalar_add_mul_sub(kind, shape) {
             self.fp_env_next = None;
             self.scalar_fp_arith(kind, shape, dst, src);
@@ -12754,15 +13052,30 @@ impl<'e> Ctx<'e> {
         let reuse_admission = bounded_packed && previous.is_some();
         self.fp_env_next = None;
         if !reuse_admission {
-            self.fp_mxcsr_gate(exit);
+            if packed32_chain {
+                self.packed32_chain_mxcsr_gate(exit);
+            } else {
+                self.fp_mxcsr_gate(exit);
+            }
         }
-        let next = bounded_packed.then(|| {
+        let mut next = bounded_packed.then(|| {
             let preserved = !matches!(src, Sse3Source::Register(reg) if reg == dst);
             self.packed_fp_successor(
                 preserved.then_some(src),
                 (kind != SseFpArithKind::Mul).then_some(dst),
             )
         });
+        if packed32_chain {
+            // Keep the ordinary successor carry, including across MOVUPS, but
+            // discard operand-dependent reuse shortcuts so each op checks its
+            // own values against the stricter range before using the carry.
+            if let Some(next) = &mut next {
+                next.reuse_add_sub = false;
+                next.reuse_m128 = false;
+                next.m128_add_sub_pair = false;
+                next.sse_source = None;
+            }
+        }
         let (dreg, sreg) = match (src, next) {
             (Sse3Source::Memory(mem), Some(next)) => {
                 self.packed_fp_load(dst, &mem, previous, next);
@@ -12783,10 +13096,17 @@ impl<'e> Ctx<'e> {
         let bounded_done = if let Some(next) = next {
             let slow = self.asm.label();
             let done = self.asm.label();
-            let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
-            let reuse_cutoff = previous.is_some_and(|prior| prior.reuse_add_sub);
-            let memory_pair = previous.is_some_and(|prior| prior.m128_add_sub_pair);
-            let hit = (memory_pair || (reuse && reuse_cutoff)).then(|| self.asm.label());
+            let carry = previous.is_some_and(|prior| prior.carry);
+            let add_sub = kind != SseFpArithKind::Mul;
+            let outside = if carry { self.asm.label() } else { slow };
+            let range_miss = packed32_chain.then(|| self.asm.label());
+            let reuse =
+                !packed32_chain && previous.is_some_and(|prior| prior.sse_source == Some(sreg));
+            let reuse_cutoff = !packed32_chain && previous.is_some_and(|prior| prior.reuse_add_sub);
+            let memory_pair =
+                !packed32_chain && previous.is_some_and(|prior| prior.m128_add_sub_pair);
+            let hit = (!packed32_chain && (memory_pair || (reuse && reuse_cutoff)))
+                .then(|| self.asm.label());
             if let Some(hit) = hit {
                 if memory_pair {
                     Self::packed_m128_hit(&mut self.asm, hit);
@@ -12795,11 +13115,13 @@ impl<'e> Ctx<'e> {
                 }
             }
             self.packed_fp_bounds(dreg, sreg, reuse);
-            let carry = previous.is_some_and(|prior| prior.carry);
-            let add_sub = kind != SseFpArithKind::Mul;
+            if packed32_chain {
+                Self::packed32_chain_strict_range(&mut self.asm, range_miss.unwrap());
+            }
             let reenter = self.bounded_fp_env(slow, carry, add_sub);
-            let outside = if carry { self.asm.label() } else { slow };
-            let retry = if memory_pair || next.m128_add_sub_pair {
+            let retry = if packed32_chain {
+                None
+            } else if memory_pair || next.m128_add_sub_pair {
                 Self::packed_m128_range_gate(
                     &mut self.asm,
                     outside,
@@ -12810,7 +13132,7 @@ impl<'e> Ctx<'e> {
             } else {
                 self.packed_fp_range_gate(kind, dreg == sreg, outside, reuse_cutoff)
             };
-            if next.reuse_add_sub && next.sse_source.is_some() {
+            if !packed32_chain && next.reuse_add_sub && next.sse_source.is_some() {
                 // The common gate leaves x13 = max(y, -y) - 0xfe000000.
                 // A successful retry leaves x13 nonnegative.
                 Self::packed_run_bound(&mut self.asm, 13);
@@ -12821,6 +13143,17 @@ impl<'e> Ctx<'e> {
             self.asm
                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
             self.finish_bounded_fp(done, next);
+            if let Some(range_miss) = range_miss {
+                // The successful finish path branches to `done`; this cold
+                // stub commits pending PE for a carried miss, restores host FP
+                // state, and replays the current instruction at `exit`.
+                self.asm.bind(range_miss);
+                if carry {
+                    Self::packed_commit_pending(&mut self.asm, false);
+                    emit_fp_restore(&mut self.asm);
+                }
+                self.asm.b_to(exit);
+            }
             if let Some((fresh, ready)) = reenter {
                 self.readmit_packed(fresh, ready, add_sub);
                 self.asm.b_to(slow);
@@ -13599,6 +13932,184 @@ impl<'e> Ctx<'e> {
             Self::aes_lane_words(&mut self.asm, kind, dreg, sreg, 2);
         }
         self.xmm_mark_dirty(dst);
+    }
+
+    /// Measured VEX.256 AVX2 subset: register multiplies and broadcast, plus
+    /// exact-width widening and multiply memory sources. Other shapes stay general.
+    fn vex_avx2(&mut self, kind: VexAvx2Form, dst: u8, src1: u8, src: Sse3Source, immediate: u8) {
+        use VexAvx2Form as K;
+        self.vex_gate();
+        match kind {
+            K::BroadcastDRegister => {
+                let Sse3Source::Register(r) = src else {
+                    unreachable!()
+                };
+                self.xmm_ensure(r);
+                self.asm.emit(a64::dup_elem4s(0, Self::xmm_home(r), 0));
+                self.asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(0, dst);
+            }
+            K::MulD => {
+                let low_out = Self::xmm_home(dst);
+                match src {
+                    Sse3Source::Register(r) => {
+                        self.xmm_ensure(src1);
+                        self.xmm_ensure(r);
+                        self.vex_load_hi(1, src1);
+                        self.vex_load_hi(2, r);
+                        self.asm.emit(a64::vec3(
+                            a64::VecOp::Mul,
+                            2,
+                            low_out,
+                            Self::xmm_home(src1),
+                            Self::xmm_home(r),
+                        ));
+                        self.asm.emit(a64::vec3(a64::VecOp::Mul, 2, 5, 1, 2));
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                        self.asm.emit(a64::add_imm(true, 15, 15, 31, false));
+                        self.asm.tbnz_to(15, 12, exit);
+                        self.host128(false);
+                        self.xmm_reload();
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF);
+                        }
+                        self.asm.emit(a64::ldr_q(2, 13, 16));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF);
+                        }
+                        self.xmm_ensure(src1);
+                        self.vex_load_hi(3, src1);
+                        self.asm.emit(a64::vec3(
+                            a64::VecOp::Mul,
+                            2,
+                            low_out,
+                            Self::xmm_home(src1),
+                            1,
+                        ));
+                        self.asm.emit(a64::vec3(a64::VecOp::Mul, 2, 5, 3, 2));
+                    }
+                }
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(5, dst);
+            }
+            K::Permute128 | K::Insert128 => {
+                let Sse3Source::Register(r) = src else {
+                    unreachable!()
+                };
+                self.xmm_ensure(src1);
+                self.xmm_ensure(r);
+                let a = Self::xmm_home(src1);
+                let b = Self::xmm_home(r);
+                self.vex_load_hi(1, src1);
+                if kind == K::Permute128 {
+                    self.vex_load_hi(2, r);
+                }
+                let (lo_a, hi_a, lo_b, hi_b) = (a, 1, b, if kind == K::Permute128 { 2 } else { b });
+                let (lo, hi) = (5u32, 6u32);
+                if kind == K::Permute128 {
+                    let lane = |control: u8, this: &mut Self, out: u32| {
+                        if control & 8 != 0 {
+                            this.asm.emit(a64::veor(out, out, out));
+                        } else {
+                            let pick = match control & 3 {
+                                0 => lo_a,
+                                1 => hi_a,
+                                2 => lo_b,
+                                _ => hi_b,
+                            };
+                            this.asm.emit(a64::vorr(out, pick, pick));
+                        }
+                    };
+                    lane(immediate & 0x0f, self, lo);
+                    lane(immediate >> 4, self, hi);
+                } else {
+                    self.asm.emit(a64::vorr(lo, lo_a, lo_a));
+                    self.asm.emit(a64::vorr(hi, hi_a, hi_a));
+                    let target = if immediate & 1 == 0 { lo } else { hi };
+                    self.asm.emit(a64::vorr(target, lo_b, lo_b));
+                }
+                self.asm.emit(a64::vorr(Self::xmm_home(dst), lo, lo));
+                self.vex_store_hi(hi, dst);
+                self.xmm_mark_dirty(dst);
+            }
+            K::MulDq | K::ShiftLeftD => {
+                let Sse3Source::Register(r) = src else {
+                    unreachable!()
+                };
+                self.xmm_ensure(src1);
+                self.xmm_ensure(r);
+                self.vex_load_hi(1, src1);
+                self.vex_load_hi(2, r);
+                let low_a = Self::xmm_home(src1);
+                let low_b = Self::xmm_home(r);
+                let low_out = Self::xmm_home(dst);
+                if kind == K::MulDq {
+                    // UZP1 duplicates the even dwords into the low two lanes;
+                    // SMULL widens those signed lanes to the two qword results.
+                    self.asm.emit(a64::uzp1_4s(3, low_a, low_a));
+                    self.asm.emit(a64::uzp1_4s(4, low_b, low_b));
+                    self.asm.emit(a64::smull2d(low_out, 3, 4));
+                    self.asm.emit(a64::uzp1_4s(3, 1, 1));
+                    self.asm.emit(a64::uzp1_4s(4, 2, 2));
+                    self.asm.emit(a64::smull2d(5, 3, 4));
+                } else {
+                    // Clamp unsigned counts before USHL: counts >= 32 become
+                    // 32, whose signed-shift interpretation produces zero.
+                    self.asm.emit(a64::movz(false, T0, 32, 0));
+                    self.asm.emit(a64::fmov_s_w(3, T0));
+                    self.asm.emit(a64::dup4s(3, 3));
+                    self.asm.emit(a64::vec3(a64::VecOp::Umin, 2, 4, low_b, 3));
+                    self.asm.emit(a64::ushl4s(low_out, low_a, 4));
+                    self.asm.emit(a64::vec3(a64::VecOp::Umin, 2, 4, 2, 3));
+                    self.asm.emit(a64::ushl4s(5, 1, 4));
+                }
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(5, dst);
+            }
+            K::SignExtendDqMemory => {
+                let Sse3Source::Memory(mem) = src else {
+                    unreachable!()
+                };
+                self.address(&mem, false);
+                // `host128(false)` uses a SinglePage TLB lookup. Prove the
+                // full unaligned m128 span stays within this linear page first;
+                // otherwise let the general step translate each page.
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                self.asm.emit(a64::add_imm(true, 15, 15, 15, false));
+                self.asm.tbnz_to(15, 12, exit);
+                self.host128(false);
+                self.xmm_reload();
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF);
+                }
+                let low = Self::xmm_home(dst);
+                self.asm.emit(a64::sshll2d(low, 1));
+                self.asm.emit(a64::sshll2d2(5, 1));
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(5, dst);
+            }
+            K::SignExtendBdMemory => {
+                let Sse3Source::Memory(mem) = src else {
+                    unreachable!()
+                };
+                self.address(&mem, false);
+                self.load_mem(8, T0, &[]);
+                self.asm.emit(a64::fmov_d_x(1, T0));
+                self.asm.emit(a64::sshll8h(1, 1));
+                self.asm.emit(a64::sshll4s(Self::xmm_home(dst), 1));
+                self.asm.emit(a64::sshll2_4s(5, 1));
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(5, dst);
+            }
+        }
     }
 
     /// TURBO_NEON_DIRECT N7: one VPDPBUSD lane: `acc += Σ unsigned(a) * signed(b)` over
@@ -15444,6 +15955,22 @@ impl<'e> Ctx<'e> {
         }
         let size = insn.operand_size;
         match insn.operation {
+            Operation::Movbe {
+                to_register,
+                register,
+                memory,
+            } => {
+                let size = size_bytes(memory.size);
+                if to_register {
+                    self.emit_scalar_load(memory, size, Some(register), LoadPreserve::None, true);
+                    return true;
+                }
+                self.segmented_address(&memory, memory.segment);
+                self.load_reg(T0, register);
+                self.emit_movbe_reverse(memory.size, T0);
+                self.store_mem_with(size, T0, &[], StoreMode::Plain);
+                true
+            }
             Operation::Arithmetic { kind, dst, src } => self.alu(
                 AluKind::Arith(kind),
                 dst,
@@ -16345,6 +16872,7 @@ impl<'e> Ctx<'e> {
                             size_bytes(mem.size),
                             Some(d),
                             LoadPreserve::None,
+                            false,
                         );
                     }
                     (Operand::Memory(mem), Operand::Register(s)) => {
@@ -19632,8 +20160,19 @@ pub(crate) fn compile(
     host_page: *const u8,
     context: AccessContext,
     mode: CodeMode,
+    packed32_mxcsr_hint: bool,
 ) -> Compiled {
-    compile_limited(engine, rip, page, host_page, context, mode, MAX_BLOCK, None)
+    compile_limited_impl(
+        engine,
+        rip,
+        page,
+        host_page,
+        context,
+        mode,
+        MAX_BLOCK,
+        None,
+        packed32_mxcsr_hint,
+    )
 }
 
 /// [`compile`] with a possibly tighter instruction limit than [`MAX_BLOCK`].
@@ -19647,6 +20186,23 @@ pub(crate) fn compile_limited(
     mode: CodeMode,
     max: usize,
     next_host: Option<*const u8>,
+) -> Compiled {
+    compile_limited_impl(
+        engine, rip, page, host_page, context, mode, max, next_host, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_limited_impl(
+    engine: &mut TurboEngine,
+    rip: u64,
+    page: u64,
+    host_page: *const u8,
+    context: AccessContext,
+    mode: CodeMode,
+    max: usize,
+    next_host: Option<*const u8>,
+    packed32_mxcsr_hint: bool,
 ) -> Compiled {
     let capture_detail = engine
         .pc_map
@@ -19739,6 +20295,7 @@ pub(crate) fn compile_limited(
             capture_detail,
             fetch.detail_fetches.as_deref(),
             next_host.is_none() && !engine.guest_rip_hit_diagnostic_enabled(),
+            packed32_mxcsr_hint,
         ) {
             Ok(result) => break result,
             Err(()) if prefix_len > 1 => prefix_len /= 2,
@@ -19882,6 +20439,7 @@ fn emit_decoded_prefix(
     capture_detail: bool,
     detail_fetches: Option<&[(u64, u8)]>,
     chain: bool,
+    packed32_mxcsr_hint: bool,
 ) -> Result<Compiled, ()> {
     let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
     let terminated = insns
@@ -19927,6 +20485,17 @@ fn emit_decoded_prefix(
         insns: &insns,
         memory_order: engine.memory_order,
         mode,
+        packed32_chain_hint: packed32_mxcsr_hint
+            && mode == CodeMode::User
+            && engine.memory_order == super::MemoryOrder::Relaxed
+            && insns
+                .iter()
+                .any(|(_, _, plan)| plan.sse.is_some_and(Ctx::packed32_chain_target))
+            && insns.iter().all(|(_, _, plan)| match plan.sse {
+                Some(SseForm::Fma { .. } | SseForm::Fma4 { .. }) => false,
+                Some(form) if Ctx::bounded_sse(form) => Ctx::packed32_chain_target(form),
+                _ => true,
+            }),
         resident_fp_snapshot: resident_loop.is_some_and(|(_, _, cached)| cached),
         resident_xmm_loop: resident_loop.is_some(),
         gpr: offsets.gpr,

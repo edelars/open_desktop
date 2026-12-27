@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Run paired A/B Turbo test binaries in ABBA and BAAB order and save raw data."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+
+OR21_TESTS = {
+    "turbo::tests::object_remover_or21_packed_daz_ftz_microbench": {
+        "iterations": 1_024,
+        "instructions": 330_754,
+        "general_A": 196_608,
+        "general_B": 0,
+    },
+    "turbo::tests::object_remover_or21_packed_normal_mxcsr_microbench": {
+        "iterations": 32_000,
+        "instructions": 10_336_002,
+        "general_A": 0,
+        "general_B": 0,
+    },
+}
+TARGET_NICE = -5
+TIME_FIELDS = {"cold_ns", "warm_ns"}
+REQUIRED_FIELDS = {
+    "cold_ns",
+    "warm_ns",
+    "iterations",
+    "instructions",
+    "retired",
+    "retired_warm",
+    "general_cold",
+    "general_warm",
+}
+CORRECTNESS_FIELDS = {
+    "iterations",
+    "instructions",
+    "retired",
+    "retired_warm",
+    "general_cold",
+    "general_warm",
+    "state_sha256",
+}
+WRAPPER = r'''
+import json, os, sys
+marker, binary = sys.argv[1:3]
+identity = {"pid": os.getpid(), "uid": os.getuid(), "euid": os.geteuid(),
+            "nice": os.getpriority(os.PRIO_PROCESS, 0)}
+with open(marker, "x", encoding="utf-8") as stream:
+    json.dump(identity, stream)
+if identity["uid"] == 0 or identity["uid"] != identity["euid"] or identity["nice"] != -5:
+    raise SystemExit("child identity check failed: " + repr(identity))
+os.execv(binary, [binary, *sys.argv[3:]])
+'''
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def safe_sha256(path: Path) -> tuple[str | None, str | None]:
+    try:
+        return sha256(path), None
+    except OSError as error:
+        return None, repr(error)
+
+
+def parse_metrics(output: str) -> tuple[str, dict[str, int | str]]:
+    candidates: list[tuple[str, dict[str, int | str]]] = []
+    for line in output.splitlines():
+        values: dict[str, int | str] = {}
+        for token in line.split():
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            if not key:
+                continue
+            if key == "state_sha256":
+                values[key] = value
+                continue
+            try:
+                values[key] = int(value, 10)
+            except ValueError:
+                values[key] = value
+        if REQUIRED_FIELDS.issubset(values):
+            candidates.append((line, values))
+    if len(candidates) != 1:
+        raise ValueError(f"expected one metric line with {sorted(REQUIRED_FIELDS)}, found {len(candidates)}")
+    line, metrics = candidates[0]
+    for field in TIME_FIELDS | (REQUIRED_FIELDS - TIME_FIELDS):
+        if not isinstance(metrics[field], int) or metrics[field] < 0:
+            raise ValueError(f"metric {field} must be a nonnegative integer: {metrics[field]!r}")
+    if metrics["iterations"] == 0:
+        raise ValueError("iterations must be positive")
+    return line, metrics
+
+
+def validate_or21_metrics(test_name: str, variant: str, metrics: dict[str, int | str]) -> None:
+    expected = OR21_TESTS[test_name]
+    general = expected[f"general_{variant}"]
+    for field in ("iterations", "instructions"):
+        if metrics[field] != expected[field]:
+            raise ValueError(f"{test_name} {variant}: {field}={metrics[field]}, expected {expected[field]}")
+    for field in ("general_cold", "general_warm"):
+        if metrics[field] != general:
+            raise ValueError(f"{test_name} {variant}: {field}={metrics[field]}, expected {general}")
+    if metrics["retired"] + metrics["general_cold"] != metrics["instructions"]:
+        raise ValueError(
+            f"{test_name} {variant}: retired + general_cold != instructions: "
+            f"{metrics['retired']} + {metrics['general_cold']} != {metrics['instructions']}"
+        )
+    if metrics["retired_warm"] + metrics["general_warm"] != metrics["instructions"]:
+        raise ValueError(
+            f"{test_name} {variant}: retired_warm + general_warm != instructions: "
+            f"{metrics['retired_warm']} + {metrics['general_warm']} != {metrics['instructions']}"
+        )
+    if metrics["retired"] != metrics["retired_warm"]:
+        raise ValueError(
+            f"{test_name} {variant}: cold/warm retired counts differ: "
+            f"{metrics['retired']} != {metrics['retired_warm']}"
+        )
+    digest = metrics.get("state_sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError(f"{test_name} {variant}: state_sha256 must be 64 lowercase hex digits")
+
+
+def median(rows: list[dict]) -> float | None:
+    return statistics.median(row["metrics"]["warm_ns"] for row in rows) if rows else None
+
+
+def optional_diagnostics(by_variant: dict[str, list[dict]]) -> dict[str, dict[str, float | None]]:
+    diagnostics: dict[str, dict[str, float | None]] = {}
+    for field in ("code_bytes", "compiled_cold"):
+        values: dict[str, float | None] = {}
+        for variant in ("A", "B"):
+            present = [row["metrics"][field] for row in by_variant[variant] if field in row["metrics"]]
+            values[f"median_{variant}"] = statistics.median(present) if present else None
+        if values["median_A"] is not None and values["median_B"] is not None:
+            values["delta_B_minus_A"] = values["median_B"] - values["median_A"]
+        diagnostics[field] = values
+    return diagnostics
+
+
+def append_attempt(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def run_one(
+    variant: str,
+    binary: Path,
+    test_name: str,
+    nice_path: str,
+    timeout: float,
+    pair_index: int,
+    sequence: str,
+    order_index: int,
+    raw_log: Path,
+) -> dict:
+    before_hash = sha256(binary)
+    marker = Path(__file__).resolve().parent / f".identity-{os.getpid()}-{time.time_ns()}.json"
+    command = [
+        nice_path,
+        "-n",
+        "0",
+        sys.executable,
+        "-c",
+        WRAPPER,
+        str(marker),
+        str(binary),
+        "--ignored",
+        "--exact",
+        test_name,
+        "--nocapture",
+    ]
+    env = os.environ.copy()
+    env["OD_OR21_EXPECT_NATIVE"] = "0" if variant == "A" and test_name.endswith("daz_ftz_microbench") else "1"
+    started_ns = time.time_ns()
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    except OSError as error:
+        after_hash, after_hash_error = safe_sha256(binary)
+        append_attempt(raw_log, {
+            "attempt": order_index,
+            "sequence": sequence,
+            "variant": variant,
+            "test": test_name,
+            "od_or21_expect_native": env["OD_OR21_EXPECT_NATIVE"],
+            "binary": str(binary),
+            "sha256_before": before_hash,
+            "sha256_after": after_hash,
+            "sha256_after_error": after_hash_error,
+            "started_ns": started_ns,
+            "finished_ns": time.time_ns(),
+            "exit_code": None,
+            "timeout": False,
+            "identity": None,
+            "stdout": "",
+            "stderr": "",
+            "error": repr(error),
+        })
+        raise RuntimeError(f"could not start {variant}: {error}") from error
+    timed_out = False
+    identity = None
+    identity_error = None
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        timed_out = True
+        process.kill()
+        stdout, stderr = process.communicate()
+    finally:
+        if process.poll() is not None:
+            try:
+                identity = json.loads(marker.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                identity_error = "identity marker missing"
+            except (OSError, json.JSONDecodeError) as error:
+                identity_error = repr(error)
+            finally:
+                marker.unlink(missing_ok=True)
+
+    finished_ns = time.time_ns()
+    after_hash, after_hash_error = safe_sha256(binary)
+    attempt = {
+        "attempt": order_index,
+        "sequence": sequence,
+        "variant": variant,
+        "test": test_name,
+        "od_or21_expect_native": env["OD_OR21_EXPECT_NATIVE"],
+        "binary": str(binary),
+        "sha256_before": before_hash,
+        "sha256_after": after_hash,
+        "sha256_after_error": after_hash_error,
+        "identity": identity,
+        "started_ns": started_ns,
+        "finished_ns": finished_ns,
+        "exit_code": process.returncode,
+        "timeout": timed_out,
+        "stdout": stdout,
+        "stderr": stderr,
+        "identity_error": identity_error,
+    }
+    append_attempt(raw_log, attempt)
+    if timed_out:
+        raise TimeoutError(f"{variant} {test_name} exceeded {timeout}s; stdout={stdout!r} stderr={stderr!r}")
+    if after_hash_error is not None:
+        raise RuntimeError(f"could not hash {binary} after process: {after_hash_error}")
+    if identity_error is not None:
+        raise RuntimeError(f"could not read child identity marker: {identity_error}")
+    if identity is None:
+        raise RuntimeError(f"nice-wrapped child did not report identity; stdout={stdout!r} stderr={stderr!r}")
+    if identity["uid"] == 0 or identity["uid"] != identity["euid"] or identity["nice"] != TARGET_NICE:
+        raise RuntimeError(f"child UID/nice mismatch: {identity!r}; stdout={stdout!r} stderr={stderr!r}")
+
+    if before_hash != after_hash:
+        raise RuntimeError(f"binary changed during run: {binary}")
+    if process.returncode != 0:
+        raise RuntimeError(f"{variant} exited {process.returncode}; stdout={stdout!r} stderr={stderr!r}")
+    metric_line, metrics = parse_metrics(stdout)
+    validate_or21_metrics(test_name, variant, metrics)
+    return {
+        "test": test_name,
+        "pair": pair_index,
+        "sequence": sequence,
+        "order_index": order_index,
+        "variant": variant,
+        "binary": str(binary),
+        "sha256_before": before_hash,
+        "sha256_after": after_hash,
+        "identity": identity,
+        "started_ns": started_ns,
+        "finished_ns": finished_ns,
+        "exit_code": process.returncode,
+        "metrics_line": metric_line,
+        "metrics": metrics,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def summarize(runs: list[dict]) -> dict:
+    by_variant_all = {variant: [row for row in runs if row["variant"] == variant] for variant in ("A", "B")}
+    for variant, rows in by_variant_all.items():
+        if not rows:
+            raise RuntimeError(f"missing {variant} runs")
+        first = {key: rows[0]["metrics"][key] for key in CORRECTNESS_FIELDS}
+        for run in rows[1:]:
+            fields = {key: run["metrics"][key] for key in CORRECTNESS_FIELDS}
+            if fields != first:
+                raise RuntimeError(f"correctness/work metrics differ across {variant} runs: {fields!r} != {first!r}")
+    work_a = by_variant_all["A"][0]["metrics"]
+    work_b = by_variant_all["B"][0]["metrics"]
+    for field in ("iterations", "instructions"):
+        if work_a[field] != work_b[field]:
+            raise RuntimeError(f"A/B {field} differs: {work_a[field]} != {work_b[field]}")
+    if work_a["state_sha256"] != work_b["state_sha256"]:
+        raise RuntimeError(
+            f"A/B state hashes differ: {work_a['state_sha256']} != {work_b['state_sha256']}"
+        )
+    correctness_fields = {variant: {key: rows[0]["metrics"][key] for key in CORRECTNESS_FIELDS}
+                          for variant, rows in by_variant_all.items()}
+
+    sequences: dict[str, dict] = {}
+    pair_wins = {"A": 0, "B": 0, "ties": 0}
+    for sequence in ("ABBA", "BAAB"):
+        selected = [row for row in runs if row["sequence"] == sequence]
+        by_variant = {variant: [row for row in selected if row["variant"] == variant] for variant in ("A", "B")}
+        if any(len(by_variant[variant]) != len(selected) // 2 for variant in ("A", "B")):
+            raise RuntimeError(f"unbalanced sequence {sequence}")
+        sequences[sequence] = {
+            "warm_ns_median_A": median(by_variant["A"]),
+            "warm_ns_median_B": median(by_variant["B"]),
+            "cold_ns_median_A": statistics.median(row["metrics"]["cold_ns"] for row in by_variant["A"]),
+            "cold_ns_median_B": statistics.median(row["metrics"]["cold_ns"] for row in by_variant["B"]),
+            "warm_ns_range_A": [min(row["metrics"]["warm_ns"] for row in by_variant["A"]), max(row["metrics"]["warm_ns"] for row in by_variant["A"])],
+            "warm_ns_range_B": [min(row["metrics"]["warm_ns"] for row in by_variant["B"]), max(row["metrics"]["warm_ns"] for row in by_variant["B"])],
+            "diagnostics": optional_diagnostics(by_variant),
+        }
+        for index in range(0, len(selected), 2):
+            first, second = selected[index : index + 2]
+            if first["variant"] == second["variant"]:
+                raise RuntimeError(f"non-paired sequence positions {sequence}:{index}")
+            a = first if first["variant"] == "A" else second
+            b = first if first["variant"] == "B" else second
+            if a["metrics"]["warm_ns"] < b["metrics"]["warm_ns"]:
+                pair_wins["A"] += 1
+            elif b["metrics"]["warm_ns"] < a["metrics"]["warm_ns"]:
+                pair_wins["B"] += 1
+            else:
+                pair_wins["ties"] += 1
+    by_variant = {variant: [row for row in runs if row["variant"] == variant] for variant in ("A", "B")}
+    return {
+        "same_guest_work": True,
+        "correctness_metrics": correctness_fields,
+        "orders": sequences,
+        "combined": {
+            "warm_ns_median_A": median(by_variant["A"]),
+            "warm_ns_median_B": median(by_variant["B"]),
+            "cold_ns_median_A": statistics.median(row["metrics"]["cold_ns"] for row in by_variant["A"]),
+            "cold_ns_median_B": statistics.median(row["metrics"]["cold_ns"] for row in by_variant["B"]),
+            "diagnostics": optional_diagnostics(by_variant),
+        },
+        "warm_ns_paired_wins": pair_wins,
+    }
+
+
+def self_test() -> None:
+    sample = (
+        "cold_ns=101 warm_ns=79 iterations=1024 instructions=330754 retired=134146 retired_warm=134146 "
+        "general_cold=196608 general_warm=196608 state_sha256=" + "0123456789" * 6 + "0123"
+    )
+    line, metrics = parse_metrics(sample)
+    assert line == sample
+    assert metrics["cold_ns"] == 101 and metrics["warm_ns"] == 79
+    assert metrics["iterations"] == 1024
+    validate_or21_metrics(
+        "turbo::tests::object_remover_or21_packed_daz_ftz_microbench", "A", metrics
+    )
+    assert isinstance(metrics["state_sha256"], str)
+    assert metrics["state_sha256"] == "0123456789" * 6 + "0123"
+    try:
+        parse_metrics("cold_ns=1 warm_ns=2 iterations=3")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("incomplete metric row was accepted")
+    bad = dict(metrics, general_warm=0)
+    try:
+        validate_or21_metrics(
+            "turbo::tests::object_remover_or21_packed_daz_ftz_microbench", "A", bad
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("bad warm general count was accepted")
+    print("parse self-test: PASS (OR21 profile, state hash, incomplete row rejected)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--a", type=Path, help="A test binary")
+    parser.add_argument("--b", type=Path, help="B test binary")
+    parser.add_argument("--test", action="append", choices=sorted(OR21_TESTS), help="exact OR21 ignored test (repeatable; default: both)")
+    parser.add_argument("--rounds", type=int, default=1, help="repetitions of each ABBA and BAAB sequence")
+    parser.add_argument("--timeout", type=float, default=600.0, help="timeout per test process in seconds")
+    parser.add_argument("--output", type=Path, help="new JSON output path (default: beside this script)")
+    parser.add_argument("--raw-log", type=Path, help="append-only JSONL attempt log (default: beside the JSON output)")
+    parser.add_argument("--self-test", action="store_true", help="test metric parsing only; launches no benchmark")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if args.a is None or args.b is None:
+        parser.error("--a and --b are required unless --self-test is used")
+    if args.rounds < 1 or args.timeout <= 0:
+        parser.error("--rounds and --timeout must be positive")
+    tests = args.test or list(OR21_TESTS)
+    uid = os.getuid()
+    if uid == 0 or os.geteuid() != uid:
+        parser.error("must run as an ordinary user with matching real/effective UID")
+    try:
+        own_nice = os.getpriority(os.PRIO_PROCESS, 0)
+    except AttributeError:
+        parser.error("this platform does not expose process priority inspection")
+    if own_nice != TARGET_NICE:
+        parser.error(f"launcher must already run at nice -5; current nice is {own_nice}")
+    nice_path = shutil.which("nice")
+    if nice_path is None:
+        parser.error("nice executable was not found")
+    binaries = {"A": args.a.resolve(), "B": args.b.resolve()}
+    if any(not path.is_file() or not os.access(path, os.X_OK) for path in binaries.values()):
+        parser.error("both test binaries must exist and be executable")
+    expected_hashes = {variant: sha256(path) for variant, path in binaries.items()}
+    output_path = (args.output or Path(__file__).with_name("compare-results.json")).resolve()
+    raw_log = (args.raw_log or output_path.with_suffix(".jsonl")).resolve()
+    if output_path.exists():
+        parser.error(f"refusing to overwrite {output_path}")
+    if raw_log.exists():
+        parser.error(f"refusing to append to existing attempt log {raw_log}")
+
+    runs: list[dict] = []
+    summaries = {}
+    for test_name in tests:
+        run_plan = [(sequence, variant) for _ in range(args.rounds) for sequence in ("ABBA", "BAAB") for variant in sequence]
+        test_runs = []
+        for order_index, (sequence, variant) in enumerate(run_plan):
+            print(f"{test_name}: run {order_index + 1}/{len(run_plan)} {sequence} {variant}", flush=True)
+            run = run_one(variant, binaries[variant], test_name, nice_path, args.timeout, order_index // 4, sequence, order_index, raw_log)
+            if run["sha256_before"] != expected_hashes[variant] or run["sha256_after"] != expected_hashes[variant]:
+                raise RuntimeError(f"binary hash changed from initial value for {variant}")
+            test_runs.append(run)
+        summaries[test_name] = summarize(test_runs)
+        runs.extend(test_runs)
+    payload = {
+        "tests": tests,
+        "uid": uid,
+        "nice": own_nice,
+        "rounds_per_order": args.rounds,
+        "binary_hashes": expected_hashes,
+        "raw_log": str(raw_log),
+        "runs": runs,
+        "summary": summaries,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    print(f"saved raw runs and summary: {output_path}")
+    print(json.dumps(summaries, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, TimeoutError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1)

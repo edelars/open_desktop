@@ -1,0 +1,266 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -33646,3 +33646,263 @@
+         }
+     }
+ }
++
++#[test]
++#[ignore = "OR25 MXCSR switch A/B screening; run under nice -5"]
++fn or25_short_register_chain_dual_to_normal_microbench() {
++    or25_fixture(160_000, 0x1f80, Or25Program::ShortSegmented, true);
++}
++
++#[test]
++#[ignore = "OR25 MXCSR switch A/B screening; run under nice -5"]
++fn or25_mixed_long_chain_dual_to_normal_microbench() {
++    or25_fixture(32_000, 0x1f80, Or25Program::MixedLong, true);
++}
++
++#[test]
++#[ignore = "OR25 MXCSR switch A/B screening; run under nice -5"]
++fn or25_short_register_chain_dual_control_microbench() {
++    or25_fixture(160_000, 0x9fc0, Or25Program::ShortSegmented, false);
++}
++
++#[test]
++#[ignore = "OR25 MXCSR switch A/B screening; run under nice -5"]
++fn or25_short_register_chain_normal_control_microbench() {
++    or25_fixture(160_000, 0x1f80, Or25Program::ShortSegmented, false);
++}
++
++#[derive(Clone, Copy)]
++enum Or25Program {
++    ShortSegmented,
++    MixedLong,
++}
++
++impl Or25Program {
++    fn instructions_per_iteration(self) -> u64 {
++        match self {
++            Self::ShortSegmented => 8 * 3 + 7 + 3,
++            Self::MixedLong => 64 * 5 + 3,
++        }
++    }
++
++    fn minimum_compiled_blocks(self) -> u64 {
++        match self {
++            Self::ShortSegmented => 8,
++            Self::MixedLong => 5,
++        }
++    }
++
++    fn program(self, iters: u64) -> (Vec<u8>, u64, u64) {
++        const PACKED_GROUPS: usize = 64;
++        let mut asm = Asm::new(CODE);
++        asm.mov_imm(R9, 0);
++        asm.mov_imm(RDI, iters);
++        let loop_start = asm.bytes.len();
++        match self {
++            Self::ShortSegmented => {
++                for group in 0..8 {
++                    asm.raw(&[0x0f, 0x5c, 0xc1]); // subps xmm0,xmm1
++                    asm.raw(&[0x0f, 0x59, 0xc2]); // mulps xmm0,xmm2
++                    asm.raw(&[0x0f, 0x58, 0xc3]); // addps xmm0,xmm3
++                    if group != 7 {
++                        asm.raw(&[0xe9, 0, 0, 0, 0]); // jmp to the next fresh chain
++                    }
++                }
++            }
++            Self::MixedLong => {
++                for _ in 0..PACKED_GROUPS {
++                    asm.raw(&[0x0f, 0x10, 0x03]); // movups xmm0,[rbx]
++                    asm.raw(&[0x0f, 0x10, 0x4b, 0x10]); // movups xmm1,[rbx+16]
++                    asm.raw(&[0x0f, 0x5c, 0xc1]); // subps xmm0,xmm1
++                    asm.raw(&[0x0f, 0x59, 0xc0]); // mulps xmm0,xmm0
++                    asm.raw(&[0x0f, 0x58, 0xe0]); // addps xmm4,xmm0
++                }
++            }
++        }
++        asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++        let disp = loop_start as i32 - (asm.bytes.len() as i32 + 6);
++        asm.raw(&[0x0f, 0x85]); // jne loop_start
++        asm.raw(&disp.to_le_bytes());
++        let hlt_rip = CODE + asm.bytes.len() as u64;
++        asm.hlt();
++        (asm.bytes, CODE + loop_start as u64, hlt_rip)
++    }
++}
++
++fn or25_machine(iters: u64, mxcsr: u32, program: Or25Program) -> Machine {
++    let (code, _, _) = program.program(iters);
++    let mut machine = Machine::user(0xa97);
++    machine.code(CODE, &code);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[RBX as usize] = DATA;
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = mxcsr;
++    match program {
++        Or25Program::ShortSegmented => {
++            for (register, value) in [(0, 1.0f32), (1, 0.5), (2, 2.0), (3, 0.0)] {
++                fp.sse.xmm[register] = value.to_bits().to_le_bytes().repeat(4).try_into().unwrap();
++            }
++        }
++        Or25Program::MixedLong => {
++            let mut input = Vec::new();
++            for value in [2.0f32, -1.0, 4.0, 0.0] {
++                input.extend_from_slice(&value.to_bits().to_le_bytes());
++            }
++            for value in [1.0f32; 4] {
++                input.extend_from_slice(&value.to_bits().to_le_bytes());
++            }
++            put(&machine.bus, DATA, &input);
++            fp.sse.xmm[4] = [0; 16];
++        }
++    }
++    machine
++}
++
++fn or25_fixture(iters: u64, measured_mxcsr: u32, program: Or25Program, prime_dual: bool) {
++    use sha2::{Digest, Sha256};
++    use std::time::Instant;
++
++    let body_instructions = program.instructions_per_iteration();
++    let (code, loop_rip, hlt_rip) = program.program(iters);
++    let initial_mxcsr = if prime_dual { 0x1f80 } else { measured_mxcsr };
++    let mut machine = or25_machine(iters, initial_mxcsr, program);
++    assert_eq!(
++        machine.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = 2 + iters * body_instructions;
++    let mut prime_general = 0;
++    let mut prime_compiled = 0;
++    let mut prime_instructions = 0;
++    let mut prime_code_bytes = 0;
++
++    if prime_dual {
++        machine.fp.as_mut().unwrap().sse.mxcsr = 0x9fc0;
++        let mut reference = or25_machine(iters, 0x9fc0, program);
++        let prime_budget = 2 + 2 * body_instructions;
++        let prime_reference = run_reference(&mut reference, prime_budget);
++        let prime = run_turbo(&mut machine, engine.get(), prime_budget);
++        assert_eq!(
++            prime.exit,
++            PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++        );
++        assert_eq!(prime.exit, prime_reference.exit);
++        assert_eq!(prime.instructions_executed, prime_budget);
++        assert_eq!(prime_reference.instructions_executed, prime_budget);
++        assert_eq!(machine.state.rip, loop_rip);
++        assert_eq!(machine.state, reference.state);
++        assert_eq!(machine.fp, reference.fp);
++        assert_eq!(machine.defined, reference.defined);
++        let stats = &engine.get().stats;
++        assert_eq!(stats.general_steps, 0);
++        assert_eq!(stats.retired + stats.general_steps, prime_budget);
++        prime_general = stats.general_steps;
++        prime_compiled = stats.compiled_blocks;
++        prime_instructions = prime.instructions_executed;
++        prime_code_bytes = engine.get().arena.used - initial_code_bytes;
++        assert!(prime_compiled >= program.minimum_compiled_blocks());
++        machine.state = initial_state.clone();
++        machine.fp = initial_fp.clone();
++        machine.defined = initial_defined;
++        assert_eq!(machine.fp.as_ref().unwrap().sse.mxcsr, 0x1f80);
++        engine.get().stats = super::TurboStats::default();
++    }
++
++    let code_before_cold = engine.get().arena.used;
++    let cold_start = Instant::now();
++    let cold = run_turbo(&mut machine, engine.get(), budget);
++    let cold_ns = cold_start.elapsed().as_nanos();
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let code_bytes_cold = engine.get().arena.used - code_before_cold;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
++
++    machine.state = initial_state.clone();
++    machine.fp = initial_fp.clone();
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let warm_start = Instant::now();
++    let warm = run_turbo(&mut machine, engine.get(), budget);
++    let warm_ns = warm_start.elapsed().as_nanos();
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++
++    assert_eq!(
++        cold.exit,
++        PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++    );
++    assert_eq!(cold.exit, warm.exit);
++    assert_eq!(cold.instructions_executed, budget);
++    assert_eq!(warm.instructions_executed, budget);
++    assert_eq!(machine.state.rip, hlt_rip);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.defined, cold_defined);
++    assert_eq!(cold_stats.general_steps, 0);
++    assert_eq!(warm_stats.general_steps, 0);
++    assert_eq!(cold_stats.retired + cold_stats.general_steps, budget);
++    assert_eq!(warm_stats.retired + warm_stats.general_steps, budget);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(code_bytes, prime_code_bytes + code_bytes_cold);
++    if prime_dual {
++        assert_eq!(cold_stats.compiled_blocks, 0);
++        assert_eq!(code_bytes_cold, 0);
++        assert_eq!(code_bytes, prime_code_bytes);
++    } else {
++        assert!(cold_stats.compiled_blocks >= program.minimum_compiled_blocks());
++    }
++    assert_eq!(machine.state.gpr[R9 as usize], iters);
++    let fp = machine.fp.as_ref().unwrap();
++    let expected_mxcsr = match (program, measured_mxcsr) {
++        (Or25Program::MixedLong, 0x1f80) => 0x1fa0,
++        _ => measured_mxcsr,
++    };
++    assert_eq!(fp.sse.mxcsr, expected_mxcsr);
++    match program {
++        Or25Program::ShortSegmented => {
++            for (register, value) in [(0, 1.0f32), (1, 0.5), (2, 2.0), (3, 0.0)] {
++                let expected: [u8; 16] =
++                    value.to_bits().to_le_bytes().repeat(4).try_into().unwrap();
++                assert_eq!(fp.sse.xmm[register], expected);
++            }
++        }
++        Or25Program::MixedLong => {
++            for (lane, square) in [1.0f32, 4.0, 9.0, 1.0].into_iter().enumerate() {
++                let mut expected = 0.0f32;
++                for _ in 0..iters {
++                    for _ in 0..64 {
++                        expected += square;
++                    }
++                }
++                assert_eq!(
++                    &fp.sse.xmm[4][lane * 4..lane * 4 + 4],
++                    &expected.to_bits().to_le_bytes()
++                );
++            }
++        }
++    }
++
++    let state_debug = format!("{:?}", (&machine.state, &machine.fp, &machine.defined));
++    let state_sha256 = Sha256::digest(state_debug.as_bytes())
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    println!(
++        "cold_ns={cold_ns} warm_ns={warm_ns} iterations={iters} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={code_bytes} state_sha256={state_sha256} prime_instructions={prime_instructions} prime_general={prime_general} prime_compiled={prime_compiled} prime_code_bytes={prime_code_bytes}",
++        cold.instructions_executed,
++        cold_stats.retired,
++        warm_stats.retired,
++        cold_stats.general_steps,
++        warm_stats.general_steps,
++        cold_stats.compiled_blocks,
++        warm_stats.compiled_blocks,
++    );
++}

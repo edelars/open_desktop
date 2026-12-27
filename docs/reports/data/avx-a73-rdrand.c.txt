@@ -1,0 +1,100 @@
+/* Insert before __asm__(".global _start...") in the A7.3 IJ3 guest.
+   Uses its SC, cpuid, xgetbv0, a73_candidate_pin, a73_append*, write_all helpers. */
+static int a73_rdrand_all(void) {
+ const u32 all_mask=0x06007fffU;
+ const u32 rdrand_bit=1U<<9;
+ const u64 cleared_flags=(1UL<<11)|(1UL<<7)|(1UL<<6)|(1UL<<4)|(1UL<<2);
+ int all_base=1, ok=1;
+ u32 rdrand_count=0;
+ for(u32 cpu=0;cpu<4;cpu++) {
+  u32 actual=~0U,node=0,leaf0a=0,leaf1b=0,leaf1c=0,leaf1d=0;
+  u32 leaf7b=0,extmax=0,extc=0;
+  u64 xcr0=0;
+  long pin=a73_candidate_pin(cpu);
+  long got=SC(309,&actual,&node,0,0,0,0);
+  cpuid(0,0,&leaf0a,&leaf1b,&leaf1c,&leaf1d);
+  if(leaf0a>=1) { u32 a; cpuid(1,0,&a,&leaf1b,&leaf1c,&leaf1d); }
+  if(leaf0a>=7) { u32 a,c,d; cpuid(7,0,&a,&leaf7b,&c,&d); }
+  { u32 b,c,d; cpuid(0x80000000U,0,&extmax,&b,&c,&d); }
+  if(extmax>=0x80000001U) { u32 a,b,c,d; cpuid(0x80000001U,0,&a,&b,&extc,&d); }
+  if(leaf0a>=1 && (leaf1c&(1U<<27))) xcr0=xgetbv0();
+
+  u32 mask=0;
+  if(leaf1d&(1U<<25)) mask|=1U<<0;   /* SSE */
+  if(leaf1d&(1U<<26)) mask|=1U<<1;   /* SSE2 */
+  if(leaf1c&(1U<<0))  mask|=1U<<2;   /* SSE3 */
+  if(leaf1c&(1U<<9))  mask|=1U<<3;   /* SSSE3 */
+  if(leaf1c&(1U<<19)) mask|=1U<<4;   /* SSE4.1 */
+  if(leaf1c&(1U<<20)) mask|=1U<<5;   /* SSE4.2 */
+  if(leaf1c&(1U<<23)) mask|=1U<<6;   /* POPCNT */
+  if(leaf1c&(1U<<28)) mask|=1U<<7;   /* AVX */
+  if(leaf1c&(1U<<29)) mask|=1U<<8;   /* F16C */
+  if(leaf1c&(1U<<30)) mask|=1U<<9;   /* RDRAND */
+  if(leaf7b&(1U<<5))  mask|=1U<<10;  /* AVX2 */
+  if(leaf1c&(1U<<12)) mask|=1U<<11;  /* FMA */
+  if(extc&(1U<<5))    mask|=1U<<12;  /* LZCNT */
+  if(leaf7b&(1U<<3))  mask|=1U<<13;  /* BMI1 */
+  if(leaf7b&(1U<<8))  mask|=1U<<14;  /* BMI2 */
+  if((leaf1c&(1U<<27)) && (xcr0&2)) mask|=1U<<25; /* OSXSAVE and XCR0.SSE */
+  if((leaf1c&(1U<<27)) && (xcr0&4)) mask|=1U<<26; /* OSXSAVE and XCR0.YMM */
+
+  char line[112]; u32 n=0;
+  n=a73_append(line,n,"OD-AVX RDRAND CPU="); n=a73_append_hex32(line,n,cpu);
+  n=a73_append(line,n," ACTUAL="); n=a73_append_hex32(line,n,actual);
+  n=a73_append(line,n," C1C="); n=a73_append_hex32(line,n,leaf1c);
+  n=a73_append(line,n," MASK="); n=a73_append_hex32(line,n,mask);
+  if(pin<0 || got<0 || actual!=cpu || (mask&~rdrand_bit)!= (all_mask&~rdrand_bit)) {
+   n=a73_append(line,n," FAIL\n"); write_all(line,n); ok=0; all_base=0; continue;
+  }
+  if(!(mask&rdrand_bit)) {
+   n=a73_append(line,n," SKIP\n"); write_all(line,n); continue;
+  }
+  rdrand_count++;
+
+  int pass=1, success=0;
+  for(u32 attempt=0;attempt<10 && !success;attempt++) {
+   register u64 value16 __asm__("r10")=0x1122334455660000UL;
+   u64 flags16;
+   __asm__ volatile("rdrand %%r10w\n\tpushfq\n\tpopq %0"
+                    : "=&r"(flags16), "+r"(value16) :: "cc","memory");
+   if(flags16&1) {
+    if((value16&0xffffffffffff0000UL)!=0x1122334455660000UL || (flags16&cleared_flags)) pass=0;
+    else success=1;
+   } else if((value16&0xffffUL)!=0 ||
+             (value16&0xffffffffffff0000UL)!=0x1122334455660000UL || (flags16&cleared_flags)) pass=0;
+  }
+  if(!success) pass=0;
+  success=0;
+  for(u32 attempt=0;attempt<10 && !success;attempt++) {
+   register u64 value32 __asm__("r11")=0x8877665544332211UL;
+   u64 flags32;
+   __asm__ volatile("rdrand %%r11d\n\tpushfq\n\tpopq %0"
+                    : "=&r"(flags32), "+r"(value32) :: "cc","memory");
+   if(flags32&1) {
+    if((value32>>32)!=0 || (flags32&cleared_flags)) pass=0;
+    else success=1;
+   } else if((u32)value32!=0 || (value32>>32)!=0 || (flags32&cleared_flags)) pass=0;
+  }
+  if(!success) pass=0;
+  success=0;
+  for(u32 attempt=0;attempt<10 && !success;attempt++) {
+   register u64 value64 __asm__("r12")=0;
+   u64 flags64;
+   __asm__ volatile("rdrand %%r12\n\tpushfq\n\tpopq %0"
+                    : "=&r"(flags64), "+r"(value64) :: "cc","memory");
+   if(flags64&1) {
+    if(flags64&cleared_flags) pass=0;
+    else success=1;
+   } else if(value64!=0 || (flags64&cleared_flags)) pass=0;
+  }
+  if(!success) pass=0;
+  n=a73_append(line,n,pass?" PASS\n":" FAIL\n"); write_all(line,n);
+  if(!pass) ok=0;
+ }
+ if(!all_base) return 0;
+ if(rdrand_count==0) return 2;
+ if(rdrand_count!=4) return 0;
+ return ok?1:0;
+}
+
+/* Serial records: one compact CPU/ACTUAL/C1C/MASK line per vCPU, then one aggregate result. */

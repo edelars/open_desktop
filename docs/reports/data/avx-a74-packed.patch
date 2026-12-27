@@ -1,0 +1,266 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1783,6 +1783,15 @@
+     VexBroadcastq { bits: u32, dst: u8, src: Sse3Source },
+     /// VBROADCASTSS ymm, m32: one unaligned dword fills all eight lanes.
+     VexBroadcastss256 { dst: u8, mem: MemoryOperand },
++    /// The measured VEX.256 AVX2 GEMM register/memory forms. Admission is
++    /// intentionally per-operation and leaves every other VEX AVX2 form general.
++    VexAvx2 {
++        kind: VexAvx2Form,
++        dst: u8,
++        src1: u8,
++        src: Sse3Source,
++        immediate: u8,
++    },
+     /// TURBO_AVX (SSE2-int): a VEX lane-local binary integer form (VPADDQ and the
+     /// like): `dst` := `src1` op `src` per lane through the NEON `VecKind` word.
+     VexVector {
+@@ -2042,6 +2051,15 @@
+     Emms,
+ }
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum VexAvx2Form {
++    Permute128,
++    Insert128,
++    MulDq,
++    ShiftLeftD,
++    SignExtendDqMemory,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum IntShuffle {
+     Dwords,
+@@ -2519,6 +2537,10 @@
+             | SseForm::VexPabs { .. }
+             | SseForm::VexBroadcastq { .. }
+             | SseForm::VexBroadcastss256 { .. }
++            | SseForm::VexAvx2 {
++                src: Sse3Source::Register(_),
++                ..
++            }
+             | SseForm::VexVector { .. }
+             | SseForm::ShiftCount { .. }
+             | SseForm::VexPack { .. }
+@@ -3356,6 +3378,73 @@
+                 src: source,
+             })
+         }
++        Operation::VexCross {
++            kind: od_isa::long_decode::VexCrossKind::Perm2i128,
++            bits: 256,
++            destination,
++            src1,
++            source: source @ Sse3Source::Register(_),
++            immediate,
++        } => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::Permute128,
++            dst: destination,
++            src1,
++            src: source,
++            immediate,
++        }),
++        Operation::VexCross {
++            kind: od_isa::long_decode::VexCrossKind::Inserti128,
++            bits: 256,
++            destination,
++            src1,
++            source: source @ Sse3Source::Register(_),
++            immediate,
++        } => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::Insert128,
++            dst: destination,
++            src1,
++            src: source,
++            immediate,
++        }),
++        Operation::VexAvx2 {
++            kind: od_isa::long_decode::VexAvx2Kind::Pmuldq,
++            bits: 256,
++            destination,
++            src1,
++            source: source @ Sse3Source::Register(_),
++        } => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::MulDq,
++            dst: destination,
++            src1,
++            src: source,
++            immediate: 0,
++        }),
++        Operation::VexAvx2 {
++            kind: od_isa::long_decode::VexAvx2Kind::Psllvd,
++            bits: 256,
++            destination,
++            src1,
++            source: source @ Sse3Source::Register(_),
++        } => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::ShiftLeftD,
++            dst: destination,
++            src1,
++            src: source,
++            immediate: 0,
++        }),
++        Operation::VexAvx2 {
++            kind: od_isa::long_decode::VexAvx2Kind::Pmovsxdq,
++            bits: 256,
++            destination,
++            src1,
++            source: Sse3Source::Memory(mem),
++        } if mem_ok(&mem) => Some(SseForm::VexAvx2 {
++            kind: VexAvx2Form::SignExtendDqMemory,
++            dst: destination,
++            src1,
++            src: Sse3Source::Memory(mem),
++            immediate: 0,
++        }),
+         Operation::VexLogicPermute {
+             kind,
+             bits,
+@@ -9491,6 +9580,15 @@
+                     self.vex_zero_upper(dst);
+                 }
+             }
++            SseForm::VexAvx2 {
++                kind,
++                dst,
++                src1,
++                src,
++                immediate,
++            } => {
++                self.vex_avx2(kind, dst, src1, src, immediate);
++            }
+             SseForm::VexBroadcastss256 { dst, mem } => {
+                 self.vex_gate();
+                 self.address(&mem, false);
+@@ -13687,6 +13785,130 @@
+             Self::aes_lane_words(&mut self.asm, kind, dreg, sreg, 2);
+         }
+         self.xmm_mark_dirty(dst);
++    }
++
++    /// A7.4 measured VEX.256 AVX2 subset. Memory admission is limited to the
++    /// single exact m128 VPMOVSXDQ form; other source shapes stay on step().
++    fn vex_avx2(&mut self, kind: VexAvx2Form, dst: u8, src1: u8, src: Sse3Source, immediate: u8) {
++        use VexAvx2Form as K;
++        self.vex_gate();
++        match kind {
++            K::Permute128 | K::Insert128 => {
++                let Sse3Source::Register(r) = src else {
++                    unreachable!()
++                };
++                self.xmm_ensure(src1);
++                self.xmm_ensure(r);
++                let a = Self::xmm_home(src1);
++                let b = Self::xmm_home(r);
++                self.vex_load_hi(1, src1);
++                if kind == K::Permute128 {
++                    self.vex_load_hi(2, r);
++                }
++                let (lo_a, hi_a, lo_b, hi_b) = (a, 1, b, if kind == K::Permute128 { 2 } else { b });
++                let (lo, hi) = (5u32, 6u32);
++                if kind == K::Permute128 {
++                    let lane = |control: u8, this: &mut Self, out: u32| {
++                        if control & 8 != 0 {
++                            this.asm.emit(a64::veor(out, out, out));
++                        } else {
++                            let pick = match control & 3 {
++                                0 => lo_a,
++                                1 => hi_a,
++                                2 => lo_b,
++                                _ => hi_b,
++                            };
++                            this.asm.emit(a64::vorr(out, pick, pick));
++                        }
++                    };
++                    lane(immediate & 0x0f, self, lo);
++                    lane(immediate >> 4, self, hi);
++                } else {
++                    self.asm.emit(a64::vorr(lo, lo_a, lo_a));
++                    self.asm.emit(a64::vorr(hi, hi_a, hi_a));
++                    let target = if immediate & 1 == 0 { lo } else { hi };
++                    self.asm.emit(a64::vorr(target, lo_b, lo_b));
++                }
++                self.asm.emit(a64::vorr(Self::xmm_home(dst), lo, lo));
++                self.vex_store_hi(hi, dst);
++                self.xmm_mark_dirty(dst);
++            }
++            K::MulDq | K::ShiftLeftD => {
++                let Sse3Source::Register(r) = src else {
++                    unreachable!()
++                };
++                if kind == K::ShiftLeftD {
++                    self.asm.emit(a64::mrs_nzcv(12));
++                }
++                self.xmm_ensure(src1);
++                self.xmm_ensure(r);
++                self.vex_load_hi(1, src1);
++                self.vex_load_hi(2, r);
++                let (a, b) = (src1, r);
++                let (lo, hi) = (Self::xmm_home(dst), 5u32);
++                for (first_vec, second_vec, out, is_hi) in [
++                    (Self::xmm_home(a), Self::xmm_home(b), lo, false),
++                    (1, 2, hi, true),
++                ] {
++                    for pair in 0..if kind == K::MulDq { 2 } else { 4 } {
++                        let element = if kind == K::MulDq { pair * 2 } else { pair };
++                        self.asm.emit(a64::dup_elem4s(3, first_vec, element));
++                        self.asm.emit(a64::fmov_w_s(T0, 3));
++                        self.asm.emit(a64::dup_elem4s(4, second_vec, element));
++                        self.asm.emit(a64::fmov_w_s(T1, 4));
++                        let asm = &mut self.asm;
++                        if kind == K::MulDq {
++                            asm.emit(a64::smull(T2, T0, T1));
++                            asm.emit(a64::fmov_d_x(3, T2));
++                            asm.emit(a64::ins_d(out, 3, pair));
++                        } else {
++                            asm.emit(a64::lslv(false, T2, T0, T1));
++                            asm.emit(a64::subs_imm(false, T1, T1, 32, false));
++                            asm.emit(a64::csel(true, T2, T2, a64::XZR, a64::Cond::Lo));
++                            asm.emit(a64::fmov_s_w(3, T2));
++                            asm.emit(a64::ins_s(out, 3, pair));
++                        }
++                    }
++                    if is_hi {
++                        self.vex_store_hi(out, dst);
++                    } else {
++                        self.xmm_mark_dirty(dst);
++                    }
++                }
++                if kind == K::ShiftLeftD {
++                    self.asm.emit(a64::msr_nzcv(12));
++                }
++            }
++            K::SignExtendDqMemory => {
++                let Sse3Source::Memory(mem) = src else {
++                    unreachable!()
++                };
++                self.address(&mem, false);
++                // `host128(false)` uses a SinglePage TLB lookup. Prove the
++                // full unaligned m128 span stays within this linear page first;
++                // otherwise let the general step translate each page.
++                let exit = self.exit_before();
++                self.asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
++                self.asm.emit(a64::add_imm(true, 15, 15, 15, false));
++                self.asm.tbnz_to(15, 12, exit);
++                self.host128(false);
++                self.xmm_reload();
++                self.asm.emit(a64::ldr_q(1, 13, 0));
++                if self.memory_order == super::MemoryOrder::Tso {
++                    self.asm.emit(0xD503_39BF);
++                }
++                let low = Self::xmm_home(dst);
++                for (index, output, pair) in [(0, low, 0), (1, low, 1), (2, 0, 0), (3, 0, 1)] {
++                    self.asm.emit(a64::dup_elem4s(2, 1, index));
++                    self.asm.emit(a64::fmov_w_s(T0, 2));
++                    self.asm.emit(a64::sxtw(T0, T0));
++                    self.asm.emit(a64::fmov_d_x(3, T0));
++                    self.asm.emit(a64::ins_d(output, 3, pair));
++                }
++                self.xmm_mark_dirty(dst);
++                self.vex_store_hi(0, dst);
++            }
++        }
+     }
+ 
+     /// TURBO_NEON_DIRECT N7: one VPDPBUSD lane: `acc += Σ unsigned(a) * signed(b)` over

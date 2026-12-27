@@ -1,0 +1,159 @@
+/* Insert before _start in avx-a72e-init.c.txt. Uses its SC/text/hex32/cpuid/xgetbv0 helpers. */
+typedef unsigned char a73_u8;
+
+static void a73_xsave(void *p,u32 mask) {
+ __asm__ volatile("xsave64 (%0)"::"r"(p),"a"(mask),"d"(0):"memory");
+}
+static void a73_xrstor(void *p,u32 mask) {
+ __asm__ volatile("xrstor64 (%0)"::"r"(p),"a"(mask),"d"(0):
+  "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7",
+  "ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory");
+}
+static void a73_ymm_load(const a73_u8 *p) {
+ __asm__ volatile("vmovdqu (%0), %%ymm0"::"r"(p):"ymm0","memory");
+}
+static void a73_ymm_store(a73_u8 *p) {
+ __asm__ volatile("vmovdqu %%ymm0, (%0)"::"r"(p):"memory");
+}
+static int a73_equal(const a73_u8 *a,const a73_u8 *b,u32 n) {
+ for(u32 i=0;i<n;i++) if(a[i]!=b[i]) return 0;
+ return 1;
+}
+static int a73_filled(const a73_u8 *p,u32 n,a73_u8 value) {
+ for(u32 i=0;i<n;i++) if(p[i]!=value) return 0;
+ return 1;
+}
+static void a73_fill(a73_u8 *p,u32 n,a73_u8 value) {
+ for(u32 i=0;i<n;i++) p[i]=value;
+}
+static u64 a73_get64(const void *p) {
+ u64 value; __builtin_memcpy(&value,p,sizeof(value)); return value;
+}
+static u32 a73_get32(const void *p) {
+ u32 value; __builtin_memcpy(&value,p,sizeof(value)); return value;
+}
+static void a73_put64(void *p,u64 value) {
+ __builtin_memcpy(p,&value,sizeof(value));
+}
+static void a73_drain_console(void) {
+ struct { u64 seconds; u64 nanoseconds; } delay={0,300000000};
+ SC(35,&delay,0,0,0,0,0);
+}
+static u32 a73_append(char *out,u32 at,const char *s) {
+ while(*s) out[at++]=*s++;
+ return at;
+}
+static u32 a73_append_hex32(char *out,u32 at,u32 value) {
+ static const char digits[]="0123456789ABCDEF";
+ out[at++]='0'; out[at++]='x';
+ for(u32 i=0;i<8;i++) out[at++]=digits[(value>>(28-4*i))&15];
+ return at;
+}
+static u32 a73_append_hex64(char *out,u32 at,u64 value) {
+ at=a73_append_hex32(out,at,(u32)(value>>32));
+ static const char digits[]="0123456789ABCDEF";
+ for(u32 i=0;i<8;i++) out[at++]=digits[((u32)value>>(28-4*i))&15];
+ return at;
+}
+
+/* Error bits: 0x01 affinity, 0x02 getcpu, 0x04 CPUID D sizing, 0x08 XCR0,
+   0x10/20/40/80 XSAVE masks 2/4/0/7, 0x100/200 XRSTOR BV=0 masks 2/4. */
+static u32 a73_xsave_cpu(u32 wanted,u32 *actual_out,u32 *d0ebx_out,u32 *d0ecx_out,u64 *xcr0_out) {
+ u32 errors=0,actual=0,node=0,a,b,c,d;
+ unsigned long cpus[16]={0};
+ cpus[wanted/64]|=1UL<<(wanted%64);
+ if(SC(203,0,sizeof(cpus),cpus,0,0,0)<0) errors|=1;
+ if(SC(309,&actual,&node,0,0,0,0)<0 || actual!=wanted) errors|=2;
+ cpuid(1,0,&a,&b,&c,&d);
+ if((c&((1U<<26)|(1U<<27)|(1U<<28)))!=((1U<<26)|(1U<<27)|(1U<<28))) {
+  *actual_out=actual; return errors|4;
+ }
+ cpuid(0x0d,0,&a,&b,&c,&d);
+ *d0ebx_out=b; *d0ecx_out=c;
+ if((a&6)!=6 || b!=832 || c!=832) errors|=4;
+ u64 xcr0=xgetbv0(); *xcr0_out=xcr0; *actual_out=actual;
+ if(xcr0!=7) errors|=8;
+ if(errors&12) return errors;
+
+ static const a73_u8 value_a[32] __attribute__((aligned(32)))={
+  0x11,0x23,0x35,0x47,0x59,0x6b,0x7d,0x8f,0x91,0xa3,0xb5,0xc7,0xd9,0xeb,0xfd,0x0f,
+  0x12,0x24,0x36,0x48,0x5a,0x6c,0x7e,0x80,0x92,0xa4,0xb6,0xc8,0xda,0xec,0xfe,0x10};
+ static const a73_u8 value_b[32] __attribute__((aligned(32)))={
+  0xe1,0xd3,0xc5,0xb7,0xa9,0x9b,0x8d,0x7f,0x61,0x53,0x45,0x37,0x29,0x1b,0x0d,0xff,
+  0xe2,0xd4,0xc6,0xb8,0xaa,0x9c,0x8e,0x70,0x62,0x54,0x46,0x38,0x2a,0x1c,0x0e,0xf0};
+ a73_u8 image[832] __attribute__((aligned(64)));
+ a73_u8 observed[32] __attribute__((aligned(32)));
+ u64 bv;
+
+ /* XSAVE mask 2: write XMM state, preserve YMM_Hi and bytes 464..511. */
+ a73_fill(image,832,0xa5); a73_put64(image+512,4); a73_put64(image+520,0);
+ a73_ymm_load(value_a); a73_xsave(image,2);
+ bv=a73_get64(image+512);
+ if(!a73_filled(image,24,0xa5) || !a73_filled(image+32,128,0xa5) ||
+    a73_get32(image+24)!=0x1f80 || a73_get32(image+28)!=0xffff ||
+    !a73_equal(image+160,value_a,16) || !a73_filled(image+576,256,0xa5) ||
+    !a73_filled(image+464,48,0xa5) || bv!=6) errors|=0x10;
+
+ /* XSAVE mask 4: write YMM_Hi only, preserving the legacy XMM and reserved bytes. */
+ a73_fill(image,832,0x3c); a73_put64(image+512,2); a73_put64(image+520,0);
+ a73_ymm_load(value_a); a73_xsave(image,4);
+ bv=a73_get64(image+512);
+ if(!a73_filled(image,24,0x3c) || a73_get32(image+24)!=0x1f80 ||
+    a73_get32(image+28)!=0xffff || !a73_filled(image+32,384,0x3c) ||
+    !a73_equal(image+576,value_a+16,16) ||
+    !a73_filled(image+464,48,0x3c) || bv!=6) errors|=0x20;
+
+ /* XSAVE mask 0 must not alter component storage or the prior BV. */
+ a73_fill(image,832,0x69); a73_put64(image+512,5); a73_put64(image+520,0);
+ a73_xsave(image,0); bv=a73_get64(image+512);
+ if(!a73_filled(image,512,0x69) || !a73_filled(image+576,256,0x69) || bv!=5)
+  errors|=0x40;
+
+ /* Full mask checks both halves in one standard-format image, then restores both. */
+ a73_fill(image,832,0); a73_ymm_load(value_a); a73_xsave(image,7);
+ bv=a73_get64(image+512);
+ if(!a73_equal(image+160,value_a,16) || !a73_equal(image+576,value_a+16,16) ||
+    (bv&6)!=6 || !a73_filled(image+464,48,0)) errors|=0x80;
+ /* BV=7: mask 2 restores XMM but leaves YMM_Hi; mask 4 does the inverse. */
+ a73_put64(image+512,7);
+ a73_ymm_load(value_b); a73_xrstor(image,2); a73_ymm_store(observed);
+ if(!a73_equal(observed,value_a,16) || !a73_equal(observed+16,value_b+16,16)) errors|=0x80;
+ a73_ymm_load(value_b); a73_xrstor(image,4); a73_ymm_store(observed);
+ if(!a73_equal(observed,value_b,16) || !a73_equal(observed+16,value_a+16,16)) errors|=0x80;
+ a73_ymm_load(value_b); a73_xrstor(image,7); a73_ymm_store(observed);
+ if(!a73_equal(observed,value_a,32)) errors|=0x80;
+
+ /* Keep the valid FXSAVE legacy payload, but make both extended components init-state. */
+ a73_put64(image+512,0); a73_put64(image+520,0);
+ a73_fill(image+528,48,0);
+ u32 nondefault_mxcsr=0x3f80;
+ __asm__ volatile("ldmxcsr %0"::"m"(nondefault_mxcsr):"memory");
+ a73_ymm_load(value_b); a73_xrstor(image,2); a73_ymm_store(observed);
+ u32 mxcsr;
+ __asm__ volatile("stmxcsr %0":"=m"(mxcsr));
+ if(!a73_filled(observed,16,0) || !a73_equal(observed+16,value_b+16,16) || mxcsr!=0x1f80)
+  errors|=0x100;
+ a73_ymm_load(value_b); a73_xrstor(image,4); a73_ymm_store(observed);
+ if(!a73_equal(observed,value_b,16) || !a73_filled(observed+16,16,0)) errors|=0x200;
+ return errors;
+}
+
+static int a73_xsave_all(void) {
+ int ok=1;
+ for(u32 cpu=0;cpu<4;cpu++) {
+  u32 actual=0,d0ebx=0,d0ecx=0;
+  u64 xcr0=0;
+  u32 errors=a73_xsave_cpu(cpu,&actual,&d0ebx,&d0ecx,&xcr0);
+  char line[128]; u32 n=0;
+  n=a73_append(line,n,"OD-AVX XSAVE CPU="); n=a73_append_hex32(line,n,cpu);
+  n=a73_append(line,n," ACTUAL="); n=a73_append_hex32(line,n,actual);
+  n=a73_append(line,n," D0_EBX="); n=a73_append_hex32(line,n,d0ebx);
+  n=a73_append(line,n," D0_ECX="); n=a73_append_hex32(line,n,d0ecx);
+  n=a73_append(line,n," XCR0="); n=a73_append_hex64(line,n,xcr0);
+  n=a73_append(line,n," ERR="); n=a73_append_hex32(line,n,errors);
+  n=a73_append(line,n,errors?" FAIL\n":" PASS\n");
+  write_all(line,n);
+  if(errors) ok=0;
+ }
+ return ok;
+}

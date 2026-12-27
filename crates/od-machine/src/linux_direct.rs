@@ -2083,7 +2083,8 @@ impl UnifiedGuest {
         matches!(self, Self::Windows)
     }
 
-    const fn cpuid_profile(self) -> CpuidProfile {
+    /// The CPUID profile this unified guest will expose when its long-mode loop starts.
+    pub const fn cpuid_profile(self) -> CpuidProfile {
         match self {
             Self::Linux => CpuidProfile::X8664V1Stage4AExt2,
             Self::Windows => CpuidProfile::OdX8664V2Windows,

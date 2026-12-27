@@ -1,0 +1,2158 @@
+[
+  {
+    "elf_vaddr": "0x4e97e5",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e97ee",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e97f7",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9800",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9803",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9806",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9809",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e980c",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e980f",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9812",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9815",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9172,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9823",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9826",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e982f",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 5126,
+    "refused": 5126,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 4047,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9836",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 5126,
+    "refused": 5126,
+    "native": {
+      "h0_0x1f80": 152,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867324,
+      "h1_0x9fc0": 4047,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9841",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 150,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867326,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e984b",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4358,
+    "refused": 4358,
+    "native": {
+      "h0_0x1f80": 150,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867326,
+      "h1_0x9fc0": 4815,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e984f",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4356,
+    "refused": 4356,
+    "native": {
+      "h0_0x1f80": 149,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867327,
+      "h1_0x9fc0": 4817,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e985a",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 148,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867328,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9864",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3653,
+    "refused": 3653,
+    "native": {
+      "h0_0x1f80": 148,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867328,
+      "h1_0x9fc0": 5520,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9868",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3428,
+    "refused": 3428,
+    "native": {
+      "h0_0x1f80": 148,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867328,
+      "h1_0x9fc0": 5745,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e988f",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9897",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e989f",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98a7",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98aa",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98ad",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98b0",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98b3",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98b6",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98b9",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98bc",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98ca",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98cd",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98d7",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 5470,
+    "refused": 5470,
+    "native": {
+      "h0_0x1f80": 285,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867191,
+      "h1_0x9fc0": 3703,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98dd",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 5470,
+    "refused": 5470,
+    "native": {
+      "h0_0x1f80": 279,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867197,
+      "h1_0x9fc0": 3703,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98e8",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98f2",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4745,
+    "refused": 4745,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4428,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98f6",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4741,
+    "refused": 4741,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 4,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4428,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9901",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 4745,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4428,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e990b",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3918,
+    "refused": 3918,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 1104,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4151,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e990f",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3638,
+    "refused": 3638,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 1384,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4151,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9913",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3213,
+    "refused": 3213,
+    "native": {
+      "h0_0x1f80": 275,
+      "h0_0x9fc0": 1809,
+      "h0_other": 0,
+      "h1_0x1f80": 8867201,
+      "h1_0x9fc0": 4151,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e993a",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 5022,
+    "native": {
+      "h0_0x1f80": 274,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867202,
+      "h1_0x9fc0": 4151,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9942",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e994a",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9952",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 272,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867204,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9955",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9958",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e995b",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e995e",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9961",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9964",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9967",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 42,
+    "native": {
+      "h0_0x1f80": 271,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867205,
+      "h1_0x9fc0": 9131,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9975",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 135,
+    "native": {
+      "h0_0x1f80": 272,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867204,
+      "h1_0x9fc0": 9038,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9978",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 264,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867212,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9982",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 5600,
+    "refused": 5600,
+    "native": {
+      "h0_0x1f80": 264,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867212,
+      "h1_0x9fc0": 3573,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9988",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 5600,
+    "refused": 5600,
+    "native": {
+      "h0_0x1f80": 387,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867089,
+      "h1_0x9fc0": 3573,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9993",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e999d",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4905,
+    "refused": 4905,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 4268,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99a1",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4901,
+    "refused": 4901,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 4,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 4268,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99ac",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 4905,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 4268,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99b6",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3990,
+    "refused": 3990,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 1268,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 3915,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99ba",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3634,
+    "refused": 3634,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 1624,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 3915,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99be",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2772,
+    "refused": 2772,
+    "native": {
+      "h0_0x1f80": 378,
+      "h0_0x9fc0": 2486,
+      "h0_other": 0,
+      "h1_0x1f80": 8867098,
+      "h1_0x9fc0": 3915,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99e5",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 5258,
+    "native": {
+      "h0_0x1f80": 382,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867094,
+      "h1_0x9fc0": 3915,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99ed",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99f5",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99fd",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a00",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a03",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a06",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a09",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a0c",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a0f",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a12",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a20",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a23",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a2d",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 5734,
+    "refused": 5734,
+    "native": {
+      "h0_0x1f80": 374,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867102,
+      "h1_0x9fc0": 3439,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a33",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 5734,
+    "refused": 5734,
+    "native": {
+      "h0_0x1f80": 372,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867104,
+      "h1_0x9fc0": 3439,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a3e",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 369,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867107,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a48",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 5053,
+    "refused": 5053,
+    "native": {
+      "h0_0x1f80": 369,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867107,
+      "h1_0x9fc0": 4120,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a4c",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 5047,
+    "refused": 5047,
+    "native": {
+      "h0_0x1f80": 364,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867112,
+      "h1_0x9fc0": 4126,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a57",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 363,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867113,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a61",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4068,
+    "refused": 4068,
+    "native": {
+      "h0_0x1f80": 363,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867113,
+      "h1_0x9fc0": 5105,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a65",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3632,
+    "refused": 3632,
+    "native": {
+      "h0_0x1f80": 360,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867116,
+      "h1_0x9fc0": 5541,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a69",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2522,
+    "refused": 2522,
+    "native": {
+      "h0_0x1f80": 356,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867120,
+      "h1_0x9fc0": 6651,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a90",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a98",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9aa0",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9aa8",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9aab",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9aae",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ab1",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ab4",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ab7",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9aba",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9abd",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9acb",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ace",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ad8",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 5099,
+    "refused": 5099,
+    "native": {
+      "h0_0x1f80": 483,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866993,
+      "h1_0x9fc0": 4074,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ade",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 5099,
+    "refused": 5099,
+    "native": {
+      "h0_0x1f80": 479,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866997,
+      "h1_0x9fc0": 4074,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ae9",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 463,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867013,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9af3",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4304,
+    "refused": 4304,
+    "native": {
+      "h0_0x1f80": 463,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867013,
+      "h1_0x9fc0": 4869,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9af7",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 4296,
+    "refused": 4296,
+    "native": {
+      "h0_0x1f80": 452,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867024,
+      "h1_0x9fc0": 4877,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b02",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 443,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867033,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b0c",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3353,
+    "refused": 3353,
+    "native": {
+      "h0_0x1f80": 443,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867033,
+      "h1_0x9fc0": 5820,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b10",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3008,
+    "refused": 3008,
+    "native": {
+      "h0_0x1f80": 443,
+      "h0_0x9fc0": 345,
+      "h0_other": 0,
+      "h1_0x1f80": 8867033,
+      "h1_0x9fc0": 5820,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b14",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2023,
+    "refused": 2023,
+    "native": {
+      "h0_0x1f80": 429,
+      "h0_0x9fc0": 345,
+      "h0_other": 0,
+      "h1_0x1f80": 8867047,
+      "h1_0x9fc0": 6805,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b3b",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 345,
+    "native": {
+      "h0_0x1f80": 417,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867058,
+      "h1_0x9fc0": 8828,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b43",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 401,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867074,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b4b",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 401,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867074,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b53",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b56",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b59",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b5c",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b5f",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b62",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1,
+    "native": {
+      "h0_0x1f80": 402,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867073,
+      "h1_0x9fc0": 9172,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b65",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 401,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867074,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b68",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 272,
+    "native": {
+      "h0_0x1f80": 405,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867070,
+      "h1_0x9fc0": 8901,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b76",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 578,
+    "native": {
+      "h0_0x1f80": 420,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867055,
+      "h1_0x9fc0": 8595,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b79",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 578,
+    "native": {
+      "h0_0x1f80": 420,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8867055,
+      "h1_0x9fc0": 8595,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b83",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 4474,
+    "refused": 4474,
+    "native": {
+      "h0_0x1f80": 574,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866901,
+      "h1_0x9fc0": 4699,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b89",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 4474,
+    "refused": 4474,
+    "native": {
+      "h0_0x1f80": 574,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866901,
+      "h1_0x9fc0": 4699,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b94",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 0,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 9173,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b9e",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3543,
+    "refused": 3543,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5630,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ba2",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 3537,
+    "refused": 3537,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 6,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5630,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bad",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 3543,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5630,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bb7",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2650,
+    "refused": 2650,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 1148,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5375,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bbb",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2392,
+    "refused": 2392,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 1406,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5375,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bbf",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 1574,
+    "refused": 1574,
+    "native": {
+      "h0_0x1f80": 565,
+      "h0_0x9fc0": 2224,
+      "h0_other": 0,
+      "h1_0x1f80": 8866910,
+      "h1_0x9fc0": 5375,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bde",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 3798,
+    "native": {
+      "h0_0x1f80": 563,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866912,
+      "h1_0x9fc0": 5375,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9be6",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 312,
+    "native": {
+      "h0_0x1f80": 574,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866901,
+      "h1_0x9fc0": 8861,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bee",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 312,
+    "native": {
+      "h0_0x1f80": 574,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866901,
+      "h1_0x9fc0": 8861,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bf6",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 312,
+    "native": {
+      "h0_0x1f80": 574,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866901,
+      "h1_0x9fc0": 8861,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bf9",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 314,
+    "native": {
+      "h0_0x1f80": 585,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866890,
+      "h1_0x9fc0": 8859,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bfc",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bff",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c02",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c05",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c08",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c0b",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 732,
+    "native": {
+      "h0_0x1f80": 594,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866881,
+      "h1_0x9fc0": 8441,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c19",
+    "form": "SubpsRegister reg 4 [0f 5c]",
+    "or20": 9173,
+    "refused": 1266,
+    "native": {
+      "h0_0x1f80": 616,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866859,
+      "h1_0x9fc0": 7907,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c23",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "or20": 3878,
+    "refused": 3878,
+    "native": {
+      "h0_0x1f80": 616,
+      "h0_0x9fc0": 1079,
+      "h0_other": 0,
+      "h1_0x1f80": 8866859,
+      "h1_0x9fc0": 4216,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c29",
+    "form": "MulpsRegister reg 4 [0f 59]",
+    "or20": 9173,
+    "refused": 1079,
+    "native": {
+      "h0_0x1f80": 600,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866875,
+      "h1_0x9fc0": 8094,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c2c",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "or20": 3878,
+    "refused": 3878,
+    "native": {
+      "h0_0x1f80": 600,
+      "h0_0x9fc0": 1079,
+      "h0_other": 0,
+      "h1_0x1f80": 8866875,
+      "h1_0x9fc0": 4216,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c37",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 1274,
+    "native": {
+      "h0_0x1f80": 595,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866880,
+      "h1_0x9fc0": 7899,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c41",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2838,
+    "refused": 2838,
+    "native": {
+      "h0_0x1f80": 611,
+      "h0_0x9fc0": 1398,
+      "h0_other": 0,
+      "h1_0x1f80": 8866864,
+      "h1_0x9fc0": 4937,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c45",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2835,
+    "refused": 2835,
+    "native": {
+      "h0_0x1f80": 611,
+      "h0_0x9fc0": 1401,
+      "h0_other": 0,
+      "h1_0x1f80": 8866864,
+      "h1_0x9fc0": 4937,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c50",
+    "form": "AddpsRegister reg 4 [0f 58]",
+    "or20": 9173,
+    "refused": 4518,
+    "native": {
+      "h0_0x1f80": 618,
+      "h0_0x9fc0": 0,
+      "h0_other": 0,
+      "h1_0x1f80": 8866857,
+      "h1_0x9fc0": 4655,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c5a",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 2069,
+    "refused": 2069,
+    "native": {
+      "h0_0x1f80": 618,
+      "h0_0x9fc0": 2647,
+      "h0_other": 0,
+      "h1_0x1f80": 8866857,
+      "h1_0x9fc0": 4457,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c5e",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 1858,
+    "refused": 1858,
+    "native": {
+      "h0_0x1f80": 618,
+      "h0_0x9fc0": 2858,
+      "h0_other": 0,
+      "h1_0x1f80": 8866857,
+      "h1_0x9fc0": 4457,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c62",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "or20": 1193,
+    "refused": 1193,
+    "native": {
+      "h0_0x1f80": 622,
+      "h0_0x9fc0": 3627,
+      "h0_other": 0,
+      "h1_0x1f80": 8866853,
+      "h1_0x9fc0": 4353,
+      "h1_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c66",
+    "form": "SseFpArith mem 8 f3 [0f 59]",
+    "or20": 1193,
+    "refused": 1193,
+    "native": {
+      "h0_0x1f80": 622,
+      "h0_0x9fc0": 3627,
+      "h0_other": 0,
+      "h1_0x1f80": 8866853,
+      "h1_0x9fc0": 4353,
+      "h1_other": 0
+    }
+  }
+]

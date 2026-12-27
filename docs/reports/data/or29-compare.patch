@@ -1,0 +1,183 @@
+--- a/compare.py
++++ b/compare.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Run paired OR28 Turbo test binaries in ABBA and BAAB order and save raw data."""
++"""Run paired OR29 Turbo test binaries in ABBA and BAAB order and save raw data."""
+ 
+ from __future__ import annotations
+ 
+@@ -16,36 +16,16 @@
+ import time
+ 
+ 
+-OR28_CASES = {
+-    "carry_normal": {
+-        "test": "turbo::tests::or27_carry_a_normal_microbench",
+-        "iterations": 240_000,
+-        "instructions": 31_440_000,
++OR29_CASES = {
++    "normal": {
++        "test": "turbo::tests::or29_normal_microbench",
++        "iterations": 30_000,
++        "instructions": 9_810_000,
+     },
+-    "carry_dual": {
+-        "test": "turbo::tests::or27_carry_a_dual_microbench",
+-        "iterations": 240_000,
+-        "instructions": 31_440_000,
+-    },
+-    "independent_normal": {
+-        "test": "turbo::tests::or27_independent_a_normal_microbench",
+-        "iterations": 240_000,
+-        "instructions": 31_440_000,
+-    },
+-    "independent_dual": {
+-        "test": "turbo::tests::or27_independent_a_dual_microbench",
+-        "iterations": 240_000,
+-        "instructions": 31_440_000,
+-    },
+-    "xmm_fill_normal": {
+-        "test": "turbo::tests::or27_xmm_fill_a_normal_microbench",
+-        "iterations": 24_000,
+-        "instructions": 3_144_000,
+-    },
+-    "inside_normal": {
+-        "test": "turbo::tests::or27_carry_b_normal_microbench",
+-        "iterations": 240_000,
+-        "instructions": 31_440_000,
++    "dual": {
++        "test": "turbo::tests::or29_dual_microbench",
++        "iterations": 30_000,
++        "instructions": 9_810_000,
+     },
+ }
+ TARGET_NICE = -5
+@@ -109,7 +89,7 @@
+ 
+ def require_different_binary_hashes(hashes: dict[str, str]) -> None:
+     if hashes["A"] == hashes["B"]:
+-        raise ValueError("OR28 requires --a and --b to contain different binaries")
++        raise ValueError("OR29 requires --a and --b to contain different binaries")
+ 
+ 
+ def safe_sha256(path: Path) -> tuple[str | None, str | None]:
+@@ -149,8 +129,8 @@
+     return line, metrics
+ 
+ 
+-def validate_or28_metrics(pair_name: str, test_name: str, metrics: dict[str, int | str]) -> None:
+-    expected = OR28_CASES[pair_name]
++def validate_or29_metrics(pair_name: str, test_name: str, metrics: dict[str, int | str]) -> None:
++    expected = OR29_CASES[pair_name]
+     if test_name != expected["test"]:
+         raise ValueError(f"{test_name}: test name does not belong to {pair_name}")
+     for field in ("iterations", "instructions"):
+@@ -179,12 +159,12 @@
+             f"{test_name}: invalid warm compilation count cold={metrics['compiled_cold']} "
+             f"warm={metrics['compiled_warm']}"
+         )
+-    if metrics["compiled_cold"] != 3:
+-        raise ValueError(f"{test_name}: compiled_cold={metrics['compiled_cold']}, expected 3")
++    if metrics["compiled_cold"] != 6:
++        raise ValueError(f"{test_name}: compiled_cold={metrics['compiled_cold']}, expected 6")
+     if metrics["code_bytes"] == 0:
+         raise ValueError(f"{test_name}: invalid arena metric code_bytes={metrics['code_bytes']}")
+     if any(metrics[field] != 0 for field in ("prime_instructions", "prime_general", "prime_compiled", "prime_code_bytes")):
+-        raise ValueError(f"{test_name}: OR28 must have no prime execution")
++        raise ValueError(f"{test_name}: OR29 must have no prime execution")
+     if metrics["exit_budget"] != 1:
+         raise ValueError(f"{test_name}: expected exact budget exhaustion")
+     digest = metrics.get("state_sha256")
+@@ -329,7 +309,7 @@
+     if process.returncode != 0:
+         raise RuntimeError(f"{variant} exited {process.returncode}; stdout={stdout!r} stderr={stderr!r}")
+     metric_line, metrics = parse_metrics(stdout)
+-    validate_or28_metrics(pair_name, test_name, metrics)
++    validate_or29_metrics(pair_name, test_name, metrics)
+     return {
+         "test": test_name,
+         "pair_name": pair_name,
+@@ -419,16 +399,17 @@
+ 
+ def self_test() -> None:
+     sample = (
+-        "cold_ns=101 warm_ns=79 iterations=240000 instructions=31440000 retired=31440000 retired_warm=31440000 "
+-        "general_cold=0 general_warm=0 compiled_cold=3 compiled_warm=0 code_bytes=256 exit_budget=1 "
++        "cold_ns=101 warm_ns=79 iterations=30000 instructions=9810000 retired=9810000 retired_warm=9810000 "
++        "general_cold=0 general_warm=0 compiled_cold=6 compiled_warm=0 code_bytes=256 exit_budget=1 "
+         "state_sha256=" + "0123456789" * 6 + "0123 "
+         "prime_instructions=0 prime_general=0 prime_compiled=0 prime_code_bytes=0"
+     )
+     line, metrics = parse_metrics(sample)
+     assert line == sample
+     assert metrics["cold_ns"] == 101 and metrics["warm_ns"] == 79
+-    assert metrics["iterations"] == 240_000
+-    validate_or28_metrics("carry_normal", OR28_CASES["carry_normal"]["test"], metrics)
++    assert metrics["iterations"] == 30_000
++    assert metrics["instructions"] == 9_810_000
++    validate_or29_metrics("normal", OR29_CASES["normal"]["test"], metrics)
+     assert isinstance(metrics["state_sha256"], str)
+     assert metrics["state_sha256"] == "0123456789" * 6 + "0123"
+     try:
+@@ -439,15 +420,14 @@
+         raise AssertionError("incomplete metric row was accepted")
+     bad = dict(metrics, general_warm=1)
+     try:
+-        validate_or28_metrics("carry_normal", OR28_CASES["carry_normal"]["test"], bad)
++        validate_or29_metrics("normal", OR29_CASES["normal"]["test"], bad)
+     except ValueError:
+         pass
+     else:
+         raise AssertionError("general fallback was accepted")
+-    # OR28 passes one exact name to both binaries; only the binary hashes differ.
+-    assert OR28_CASES["carry_normal"]["test"] == "turbo::tests::or27_carry_a_normal_microbench"
+-    assert OR28_CASES["inside_normal"]["test"] == "turbo::tests::or27_carry_b_normal_microbench"
+-    assert all(isinstance(case["test"], str) for case in OR28_CASES.values())
++    assert OR29_CASES["normal"]["test"] == "turbo::tests::or29_normal_microbench"
++    assert OR29_CASES["dual"]["test"] == "turbo::tests::or29_dual_microbench"
++    assert all(isinstance(case["test"], str) for case in OR29_CASES.values())
+     require_different_binary_hashes({"A": "hash-a", "B": "hash-b"})
+     try:
+         require_different_binary_hashes({"A": "same", "B": "same"})
+@@ -456,19 +436,19 @@
+     else:
+         raise AssertionError("identical A/B binaries were accepted")
+     try:
+-        validate_or28_metrics("carry_normal", OR28_CASES["carry_dual"]["test"], metrics)
++        validate_or29_metrics("normal", OR29_CASES["dual"]["test"], metrics)
+     except ValueError:
+         pass
+     else:
+         raise AssertionError("mispaired A/B test name was accepted")
+-    print("parse self-test: PASS (OR28 exact-test mapping, counts, state hash, hash separation)")
++    print("parse self-test: PASS (OR29 exact-test mapping, counts, state hash, hash separation)")
+ 
+ 
+ def main() -> int:
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--a", type=Path, help="A test binary")
+     parser.add_argument("--b", type=Path, help="B test binary")
+-    parser.add_argument("--test", action="append", choices=sorted(OR28_CASES), help="OR28 scenario to compare (repeatable; default: all six)")
++    parser.add_argument("--test", action="append", choices=sorted(OR29_CASES), help="OR29 scenario to compare (repeatable; default: both)")
+     parser.add_argument("--rounds", type=int, default=1, help="repetitions of each ABBA and BAAB sequence")
+     parser.add_argument("--timeout", type=float, default=600.0, help="timeout per test process in seconds")
+     parser.add_argument("--output", type=Path, help="new JSON output path (default: beside this script)")
+@@ -482,7 +462,7 @@
+         parser.error("--a and --b are required unless --self-test is used")
+     if args.rounds < 1 or args.timeout <= 0:
+         parser.error("--rounds and --timeout must be positive")
+-    tests = args.test or list(OR28_CASES)
++    tests = args.test or list(OR29_CASES)
+     uid = os.getuid()
+     if uid == 0 or os.geteuid() != uid:
+         parser.error("must run as an ordinary user with matching real/effective UID")
+@@ -516,7 +496,7 @@
+         run_plan = [(sequence, variant) for _ in range(args.rounds) for sequence in ("ABBA", "BAAB") for variant in sequence]
+         test_runs = []
+         for order_index, (sequence, variant) in enumerate(run_plan):
+-            test_name = OR28_CASES[pair_name]["test"]
++            test_name = OR29_CASES[pair_name]["test"]
+             print(f"{pair_name}: run {order_index + 1}/{len(run_plan)} {sequence} {variant} {test_name}", flush=True)
+             run = run_one(pair_name, variant, binaries[variant], test_name, nice_path, args.timeout, order_index // 4, sequence, order_index, raw_log)
+             if run["sha256_before"] != expected_hashes[variant] or run["sha256_after"] != expected_hashes[variant]:

@@ -1,0 +1,23 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12302,11 +12302,19 @@
+         if wide {
+             asm.emit(a64::fmov_x_d(11, 2));
+             asm.emit(a64::ubfx(true, 11, 11, 53, 10));
++            asm.cbz_to(false, 11, bad);
+         } else {
+             asm.emit(a64::fmov_w_s(11, 2));
+             asm.emit(a64::ubfx(false, 11, 11, 24, 7));
++            asm.cbnz_to(false, 11, safe);
++            // Only an exact bitwise ±0 result is admitted at exponent 0/1, and
++            // only with both DAZ and FTZ enabled. Keep operand and FPSR checks
++            // above and the IDC/sticky commit below on this path.
++            asm.emit(a64::fmov_w_s(11, 2));
++            asm.emit(a64::and_imm(false, 11, 11, 0x7fff_ffff).unwrap());
++            asm.cbnz_to(false, 11, bad);
++            asm.tbz_to(12, 6, bad);
+         }
+-        asm.cbz_to(false, 11, bad);
+         asm.bind(safe);
+         asm.tbnz_to(13, 7, bad);
+         Self::commit_fp_sticky(asm);

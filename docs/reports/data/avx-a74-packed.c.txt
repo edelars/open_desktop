@@ -1,0 +1,116 @@
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long u64;
+#define ITERATIONS 1300000UL
+#define N 1
+
+static inline long syscall6(long n,long a,long b,long c,long d,long e,long f) {
+ register long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f;
+ long r;
+ __asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory");
+ return r;
+}
+#define SC(n,a,b,c,d,e,f) syscall6((n),(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
+static void write_all(const char *s,u32 n) { while(n) { long r=SC(1,1,s,n,0,0,0); if(r<=0)return; s+=r; n-=(u32)r; } }
+static void say(const char *s) { u32 n=0; while(s[n]) n++; write_all(s,n); }
+static void hex64(u64 v) {
+ static const char d[]="0123456789abcdef"; char s[16];
+ for(u32 i=0;i<16;i++) s[i]=d[(v>>(60-4*i))&15]; write_all(s,16);
+}
+static void cpuid(u32 leaf,u32 sub,u32 *a,u32 *b,u32 *c,u32 *d) {
+ __asm__ volatile("cpuid":"=a"(*a),"=b"(*b),"=c"(*c),"=d"(*d):"a"(leaf),"c"(sub));
+}
+static u64 xgetbv0(void) { u32 lo,hi; __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0)); return ((u64)hi<<32)|lo; }
+static int equal(const void *a,const void *b,u32 n) { const u8 *x=a,*y=b; for(u32 i=0;i<n;i++) if(x[i]!=y[i]) return 0; return 1; }
+static int pin_cpu0(void) {
+ unsigned long mask[16]={1}; u32 actual=~0U,node=0;
+ return SC(203,0,sizeof(mask),mask,0,0,0)>=0 && SC(309,&actual,&node,0,0,0,0)>=0 && actual==0;
+}
+
+static const int widen_src[4][4] __attribute__((aligned(32)))={
+ {-2,3,-4,5}, {6,-7,8,-9}, {10,11,12,13}, {-14,15,-16,17}
+};
+static const int mul_a[8] __attribute__((aligned(32)))={3,-2,5,-4,7,-6,9,-8};
+static const int mul_b[8] __attribute__((aligned(32)))={2,4,-3,-5,6,7,-8,9};
+static const int mul_c[8] __attribute__((aligned(32)))={11,-12,13,-14,15,-16,17,-18};
+static const int mul_d[8] __attribute__((aligned(32)))={3,4,5,6,7,8,9,10};
+static const u32 shifts[8] __attribute__((aligned(32)))={1,33,32,0,0,2,31,34};
+
+typedef struct {
+ u64 widen[4][4];
+ u64 mul[2][4];
+ u64 perm[4];
+ u64 insert[4];
+ u32 shift[8];
+} packed_result;
+
+__attribute__((noinline,used)) static void packed_phase(packed_result *out) {
+ u64 count=ITERATIONS;
+ __asm__ volatile(
+  "vmovdqu (%[a]), %%ymm10\n\tvmovdqu (%[b]), %%ymm11\n\t"
+  "vmovdqu (%[c]), %%ymm12\n\tvmovdqu (%[d]), %%ymm13\n\t"
+  "vmovdqu (%[sh]), %%ymm9\n\t"
+  "1:\n\t"
+  "vpmovsxdq 0(%[m]), %%ymm0\n\t"
+  "vpmovsxdq 16(%[m]), %%ymm1\n\t"
+  "vpmovsxdq 32(%[m]), %%ymm2\n\t"
+  "vpmovsxdq 48(%[m]), %%ymm3\n\t"
+  "vpmuldq %%ymm11, %%ymm10, %%ymm4\n\t"
+  "vpmuldq %%ymm13, %%ymm12, %%ymm5\n\t"
+  "vperm2i128 $0x20, %%ymm4, %%ymm0, %%ymm6\n\t"
+  "vinserti128 $1, %%xmm5, %%ymm6, %%ymm7\n\t"
+  "vpsllvd %%ymm9, %%ymm7, %%ymm8\n\t"
+  "decq %[count]\n\tjnz 1b\n\t"
+  "vmovdqu %%ymm0, 0(%[out])\n\tvmovdqu %%ymm1, 32(%[out])\n\t"
+  "vmovdqu %%ymm2, 64(%[out])\n\tvmovdqu %%ymm3, 96(%[out])\n\t"
+  "vmovdqu %%ymm4, 128(%[out])\n\tvmovdqu %%ymm5, 160(%[out])\n\t"
+  "vmovdqu %%ymm6, 192(%[out])\n\tvmovdqu %%ymm7, 224(%[out])\n\t"
+  "vmovdqu %%ymm8, 256(%[out])\n\t"
+  : [count] "+&r"(count)
+  : [a] "r"(mul_a),[b] "r"(mul_b),[c] "r"(mul_c),[d] "r"(mul_d),
+    [sh] "r"(shifts),[m] "r"(widen_src),[out] "r"(out)
+  : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","cc","memory");
+}
+
+static int packed_validate(const packed_result *r) {
+ static const u64 widen_expect[4][4]={{(u64)-2,3,(u64)-4,5},{6,(u64)-7,8,(u64)-9},
+                                      {10,11,12,13},{(u64)-14,15,(u64)-16,17}};
+ static const u64 mul_expect[2][4]={{6,(u64)-15,42,(u64)-72},{33,65,105,153}};
+ static const u64 perm_expect[4]={(u64)-2,3,6,(u64)-15};
+ static const u64 insert_expect[4]={(u64)-2,3,33,65};
+ static const u32 shift_expect[8]={0xfffffffcU,0,0,0,33,0,0x80000000U,0};
+ return equal(r->widen,widen_expect,sizeof(widen_expect)) &&
+        equal(r->mul,mul_expect,sizeof(mul_expect)) && equal(r->perm,perm_expect,sizeof(perm_expect)) &&
+        equal(r->insert,insert_expect,sizeof(insert_expect)) && equal(r->shift,shift_expect,sizeof(shift_expect));
+}
+static u64 packed_hash(const packed_result *r) {
+ const u8 *p=(const u8*)r; u64 h=14695981039346656037UL;
+ for(u32 i=0;i<sizeof(*r);i++) { h^=p[i]; h*=1099511628211UL; }
+ return h;
+}
+static void result_line(const char *phase,const packed_result *r) {
+ say("PACKED result phase="); say(phase); say(" hash=0x"); hex64(packed_hash(r)); say("\n");
+}
+__attribute__((noreturn)) static void shutdown_guest(void) {
+ SC(162,0,0,0,0,0,0); SC(169,0xfee1dead,672274793,0x4321fedc,0,0,0);
+ for(;;) SC(24,0,0,0,0,0,0);
+}
+
+__attribute__((noreturn,used)) static void init_main(void) {
+ long fd=SC(2,"/dev/console",2,0,0,0,0);
+ if(fd<0 || SC(33,fd,1,0,0,0,0)<0 || SC(33,fd,2,0,0,0,0)<0) shutdown_guest();
+ u32 a,b,c,d; cpuid(1,0,&a,&b,&c,&d);
+ u32 osxsave=(c>>27)&1U, avx=(c>>28)&1U, maxleaf=0, avx2=0;
+ cpuid(0,0,&a,&b,&c,&d); maxleaf=a; if(maxleaf>=7) { cpuid(7,0,&a,&b,&c,&d); avx2=(b>>5)&1U; }
+ u64 xcr0=osxsave?xgetbv0():0;
+ if(!osxsave || !avx || !avx2 || maxleaf<7 || (xcr0&6)!=6) { say("PACKED FAIL feature-gate\n"); shutdown_guest(); }
+ if(!pin_cpu0()) { say("PACKED FAIL affinity\n"); shutdown_guest(); }
+ packed_result first __attribute__((aligned(32))),warm __attribute__((aligned(32)));
+ say("PACKED phase=first begin\n"); packed_phase(&first); say("PACKED phase=first end\n");
+ say("PACKED phase=warm begin\n"); packed_phase(&warm); say("PACKED phase=warm end\n");
+ int ok=packed_validate(&first)&&packed_validate(&warm);
+ result_line("first",&first); result_line("warm",&warm);
+ say(ok?"PACKED PASS\n":"PACKED FAIL result\n");
+ shutdown_guest();
+}
+__asm__(".global _start\n_start:\n andq $-16,%rsp\n call init_main\n ud2\n");

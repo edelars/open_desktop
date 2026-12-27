@@ -231,6 +231,12 @@ fn sweep_groups() -> BTreeMap<String, Vec<Vec<u8>>> {
         if decode(&bytes).is_ok_and(|instruction| is_rex_wx_register_form(&instruction)) {
             continue;
         }
+        // RDRAND register forms decode now, but they were not part of the frozen C1 legacy-path
+        // fixture. Keep those new decodes out of the historical group counts; C1 accounts for
+        // them explicitly, and the disabled-CPUID execution contract is tested in `rdrand_tests`.
+        if cpl3_sweep::is_rdrand_sweep_encoding(&bytes) {
+            continue;
+        }
         // Phase 2b: the x87 escapes (`D8`..`DF` after the prefixes and REX bytes) run in the set at
         // CPL3 through the general x87 decoder and `step_cpl0_x87`. The golden of the old paths describes
         // none of them (the narrow forms ran only for the member forms), so they are recorded in groups of

@@ -176,8 +176,10 @@ impl UartIoapicIrqSource {
             }
         }
         if let Some(com2) = &inner.com2 {
-            let (level, generation) = com2.uart.irq_snapshot();
             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
+            // Serialize the snapshot with its application, as for COM1, so concurrent
+            // samplers cannot apply an older level after a newer one.
+            let (level, generation) = com2.uart.irq_snapshot();
             Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin3(level));
             if state.level == level {
                 inner

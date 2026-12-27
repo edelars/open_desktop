@@ -1,0 +1,529 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8891,6 +8891,48 @@
+         self.asm.emit(a64::movz(true, 27, 0, 0));
+     }
+ 
++    /// Count an admitted instruction without disturbing the interpreter-facing register set.
++    /// LDR/STR, EOR, CBZ and non-flag-setting ADD preserve NZCV; x16/x17 are saved because SSE
++    /// templates may carry FP state in x14/x15 and packed-chain state in x9 across this point.
++    fn emit_object_remover_sse_counter(&mut self, enabled: usize, counters: usize) {
++        let done = self.asm.label();
++        let exact_daz_ftz = self.asm.label();
++        let exact_normal = self.asm.label();
++        let count = self.asm.label();
++
++        self.asm.emit(a64::stp_pre(16, 17, a64::SP, -16));
++        self.asm.mov_imm64(17, enabled as u64);
++        self.asm.emit(a64::ldr_imm(8, 16, 17, 0));
++        self.asm.cbz_to(false, 16, done);
++
++        // Read the guest MXCSR after the instruction and ignore its six sticky status bits.
++        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MXCSR));
++        self.asm.emit(a64::ldr_imm(4, 16, 16, 0));
++        self.asm.emit(
++            a64::and_imm(false, 16, 16, 0xffff_ffc0).expect("MXCSR control mask is encodable"),
++        );
++        self.asm.mov_imm32(17, 0x9fc0);
++        self.asm.emit(a64::eor_reg(false, 17, 16, 17));
++        self.asm.cbz_to(false, 17, exact_daz_ftz);
++        self.asm.mov_imm32(17, 0x1f80);
++        self.asm.emit(a64::eor_reg(false, 17, 16, 17));
++        self.asm.cbz_to(false, 17, exact_normal);
++
++        self.asm.mov_imm64(17, counters as u64 + 16);
++        self.asm.b_to(count);
++        self.asm.bind(exact_daz_ftz);
++        self.asm.mov_imm64(17, counters as u64);
++        self.asm.b_to(count);
++        self.asm.bind(exact_normal);
++        self.asm.mov_imm64(17, counters as u64 + 8);
++        self.asm.bind(count);
++        self.asm.emit(a64::ldr_imm(8, 16, 17, 0));
++        self.asm.emit(a64::add_imm(true, 16, 16, 1, false));
++        self.asm.emit(a64::str_imm(8, 16, 17, 0));
++        self.asm.bind(done);
++        self.asm.emit(a64::ldp_post(16, 17, a64::SP, 16));
++    }
++
+     fn emit_sse(&mut self, form: SseForm) -> bool {
+         let bounded_fma = Self::bounded_fma(form);
+         let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
+@@ -19423,13 +19465,17 @@
+         .pc_map
+         .as_deref()
+         .is_some_and(|map| map.wants_detail(rip));
++    let capture_guest_bytes = capture_detail
++        || (mode == CodeMode::User
++            && engine.object_remover_sse_counters_armed()
++            && engine.object_remover_sse_capture_might_match(rip, (MAX_BLOCK * 15) as u64));
+     let mut fetch = CodePage {
+         host: host_page,
+         page: rip >> 12,
+         next: next_host,
+         outside: false,
+         crossed: false,
+-        detail_fetches: capture_detail.then(Vec::new),
++        detail_fetches: capture_guest_bytes.then(Vec::new),
+     };
+     let max = if next_host.is_some() {
+         1
+@@ -19790,7 +19836,32 @@
+         } else {
+             ctx.defined_dead = defined_dead_after[index];
+             let ok = if let Some(form) = plan.sse {
+-                ctx.emit_sse(form)
++                let ok = ctx.emit_sse(form);
++                if ok
++                    && mode == CodeMode::User
++                    && matches!(
++                        form,
++                        SseForm::FpArith {
++                            kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
++                            shape: SseFpShape::Packed32 | SseFpShape::Scalar32,
++                            ..
++                        }
++                    )
++                    && let Some(bytes) = usize::try_from(insn_rip.saturating_sub(rip))
++                        .ok()
++                        .and_then(|start| {
++                            let end = start.checked_add(usize::from(insn.length))?;
++                            detail_guest_bytes.as_deref()?.get(start..end)
++                        })
++                    && let Some((enabled, counters)) = ctx.engine.object_remover_sse_counter(
++                        *insn_rip,
++                        bytes,
++                        ctx.packed32_chain_hint,
++                    )
++                {
++                    ctx.emit_object_remover_sse_counter(enabled, counters);
++                }
++                ok
+             } else {
+                 ctx.emit_insn(insn, live_after[index])
+             };
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -57,7 +57,7 @@
+ use std::collections::HashMap as StdHashMap;
+ use std::collections::HashSet as StdHashSet;
+ use std::collections::VecDeque as StdVecDeque;
+-use std::sync::atomic::Ordering;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ /// A multiply-rotate hasher for integer keys (the maps here are keyed by RIPs and pages).
+ #[derive(Default, Clone, Copy)]
+@@ -88,6 +88,81 @@
+ pub(crate) type HashMap<K, V> = StdHashMap<K, V, Fx>;
+ pub(crate) type HashSet<K> = StdHashSet<K, Fx>;
+ 
++/// Per-engine native execution counters for the bounded Object Remover experiment.
++/// Counter boxes never move or disappear while the engine lives: emitted blocks contain their
++/// addresses, and the enabled word lets a completed window stop counting without invalidating
++/// those literals.
++#[derive(Default)]
++struct ObjectRemoverSseCounters {
++    enabled: AtomicU64,
++    sites:
++        std::cell::RefCell<std::collections::BTreeMap<(u64, Vec<u8>, bool), Box<[AtomicU64; 3]>>>,
++}
++
++impl ObjectRemoverSseCounters {
++    fn is_enabled(&self) -> bool {
++        self.enabled.load(Ordering::Acquire) != 0
++    }
++
++    fn enable_and_reset(&self) {
++        for counters in self.sites.borrow().values() {
++            for counter in counters.iter() {
++                counter.store(0, Ordering::Relaxed);
++            }
++        }
++        self.enabled.store(1, Ordering::Release);
++    }
++
++    fn disable(&self) {
++        self.enabled.store(0, Ordering::Release);
++    }
++
++    fn counter_addresses(
++        &self,
++        rip: u64,
++        bytes: &[u8],
++        chain_hint: bool,
++    ) -> Option<(usize, usize)> {
++        let key = (rip, bytes.to_vec(), chain_hint);
++        let mut sites = self.sites.borrow_mut();
++        let counters = sites
++            .entry(key)
++            .or_insert_with(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
++        Some((
++            std::ptr::addr_of!(self.enabled) as usize,
++            counters.as_ptr() as usize,
++        ))
++    }
++
++    fn counts(&self, rip: u64, bytes: &[u8], chain_hint: bool) -> Option<[u64; 3]> {
++        let sites = self.sites.borrow();
++        let counters = sites.get(&(rip, bytes.to_vec(), chain_hint))?;
++        Some(std::array::from_fn(|index| {
++            counters[index].load(Ordering::Relaxed)
++        }))
++    }
++
++    fn report(&self) -> String {
++        let sites = self.sites.borrow();
++        let mut output = String::from("object-remover-sse-counters-v1");
++        for ((rip, bytes, chain_hint), counters) in sites.iter() {
++            let counts =
++                std::array::from_fn::<_, 3, _>(|index| counters[index].load(Ordering::Relaxed));
++            let bytes = bytes
++                .iter()
++                .map(|byte| format!("{byte:02x}"))
++                .collect::<String>();
++            for (mxcsr, count) in ["0x9fc0", "0x1f80", "other"].into_iter().zip(counts) {
++                output.push_str(&format!(
++                    "\nrip=0x{rip:016x} bytes={bytes} packed32_chain_hint={} mxcsr_controls={mxcsr} count={count}",
++                    u8::from(*chain_hint)
++                ));
++            }
++        }
++        output
++    }
++}
++
+ pub(crate) const TLB_BITS: u32 = 14;
+ pub(crate) const TLB_SIZE: usize = 1 << TLB_BITS;
+ pub(crate) const LOOKUP_BITS: u32 = 13;
+@@ -1707,6 +1782,8 @@
+     #[cfg(test)]
+     test_force_full_cold_fetch_revalidation: bool,
+     #[cfg(test)]
++    test_object_remover_rip_bias: i64,
++    #[cfg(test)]
+     test_host_budget_refusals: u64,
+     memory_order: MemoryOrder,
+     arena: CodeArena,
+@@ -1810,6 +1887,8 @@
+     pub stats: TurboStats,
+     /// S7-32: the profile of the slow exits (`enable_profile`; `None` otherwise).
+     profile: Option<Box<SlowProfile>>,
++    /// Optional native Object Remover counters; boxed addresses are embedded in generated code.
++    object_remover_sse_counters: Option<Box<ObjectRemoverSseCounters>>,
+     pc_map: Option<Box<pc_map::PcMap>>,
+     /// S7-32: why a helper last refused (read and cleared by the profile at a slow exit).
+     refusal: Option<Refusal>,
+@@ -2322,6 +2401,8 @@
+             #[cfg(test)]
+             test_force_full_cold_fetch_revalidation: false,
+             #[cfg(test)]
++            test_object_remover_rip_bias: 0,
++            #[cfg(test)]
+             test_host_budget_refusals: 0,
+             memory_order,
+             arena,
+@@ -2381,6 +2462,8 @@
+             last_leaf: u64::MAX,
+             stats: TurboStats::default(),
+             profile: None,
++            object_remover_sse_counters: std::env::var_os("OD_OBJECT_REMOVER_SLOW_RETIRED")
++                .map(|_| Box::new(ObjectRemoverSseCounters::default())),
+             pc_map: None,
+             refusal: None,
+             device_error: None,
+@@ -4011,6 +4094,82 @@
+         if let Some(profile) = self.profile.as_deref_mut() {
+             profile.enable_mxcsr("object-remover");
+         }
++        if std::env::var_os("OD_OBJECT_REMOVER_SLOW_RETIRED").is_some() {
++            let counters = self
++                .object_remover_sse_counters
++                .get_or_insert_with(|| Box::new(ObjectRemoverSseCounters::default()));
++            counters.enable_and_reset();
++        } else if let Some(counters) = self.object_remover_sse_counters.as_deref() {
++            counters.disable();
++        }
++    }
++
++    /// Stable counter literals for eligible CPL3 FP instructions, when an Object Remover
++    /// retired window is active. The returned addresses point into per-engine boxes.
++    pub(crate) fn object_remover_sse_counter(
++        &self,
++        rip: u64,
++        bytes: &[u8],
++        packed32_chain_hint: bool,
++    ) -> Option<(usize, usize)> {
++        let mut diagnostic_rip = rip;
++        #[cfg(test)]
++        {
++            diagnostic_rip = diagnostic_rip.wrapping_add_signed(self.test_object_remover_rip_bias);
++        }
++        if !(0x5555_558e_978e..0x5555_558e_9c76).contains(&diagnostic_rip) {
++            return None;
++        }
++        self.object_remover_sse_counters
++            .as_deref()?
++            .counter_addresses(diagnostic_rip, bytes, packed32_chain_hint)
++    }
++
++    pub(crate) fn object_remover_sse_counters_armed(&self) -> bool {
++        self.object_remover_sse_counters.as_deref().is_some()
++    }
++
++    pub(crate) fn object_remover_sse_capture_might_match(&self, rip: u64, span: u64) -> bool {
++        let mut diagnostic_rip = rip;
++        #[cfg(test)]
++        {
++            diagnostic_rip = diagnostic_rip.wrapping_add_signed(self.test_object_remover_rip_bias);
++        }
++        diagnostic_rip < 0x5555_558e_9c76 && diagnostic_rip.saturating_add(span) >= 0x5555_558e_978e
++    }
++
++    #[cfg(test)]
++    pub(crate) fn enable_object_remover_sse_counters_for_test(&mut self) -> bool {
++        let counters = self
++            .object_remover_sse_counters
++            .get_or_insert_with(|| Box::new(ObjectRemoverSseCounters::default()));
++        counters.enable_and_reset();
++        true
++    }
++
++    #[cfg(test)]
++    pub(crate) fn arm_object_remover_sse_counters_for_test(&mut self) {
++        let counters = self
++            .object_remover_sse_counters
++            .get_or_insert_with(|| Box::new(ObjectRemoverSseCounters::default()));
++        counters.disable();
++    }
++
++    #[cfg(test)]
++    pub(crate) fn set_object_remover_sse_rip_bias_for_test(&mut self, bias: i64) {
++        self.test_object_remover_rip_bias = bias;
++    }
++
++    #[cfg(test)]
++    pub(crate) fn object_remover_sse_counters_for_test(
++        &self,
++        rip: u64,
++        bytes: &[u8],
++        packed32_chain_hint: bool,
++    ) -> Option<[u64; 3]> {
++        self.object_remover_sse_counters
++            .as_deref()?
++            .counts(rip, bytes, packed32_chain_hint)
+     }
+ 
+     pub(crate) fn profile_is_enabled(&self) -> bool {
+@@ -4095,7 +4254,15 @@
+     pub(crate) fn finish_window_profile(&mut self, now: std::time::Instant) -> Option<String> {
+         let mut profile = self.profile.take()?;
+         profile.finish_at_boundary(now);
+-        Some(profile.report_decoded(40))
++        let mut report = profile.report_decoded(40);
++        if let Some(counters) = self.object_remover_sse_counters.as_deref()
++            && counters.is_enabled()
++        {
++            counters.disable();
++            report.push('\n');
++            report.push_str(&counters.report());
++        }
++        Some(report)
+     }
+ 
+     /// The statistics of the engine as text, then the profile of the slow exits when it is on.
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29295,6 +29295,193 @@
+     outcome
+ }
+ 
++const OR23_PACKED_RIP: u64 = 0x5555_558e_978e;
++const OR23_SCALAR_RIP: u64 = 0x5555_558e_9c72;
++
++fn or23_set_xmm(machine: &mut Machine, index: usize, lanes: [u32; 4]) {
++    let fp = machine.fp.as_mut().unwrap();
++    for (lane, value) in lanes.into_iter().enumerate() {
++        fp.sse.xmm[index][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
++    }
++}
++
++fn or23_prepare(machine: &mut Machine, code: &[u8], mxcsr: u32) {
++    let mut program = code.to_vec();
++    program.extend_from_slice(&[0xeb, 0x00]); // End the compiled block at a direct branch.
++    machine.code(CODE, &program);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.rflags = 0x8d7;
++    machine.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++    or23_set_xmm(machine, 0, [0x3f80_0000; 4]);
++    or23_set_xmm(machine, 1, [0x4000_0000; 4]);
++    or23_set_xmm(machine, 2, [0x4040_0000; 4]);
++    or23_set_xmm(machine, 3, [1; 4]);
++}
++
++fn or23_configure_counters(engine: &mut Engine, diagnostic_rip: u64) {
++    engine
++        .get()
++        .set_object_remover_sse_rip_bias_for_test(diagnostic_rip as i64 - CODE as i64);
++    engine.get().arm_object_remover_sse_counters_for_test();
++}
++
++fn or23_counts(engine: &mut Engine, rip: u64, bytes: &[u8], packed32_chain_hint: bool) -> [u64; 3] {
++    engine
++        .get()
++        .object_remover_sse_counters_for_test(rip, bytes, packed32_chain_hint)
++        .expect("OR23 counter site was not compiled")
++}
++
++#[test]
++fn or23_packed_and_scalar_sites_count_native_execution() {
++    for (rip, code, mxcsr, packed_hint, expected_bucket) in [
++        (OR23_PACKED_RIP, &[0x0f, 0x58, 0xc1][..], 0x9fc0, true, 0), // ADDPS xmm0,xmm1
++        (
++            OR23_SCALAR_RIP,
++            &[0xf3, 0x0f, 0x58, 0xc1][..],
++            0x1f80,
++            false,
++            1,
++        ), // ADDSS xmm0,xmm1
++        (
++            OR23_SCALAR_RIP,
++            &[0xf3, 0x0f, 0x58, 0xc1][..],
++            0x3f80,
++            false,
++            2,
++        ), // scalar gate accepts another masked rounding mode
++    ] {
++        let mut reference = Machine::user(0xa23);
++        let mut turbo = Machine::user(0xa23);
++        or23_prepare(&mut reference, code, mxcsr);
++        or23_prepare(&mut turbo, code, mxcsr);
++        let left = run_reference(&mut reference, 2);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        or23_configure_counters(&mut engine, rip);
++        engine.get().enable_object_remover_sse_counters_for_test();
++        let right = run_turbo(&mut turbo, engine.get(), 2);
++
++        assert_eq!(right.instructions_executed, 2);
++        assert_eq!(engine.get().stats.retired, 2);
++        assert_eq!(engine.get().stats.general_steps, 0);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None
++        );
++        let mut expected = [0; 3];
++        expected[expected_bucket] = 1;
++        assert_eq!(or23_counts(&mut engine, rip, code, packed_hint), expected);
++    }
++}
++
++#[test]
++fn or23_window_reset_counts_a_precompiled_chain_and_ignores_sticky_bits() {
++    let code = [0x0f, 0x58, 0xc1]; // ADDPS xmm0,xmm1
++    let mut turbo = Machine::user(0xa24);
++    or23_prepare(&mut turbo, &code, 0x9fc0);
++    let initial_state = turbo.state.clone();
++    let initial_fp = turbo.fp.clone();
++    let initial_defined = turbo.defined;
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    or23_configure_counters(&mut engine, OR23_PACKED_RIP);
++
++    // Arm before compilation, then warm the block while counting is disabled.
++    let compile = run_turbo(&mut turbo, engine.get(), 2);
++    assert_eq!(compile.instructions_executed, 2);
++    assert!(engine.get().stats.compiled_blocks > 0);
++
++    for (mxcsr, expected, expected_general) in [
++        (0x9fc0, [1, 0, 0], 0),
++        (0x9fc1, [1, 0, 0], 0), // sticky IE is excluded from the controls category
++        (0x1f80, [0, 1, 0], 0),
++        (0x1f81, [0, 1, 0], 0),
++        (0x1fc0, [0, 0, 0], 1), // unsupported controls replay through the general step
++    ] {
++        let mut reference = Machine::user(0xa24);
++        or23_prepare(&mut reference, &code, mxcsr);
++        turbo.state = initial_state.clone();
++        turbo.fp = initial_fp.clone();
++        turbo.defined = initial_defined;
++        turbo.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++        engine.get().enable_object_remover_sse_counters_for_test();
++        engine.get().stats = super::TurboStats::default();
++
++        let left = run_reference(&mut reference, 2);
++        let right = run_turbo(&mut turbo, engine.get(), 2);
++        assert_eq!(right.instructions_executed, 2);
++        assert_eq!(
++            engine.get().stats.compiled_blocks,
++            expected_general,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(
++            engine.get().stats.retired,
++            2 - expected_general,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(
++            engine.get().stats.general_steps,
++            expected_general,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "MXCSR {mxcsr:#x}"
++        );
++        assert_eq!(
++            or23_counts(&mut engine, OR23_PACKED_RIP, &code, true),
++            expected,
++            "MXCSR {mxcsr:#x}"
++        );
++    }
++}
++
++#[test]
++fn or23_carry_replays_range_miss_without_changing_flags() {
++    let _restore = PackedHostFpRestore::capture();
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1: 1 + 2^-24 rounds inexactly
++        0x0f, 0x58, 0xc2, // ADDPS xmm0,xmm2: subnormal lane fails the strict guard
++    ];
++    let mut reference = Machine::user(0xa25);
++    let mut turbo = Machine::user(0xa25);
++    or23_prepare(&mut reference, &code, 0x9fc0);
++    or23_prepare(&mut turbo, &code, 0x9fc0);
++    or23_set_xmm(&mut reference, 1, [0x3380_0000; 4]);
++    or23_set_xmm(&mut turbo, 1, [0x3380_0000; 4]);
++    or23_set_xmm(&mut reference, 2, [1; 4]);
++    or23_set_xmm(&mut turbo, 2, [1; 4]);
++    let initial_flags = turbo.state.rflags;
++    let left = run_reference(&mut reference, 3);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++    or23_configure_counters(&mut engine, OR23_PACKED_RIP);
++    engine.get().enable_object_remover_sse_counters_for_test();
++    packed_pair_host_state(0, true);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    packed_pair_host_state(0, false);
++
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(engine.get().stats.retired, 2);
++    assert_eq!(engine.get().stats.general_steps, 1);
++    assert_eq!(turbo.state.rflags, initial_flags);
++    assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(
++        or23_counts(&mut engine, OR23_PACKED_RIP, &code[..3], true),
++        [1, 0, 0]
++    );
++    assert_eq!(
++        or23_counts(&mut engine, OR23_PACKED_RIP + 3, &code[3..], true),
++        [0, 0, 0],
++        "a strict-range miss replays before the native counter site"
++    );
++}
++
+ #[test]
+ fn object_remover_register_daz_ftz_edges_match_general() {
+     for opcode in [0x58, 0x5c, 0x59] {

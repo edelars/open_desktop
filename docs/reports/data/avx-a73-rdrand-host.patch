@@ -1,0 +1,283 @@
+--- a/crates/od-machine/src/firmware_board/tests/xhci_smp.rs
++++ b/crates/od-machine/src/firmware_board/tests/xhci_smp.rs
+@@ -235,6 +235,7 @@
+         uart_irq_source: parts.uart_irq_source,
+         uart_ioapic_source: parts.uart_ioapic_source,
+         rdtsc_clock: parts.rdtsc_clock,
++        rdrand_source: parts.rdrand_source,
+         parallel_time: None,
+         com1: &com1,
+         uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -200,6 +200,7 @@
+     /// The gate of the split `LOCK` of a vCPU thread of the parallel mode.
+     gate: Option<&'a dyn SplitLockGate>,
+     rdtsc_clock: Option<&'a VirtualClockHandle>,
++    rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
+     parallel_time: Option<&'a crate::clock_owner::ParallelTimeDomain>,
+     check_acpi_stop: bool,
+     stop_after_mmio: bool,
+@@ -260,6 +261,7 @@
+         board_source,
+         gate,
+         rdtsc_clock,
++        rdrand_source,
+         parallel_time,
+         check_acpi_stop,
+         stop_after_mmio,
+@@ -312,21 +314,10 @@
+             clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
+         }
+     });
+-    // The reader is opened on the first executed RDRAND only. It is owned by this quantum and
+-    // shared by the interpreter path, including Turbo slow-step fallback; no host I/O occurs for
+-    // guest profiles that do not execute RDRAND.
+-    let mut random_file: Option<std::fs::File> = None;
+-    let mut random_open_attempted = false;
+-    let mut rdrand = || {
+-        if !random_open_attempted {
+-            random_file = std::fs::File::open("/dev/urandom").ok();
+-            random_open_attempted = true;
+-        }
+-        let file = random_file.as_mut()?;
+-        let mut bytes = [0u8; 8];
+-        std::io::Read::read_exact(file, &mut bytes).ok()?;
+-        Some(u64::from_le_bytes(bytes))
+-    };
++    // Keep the ISA's FnMut interface while borrowing the board-owned host callback. Preserve
++    // `None` so the interpreter still treats an absent host source as unsupported.
++    let mut rdrand_callback = || rdrand_source.and_then(|source| source());
++    let rdrand = rdrand_source.map(|_| &mut rdrand_callback as &mut dyn FnMut() -> Option<u64>);
+     let mut time_run = parallel_time.map(crate::clock_owner::ParallelTimeRun::new);
+     let mut time_error = None;
+     let mut parallel_read = |prefix| match time_run
+@@ -417,7 +408,7 @@
+             INTEGER_FLAGS,
+             &set,
+             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+-            Some(&mut rdrand),
++            rdrand,
+             stop_with_turbo,
+             |_| {},
+             false,
+@@ -457,7 +448,7 @@
+             INTEGER_FLAGS,
+             &set,
+             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+-            Some(&mut rdrand),
++            rdrand,
+             stop_without_turbo,
+             |_| {},
+             false,
+@@ -626,6 +617,7 @@
+                 board_source: &mut *self.irq_source,
+                 gate: None,
+                 rdtsc_clock: linux.then_some(&self.clock),
++                rdrand_source: self.rdrand_source.as_deref(),
+                 parallel_time: None,
+                 check_acpi_stop: linux,
+                 stop_after_mmio: service_nvme,
+@@ -713,6 +705,7 @@
+     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
+     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
+     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
++    pub(crate) rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
+     pub(crate) parallel_time: Option<std::sync::Arc<crate::clock_owner::ParallelTimeDomain>>,
+     /// The COM1 log. The lock is taken for the whole pump (it is above the UART lock: the pump
+     /// takes the UART's lock under it, nothing takes this one under the UART's).
+@@ -990,6 +983,7 @@
+             board_source,
+             gate,
+             rdtsc_clock: env.rdtsc_clock,
++            rdrand_source: env.rdrand_source,
+             parallel_time: env.parallel_time.as_deref(),
+             check_acpi_stop: true,
+             stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some() || env.nic.is_some(),
+@@ -1537,6 +1531,7 @@
+                 uart_irq_source: Some(&$pic_source),
+                 uart_ioapic_source: Some(&$io_source),
+                 rdtsc_clock: None,
++                rdrand_source: None,
+                 parallel_time: None,
+                 com1: &$com1,
+                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+--- a/crates/od-machine/src/firmware_board/windows_quantum.rs
++++ b/crates/od-machine/src/firmware_board/windows_quantum.rs
+@@ -541,6 +541,7 @@
+                 uart_irq_source: parts.uart_irq_source,
+                 uart_ioapic_source: parts.uart_ioapic_source,
+                 rdtsc_clock: parts.rdtsc_clock,
++                rdrand_source: parts.rdrand_source,
+                 parallel_time: None,
+                 com1: &com1,
+                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+@@ -1231,6 +1232,7 @@
+             uart_irq_source,
+             uart_ioapic_source,
+             rdtsc_clock,
++            rdrand_source,
+             owner,
+             com1,
+             ..
+@@ -1254,6 +1256,7 @@
+             uart_irq_source,
+             uart_ioapic_source,
+             rdtsc_clock,
++            rdrand_source,
+             parallel_time: parallel_deadline.map(|deadline| {
+                 let domain = owner.enable_parallel_time();
+                 domain.publish_deadline(Some(deadline));
+@@ -2876,6 +2879,7 @@
+                 uart_irq_source: parts.uart_irq_source,
+                 uart_ioapic_source: parts.uart_ioapic_source,
+                 rdtsc_clock: parts.rdtsc_clock,
++                rdrand_source: parts.rdrand_source,
+                 parallel_time: None,
+                 com1: &com1,
+                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+--- a/crates/od-machine/src/firmware_board.rs
++++ b/crates/od-machine/src/firmware_board.rs
+@@ -1979,6 +1979,8 @@
+ /// A loaded firmware board: machine, direct-entry CPU state and handoff block.
+ pub struct LoadedFirmwareBoard {
+     bus: MachineBus,
++    /// Optional host-provided entropy source for the guest RDRAND instruction.
++    rdrand_source: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
+     /// The set of virtual processors (S6-10): exactly one element, index 0; every path takes it.
+     vcpus: Vec<Vcpu>,
+     /// The state the loader gave the boot processor (the direct entry of the firmware image),
+@@ -2240,6 +2242,7 @@
+     pub(crate) owner: &'a mut ClockOwner,
+     pub(crate) clock: &'a VirtualClockHandle,
+     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
++    pub(crate) rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
+     pub(crate) tpm: Option<TpmCrbHandle>,
+     pub(crate) com1: &'a mut Com1Log,
+     /// The board's page-table root (the walk root of a vCPU that has no CR3 of its own).
+@@ -2515,6 +2518,7 @@
+             owner,
+             clock: &self.clock,
+             rdtsc_clock: (force_rdtsc_source || self.rdtsc_tick.is_some()).then_some(&self.clock),
++            rdrand_source: self.rdrand_source.as_deref(),
+             tpm: self.tpm.clone(),
+             com1: &mut self.com1_log,
+             page_table_root: self.page_table_root,
+@@ -2755,6 +2759,15 @@
+             let cpuid = VcpuCpuid::new(profile, vcpu.index, count);
+             vcpu.set_cpuid(cpuid);
+         }
++    }
++
++    /// Install the optional host source used by admitted guest RDRAND instructions.
++    /// The board owns the callback and its host resources for its lifetime.
++    pub fn set_rdrand_source(
++        &mut self,
++        source: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
++    ) {
++        self.rdrand_source = source;
+     }
+ 
+     /// The single clock owner, once [`Self::enable_clock_owner`] installed it. The scheduler of
+@@ -7564,6 +7577,7 @@
+         let turbo = (0..vcpus.len()).map(|_| None).collect();
+         Ok(LoadedFirmwareBoard {
+             bus,
++            rdrand_source: None,
+             entry_state: Some(state.clone()),
+             vcpus,
+             uart,
+@@ -7681,6 +7695,7 @@
+         let turbo = (0..vcpus.len()).map(|_| None).collect();
+         let mut board = LoadedFirmwareBoard {
+             bus,
++            rdrand_source: None,
+             entry_state: None,
+             vcpus,
+             uart,
+--- a/crates/od-machine/src/linux_direct.rs
++++ b/crates/od-machine/src/linux_direct.rs
+@@ -2083,7 +2083,8 @@
+         matches!(self, Self::Windows)
+     }
+ 
+-    const fn cpuid_profile(self) -> CpuidProfile {
++    /// The CPUID profile this unified guest will expose when its long-mode loop starts.
++    pub const fn cpuid_profile(self) -> CpuidProfile {
+         match self {
+             Self::Linux => CpuidProfile::X8664V1Stage4AExt2,
+             Self::Windows => CpuidProfile::OdX8664V2Windows,
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2697,6 +2697,7 @@
+         owner,
+         clock,
+         rdtsc_clock,
++        rdrand_source,
+         tpm,
+         com1,
+         page_table_root,
+@@ -2754,6 +2755,7 @@
+         uart_irq_source,
+         uart_ioapic_source,
+         rdtsc_clock,
++        rdrand_source,
+         parallel_time,
+         com1: &com1,
+         uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+@@ -3548,6 +3550,7 @@
+                 uart_irq_source: parts.uart_irq_source,
+                 uart_ioapic_source: parts.uart_ioapic_source,
+                 rdtsc_clock: parts.rdtsc_clock,
++                rdrand_source: parts.rdrand_source,
+                 parallel_time: None,
+                 com1: &com1,
+                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+--- a/tools/runner/src/firmware_boot.rs
++++ b/tools/runner/src/firmware_boot.rs
+@@ -3248,6 +3248,17 @@
+     }
+ }
+ 
++fn profile_advertises_rdrand(profile: od_isa::cpuid::CpuidProfile) -> bool {
++    profile.query(1, 0).ecx & (1 << 30) != 0
++}
++
++fn guest_cpuid_profile(
++    unified: Option<od_machine::UnifiedGuest>,
++    board_profile: od_isa::cpuid::CpuidProfile,
++) -> od_isa::cpuid::CpuidProfile {
++    unified.map_or(board_profile, od_machine::UnifiedGuest::cpuid_profile)
++}
++
+ fn boot(
+     image: &[u8],
+     config: &FirmwareBoardConfig,
+@@ -3272,6 +3283,27 @@
+     let loaded = load_firmware_image(image, config);
+     let mut board =
+         loaded.map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
++    // Install entropy only for a profile that already exposes RDRAND to the guest. The board
++    // owns the callback, which keeps this host file alive across all of its vCPU quanta.
++    let guest_cpuid_profile = guest_cpuid_profile(unified, board.cpuid_profile());
++    if profile_advertises_rdrand(guest_cpuid_profile) {
++        let file = File::open("/dev/urandom").map_err(|error| {
++            (
++                failure(
++                    "loader_error",
++                    "rdrand_source",
++                    format!("failed to open /dev/urandom: {error}"),
++                ),
++                4,
++            )
++        })?;
++        board.set_rdrand_source(Some(Box::new(move || {
++            let mut reader = &file;
++            let mut bytes = [0u8; 8];
++            std::io::Read::read_exact(&mut reader, &mut bytes).ok()?;
++            Some(u64::from_le_bytes(bytes))
++        })));
++    }
+     // The LF trace is a host diagnostic for the single-vCPU interleaved unified path only.
+     let com1_lf_trace_out = std::env::var_os("OD_COM1_LF_TRACE_OUT");
+     if com1_lf_trace_out.is_some()

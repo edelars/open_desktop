@@ -2240,6 +2240,7 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.cpuid = Some(CpuidSelection::single_vcpu(profile));
         self
     }
+
     /// Apply the topology of the running vCPU to an already selected CPUID member.
     pub const fn with_cpuid_topology(mut self, apic_id: u8, cpu_count: u8) -> Self {
         if let Some(cpuid) = &mut self.cpuid {
@@ -3402,8 +3403,9 @@ impl<'a> ExecutionProfiles<'a> {
     };
 }
 
-struct StepRuntime<'source, 'sti, 'stop, 'decoded> {
+struct StepRuntime<'source, 'random, 'sti, 'stop, 'decoded> {
     rdtsc_source: Option<&'source mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&'random mut dyn FnMut() -> Option<u64>>,
     sti_sequence: Option<&'sti mut StiSequenceProgress>,
     exact_hlt_only: bool,
     stop_after_tsc_read: bool,
@@ -3415,7 +3417,7 @@ struct StepRuntime<'source, 'sti, 'stop, 'decoded> {
     predecoded: Option<&'decoded long_decode::Instruction>,
 }
 
-impl<'source, 'sti, 'stop, 'decoded> StepRuntime<'source, 'sti, 'stop, 'decoded> {
+impl<'source, 'random, 'sti, 'stop, 'decoded> StepRuntime<'source, 'random, 'sti, 'stop, 'decoded> {
     /// The runtime of a step without a predecoded instruction.
     fn new(
         rdtsc_source: Option<&'source mut dyn FnMut() -> u64>,
@@ -3425,6 +3427,7 @@ impl<'source, 'sti, 'stop, 'decoded> StepRuntime<'source, 'sti, 'stop, 'decoded>
     ) -> Self {
         Self {
             rdtsc_source,
+            rdrand_source: None,
             sti_sequence,
             exact_hlt_only,
             stop_after_tsc_read: false,
@@ -30671,6 +30674,7 @@ pub fn run_with_cpl0_profile_set(
         set,
         rdtsc_source,
         None,
+        None,
         stop_requested,
         PrivilegeLevel::Ring0,
         None,
@@ -30682,6 +30686,47 @@ pub fn run_with_cpl0_profile_set(
     // user entry means an `IRETQ` to CPL3 was validated and not executed (S4-38L9H);
     // the instruction did not retire, so it and a CR3 effect cannot both be pending. A
     // committed return (S4-39b) retired and stopped the run, so it excludes the CR3 effect too.
+    let exit = match (user_entry, cr3_effect) {
+        (Some(UserEntryOutcome::Boundary(entry)), _) => Cpl0ProfileSetExit::UserEntry(entry),
+        (Some(UserEntryOutcome::Committed(entry)), _) => Cpl0ProfileSetExit::UserModeEntered(entry),
+        (None, Some(effect)) => Cpl0ProfileSetExit::TranslationContextChange(effect),
+        (None, None) => Cpl0ProfileSetExit::Run(result.exit),
+    };
+    Ok(Cpl0ProfileSetResult {
+        exit,
+        instructions_executed: result.instructions_executed,
+        rflags_defined: result.rflags_defined,
+    })
+}
+
+/// [`run_with_cpl0_profile_set`] with an injected RDRAND source. RDRAND is admitted only when
+/// the selected CPUID profile declares CPUID.01H:ECX[30]; if the callback returns `None`, the
+/// instruction retires with CF clear and a zero destination.
+pub fn run_with_cpl0_profile_set_and_rdrand(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: &mut dyn FnMut() -> Option<u64>,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    let (result, cr3_effect, user_entry) = run_cpl0_profile_set_inner(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        rdtsc_source,
+        Some(rdrand_source),
+        None,
+        stop_requested,
+        PrivilegeLevel::Ring0,
+        None,
+        None,
+        false,
+    )?;
     let exit = match (user_entry, cr3_effect) {
         (Some(UserEntryOutcome::Boundary(entry)), _) => Cpl0ProfileSetExit::UserEntry(entry),
         (Some(UserEntryOutcome::Committed(entry)), _) => Cpl0ProfileSetExit::UserModeEntered(entry),
@@ -30712,6 +30757,33 @@ pub fn run_with_cpl0_profile_set_and_pio<P: crate::PortIo>(
     pio: &mut P,
     stop_requested: impl FnMut() -> bool,
 ) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
+    run_with_cpl0_profile_set_and_pio_and_rdrand(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        rdtsc_source,
+        None,
+        pio,
+        stop_requested,
+    )
+}
+
+/// [`run_with_cpl0_profile_set_and_pio`] with an optional injected RDRAND source. The source is
+/// consulted only when CPUID.01H:ECX[30] is set by the selected profile.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_cpl0_profile_set_and_pio_and_rdrand<P: crate::PortIo>(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+    pio: &mut P,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
     run_cpl0_profile_set_with_pio(
         state,
         memory,
@@ -30719,6 +30791,7 @@ pub fn run_with_cpl0_profile_set_and_pio<P: crate::PortIo>(
         initial_rflags_defined,
         set,
         rdtsc_source,
+        rdrand_source,
         pio,
         stop_requested,
         None,
@@ -30782,6 +30855,7 @@ pub fn run_with_cpl0_profile_set_and_pio_batched<P: crate::PortIo, M: GuestMemor
         initial_rflags_defined,
         set,
         rdtsc_source,
+        None,
         pio,
         stop_requested,
         Some(boundary),
@@ -30797,6 +30871,7 @@ fn run_cpl0_profile_set_with_pio<P: crate::PortIo, M: GuestMemory>(
     initial_rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
     pio: &mut P,
     stop_requested: impl FnMut() -> bool,
     boundary: Option<BatchCheck<'_, M>>,
@@ -30813,6 +30888,7 @@ fn run_cpl0_profile_set_with_pio<P: crate::PortIo, M: GuestMemory>(
         initial_rflags_defined,
         set,
         rdtsc_source,
+        rdrand_source,
         Some(&mut capture),
         stop_requested,
         PrivilegeLevel::Ring0,
@@ -30849,6 +30925,31 @@ pub fn run_with_cpl0_profile_set_and_pio_fallible_tsc<P: crate::PortIo>(
     set: &Cpl0ProfileSet<'_>,
     source: &mut dyn FnMut() -> Result<u64, ()>,
     pio: &mut P,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
+    run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        source,
+        None,
+        pio,
+        stop_requested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand<P: crate::PortIo>(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    source: &mut dyn FnMut() -> Result<u64, ()>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+    pio: &mut P,
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
     let failed = Cell::new(false);
@@ -30870,6 +30971,7 @@ pub fn run_with_cpl0_profile_set_and_pio_fallible_tsc<P: crate::PortIo>(
         initial_rflags_defined,
         set,
         Some(&mut adapted),
+        rdrand_source,
         pio,
         || {
             if just_read.replace(false) {
@@ -30893,6 +30995,29 @@ pub fn run_with_cpl3_profile_set_fallible_tsc(
     initial_rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     source: &mut dyn FnMut() -> Result<u64, ()>,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        source,
+        None,
+        stop_requested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    source: &mut dyn FnMut() -> Result<u64, ()>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
     mut stop_requested: impl FnMut() -> bool,
 ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
     let failed = Cell::new(false);
@@ -30914,6 +31039,7 @@ pub fn run_with_cpl3_profile_set_fallible_tsc(
         initial_rflags_defined,
         set,
         Some(&mut adapted),
+        rdrand_source,
         || {
             if just_read.replace(false) {
                 failed.get()
@@ -30981,6 +31107,34 @@ pub fn run_with_cpl3_profile_set(
         initial_rflags_defined,
         set,
         rdtsc_source,
+        None,
+        stop_requested,
+        false,
+    )
+}
+
+/// [`run_with_cpl3_profile_set`] with an optional injected RDRAND source. RDRAND is admitted only
+/// when the selected CPUID profile declares CPUID.01H:ECX[30] and the callback is present. A
+/// callback result of `None` retires with CF clear and a zero destination; no callback preserves
+/// the existing `Unsupported` result.
+pub fn run_with_cpl3_profile_set_and_rdrand(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    run_with_cpl3_profile_set_inner(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        rdtsc_source,
+        rdrand_source,
         stop_requested,
         false,
     )
@@ -30993,9 +31147,11 @@ fn run_with_cpl3_profile_set_inner(
     initial_rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
     mut stop_requested: impl FnMut() -> bool,
     stop_after_tsc_read: bool,
 ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    let mut rdrand_source = rdrand_source;
     if config.context.privilege != PrivilegeLevel::Ring3
         || !ring3_state_admitted(state)
         // The instruction mode is the one of the code segment: L = 1 is 64-bit mode, L = 0 with
@@ -31061,6 +31217,7 @@ fn run_with_cpl3_profile_set_inner(
                     set,
                     None,
                     None,
+                    None,
                     || false,
                     PrivilegeLevel::Ring3,
                     None,
@@ -31102,6 +31259,9 @@ fn run_with_cpl3_profile_set_inner(
         let source = rdtsc_source
             .as_mut()
             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
+        let random_source = rdrand_source
+            .as_mut()
+            .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
         let inner = run_cpl0_profile_set_inner(
             state,
             memory,
@@ -31109,6 +31269,7 @@ fn run_with_cpl3_profile_set_inner(
             rflags_defined,
             set,
             source,
+            random_source,
             None,
             &mut stop_requested,
             PrivilegeLevel::Ring3,
@@ -31694,6 +31855,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
     initial_rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
     pio: Option<&mut dyn crate::PortIo<Error = ()>>,
     mut stop_requested: impl FnMut() -> bool,
     required_privilege: PrivilegeLevel,
@@ -32053,6 +32215,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
         StepRuntime {
             predecoded,
             stop_after_tsc_read,
+            rdrand_source,
             ..StepRuntime::new(rdtsc_source, None, false, &mut stop_requested)
         },
         batch,
@@ -32079,7 +32242,7 @@ fn run_configured(
     config: RunConfig,
     rflags_defined: u64,
     profiles: ExecutionProfiles<'_>,
-    runtime: StepRuntime<'_, '_, '_, '_>,
+    runtime: StepRuntime<'_, '_, '_, '_, '_>,
 ) -> RunResult {
     run_configured_with_profile_mode::<false, _>(
         state,
@@ -32472,7 +32635,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
     config: RunConfig,
     mut rflags_defined: u64,
     profiles: ExecutionProfiles<'_>,
-    mut runtime: StepRuntime<'_, '_, '_, '_>,
+    mut runtime: StepRuntime<'_, '_, '_, '_, '_>,
     mut batch: Option<BatchBoundary<'_, M>>,
 ) -> RunResult {
     let profiles = if NO_PROFILES {
@@ -32483,6 +32646,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
     let sti_profile = profiles.sti;
     let halt_profile = profiles.halt;
     let rdtsc_source = &mut runtime.rdtsc_source;
+    let rdrand_source = &mut runtime.rdrand_source;
     let stop_requested = &mut runtime.stop_requested;
     // ADR-0023 slice C2a: a predecoded instruction belongs to the first step of this call only.
     let mut predecoded = runtime.predecoded.take();
@@ -32715,6 +32879,9 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
             // (`#DB`) follows the instruction (SDM Vol. 3 §17.3.1.4). The instruction that sets
             // the MOV SS shadow (below) delays it by one instruction.
             let single_step = trap_enabled && state.rflags & (1 << 8) != 0;
+            let rdrand_source = rdrand_source
+                .as_mut()
+                .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
             let outcome = if let Some(source) = rdtsc_source.take() {
                 let outcome = step_configured_with_profile_mode::<NO_PROFILES>(
                     state,
@@ -32725,6 +32892,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
                     StepRuntime {
                         predecoded: predecoded.take(),
                         stop_after_tsc_read: runtime.stop_after_tsc_read,
+                        rdrand_source,
                         ..StepRuntime::new(
                             Some(&mut *source),
                             sti_sequence.as_mut(),
@@ -32744,6 +32912,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
                     profiles,
                     StepRuntime {
                         predecoded: predecoded.take(),
+                        rdrand_source,
                         ..StepRuntime::new(
                             None,
                             sti_sequence.as_mut(),
@@ -39464,7 +39633,7 @@ fn step_configured(
     context: AccessContext,
     rflags_defined: &mut u64,
     profiles: ExecutionProfiles<'_>,
-    runtime: StepRuntime<'_, '_, '_, '_>,
+    runtime: StepRuntime<'_, '_, '_, '_, '_>,
 ) -> Result<StepOutcome, MemoryError> {
     step_configured_with_profile_mode::<false>(
         state,
@@ -39530,7 +39699,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     context: AccessContext,
     rflags_defined: &mut u64,
     profiles: ExecutionProfiles<'_>,
-    runtime: StepRuntime<'_, '_, '_, '_>,
+    runtime: StepRuntime<'_, '_, '_, '_, '_>,
 ) -> Result<StepOutcome, MemoryError> {
     let profiles = if NO_PROFILES {
         ExecutionProfiles::EMPTY
@@ -39705,6 +39874,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         configured_minps_memory_profile.and_then(|(_, controls)| controls);
     let StepRuntime {
         rdtsc_source,
+        mut rdrand_source,
         sti_sequence,
         exact_hlt_only,
         stop_after_tsc_read,
@@ -40145,6 +40315,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         if let Some(outcome) = vex_xcr0_gate(state, 128) {
             return Ok(outcome);
         }
+        if let Some(outcome) = vex_sse_gate(state) {
+            return Ok(outcome);
+        }
     }
     let general_fp_closed = |operation: Operation| match operation {
         Operation::SseFpArith {
@@ -40406,8 +40579,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexSse41Widen { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
+                                | Operation::VexGather { .. }
                                 | Operation::VexShiftImm { .. }
+                                | Operation::VexPinsrd { .. }
                                 | Operation::VexPextrd { .. }
+                                | Operation::VexInsertElement { .. }
+                                | Operation::VexExtractElement { .. }
+                                | Operation::VexInsertps { .. }
+                                | Operation::VexExtractps { .. }
                                 | Operation::Xsave { .. }
                                 | Operation::Xrstor { .. }
                                 | Operation::Xgetbv
@@ -46643,6 +46822,27 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         state.rip = next_rip;
         return Ok(StepOutcome::Advanced);
     }
+    if let Operation::Rdrand { destination } = instruction.operation {
+        if !set_cpl || !cpuid_profile.is_some_and(|cpuid| cpuid.query(1, 0).ecx & (1 << 30) != 0) {
+            return Ok(StepOutcome::Unsupported {
+                opcode: instruction.opcode.byte,
+            });
+        }
+        let Some(source) = rdrand_source.as_mut() else {
+            return Ok(StepOutcome::Unsupported {
+                opcode: instruction.opcode.byte,
+            });
+        };
+        let value = source();
+        state.write(destination, value.unwrap_or(0));
+        state.rflags &= !crate::ARITHMETIC_FLAGS;
+        if value.is_some() {
+            state.rflags |= crate::CF;
+        }
+        *rflags_defined |= crate::ARITHMETIC_FLAGS;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     if instruction.operation == Operation::Wbinvd {
         if context.privilege != PrivilegeLevel::Ring0 {
             return Ok(StepOutcome::Fault(ArchitecturalFault {
@@ -46663,7 +46863,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         };
         let leaf = state.gpr[Register::Rax as usize] as u32;
         let subleaf = state.gpr[Register::Rcx as usize] as u32;
-        let result = cpuid_state_result(state, leaf, cpuid.query(leaf, subleaf));
+        let result = cpuid_state_result(state, leaf, subleaf, cpuid.query(leaf, subleaf));
         state.gpr[Register::Rax as usize] = u64::from(result.eax);
         state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
         state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
@@ -49048,6 +49248,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             return step_xmm_handler_form(state, memory, context, &instruction, next_rip);
         }
         if sse_cpl0_form(&instruction)
+            && instruction.vex.is_none()
             && let Some(fault) = sse_cpl0_gate(state)
         {
             return Ok(StepOutcome::Fault(fault));
@@ -49072,6 +49273,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Int3
         // ISSUE-578: FWAIT is owned only by the CPL0 FP-state member.
         | Operation::Fwait => false,
+        Operation::Rdrand { .. } => set_cpl,
         Operation::Swapgs => true,
         // S7-32 W2: `F0 [REX] 83 /5 ib` on a dword is also a CPL0 form of the set (the Windows
         // kernel's interlocked decrements); outside the set it stays refused.
@@ -50374,7 +50576,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // S2-56 slice A: POPCNT (`F3 0F B8`) and CRC32 (`F2 0F 38 F0/F1`) are general-register forms with
         // no CR0/CR4 gate in the SDM. Admitted exactly like CMPXCHG16B: in the CPL0 set at Ring0 and Ring3
         // (ADR-0023 slice C2a) and in the bare run (no CR profile, no CPL0 set).
-        Operation::Popcnt { .. } | Operation::Crc32 { .. } => {
+        Operation::Popcnt { .. } | Operation::Crc32 { .. } | Operation::Movbe { .. } => {
             if control_policy.is_some() {
                 set_cpl
             } else {
@@ -51309,23 +51511,36 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
+        | Operation::VexGather { .. }
         | Operation::VexPinsrd { .. }
         | Operation::VexPextrd { .. }
+        | Operation::VexInsertElement { .. }
+        | Operation::VexExtractElement { .. }
+        | Operation::VexInsertps { .. }
+        | Operation::VexExtractps { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
         | Operation::Vpdpbusd { .. }
         | Operation::Vpdpbusds { .. }
+        | Operation::Vpdpwssd { .. }
+        | Operation::Vpdpwssds { .. }
         | Operation::F16c { .. }
         | Operation::Sha { .. }
         | Operation::Evex { .. }
         | Operation::Fma4 { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
-            // needs it resident. (XGETBV/XSETBV below need neither: they
-            // touch only XCR0, which the state always carries.)
-            (state.sse.is_some() && state.x87.is_some()) || fp_cpl0.is_some()
+            // needs it resident when a profile owns its state. The bare path
+            // defers component-specific admission to `step_xsave_family`.
+            (state.sse.is_some() && state.x87.is_some())
+                || fp_cpl0.is_some()
+                || (control_policy.is_none()
+                    && cr0_profile.is_none()
+                    && cr4_profile.is_none()
+                    && mov_cr3_profile.is_none()
+                    && cpu_owned_cr3.is_none())
         }
         Operation::Xgetbv | Operation::Xsetbv => true,
         Operation::FarJump(_) => {
@@ -51551,6 +51766,26 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         }
         return Ok(outcome);
     }
+    if let Operation::Movbe {
+        to_register,
+        register,
+        memory: operand,
+    } = instruction.operation
+    {
+        let outcome = step_movbe(
+            state,
+            memory,
+            context,
+            to_register,
+            register,
+            operand,
+            next_rip,
+        )?;
+        if matches!(outcome, StepOutcome::Advanced) {
+            *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+        }
+        return Ok(outcome);
+    }
     // S2-37: the general floating-point arithmetic commits here as well (it neither reads nor writes RFLAGS).
     if let Operation::SseFpArith {
         kind,
@@ -51736,6 +51971,45 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             context,
             (bits, destination, src1, source),
             true,
+            next_rip,
+        );
+    }
+    // VEX VPDPWSSD/S shares the lane and accumulation rules with the
+    // unmasked EVEX word-dot implementation, while using VEX state gates.
+    if let Operation::Vpdpwssd {
+        bits,
+        destination,
+        src1,
+        source,
+    }
+    | Operation::Vpdpwssds {
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        let kind = if matches!(instruction.operation, Operation::Vpdpwssd { .. }) {
+            crate::long_decode::EvexKind::Vpdpwssd
+        } else {
+            crate::long_decode::EvexKind::Vpdpwssds
+        };
+        return step_evex(
+            state,
+            memory,
+            context,
+            (
+                kind,
+                bits,
+                destination,
+                Some(src1),
+                source,
+                0,
+                0,
+                false,
+                false,
+            ),
+            false,
             next_rip,
         );
     }
@@ -52035,6 +52309,28 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             next_rip,
         );
     }
+    if let Operation::VexGather {
+        kind,
+        bits,
+        destination,
+        mask,
+        index,
+        memory: operand,
+    } = instruction.operation
+    {
+        return step_vex_gather(
+            state,
+            memory,
+            context,
+            kind,
+            bits,
+            destination,
+            mask,
+            index,
+            operand,
+            next_rip,
+        );
+    }
     if let Operation::VexPinsrd {
         destination,
         src1,
@@ -52061,6 +52357,84 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (source_xmm, destination, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexInsertElement {
+        element_bytes,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_element(
+            state,
+            memory,
+            context,
+            true,
+            element_bytes,
+            destination,
+            src1,
+            source,
+            immediate,
+            next_rip,
+        );
+    }
+    if let Operation::VexExtractElement {
+        element_bytes,
+        source_xmm,
+        destination,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_element(
+            state,
+            memory,
+            context,
+            false,
+            element_bytes,
+            source_xmm,
+            0,
+            destination,
+            immediate,
+            next_rip,
+        );
+    }
+    if let Operation::VexInsertps {
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_insertps(
+            state,
+            memory,
+            context,
+            destination,
+            src1,
+            source,
+            immediate,
+            next_rip,
+        );
+    }
+    if let Operation::VexExtractps {
+        source_xmm,
+        destination,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_element(
+            state,
+            memory,
+            context,
+            false,
+            4,
+            source_xmm,
+            0,
+            destination,
+            immediate,
             next_rip,
         );
     }
@@ -52148,6 +52522,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             context,
             (kind, xmm, operand, immediate),
             instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0),
+            true,
             next_rip,
         )?;
         // The shared tail below is bypassed, so the definedness of the flags is updated here: PTEST and the
@@ -53031,6 +53406,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. } => {
             unreachable!("VEX VPDPBUSD/S commits in step_vpdpbusd above")
         }
+        Operation::Vpdpwssd { .. } | Operation::Vpdpwssds { .. } => {
+            unreachable!("VEX VPDPWSSD/S commits in step_evex above")
+        }
         Operation::F16c { .. } => unreachable!("F16C forms commit in step_f16c above"),
         Operation::Sha { .. } => unreachable!("SHA forms commit in step_sha above"),
         Operation::Evex { .. } => unreachable!("EVEX forms commit in step_evex above"),
@@ -53053,6 +53431,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Cpuid => unreachable!("CPUID is executed before transfer dispatch"),
         Operation::Wbinvd => unreachable!("WBINVD is executed before transfer dispatch"),
         Operation::Rdtsc => unreachable!("RDTSC is handled by its explicit source profile"),
+        Operation::Rdrand { .. } => unreachable!("RDRAND is handled by its explicit source profile"),
         Operation::Cli => unreachable!("CLI commits in its profile-gated state path"),
         Operation::Sti => unreachable!("STI commits in its profile-gated state path"),
         Operation::Swapgs => unreachable!("SWAPGS commits in its profile-gated state path"),
@@ -63831,6 +64210,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::SseCvtToInt { .. }
         | Operation::Popcnt { .. }
         | Operation::Crc32 { .. }
+        | Operation::Movbe { .. }
         | Operation::FisttpMemory { .. } => {
             unreachable!(
                 "S2-33, S2-54 slice C and D, S2-55 slice A and B, S2-56 slice A, S2-37 and S2-38 forms commit before dispatch"
@@ -66506,8 +66886,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
+        | Operation::VexGather { .. }
         | Operation::VexPinsrd { .. }
         | Operation::VexPextrd { .. }
+        | Operation::VexInsertElement { .. }
+        | Operation::VexExtractElement { .. }
+        | Operation::VexInsertps { .. }
+        | Operation::VexExtractps { .. }
         | Operation::VexShiftImm { .. } => {
             unreachable!("VEX operations commit in the VEX steps")
         }
@@ -70832,7 +71217,12 @@ fn write_implicit_division(
 /// Apply state-dependent CPUID.1:ECX.OSXSAVE to any profile template.
 /// Intel SDM Vol. 1 CPUID feature flags: ECX[27] reflects CR4.OSXSAVE;
 /// XSAVE capability ECX[26] remains profile-owned.
-fn cpuid_state_result(state: &LongModeState, leaf: u32, mut result: CpuidResult) -> CpuidResult {
+fn cpuid_state_result(
+    state: &LongModeState,
+    leaf: u32,
+    subleaf: u32,
+    mut result: CpuidResult,
+) -> CpuidResult {
     if leaf == 1 {
         if result.ecx & (1 << 26) != 0 && state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0) {
             result.ecx |= 1 << 27;
@@ -70840,13 +71230,16 @@ fn cpuid_state_result(state: &LongModeState, leaf: u32, mut result: CpuidResult)
             result.ecx &= !(1 << 27);
         }
     }
+    if leaf == 0x0d && subleaf == 0 && result.eax & 0b100 != 0 {
+        result.ebx = xsave_area_bytes(state) as u32;
+    }
     result
 }
 
 fn execute_cpuid_leaf(state: &mut LongModeState, profile: CpuidProfile, next_rip: u64) {
     let leaf = state.gpr[Register::Rax as usize] as u32;
     let subleaf = state.gpr[Register::Rcx as usize] as u32;
-    let result = cpuid_state_result(state, leaf, profile.query(leaf, subleaf));
+    let result = cpuid_state_result(state, leaf, subleaf, profile.query(leaf, subleaf));
     state.gpr[Register::Rax as usize] = u64::from(result.eax);
     state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
     state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
@@ -71914,7 +72307,8 @@ fn sse2_gate_fault(state: &LongModeState) -> Option<StepOutcome> {
 /// GuestMemory model uses a full-span read as a page-walk probe for masked stores, followed by one merged 16-byte write
 /// for nonzero masks; for a zero VEX mask it performs the probe but no data write. This keeps the model's chosen
 /// all-byte fault behavior without claiming architectural fault suppression or physical non-temporal/WC behavior.
-/// VEX segment overrides remain unsupported by the VEX prefix parser. No flag, MXCSR or XMM register changes.
+/// The VEX form's implicit memory operand carries FS/GS through the segment-override fallback;
+/// legacy MASKMOVDQU keeps its prior prefix behavior. No flag, MXCSR or XMM register changes.
 fn step_sse2_maskmov(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -71931,7 +72325,11 @@ fn step_sse2_maskmov(
             return Ok(outcome);
         }
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = if vex {
+        vex_sse_gate(state)
+    } else {
+        sse2_gate_fault(state)
+    } {
         return Ok(outcome);
     }
     let address = match operand.linear_address_48(state, next_rip) {
@@ -72692,7 +73090,7 @@ fn step_cpl0_bounded_x87<const NO_PROFILES: bool>(
     context: AccessContext,
     rflags_defined: &mut u64,
     profiles: ExecutionProfiles<'_>,
-    runtime: StepRuntime<'_, '_, '_, '_>,
+    runtime: StepRuntime<'_, '_, '_, '_, '_>,
     cell: &RefCell<GuestFpState>,
     instruction: &long_decode::Instruction,
 ) -> Result<StepOutcome, MemoryError> {
@@ -73000,6 +73398,7 @@ fn step_sse41(
     context: AccessContext,
     (kind, xmm, operand, immediate): (Sse41Kind, u8, Sse41Operand, u8),
     rex_w: bool,
+    legacy_controls: bool,
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     const CR0_EM: u64 = 1 << 2;
@@ -73012,8 +73411,9 @@ fn step_sse41(
             linear_address: None,
         }))
     };
-    if state.cr0.is_some_and(|cr0| cr0 & CR0_EM != 0)
-        || state.cr4.is_some_and(|cr4| cr4 & CR4_OSFXSR == 0)
+    if legacy_controls
+        && (state.cr0.is_some_and(|cr0| cr0 & CR0_EM != 0)
+            || state.cr4.is_some_and(|cr4| cr4 & CR4_OSFXSR == 0))
     {
         return fault(6);
     }
@@ -73723,7 +74123,7 @@ fn step_vex_fp(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let mxcsr = state
@@ -73806,11 +74206,6 @@ fn step_vex_fp(
             _
         )
     ) && wide;
-    let wide_round = wide
-        && matches!(
-            form,
-            FpForm::Misc(SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd, _)
-        );
     let lane_count = if wide && shape.is_packed() && !asym_convert {
         2
     } else {
@@ -73826,23 +74221,7 @@ fn step_vex_fp(
             }
         }
         Sse3Source::Memory(operand) => {
-            if wide_round {
-                match read_sse_fp_memory_wide(
-                    state,
-                    memory,
-                    context,
-                    operand,
-                    (32, false),
-                    next_rip,
-                ) {
-                    Ok(bytes) => {
-                        raw_lanes.push(bytes[..16].try_into().unwrap());
-                        raw_lanes.push(bytes[16..].try_into().unwrap());
-                    }
-                    Err(done) => return done,
-                }
-            }
-            if asym_convert
+            let narrow_asym_source = asym_convert
                 && matches!(
                     form,
                     FpForm::Misc(
@@ -73851,9 +74230,10 @@ fn step_vex_fp(
                             | SseFpMiscKind::Cvtpd2ps,
                         _
                     )
-                )
-            {
-                // One 32-byte read (the narrowing source is a full YMM operand).
+                );
+            if lane_count == 2 || narrow_asym_source {
+                // One continuous read/preflight for a full YMM source. Narrowing
+                // conversions read 32 bytes despite their 128-bit result.
                 match read_sse_fp_memory_wide(
                     state,
                     memory,
@@ -73870,7 +74250,7 @@ fn step_vex_fp(
                 }
             }
             for lane in 0..lane_count {
-                if (asym_convert || wide_round) && raw_lanes.len() > lane {
+                if raw_lanes.len() > lane {
                     continue;
                 }
                 let access = if asym_convert {
@@ -73895,11 +74275,7 @@ fn step_vex_fp(
                         FpForm::Arith(_) => (shape.memory_bytes(), false),
                     }
                 };
-                let mut op = operand;
-                if lane == 1 {
-                    op.displacement = op.displacement.wrapping_add(16);
-                }
-                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
+                match read_sse_fp_memory(state, memory, context, operand, access, next_rip) {
                     Ok(raw) => raw_lanes.push(raw),
                     Err(done) => return done,
                 }
@@ -74015,6 +74391,32 @@ fn step_vex_fp(
         state.rip = next_rip;
         return Ok(StepOutcome::Advanced);
     }
+    if wide && matches!(form, FpForm::Misc(SseFpMiscKind::Dpps, _)) {
+        let immediate = match form {
+            FpForm::Misc(_, immediate) => immediate,
+            _ => unreachable!(),
+        };
+        let (low, high, flags, faulted) = crate::sse_fp::dot_product_ymm(
+            [first_low, first_high],
+            [raw_lanes[0], raw_lanes[1]],
+            immediate,
+            mxcsr,
+        );
+        if faulted {
+            let Some(cr4) = state.cr4 else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags;
+            return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+        }
+        let sse = state.sse.as_mut().expect("checked above");
+        sse.mxcsr = mxcsr | flags;
+        let d = usize::from(destination);
+        sse.xmm[d] = low;
+        sse.ymm_hi[d] = high;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     let mut flags_acc = 0u32;
     let mut fault_acc = false;
     let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
@@ -74045,7 +74447,10 @@ fn step_vex_fp(
         // post-computation flags that lose to an unmasked pre exception; do
         // not re-aggregate across stages and erase masked OE/UE/PE from an
         // earlier multiply when a later add raises IE.
-        let flags = if matches!(form, FpForm::Misc(SseFpMiscKind::Dppd, _)) {
+        let flags = if matches!(
+            form,
+            FpForm::Misc(SseFpMiscKind::Dppd | SseFpMiscKind::Dpps, _)
+        ) {
             flags_acc
         } else {
             vex_exception_flags(flags_acc, mxcsr)
@@ -74121,7 +74526,7 @@ fn step_fma(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let mxcsr = state
@@ -74144,13 +74549,30 @@ fn step_fma(
             }
         }
         Sse3Source::Memory(operand) => {
-            for lane in 0..lane_count {
-                let access = (shape.memory_bytes(), false);
-                let mut op = operand;
-                if lane == 1 {
-                    op.displacement = op.displacement.wrapping_add(16);
+            if wide {
+                match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (32, false),
+                    next_rip,
+                ) {
+                    Ok(bytes) => {
+                        raw_lanes.push(bytes[..16].try_into().unwrap());
+                        raw_lanes.push(bytes[16..].try_into().unwrap());
+                    }
+                    Err(done) => return done,
                 }
-                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
+            } else {
+                match read_sse_fp_memory(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (shape.memory_bytes(), false),
+                    next_rip,
+                ) {
                     Ok(raw) => raw_lanes.push(raw),
                     Err(done) => return done,
                 }
@@ -74464,7 +74886,11 @@ fn step_aes(
             return Ok(outcome);
         }
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = if vex {
+        vex_sse_gate(state)
+    } else {
+        sse_fp_gate(state)
+    } {
         return Ok(outcome);
     }
     let lane_count = if bits == 256 { 2 } else { 1 };
@@ -74695,7 +75121,7 @@ fn step_fma4(
     if let Some(outcome) = vex_xcr0_gate(state, 128) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let mxcsr = state
@@ -74798,7 +75224,11 @@ fn step_evex(
             linear_address: None,
         }));
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = if evex_encoding {
+        sse_fp_gate(state)
+    } else {
+        vex_sse_gate(state)
+    } {
         return Ok(outcome);
     }
     let lane_count = if bits == 256 { 2 } else { 1 };
@@ -74862,6 +75292,25 @@ fn step_evex(
                     chunk.copy_from_slice(&raw[..elem_bytes]);
                 }
                 src_lanes = vec![lane; lane_count];
+            } else if !evex_encoding && matches!(kind, K::Vpdpwssd | K::Vpdpwssds) {
+                // The unmasked VEX word-dot forms use a full-width source
+                // access. Preflight the complete 128/256-bit range before any
+                // chunk is read, just like the VEX byte-dot path. EVEX keeps
+                // its mask-aware per-element fault suppression above.
+                let raw = match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    ((bits / 8) as u64, false),
+                    next_rip,
+                ) {
+                    Ok(raw) => raw,
+                    Err(done) => return done,
+                };
+                for lane in 0..lane_count {
+                    src_lanes.push(raw[lane * 16..lane * 16 + 16].try_into().unwrap());
+                }
             } else if mask_bits.is_some() && kind != K::Vpclmulqdq {
                 // Fault suppression: read only enabled elements.
                 for lane in 0..lane_count {
@@ -75032,7 +75481,7 @@ fn step_f16c(
     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let mxcsr = state
@@ -75182,7 +75631,7 @@ fn step_vpdpbusd(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let lane_count = if bits == 256 { 2 } else { 1 };
@@ -75287,6 +75736,20 @@ fn vex_osxsave_gate(state: &LongModeState) -> Option<StepOutcome> {
     None
 }
 
+/// AVX state admission after OSXSAVE and XCR0 checks. VEX instructions do not
+/// inherit the legacy SSE #UD conditions (CR0.EM and CR4.OSFXSR); CR0.TS still
+/// raises #NM before operand access.
+fn vex_sse_gate(state: &LongModeState) -> Option<StepOutcome> {
+    const CR0_TS: u64 = 1 << 3;
+    state.cr0.filter(|cr0| cr0 & CR0_TS != 0).map(|_| {
+        StepOutcome::Fault(ArchitecturalFault {
+            vector: 7,
+            error_code: None,
+            linear_address: None,
+        })
+    })
+}
+
 /// TURBO_AVX A3: a VEX logic/permute form, per 128-bit lane through
 /// `logic_permute_result` (the legacy kernel): 256-bit forms run both lanes
 /// independently (UNPCK/SHUF semantics are lane-local in AVX), 128-bit forms zero
@@ -75311,7 +75774,7 @@ fn step_vex_logic_perm(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let wide = bits == 256;
@@ -75398,7 +75861,7 @@ fn step_vex_sse3_duplicate(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -75500,7 +75963,7 @@ fn step_vex_move(
     if let Some(outcome) = vex_xcr0_gate(state, xcr0_bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     match operation {
@@ -75834,30 +76297,17 @@ fn step_vex_move(
             }
             let sse = state.sse.as_mut().expect("checked above");
             let d = usize::from(xmm);
-            // The memory adapter performs translation and permission checks for
-            // each actual access. Keep the existing two-lane behavior for reads
-            // and unaligned stores; aligned 256-bit stores use one full-width
-            // GuestMemory write below.
+            // Stage and issue each packed store as one operand write. This keeps
+            // a second-lane translation fault from committing the first lane.
             if store {
-                if bits == 256 && aligned {
-                    // Aligned 256-bit stores are issued as one operand write.
-                    // The address-width check above is not a page preflight;
-                    // GuestMemory validates translation/permissions and commits
-                    // this operand without partial data. This does not promise
-                    // inter-CPU 32-byte atomic visibility.
-                    let mut bytes = [0; 32];
-                    bytes[..16].copy_from_slice(&sse.xmm[d]);
+                let mut bytes = [0; 32];
+                bytes[..16].copy_from_slice(&sse.xmm[d]);
+                let width = if bits == 256 { 32 } else { 16 };
+                if bits == 256 {
                     bytes[16..].copy_from_slice(&sse.ymm_hi[d]);
-                    if let Err(error) = memory.write(address, context, &bytes) {
-                        return report_memory_error(error);
-                    }
-                } else if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
-                    return report_memory_error(error);
                 }
-                if bits == 256 && !(store && aligned) {
-                    if let Err(error) = memory.write(address + 16, context, &sse.ymm_hi[d]) {
-                        return report_memory_error(error);
-                    }
+                if let Err(error) = memory.write(address, context, &bytes[..width]) {
+                    return report_memory_error(error);
                 }
             } else {
                 // Both lanes are staged before either commits, so a fault on
@@ -75911,7 +76361,7 @@ fn step_vex_sse2_int(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     // VMOVD/VMOVQ transfers (66/F3 0F 6E/7E, 128-bit only, decoder-enforced): one
@@ -75924,7 +76374,12 @@ fn step_vex_sse2_int(
         use crate::sse2_int::Sse2IntKind as K;
         if matches!(
             kind,
-            K::MovdLoad | K::MovqFromGeneral | K::MovdStore | K::MovqToGeneral | K::MovqLoad
+            K::MovdLoad
+                | K::MovqFromGeneral
+                | K::MovdStore
+                | K::MovqToGeneral
+                | K::MovqLoad
+                | K::MovqStore
         ) {
             let length = kind.memory_bytes();
             let mut address = 0;
@@ -75992,6 +76447,28 @@ fn step_vex_sse2_int(
                     sse.xmm[usize::from(destination)][..8].copy_from_slice(&low.to_le_bytes());
                     sse.ymm_hi[usize::from(destination)] = [0; 16];
                 }
+                K::MovqStore => {
+                    let low: [u8; 8] = state
+                        .sse
+                        .as_ref()
+                        .expect("VEX int state was prevalidated")
+                        .xmm[usize::from(destination)][..8]
+                        .try_into()
+                        .unwrap();
+                    match source {
+                        Sse3Source::Register(index) => {
+                            let sse = state.sse.as_mut().expect("VEX int state was prevalidated");
+                            sse.xmm[usize::from(index)] = [0; 16];
+                            sse.xmm[usize::from(index)][..8].copy_from_slice(&low);
+                            sse.ymm_hi[usize::from(index)] = [0; 16];
+                        }
+                        Sse3Source::Memory(_) => {
+                            if let Err(error) = memory.write(address, context, &low) {
+                                return report_memory_error(error);
+                            }
+                        }
+                    }
+                }
                 K::MovdStore | K::MovqToGeneral => {
                     let mut bytes = [0u8; 8];
                     bytes.copy_from_slice(
@@ -76049,15 +76526,21 @@ fn step_vex_sse2_int(
             }
         }
         Sse3Source::Memory(operand) => {
+            let bytes = if is_shift { 16 } else { lane_count * 16 };
+            let raw = match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                (bytes as u64, false),
+                next_rip,
+            ) {
+                Ok(raw) => raw,
+                Err(done) => return done,
+            };
             for lane in 0..src_lanes {
-                let mut op = operand;
-                if lane == 1 {
-                    op.displacement = op.displacement.wrapping_add(16);
-                }
-                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
-                    Ok(raw) => raw_lanes.push(raw),
-                    Err(done) => return done,
-                }
+                let offset = if is_shift { 0 } else { lane * 16 };
+                raw_lanes.push(raw[offset..offset + 16].try_into().unwrap());
             }
         }
     }
@@ -76176,7 +76659,7 @@ fn step_vex_ssse3_int(
     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -76268,6 +76751,9 @@ fn step_vex_sse42_string(
     if let Some(outcome) = vex_xcr0_gate(state, 128) {
         return Ok(outcome);
     }
+    if let Some(outcome) = vex_sse_gate(state) {
+        return Ok(outcome);
+    }
     let operand = match source {
         Sse3Source::Register(index) => Sse41Operand::Xmm(index),
         Sse3Source::Memory(memory) => Sse41Operand::Memory(memory),
@@ -76278,6 +76764,7 @@ fn step_vex_sse42_string(
         context,
         (kind, first, operand, immediate),
         wide,
+        false,
         next_rip,
     )?;
     if matches!(outcome, StepOutcome::Advanced)
@@ -76306,7 +76793,7 @@ fn step_vex_sse41_binary(
     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -76371,7 +76858,12 @@ fn step_vex_sse41_binary(
     };
     let result_low = sse41_vector_result(kind, first_low, second_low, mask_low, immediate);
     let result_high = if wide {
-        sse41_vector_result(kind, first_high, second_high, mask_high, immediate)
+        let lane_immediate = if kind == Sse41Kind::Mpsadbw {
+            immediate >> 3
+        } else {
+            immediate
+        };
+        sse41_vector_result(kind, first_high, second_high, mask_high, lane_immediate)
     } else {
         [0; 16]
     };
@@ -76400,7 +76892,7 @@ fn step_vex_sse41_reduce(
     if let Some(outcome) = vex_xcr0_gate(state, 128) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -76460,7 +76952,7 @@ fn step_vex_sse41_widen(
     if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -76564,7 +77056,7 @@ fn step_vex_avx2(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let wide = bits == 256;
@@ -76574,6 +77066,9 @@ fn step_vex_avx2(
         crate::long_decode::VexAvx2Kind::Pmulld
         | crate::long_decode::VexAvx2Kind::Pmuldq
         | crate::long_decode::VexAvx2Kind::Psllvd
+        | crate::long_decode::VexAvx2Kind::Psllvq
+        | crate::long_decode::VexAvx2Kind::Psrlvd
+        | crate::long_decode::VexAvx2Kind::Psrlvq
         | crate::long_decode::VexAvx2Kind::Psravd => bits as usize / 8,
     };
     let mut raw = [0u8; 32];
@@ -76586,6 +77081,9 @@ fn step_vex_avx2(
                 crate::long_decode::VexAvx2Kind::Pmulld
                     | crate::long_decode::VexAvx2Kind::Pmuldq
                     | crate::long_decode::VexAvx2Kind::Psllvd
+                    | crate::long_decode::VexAvx2Kind::Psllvq
+                    | crate::long_decode::VexAvx2Kind::Psrlvd
+                    | crate::long_decode::VexAvx2Kind::Psrlvq
                     | crate::long_decode::VexAvx2Kind::Psravd
             ) && wide
             {
@@ -76648,17 +77146,38 @@ fn step_vex_avx2(
                 out[lane * 8..lane * 8 + 8].copy_from_slice(&a.wrapping_mul(b).to_le_bytes());
             }
         }
-        crate::long_decode::VexAvx2Kind::Psllvd => {
-            for lane in 0..bits as usize / 32 {
-                let start = lane * 4;
-                let value = u32::from_le_bytes(if lane < 4 {
-                    first_low[start..start + 4].try_into().unwrap()
+        crate::long_decode::VexAvx2Kind::Psllvd
+        | crate::long_decode::VexAvx2Kind::Psllvq
+        | crate::long_decode::VexAvx2Kind::Psrlvd
+        | crate::long_decode::VexAvx2Kind::Psrlvq => {
+            let qword = matches!(
+                kind,
+                crate::long_decode::VexAvx2Kind::Psllvq | crate::long_decode::VexAvx2Kind::Psrlvq
+            );
+            let left = matches!(
+                kind,
+                crate::long_decode::VexAvx2Kind::Psllvd | crate::long_decode::VexAvx2Kind::Psllvq
+            );
+            let lane_bytes = if qword { 8 } else { 4 };
+            let lane_bits = (lane_bytes * 8) as u64;
+            for lane in 0..bits as usize / (lane_bytes * 8) {
+                let start = lane * lane_bytes;
+                let offset = if start < 16 { start } else { start - 16 };
+                let source = if start < 16 { &first_low } else { &first_high };
+                let mut value_bytes = [0; 8];
+                let mut count_bytes = [0; 8];
+                value_bytes[..lane_bytes].copy_from_slice(&source[offset..offset + lane_bytes]);
+                count_bytes[..lane_bytes].copy_from_slice(&raw[start..start + lane_bytes]);
+                let value = u64::from_le_bytes(value_bytes);
+                let count = u64::from_le_bytes(count_bytes);
+                let result = if count >= lane_bits {
+                    0
+                } else if left {
+                    value << count
                 } else {
-                    first_high[start - 16..start - 12].try_into().unwrap()
-                });
-                let count = u32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
-                let result = if count >= 32 { 0 } else { value << count };
-                out[start..start + 4].copy_from_slice(&result.to_le_bytes());
+                    value >> count
+                };
+                out[start..start + lane_bytes].copy_from_slice(&result.to_le_bytes()[..lane_bytes]);
             }
         }
         crate::long_decode::VexAvx2Kind::Psravd => {
@@ -76691,6 +77210,134 @@ fn step_vex_avx2(
     Ok(StepOutcome::Advanced)
 }
 
+/// AVX2 VEX gather. A successful element is committed together with its cleared
+/// completion-mask lane, so a later lane fault can restart from the unchanged RIP.
+/// VSIB indices are signed; inactive lanes do not calculate or validate an address.
+fn step_vex_gather(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    kind: crate::long_decode::VexGatherKind,
+    bits: u32,
+    destination: u8,
+    mask_register: u8,
+    index_register: u8,
+    operand: crate::long_decode::MemoryOperand,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::VexGatherKind as K;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_sse_gate(state) {
+        return Ok(outcome);
+    }
+
+    let index_bytes = match kind {
+        K::Vgatherdps | K::Vgatherdpd | K::Vpgatherdd | K::Vpgatherdq => 4usize,
+        K::Vgatherqps | K::Vgatherqpd | K::Vpgatherqd | K::Vpgatherqq => 8usize,
+    };
+    let element_bytes = match kind {
+        K::Vgatherdps | K::Vgatherqps | K::Vpgatherdd | K::Vpgatherqd => 4usize,
+        K::Vgatherdpd | K::Vgatherqpd | K::Vpgatherdq | K::Vpgatherqq => 8usize,
+    };
+    let lane_bytes = index_bytes.max(element_bytes);
+    let lanes = (bits as usize / 8) / lane_bytes;
+    let vector_bytes = (bits as usize) / 8;
+    let index_register = usize::from(index_register);
+    let mut indices = [0u8; 32];
+    let mut masks = [0u8; 32];
+    let mut destination_bytes = [0u8; 32];
+    {
+        let sse = state.sse.as_ref().expect("VEX gather state was gated");
+        indices[..16].copy_from_slice(&sse.xmm[index_register]);
+        masks[..16].copy_from_slice(&sse.xmm[usize::from(mask_register)]);
+        destination_bytes[..16].copy_from_slice(&sse.xmm[usize::from(destination)]);
+        if bits == 256 {
+            indices[16..].copy_from_slice(&sse.ymm_hi[index_register]);
+            masks[16..].copy_from_slice(&sse.ymm_hi[usize::from(mask_register)]);
+            destination_bytes[16..].copy_from_slice(&sse.ymm_hi[usize::from(destination)]);
+        }
+    }
+    // Canonicalize mask elements before accesses. On a fault, uncompleted active
+    // lanes remain all ones and completed or inactive lanes are already zero.
+    for lane in 0..lanes {
+        let mask_start = lane * element_bytes;
+        let active = masks[mask_start + element_bytes - 1] & 0x80 != 0;
+        masks[mask_start..mask_start + element_bytes].fill(if active { 0xff } else { 0 });
+    }
+    masks[lanes * element_bytes..vector_bytes].fill(0);
+    {
+        let sse = state.sse.as_mut().expect("VEX gather state was gated");
+        sse.xmm[usize::from(mask_register)].copy_from_slice(&masks[..16]);
+        sse.ymm_hi[usize::from(mask_register)] = if bits == 256 {
+            masks[16..].try_into().unwrap()
+        } else {
+            [0; 16]
+        };
+    }
+
+    for lane in 0..lanes {
+        let mask_start = lane * element_bytes;
+        if masks[mask_start + element_bytes - 1] == 0 {
+            continue;
+        }
+        let index_start = lane * index_bytes;
+        let signed_index = if index_bytes == 4 {
+            i64::from(i32::from_le_bytes(
+                indices[index_start..index_start + 4].try_into().unwrap(),
+            ))
+        } else {
+            i64::from_le_bytes(indices[index_start..index_start + 8].try_into().unwrap())
+        };
+        let mut lane_operand = operand;
+        lane_operand.index = None;
+        lane_operand.displacement = lane_operand
+            .displacement
+            .wrapping_add(signed_index.wrapping_mul(i64::from(operand.scale)));
+        let address = match lane_operand.access_range_address_48(state, next_rip, element_bytes) {
+            Ok(address) => address,
+            Err(error) => return report_memory_error(error),
+        };
+        let mut value = [0u8; 8];
+        if let Err(error) = memory.read(address, context, &mut value[..element_bytes]) {
+            return report_memory_error(error);
+        }
+        let data_start = lane * element_bytes;
+        destination_bytes[data_start..data_start + element_bytes]
+            .copy_from_slice(&value[..element_bytes]);
+        {
+            let sse = state.sse.as_mut().expect("VEX gather state was gated");
+            sse.xmm[usize::from(destination)].copy_from_slice(&destination_bytes[..16]);
+            if bits == 256 {
+                sse.ymm_hi[usize::from(destination)] = destination_bytes[16..].try_into().unwrap();
+            }
+            if mask_start < 16 {
+                sse.xmm[usize::from(mask_register)][mask_start..mask_start + element_bytes].fill(0);
+            } else {
+                sse.ymm_hi[usize::from(mask_register)]
+                    [mask_start - 16..mask_start - 16 + element_bytes]
+                    .fill(0);
+            }
+        }
+    }
+    destination_bytes[lanes * element_bytes..vector_bytes].fill(0);
+    let sse = state.sse.as_mut().expect("VEX gather state was gated");
+    sse.xmm[usize::from(destination)].copy_from_slice(&destination_bytes[..16]);
+    sse.ymm_hi[usize::from(destination)] = if bits == 256 {
+        destination_bytes[16..].try_into().unwrap()
+    } else {
+        [0; 16]
+    };
+    sse.xmm[usize::from(mask_register)] = [0; 16];
+    sse.ymm_hi[usize::from(mask_register)] = [0; 16];
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A4b: a VEX cross-lane form. Memory operands: the full source width
 /// (32 bytes at 256 bits for permute-index/source forms, the element for
 /// broadcasts, 16 bytes for INSERT/EXTRACT's 128-bit operand), read/written with
@@ -76716,12 +77363,19 @@ fn step_vex_cross(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     if matches!(
         kind,
-        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore
+        K::MaskmovpsLoad
+            | K::MaskmovpdLoad
+            | K::MaskmovpsStore
+            | K::MaskmovpdStore
+            | K::MaskmovdLoad
+            | K::MaskmovqLoad
+            | K::MaskmovdStore
+            | K::MaskmovqStore
     ) {
         return step_vex_maskmov(
             state,
@@ -76739,6 +77393,8 @@ fn step_vex_cross(
     // Source bytes: register form lanes, or memory of the operand width.
     let src_bytes_len = match kind {
         K::Broadcastss | K::Broadcastd => 4,
+        K::Broadcastb => 1,
+        K::Broadcastw => 2,
         K::Broadcastq => 8,
         K::Broadcastsd => 8,
         K::Broadcastf128
@@ -76908,16 +77564,15 @@ fn step_vex_cross(
                 put32(&mut out, lane, get32(&perm_data, sel));
             }
         }
-        K::Permpd => {
-            // VPERMPD dst, src(raw), imm8: imm8[2*lane+1:2*lane] selects each
-            // destination qword (little-endian field order, Intel SDM Vol. 2B).
-            for lane in 0..if wide { 4 } else { 2 } {
-                let field = usize::from((immediate >> (2 * lane)) & 3);
-                let sel = if wide { field } else { (field & 1) + lane * 2 };
+        K::Permpd | K::Permq => {
+            // Both 256-bit forms select each destination qword using the
+            // corresponding two-bit immediate field (Intel SDM Vol. 2B).
+            for lane in 0..4 {
+                let sel = usize::from((immediate >> (lane * 2)) & 3);
                 put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
-        K::Blendps => {
+        K::Blendps | K::Blendd => {
             for lane in 0..if wide { 8 } else { 4 } {
                 let source = if immediate & (1 << lane) != 0 {
                     &perm_data[..]
@@ -77057,6 +77712,14 @@ fn step_vex_cross(
                 put32(&mut out, lane, v);
             }
         }
+        K::Broadcastb => {
+            out[..if wide { 32 } else { 16 }].fill(raw[0]);
+        }
+        K::Broadcastw => {
+            for lane in 0..if wide { 16 } else { 8 } {
+                out[lane * 2..lane * 2 + 2].copy_from_slice(&raw[..2]);
+            }
+        }
         K::Broadcastsd => {
             let v = get64(&raw, 0);
             for lane in 0..4 {
@@ -77108,7 +77771,14 @@ fn step_vex_cross(
         }
         K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
         K::Vtestps | K::Vtestpd => unreachable!("VTEST returned after updating RFLAGS above"),
-        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore => {
+        K::MaskmovpsLoad
+        | K::MaskmovpdLoad
+        | K::MaskmovpsStore
+        | K::MaskmovpdStore
+        | K::MaskmovdLoad
+        | K::MaskmovqLoad
+        | K::MaskmovdStore
+        | K::MaskmovqStore => {
             unreachable!("VMASKMOV returned through the sparse lane executor above")
         }
     }
@@ -77143,6 +77813,10 @@ fn step_vex_maskmov(
         K::MaskmovpdLoad => (true, 8usize),
         K::MaskmovpsStore => (false, 4usize),
         K::MaskmovpdStore => (false, 8usize),
+        K::MaskmovdLoad => (true, 4usize),
+        K::MaskmovqLoad => (true, 8usize),
+        K::MaskmovdStore => (false, 4usize),
+        K::MaskmovqStore => (false, 8usize),
         _ => unreachable!("only VMASKMOV forms use the sparse lane executor"),
     };
     let Sse3Source::Memory(operand) = source else {
@@ -77165,21 +77839,27 @@ fn step_vex_maskmov(
     }
     let mut loaded = [0u8; 32];
 
+    // Resolve the effective offset once, including address-size truncation.
+    // Each active element then advances that linear start in 64-bit space;
+    // truncating again per lane would incorrectly wrap the upper YMM lanes
+    // from 4 GiB back to zero when the initial addr32 offset is near 4 GiB.
+    let mut first_offset = None;
+
     for lane in 0..lane_count {
         let lane_start = lane * element_bytes;
         if mask[lane_start + element_bytes - 1] & 0x80 == 0 {
             continue;
         }
-        // Add the lane displacement to the decoded addressing expression and
-        // validate only this active element through the common range checker.
-        let mut lane_operand = operand;
-        lane_operand.displacement = lane_operand.displacement.wrapping_add(lane_start as i64);
-        lane_operand.size = if element_bytes == 4 {
-            crate::OperandSize::Dword
-        } else {
-            crate::OperandSize::Qword
-        };
-        let address = match lane_operand.access_range_address_48(state, next_rip, element_bytes) {
+        // Validate only active elements through the common segment and
+        // canonical-range checker. The first offset already carries the one
+        // architectural address-size truncation for the complete operand.
+        let first_offset =
+            *first_offset.get_or_insert_with(|| operand.effective_address(state, next_rip));
+        let address = match operand.access_range_address_48_at_offset(
+            state,
+            first_offset.wrapping_add(lane_start as u64),
+            element_bytes,
+        ) {
             Ok(address) => address,
             Err(error) => return report_memory_error(error),
         };
@@ -77225,7 +77905,7 @@ fn step_vex_pinsrd(
     if let Some(outcome) = vex_xcr0_gate(state, 128) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -77235,13 +77915,10 @@ fn step_vex_pinsrd(
                 as u32
         }
         Operand::Memory(operand) => {
-            let address = match operand.linear_address_48(state, next_rip) {
+            let address = match operand.access_range_address_48(state, next_rip, 4) {
                 Ok(address) => address,
-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                Err(error) => return report_memory_error(error),
             };
-            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
-                return report_memory_error(error);
-            }
             if let Some(fault) = alignment_check_fault(state, context, address, 4) {
                 return Ok(StepOutcome::Fault(fault));
             }
@@ -77280,7 +77957,7 @@ fn step_vex_pextrd(
     if let Some(outcome) = vex_xcr0_gate(state, 128) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
 
@@ -77297,13 +77974,10 @@ fn step_vex_pextrd(
                 u64::from(value);
         }
         Operand::Memory(operand) => {
-            let address = match operand.linear_address_48(state, next_rip) {
+            let address = match operand.access_range_address_48(state, next_rip, 4) {
                 Ok(address) => address,
-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                Err(error) => return report_memory_error(error),
             };
-            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
-                return report_memory_error(error);
-            }
             if let Some(fault) = alignment_check_fault(state, context, address, 4) {
                 return Ok(StepOutcome::Fault(fault));
             }
@@ -77313,6 +77987,141 @@ fn step_vex_pextrd(
         }
         Operand::Xmm(_) => unreachable!("VPEXTRD r/m destination cannot be XMM"),
     }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX (remaining forms): a VEX shift by imm8, lane-wise through the SSE2
+fn step_vex_element(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    insert: bool,
+    element_bytes: u8,
+    xmm: u8,
+    src1: u8,
+    operand: crate::long_decode::Sse41Operand,
+    immediate: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::Sse41Operand as O;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_sse_gate(state) {
+        return Ok(outcome);
+    }
+    let n = usize::from(element_bytes);
+    let sse = state.sse.as_ref().expect("VEX state was gated");
+    let lane = usize::from(immediate) % (16 / n);
+    if insert {
+        let value = match operand {
+            O::Gpr(r) => state.gpr[Register::from_encoding(r).expect("valid GPR") as usize],
+            O::Memory(op) => {
+                let a = match op.access_range_address_48(state, next_rip, n) {
+                    Ok(a) => a,
+                    Err(e) => return report_memory_error(e),
+                };
+                if let Some(f) = alignment_check_fault(state, context, a, element_bytes) {
+                    return Ok(StepOutcome::Fault(f));
+                }
+                let mut b = [0u8; 8];
+                if let Err(e) = memory.read(a, context, &mut b[..n]) {
+                    return report_memory_error(e);
+                }
+                u64::from_le_bytes(b)
+            }
+            O::Xmm(_) => unreachable!("element insert r/m source is GPR or memory"),
+        };
+        let mut result = sse.xmm[usize::from(src1)];
+        result[lane * n..(lane + 1) * n].copy_from_slice(&value.to_le_bytes()[..n]);
+        let sse = state.sse.as_mut().expect("VEX state was gated");
+        sse.xmm[usize::from(xmm)] = result;
+        sse.ymm_hi[usize::from(xmm)] = [0; 16];
+    } else {
+        let mut bytes = [0u8; 8];
+        bytes[..n].copy_from_slice(&sse.xmm[usize::from(xmm)][lane * n..lane * n + n]);
+        let raw = u64::from_le_bytes(bytes);
+        match operand {
+            O::Gpr(r) => state.gpr[Register::from_encoding(r).expect("valid GPR") as usize] = raw,
+            O::Memory(op) => {
+                let a = match op.access_range_address_48(state, next_rip, n) {
+                    Ok(a) => a,
+                    Err(e) => return report_memory_error(e),
+                };
+                if let Some(f) = alignment_check_fault(state, context, a, element_bytes) {
+                    return Ok(StepOutcome::Fault(f));
+                }
+                if let Err(e) = memory.write(a, context, &raw.to_le_bytes()[..n]) {
+                    return report_memory_error(e);
+                }
+            }
+            O::Xmm(_) => unreachable!("element extract destination is GPR or memory"),
+        }
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+fn step_vex_insertps(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    destination: u8,
+    src1: u8,
+    source: crate::long_decode::Sse41Operand,
+    immediate: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::Sse41Operand as O;
+    if let Some(o) = vex_osxsave_gate(state) {
+        return Ok(o);
+    }
+    if let Some(o) = vex_xcr0_gate(state, 128) {
+        return Ok(o);
+    }
+    if let Some(o) = vex_sse_gate(state) {
+        return Ok(o);
+    }
+    let (raw, register_source) = match source {
+        O::Xmm(r) => (state.sse.as_ref().unwrap().xmm[usize::from(r)], true),
+        O::Memory(op) => {
+            let a = match op.access_range_address_48(state, next_rip, 4) {
+                Ok(a) => a,
+                Err(e) => return report_memory_error(e),
+            };
+            if let Some(f) = alignment_check_fault(state, context, a, 4) {
+                return Ok(StepOutcome::Fault(f));
+            }
+            let mut b = [0; 4];
+            if let Err(e) = memory.read(a, context, &mut b) {
+                return report_memory_error(e);
+            }
+            let mut v = [0; 16];
+            v[..4].copy_from_slice(&b);
+            (v, false)
+        }
+        O::Gpr(_) => unreachable!("INSERTPS sources XMM or m32"),
+    };
+    let mut out = state.sse.as_ref().unwrap().xmm[usize::from(src1)];
+    let from = if register_source {
+        usize::from((immediate >> 6) & 3) * 4
+    } else {
+        0
+    };
+    let to = usize::from((immediate >> 4) & 3) * 4;
+    out[to..to + 4].copy_from_slice(&raw[from..from + 4]);
+    for i in 0..4 {
+        if immediate & (1 << i) != 0 {
+            out[i * 4..i * 4 + 4].fill(0);
+        }
+    }
+    let s = state.sse.as_mut().unwrap();
+    s.xmm[usize::from(destination)] = out;
+    s.ymm_hi[usize::from(destination)] = [0; 16];
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
@@ -77341,7 +78150,7 @@ fn step_vex_shift_imm(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
-    if let Some(outcome) = sse2_gate_fault(state) {
+    if let Some(outcome) = vex_sse_gate(state) {
         return Ok(outcome);
     }
     let wide = bits == 256;
@@ -78107,6 +78916,50 @@ fn step_popcnt_crc32(
     }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
+}
+
+/// Long64 MOVBE performs one naturally sized memory transfer, reversing the bytes in the value
+/// transferred. It has no flag effects and commits RIP/register state only after the access works.
+fn step_movbe(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    to_register: bool,
+    register: RegisterView,
+    operand: crate::long_decode::MemoryOperand,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    let address = match operand.access_address_48(state, next_rip) {
+        Ok(address) => address,
+        Err(error) => return report_memory_error(error),
+    };
+    let length = operand.size.bytes() as u8;
+    if let Some(fault) = alignment_check_fault(state, context, address, length) {
+        return Ok(StepOutcome::Fault(fault));
+    }
+    if to_register {
+        let value = match memory.read_integer(address, context, operand.size) {
+            Ok(value) => value,
+            Err(error) => return report_memory_error(error),
+        };
+        state.write(register, movbe_reverse(value, operand.size));
+    } else {
+        let value = movbe_reverse(state.read(register), operand.size);
+        if let Err(error) = memory.write_integer(address, context, operand.size, value) {
+            return report_memory_error(error);
+        }
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+fn movbe_reverse(value: u64, size: OperandSize) -> u64 {
+    match size {
+        OperandSize::Word => u64::from((value as u16).swap_bytes()),
+        OperandSize::Dword => u64::from((value as u32).swap_bytes()),
+        OperandSize::Qword => value.swap_bytes(),
+        _ => unreachable!("MOVBE only has 16-, 32- and 64-bit operands"),
+    }
 }
 
 /// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). These
@@ -79793,13 +80646,15 @@ fn step_cpl0_fp(
                 // the decoded memory operand.
                 prefixes_without_segment.group1.is_none()
                     && !prefixes_without_segment.operand_override
-                    && !prefixes_without_segment.address_override
+                // VEX 67 selects 32-bit effective-address calculation in
+                // long mode for the memory operand, just like other audited VEX forms.
             } else {
                 prefixes_without_segment == Prefixes::default()
                     || (prefixes_without_segment.group1.is_none()
                         && !prefixes_without_segment.operand_override
                         && prefixes_without_segment.rex.is_some_and(|rex| rex & 8 == 0))
             };
+            let legacy_controls = instruction.vex.is_none();
             if instruction.opcode.map != OpcodeMap::Escape0f
                 || instruction.opcode.byte != 0xae
                 || !allowed_prefixes
@@ -79807,14 +80662,16 @@ fn step_cpl0_fp(
                 || source.size != OperandSize::Dword
                 // 64-bit addressing, or the 32-bit addressing of a compatibility-mode operand.
                 || source.address_size
-                    != if source.segment.is_compat32() {
+                    != if source.segment.is_compat32()
+                        || (instruction.vex.is_some() && prefixes_without_segment.address_override)
+                    {
                         OperandSize::Dword
                     } else {
                         OperandSize::Qword
                     }
                 || !sse_declared
-                || cr0 & (1 << 2) != 0
-                || cr4 & (1 << 9) == 0
+                || (legacy_controls && cr0 & (1 << 2) != 0)
+                || (legacy_controls && cr4 & (1 << 9) == 0)
             {
                 return unsupported;
             }
@@ -80414,18 +81271,136 @@ fn step_cpl0_fnsave(
 /// S7-32 W4: the operands of an FXSAVE/FXRSTOR operation of the FP member: the memory operand of
 /// the 512-byte area, its layout and whether it restores (`None` for any other operation). The
 /// exact kernel forms of the profile decoder have the layout of their REX.W.
-/// TURBO_AVX A5: XSAVE/XRSTOR/XGETBV. Image layout (this model): the 512-byte FXSAVE
-/// image at the area base, then a 64-byte XSAVE header (XSTATE_BV at +512, XCOMP_BV at
-/// +520 — written on XSAVE, read-but-ignored on XRSTOR except the MXCSR check in the
-/// FXSAVE part), then 16 YMM-upper areas of 16 bytes at +576 + i*16 when XCR0.YMM (bit 2)
-/// is set in the *current* XCR0 (state.xcr0, reset value 1 = x87 only). Gates in order:
-/// CR4.OSXSAVE=0 → #UD; CR0.EM/TS via `sse_fp_gate` (#UD/#NM); address canonical +
-/// 16-aligned (#GP(0)); XCR0 reserved bits (only bits 0,1,2 modeled) → #UD on XGETBV
-/// index != 0 or CR4.OSXSAVE=0. XGETBV: ECX must be 0 (XCR0), result EDX:EAX = XCR0.
+/// XSAVE-family subset with the standard (non-compacted) x87, SSE and YMM layout.
+/// XSAVE/XRSTOR use the requested-feature mask in EDX:EAX intersected with XCR0;
+/// their 64-byte area alignment and OSXSAVE/TS gates are independent of legacy SSE.
 fn xsave_area_bytes(state: &LongModeState) -> u64 {
     // 512 (fxsave) + 64 (header) + (XCR0.YMM ? 16*16 : 0).
     let xcr0 = state.xcr0.unwrap_or(1);
     512 + 64 + if xcr0 & 0b100 != 0 { 256 } else { 0 }
+}
+
+/// Build the defined FXSAVE fields for XSAVE component stores without touching
+/// reserved bytes or making an intermediate guest-memory access.
+fn fxsave_encode_image(
+    x87: Option<&crate::state::X87State>,
+    sse: Option<&crate::state::SseState>,
+    layout: FxsaveLayout,
+) -> [u8; 512] {
+    let mut image = [0u8; 512];
+    if let Some(x87) = x87 {
+        image[0..2].copy_from_slice(&x87.control_word.to_le_bytes());
+        image[2..4].copy_from_slice(&x87.status_word.to_le_bytes());
+        let mut abridged = 0u8;
+        for physical in 0..8 {
+            if (x87.tag_word >> (physical * 2)) & 3 != 3 {
+                abridged |= 1 << physical;
+            }
+        }
+        image[4] = abridged;
+        image[6..8].copy_from_slice(&(x87.last_opcode & 0x07ff).to_le_bytes());
+        match layout {
+            FxsaveLayout::Long64 => {
+                image[8..16].copy_from_slice(&x87.instruction_pointer.to_le_bytes());
+                image[16..24].copy_from_slice(&x87.data_pointer.to_le_bytes());
+            }
+            FxsaveLayout::Plain => {
+                image[8..12].copy_from_slice(&(x87.instruction_pointer as u32).to_le_bytes());
+                image[12..14].copy_from_slice(
+                    &x87.instruction_selector
+                        .expect("plain FXSAVE selector state was prevalidated")
+                        .to_le_bytes(),
+                );
+                image[16..20].copy_from_slice(&(x87.data_pointer as u32).to_le_bytes());
+                image[20..22].copy_from_slice(
+                    &x87.data_selector
+                        .expect("plain FXSAVE selector state was prevalidated")
+                        .to_le_bytes(),
+                );
+            }
+        }
+        let top = usize::from(x87.top());
+        for logical in 0..8 {
+            image[32 + logical * 16..42 + logical * 16]
+                .copy_from_slice(&x87.registers[(top + logical) & 7]);
+        }
+    }
+    if let Some(sse) = sse {
+        image[24..28].copy_from_slice(&sse.mxcsr.to_le_bytes());
+        image[28..32].copy_from_slice(&crate::TARGET_FXSAVE_MXCSR_MASK.to_le_bytes());
+        for i in 0..16 {
+            image[160 + i * 16..176 + i * 16].copy_from_slice(&sse.xmm[i]);
+        }
+    }
+    image
+}
+
+fn fxsave_x87_environment_ranges(layout: FxsaveLayout) -> &'static [(usize, usize)] {
+    match layout {
+        FxsaveLayout::Long64 => &[(0, 5), (6, 16), (16, 24)],
+        FxsaveLayout::Plain => &[(0, 5), (6, 14), (16, 22)],
+    }
+}
+
+fn fxrstor_x87_component(
+    x87: &mut crate::state::X87State,
+    image: &[u8; 512],
+    layout: FxsaveLayout,
+) {
+    let mut stack = [[0u8; 10]; 8];
+    for (logical, slot) in stack.iter_mut().enumerate() {
+        slot.copy_from_slice(&image[32 + logical * 16..42 + logical * 16]);
+    }
+    fxrstor_apply_x87_fields(
+        x87,
+        image[..5].try_into().expect("fixed x87 environment field"),
+        image[6..16].try_into().expect("fixed x87 pointer field"),
+        image[16..24].try_into().expect("fixed x87 pointer field"),
+        &stack,
+    );
+    match layout {
+        FxsaveLayout::Long64 => {
+            x87.instruction_selector = Some(0);
+            x87.data_selector = Some(0);
+        }
+        FxsaveLayout::Plain => {
+            x87.instruction_pointer = u64::from(u32::from_le_bytes(
+                image[8..12].try_into().expect("fixed FIP field"),
+            ));
+            x87.instruction_selector = Some(u16::from_le_bytes([image[12], image[13]]));
+            x87.data_pointer = u64::from(u32::from_le_bytes(
+                image[16..20].try_into().expect("fixed FDP field"),
+            ));
+            x87.data_selector = Some(u16::from_le_bytes([image[20], image[21]]));
+        }
+    }
+}
+
+fn fxrstor_apply_x87_fields(
+    x87: &mut crate::state::X87State,
+    environment_0: &[u8; 5],
+    environment_1: &[u8; 10],
+    environment_2: &[u8; 8],
+    stack: &[[u8; 10]; 8],
+) {
+    x87.control_word = u16::from_le_bytes([environment_0[0], environment_0[1]]);
+    x87.status_word = u16::from_le_bytes([environment_0[2], environment_0[3]]);
+    let top = usize::from((x87.status_word >> 11) & 7);
+    for logical in 0..8 {
+        let physical = (top + logical) & 7;
+        let raw = stack[logical];
+        x87.registers[physical] = raw;
+        let tag = if environment_0[4] & (1 << physical) == 0 {
+            X87Tag::Empty
+        } else {
+            classify_fxsave_x87_value(&raw)
+        };
+        x87.set_tag(physical as u8, tag);
+    }
+    x87.last_opcode = u16::from_le_bytes([environment_1[0], environment_1[1]]) & 0x07ff;
+    x87.instruction_pointer =
+        u64::from_le_bytes(environment_1[2..10].try_into().expect("fixed FIP field"));
+    x87.data_pointer = u64::from_le_bytes(*environment_2);
 }
 
 fn step_xsave_family(
@@ -80441,7 +81416,7 @@ fn step_xsave_family(
     let fault = |vector| {
         Ok(StepOutcome::Fault(ArchitecturalFault {
             vector,
-            error_code: None,
+            error_code: (vector == 13).then_some(0),
             linear_address: None,
         }))
     };
@@ -80486,15 +81461,30 @@ fn step_xsave_family(
     if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
         return fault(6);
     }
-    if let Some(outcome) = sse_fp_gate(state) {
-        return Ok(outcome);
+    const CR0_TS: u64 = 1 << 3;
+    if state.cr0.is_some_and(|cr0| cr0 & CR0_TS != 0) {
+        return fault(7);
     }
     let (area, layout, restore) = match operation {
         Op::Xsave { area, layout } => (area, layout, false),
         Op::Xrstor { area, layout } => (area, layout, true),
         _ => unreachable!("step_xsave_family takes Xsave/Xrstor/Xgetbv/Xsetbv"),
     };
-    let _ = opcode;
+    let xcr0 = state.xcr0.unwrap_or(1);
+    let requested = (state.gpr[Register::Rax as usize] & 0xffff_ffff)
+        | ((state.gpr[Register::Rdx as usize] & 0xffff_ffff) << 32);
+    let rfbm = xcr0 & requested;
+    if (rfbm & 1 != 0 && state.x87.is_none())
+        || (rfbm & 6 != 0 && state.sse.is_none())
+        || (!restore
+            && rfbm & 1 != 0
+            && layout == FxsaveLayout::Plain
+            && state.x87.as_ref().is_some_and(|x87| {
+                x87.instruction_selector.is_none() || x87.data_selector.is_none()
+            }))
+    {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
     let bytes_total = xsave_area_bytes(state);
     let address = match area.access_range_address_48(state, next_rip, bytes_total as usize) {
         Ok(a) => a,
@@ -80502,79 +81492,188 @@ fn step_xsave_family(
         Err(MemoryError::AddressOverflow { .. }) => return fault_general_protection(),
         Err(e) => return Err(e),
     };
-    if address & 0xf != 0 {
+    if address & 0x3f != 0 {
         return fault_general_protection();
     }
-    let xcr0 = state.xcr0.unwrap_or(1);
     if restore {
-        // Read the FXSAVE image (512B) + header (64B) + YMM areas, stage everything,
-        // then restore via the FXSAVE machinery and overlay the YMM halves.
-        let mut image = vec![0u8; bytes_total as usize];
-        // Piece-wise: paged adapters cap single-access width below the
-        // 832-byte image length.
-        if let Err(e) = read_in_pieces(memory, context, address, &mut image) {
+        // Read the header and only the requested standard-format components. Stage
+        // all bytes before validating or mutating the architectural state.
+        let mut header = [0u8; 64];
+        if let Err(e) = read_in_pieces(memory, context, address + 512, &mut header) {
             return report_memory_error(e);
         }
-        let fx_image: [u8; 512] = image[..512].try_into().unwrap();
-        let (x87, sse) = (
-            state
-                .x87
-                .as_mut()
-                .expect("XSAVE x87 state was prevalidated"),
-            state
-                .sse
-                .as_mut()
-                .expect("XSAVE SSE state was prevalidated"),
-        );
-        restore_fxsave_image(x87, sse, &fx_image, layout)?;
-        if xcr0 & 0b100 != 0 {
-            for i in 0..16 {
-                sse.ymm_hi[i].copy_from_slice(&image[576 + i * 16..576 + i * 16 + 16]);
+        let xstate_bv = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let xcomp_bv = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        if header[16..24].iter().any(|&byte| byte != 0) || xcomp_bv != 0 || xstate_bv & !xcr0 != 0 {
+            return fault_general_protection();
+        }
+        let mut image = [0u8; 512];
+        if rfbm & 1 != 0 && xstate_bv & 1 != 0 {
+            for &(start, end) in fxsave_x87_environment_ranges(layout) {
+                if let Err(e) = read_in_pieces(
+                    memory,
+                    context,
+                    address + start as u64,
+                    &mut image[start..end],
+                ) {
+                    return report_memory_error(e);
+                }
             }
+            for slot in 0..8 {
+                if let Err(e) = read_in_pieces(
+                    memory,
+                    context,
+                    address + 32 + (slot * 16) as u64,
+                    &mut image[32 + slot * 16..42 + slot * 16],
+                ) {
+                    return report_memory_error(e);
+                }
+            }
+        }
+        if rfbm & 6 != 0 {
+            if let Err(e) = read_in_pieces(memory, context, address + 24, &mut image[24..32]) {
+                return report_memory_error(e);
+            }
+        }
+        if rfbm & 2 != 0 && xstate_bv & 2 != 0 {
+            if let Err(e) = read_in_pieces(memory, context, address + 160, &mut image[160..416]) {
+                return report_memory_error(e);
+            }
+        }
+        let mut ymm = [[0u8; 16]; 16];
+        if rfbm & 4 != 0 && xstate_bv & 4 != 0 {
+            for i in 0..16 {
+                if let Err(e) = read_in_pieces(
+                    memory,
+                    context,
+                    address + 576 + (i * 16) as u64,
+                    &mut ymm[i],
+                ) {
+                    return report_memory_error(e);
+                }
+            }
+        }
+        // Component state is decoded into copies first, so invalid MXCSR and all
+        // memory faults leave the original CPU state untouched.
+        let mut next_x87 = state.x87.clone();
+        let mut next_sse = state.sse.clone();
+        if rfbm & 1 != 0 {
+            let next_x87 = next_x87
+                .as_mut()
+                .expect("requested x87 state was prevalidated");
+            if xstate_bv & 1 == 0 {
+                next_x87.fninit();
+                next_x87.registers = [[0; 10]; 8];
+                next_x87.instruction_selector = Some(0);
+                next_x87.data_selector = Some(0);
+            } else {
+                fxrstor_x87_component(next_x87, &image, layout);
+            }
+        }
+        if rfbm & 2 != 0 {
+            let next_sse = next_sse
+                .as_mut()
+                .expect("requested SSE state was prevalidated");
+            if xstate_bv & 2 == 0 {
+                next_sse.xmm = [[0; 16]; 16];
+            } else {
+                for i in 0..16 {
+                    next_sse.xmm[i].copy_from_slice(&image[160 + i * 16..176 + i * 16]);
+                }
+            }
+        }
+        if rfbm & 6 != 0 {
+            let next_sse = next_sse
+                .as_mut()
+                .expect("requested SSE state was prevalidated");
+            let mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
+            if mxcsr & !crate::TARGET_FXSAVE_MXCSR_MASK != 0 {
+                return fault_general_protection();
+            }
+            next_sse.mxcsr = mxcsr;
+        }
+        if rfbm & 4 != 0 {
+            let next_sse = next_sse
+                .as_mut()
+                .expect("requested YMM state was prevalidated");
+            next_sse.ymm_hi = if xstate_bv & 4 != 0 {
+                ymm
+            } else {
+                [[0; 16]; 16]
+            };
+        }
+        if rfbm & 1 != 0 {
+            state.x87 = next_x87;
+        }
+        if rfbm & 6 != 0 {
+            state.sse = next_sse;
         }
     } else {
-        // XSAVE: FXSAVE image via the shared store, then header, then YMM halves.
-        let (x87, sse_ref) = (
-            state
-                .x87
-                .as_ref()
-                .expect("XSAVE x87 state was prevalidated"),
-            state
+        let old_bv = {
+            let mut old = [0u8; 8];
+            if let Err(e) = read_in_pieces(memory, context, address + 512, &mut old) {
+                return report_memory_error(e);
+            }
+            u64::from_le_bytes(old)
+        };
+        let new_bv = (old_bv & !rfbm) | rfbm;
+        let bv = new_bv.to_le_bytes();
+        if let Err(e) = write_in_pieces(memory, context, address + 512, &bv) {
+            return report_memory_error(e);
+        }
+        if rfbm != 0 {
+            let x87 = state.x87.as_ref();
+            let sse = state.sse.as_ref();
+            // Use the common FXSAVE field encoder only when both legacy components
+            // are requested; isolated components are emitted by the same field layout.
+            let full = fxsave_encode_image(
+                if rfbm & 1 != 0 { x87 } else { None },
+                if rfbm & 6 != 0 { sse } else { None },
+                layout,
+            );
+            if rfbm & 1 != 0 {
+                for &(start, end) in fxsave_x87_environment_ranges(layout) {
+                    if let Err(e) =
+                        write_in_pieces(memory, context, address + start as u64, &full[start..end])
+                    {
+                        return report_memory_error(e);
+                    }
+                }
+                for slot in 0..8 {
+                    if let Err(e) = write_in_pieces(
+                        memory,
+                        context,
+                        address + 32 + (slot * 16) as u64,
+                        &full[32 + slot * 16..42 + slot * 16],
+                    ) {
+                        return report_memory_error(e);
+                    }
+                }
+            }
+            if rfbm & 6 != 0 {
+                if let Err(e) = write_in_pieces(memory, context, address + 24, &full[24..32]) {
+                    return report_memory_error(e);
+                }
+            }
+            if rfbm & 2 != 0 {
+                if let Err(e) = write_in_pieces(memory, context, address + 160, &full[160..416]) {
+                    return report_memory_error(e);
+                }
+            }
+        }
+        if rfbm & 4 != 0 {
+            let sse = state
                 .sse
                 .as_ref()
-                .expect("XSAVE SSE state was prevalidated"),
-        );
-        // Architectural faults from the image stores are guest #PF outcomes,
-        // not backend errors (the kernel's XSAVE fixup consumes them).
-        if let Err(error) = fxsave(x87, sse_ref, memory, context, address, layout, true) {
-            return report_memory_error(error);
-        }
-        let mut header = [0u8; 64];
-        header[..8].copy_from_slice(&xcr0.to_le_bytes());
-        // 8-byte pieces: the paged adapters accept at most 16-byte accesses and
-        // the sweep harness 1/2/4/8/16 (a single 64-byte write would be refused).
-        for chunk in header.chunks(8) {
-            if let Err(error) = memory.write(address + 512, context, chunk) {
-                return report_memory_error(error);
-            }
-            // NOTE: address advance handled below via offset tracking.
-            break;
-        }
-        for (i, chunk) in header.chunks(8).enumerate().skip(1) {
-            if let Err(error) = memory.write(address + 512 + (i * 8) as u64, context, chunk) {
-                return report_memory_error(error);
-            }
-        }
-        if xcr0 & 0b100 != 0 {
-            let sse2 = state.sse.as_ref().expect("checked above");
+                .expect("requested YMM state was prevalidated");
             for i in 0..16u64 {
-                if let Err(error) = write_in_pieces(
+                if let Err(e) = write_in_pieces(
                     memory,
                     context,
                     address + 576 + i * 16,
-                    &sse2.ymm_hi[i as usize],
+                    &sse.ymm_hi[i as usize],
                 ) {
-                    return report_memory_error(error);
+                    return report_memory_error(e);
                 }
             }
         }
@@ -80995,56 +82094,7 @@ fn fxsave(
         return Err(general_protection().into());
     }
 
-    let mut environment_0 = [0u8; 5];
-    environment_0[0..2].copy_from_slice(&x87.control_word.to_le_bytes());
-    environment_0[2..4].copy_from_slice(&x87.status_word.to_le_bytes());
-    let mut abridged_tag = 0u8;
-    for physical in 0..8 {
-        if (x87.tag_word >> (physical * 2)) & 0b11 != 0b11 {
-            abridged_tag |= 1 << physical;
-        }
-    }
-    environment_0[4] = abridged_tag;
-
-    let mut environment_1 = [0u8; 10];
-    environment_1[0..2].copy_from_slice(&(x87.last_opcode & 0x07ff).to_le_bytes());
-    let mut environment_2 = [0u8; 8];
-    match layout {
-        FxsaveLayout::Plain => {
-            environment_1[2..6].copy_from_slice(&(x87.instruction_pointer as u32).to_le_bytes());
-            environment_1[6..8].copy_from_slice(
-                &x87.instruction_selector
-                    .expect("plain FXSAVE selector state was prevalidated")
-                    .to_le_bytes(),
-            );
-            environment_2[0..4].copy_from_slice(&(x87.data_pointer as u32).to_le_bytes());
-            environment_2[4..6].copy_from_slice(
-                &x87.data_selector
-                    .expect("plain FXSAVE selector state was prevalidated")
-                    .to_le_bytes(),
-            );
-        }
-        FxsaveLayout::Long64 => {
-            environment_1[2..10].copy_from_slice(&x87.instruction_pointer.to_le_bytes());
-            environment_2.copy_from_slice(&x87.data_pointer.to_le_bytes());
-        }
-    }
-
-    let mut mxcsr_fields = [0u8; 8];
-    mxcsr_fields[0..4].copy_from_slice(&sse.mxcsr.to_le_bytes());
-    mxcsr_fields[4..8].copy_from_slice(&crate::TARGET_FXSAVE_MXCSR_MASK.to_le_bytes());
-
-    // Precompute all source bytes before the first callback. This keeps CPU
-    // state independent of backend progress and makes the callbacks write-only.
-    let top = usize::from(x87.top());
-    let mut x87_stack = [[0u8; 10]; 8];
-    for (logical, slot) in x87_stack.iter_mut().enumerate() {
-        *slot = x87.registers[(top + logical) & 7];
-    }
-    let mut xmm = [0u8; 16 * 16];
-    for (register, bytes) in sse.xmm.iter().enumerate() {
-        xmm[register * 16..(register + 1) * 16].copy_from_slice(bytes);
-    }
+    let image = fxsave_encode_image(Some(x87), Some(sse), layout);
 
     // These are exactly the 13 ascending field stores required by this local profile (each one
     // `GuestMemory::write` call, or, with `narrow_stores`, a run of 8/4/2/1-byte calls over the same
@@ -81056,22 +82106,25 @@ fn fxsave(
             memory.write(at, context, bytes)
         }
     };
-    store(address, &environment_0)?;
+    store(address, &image[..5])?;
     match layout {
         FxsaveLayout::Plain => {
-            store(address + 6, &environment_1[..8])?;
-            store(address + 16, &environment_2[..6])?;
+            store(address + 6, &image[6..14])?;
+            store(address + 16, &image[16..22])?;
         }
         FxsaveLayout::Long64 => {
-            store(address + 6, &environment_1)?;
-            store(address + 16, &environment_2)?;
+            store(address + 6, &image[6..16])?;
+            store(address + 16, &image[16..24])?;
         }
     }
-    store(address + 24, &mxcsr_fields)?;
-    for (logical, slot) in x87_stack.iter().enumerate() {
-        store(address + 32 + (logical as u64) * 16, slot)?;
+    store(address + 24, &image[24..32])?;
+    for logical in 0..8 {
+        store(
+            address + 32 + (logical as u64) * 16,
+            &image[32 + logical * 16..42 + logical * 16],
+        )?;
     }
-    store(address + 160, &xmm)?;
+    store(address + 160, &image[160..416])?;
     Ok(())
 }
 
@@ -81179,25 +82232,7 @@ fn apply_fxrstor64_fields(
     stack: &[[u8; 10]; 8],
     xmm_image: &[u8; 256],
 ) {
-    x87.control_word = u16::from_le_bytes([environment_0[0], environment_0[1]]);
-    x87.status_word = u16::from_le_bytes([environment_0[2], environment_0[3]]);
-    let top = usize::from((x87.status_word >> 11) & 7);
-    let abridged_tag = environment_0[4];
-    for logical in 0..8 {
-        let physical = (top + logical) & 7;
-        let raw = stack[logical];
-        x87.registers[physical] = raw;
-        let tag = if abridged_tag & (1 << physical) == 0 {
-            X87Tag::Empty
-        } else {
-            classify_fxsave_x87_value(&raw)
-        };
-        x87.set_tag(physical as u8, tag);
-    }
-    x87.last_opcode = u16::from_le_bytes([environment_1[0], environment_1[1]]) & 0x07ff;
-    x87.instruction_pointer =
-        u64::from_le_bytes(environment_1[2..10].try_into().expect("fixed FIP field"));
-    x87.data_pointer = u64::from_le_bytes(*environment_2);
+    fxrstor_apply_x87_fields(x87, environment_0, environment_1, environment_2, stack);
     sse.mxcsr = loaded_mxcsr;
     for register in 0..16 {
         sse.xmm[register].copy_from_slice(&xmm_image[register * 16..(register + 1) * 16]);
@@ -188859,6 +189894,438 @@ mod tests {
 }
 
 #[cfg(test)]
+mod rdrand_tests {
+    use super::{
+        ControlRegisterPolicy, Cpl0ProfileSet, Cpl0ProfileSetExit, RunConfig, RunExit,
+        run_with_cpl0_profile_set, run_with_cpl0_profile_set_and_rdrand,
+        run_with_cpl3_profile_set_and_rdrand,
+    };
+    use crate::{
+        ARITHMETIC_FLAGS, AccessContext, AccessKind, AccessOrigin, CF, CodeSegmentDescriptorCache,
+        CpuActivity, DF, DataSegmentDescriptorCache, GuestMemory, INTEGER_FLAGS, LongModeState,
+        MemoryError, PrivilegeLevel, StiShadow, cpuid::CpuidProfile,
+    };
+
+    const RIP: u64 = 0x1000;
+    const CR0: u64 = 0x8001_0033;
+    const CR4: u64 = 0x20;
+
+    struct CodeMemory {
+        bytes: Vec<u8>,
+        fetches: usize,
+    }
+
+    impl CodeMemory {
+        fn new(bytes: &[u8]) -> Self {
+            Self {
+                bytes: bytes.to_vec(),
+                fetches: 0,
+            }
+        }
+    }
+
+    impl GuestMemory for CodeMemory {
+        fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+            self.fetches += 1;
+            let offset = address.checked_sub(RIP).unwrap_or(u64::MAX) as usize;
+            self.bytes
+                .get(offset)
+                .copied()
+                .ok_or(MemoryError::Unmapped {
+                    address,
+                    access: AccessKind::Fetch,
+                })
+        }
+
+        fn read(
+            &mut self,
+            address: u64,
+            _: AccessContext,
+            _: &mut [u8],
+        ) -> Result<(), MemoryError> {
+            Err(MemoryError::Backend(format!(
+                "unexpected read at {address:#x}"
+            )))
+        }
+
+        fn write(&mut self, address: u64, _: AccessContext, _: &[u8]) -> Result<(), MemoryError> {
+            Err(MemoryError::Backend(format!(
+                "unexpected write at {address:#x}"
+            )))
+        }
+
+        fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+            Err(MemoryError::Backend("unexpected fence".into()))
+        }
+    }
+
+    fn context(privilege: PrivilegeLevel) -> AccessContext {
+        AccessContext {
+            mode: crate::InstructionMode::Long64,
+            privilege,
+            origin: AccessOrigin::Explicit,
+        }
+    }
+
+    fn state(privilege: PrivilegeLevel) -> LongModeState {
+        let mut state = LongModeState {
+            rip: RIP,
+            rflags: 0x2 | (1 << 9) | DF | ARITHMETIC_FLAGS,
+            cr0: Some(CR0),
+            cr4: Some(CR4),
+            activity: Some(CpuActivity::Running),
+            sti_shadow: Some(StiShadow::Clear),
+            ..LongModeState::default()
+        };
+        if privilege == PrivilegeLevel::Ring3 {
+            state.cs_selector = Some(0x1b);
+            state.cs_cache = Some(CodeSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xfb,
+                flags: 2,
+            });
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+        }
+        state
+    }
+
+    fn set(profile: &CpuidProfile) -> Cpl0ProfileSet<'_> {
+        Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1).with_cpuid(profile)
+    }
+
+    fn config(privilege: PrivilegeLevel) -> RunConfig {
+        RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: context(privilege),
+        }
+    }
+
+    #[test]
+    fn rdrand_widths_apply_register_write_rules_and_exact_flag_mask() {
+        for (code, expected) in [
+            (&[0x66, 0x41, 0x0f, 0xc7, 0xf1][..], 0xaabb_ccdd_eeff_def0),
+            (&[0x41, 0x0f, 0xc7, 0xf1][..], 0x9abc_def0),
+            (&[0x49, 0x0f, 0xc7, 0xf1][..], 0x1234_5678_9abc_def0),
+        ] {
+            let profile = CpuidProfile::RdrandTestV1;
+            let mut memory = CodeMemory::new(code);
+            let mut cpu = state(PrivilegeLevel::Ring0);
+            cpu.gpr[crate::Register::R9 as usize] = 0xaabb_ccdd_eeff_1122;
+            let mut samples = 0;
+            let mut source = || {
+                samples += 1;
+                Some(0x1234_5678_9abc_def0)
+            };
+            let result = run_with_cpl0_profile_set_and_rdrand(
+                &mut cpu,
+                &mut memory,
+                config(PrivilegeLevel::Ring0),
+                0,
+                &set(&profile),
+                None,
+                &mut source,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                result.instructions_executed, 1,
+                "{code:02x?}: {:?}",
+                result.exit
+            );
+            assert_eq!(
+                result.exit,
+                Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted)
+            );
+            assert_eq!(
+                cpu.gpr[crate::Register::R9 as usize],
+                expected,
+                "{code:02x?}"
+            );
+            assert_eq!(cpu.rflags, (0x2 | (1 << 9) | DF | CF), "{code:02x?}");
+            assert_eq!(result.rflags_defined, ARITHMETIC_FLAGS);
+            assert_eq!(samples, 1);
+        }
+    }
+
+    #[test]
+    fn zero_is_a_successful_sample_and_none_is_unavailable() {
+        let profile = CpuidProfile::RdrandTestV1;
+        for (sample, expected_cf) in [(Some(0), true), (None, false)] {
+            let mut memory = CodeMemory::new(&[0x0f, 0xc7, 0xf0]);
+            let mut cpu = state(PrivilegeLevel::Ring0);
+            cpu.gpr[crate::Register::Rax as usize] = u64::MAX;
+            let mut source = || sample;
+            let result = run_with_cpl0_profile_set_and_rdrand(
+                &mut cpu,
+                &mut memory,
+                config(PrivilegeLevel::Ring0),
+                INTEGER_FLAGS,
+                &set(&profile),
+                None,
+                &mut source,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(result.instructions_executed, 1);
+            assert_eq!(cpu.gpr[crate::Register::Rax as usize], 0);
+            assert_eq!(cpu.rflags & CF != 0, expected_cf);
+            assert_eq!(cpu.rflags & (ARITHMETIC_FLAGS & !CF), 0);
+        }
+    }
+
+    #[test]
+    fn cpl3_executes_rdrand_but_missing_source_keeps_unsupported() {
+        let profile = CpuidProfile::RdrandTestV1;
+        let mut memory = CodeMemory::new(&[0x0f, 0xc7, 0xf0]);
+        let mut cpu = state(PrivilegeLevel::Ring3);
+        let mut source = || Some(0xfeed_face);
+        let result = run_with_cpl3_profile_set_and_rdrand(
+            &mut cpu,
+            &mut memory,
+            config(PrivilegeLevel::Ring3),
+            INTEGER_FLAGS,
+            &set(&profile),
+            None,
+            Some(&mut source),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.gpr[crate::Register::Rax as usize], 0xfeed_face);
+        assert_eq!(cpu.rflags & CF, CF);
+
+        let mut memory = CodeMemory::new(&[0x0f, 0xc7, 0xf0]);
+        let mut cpu = state(PrivilegeLevel::Ring3);
+        let result = run_with_cpl3_profile_set_and_rdrand(
+            &mut cpu,
+            &mut memory,
+            config(PrivilegeLevel::Ring3),
+            INTEGER_FLAGS,
+            &set(&profile),
+            None,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(
+            result.exit,
+            Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0xc7 })
+        );
+    }
+
+    #[test]
+    fn invalid_and_neighbor_forms_do_not_call_the_source() {
+        let profile = CpuidProfile::RdrandTestV1;
+        for (code, expected) in [
+            (
+                &[0xf0, 0x0f, 0xc7, 0xf0][..],
+                RunExit::Fault(crate::ArchitecturalFault {
+                    vector: 6,
+                    error_code: None,
+                    linear_address: None,
+                }),
+            ),
+            (
+                &[0x0f, 0xc7, 0x30][..],
+                RunExit::Unsupported { opcode: 0xc7 },
+            ),
+            (
+                &[0x0f, 0xc7, 0xf8][..],
+                RunExit::Unsupported { opcode: 0xc7 },
+            ),
+            (
+                &[0xf3, 0x0f, 0xc7, 0xf8][..],
+                RunExit::Unsupported { opcode: 0xc7 },
+            ),
+        ] {
+            let mut memory = CodeMemory::new(code);
+            let mut cpu = state(PrivilegeLevel::Ring0);
+            let mut calls = 0;
+            let mut source = || {
+                calls += 1;
+                Some(7)
+            };
+            let result = run_with_cpl0_profile_set_and_rdrand(
+                &mut cpu,
+                &mut memory,
+                config(PrivilegeLevel::Ring0),
+                INTEGER_FLAGS,
+                &set(&profile),
+                None,
+                &mut source,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(result.instructions_executed, 0, "{code:02x?}");
+            assert_eq!(
+                result.exit,
+                Cpl0ProfileSetExit::Run(expected),
+                "{code:02x?}"
+            );
+            assert_eq!(calls, 0, "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn absent_callback_and_fetch_failure_do_not_invoke_a_source() {
+        let profile = CpuidProfile::RdrandTestV1;
+        let code = [0x0f, 0xc7, 0xf0];
+        let mut memory = CodeMemory::new(&code);
+        let mut cpu = state(PrivilegeLevel::Ring0);
+        let result = run_with_cpl0_profile_set(
+            &mut cpu,
+            &mut memory,
+            config(PrivilegeLevel::Ring0),
+            INTEGER_FLAGS,
+            &set(&profile),
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(
+            result.exit,
+            Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0xc7 })
+        );
+
+        let mut memory = CodeMemory::new(&[0x0f]);
+        let mut cpu = state(PrivilegeLevel::Ring0);
+        let mut calls = 0;
+        let mut source = || {
+            calls += 1;
+            Some(7)
+        };
+        let result = run_with_cpl0_profile_set_and_rdrand(
+            &mut cpu,
+            &mut memory,
+            config(PrivilegeLevel::Ring0),
+            INTEGER_FLAGS,
+            &set(&profile),
+            None,
+            &mut source,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.instructions_executed, 0);
+        assert!(matches!(
+            result.exit,
+            Cpl0ProfileSetExit::Run(RunExit::MemoryError(_))
+        ));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn disabled_cpuid_rdrand_does_not_call_source_or_change_state() {
+        let profile = CpuidProfile::OdX8664V1Neutral;
+        assert_eq!(profile.query(1, 0).ecx & (1 << 30), 0);
+        let codes: [&[u8]; 18] = [
+            &[0x0f, 0xc7, 0xf0],
+            &[0x0f, 0xc7, 0xf1],
+            &[0x0f, 0xc7, 0xf7],
+            &[0x66, 0x0f, 0xc7, 0xf0],
+            &[0x66, 0x0f, 0xc7, 0xf1],
+            &[0x66, 0x0f, 0xc7, 0xf7],
+            &[0x48, 0x0f, 0xc7, 0xf0],
+            &[0x48, 0x0f, 0xc7, 0xf1],
+            &[0x48, 0x0f, 0xc7, 0xf7],
+            &[0x47, 0x0f, 0xc7, 0xf0],
+            &[0x47, 0x0f, 0xc7, 0xf1],
+            &[0x47, 0x0f, 0xc7, 0xf7],
+            &[0x4f, 0x0f, 0xc7, 0xf0],
+            &[0x4f, 0x0f, 0xc7, 0xf1],
+            &[0x4f, 0x0f, 0xc7, 0xf7],
+            &[0x66, 0x48, 0x0f, 0xc7, 0xf0],
+            &[0x66, 0x48, 0x0f, 0xc7, 0xf1],
+            &[0x66, 0x48, 0x0f, 0xc7, 0xf7],
+        ];
+        for privilege in [PrivilegeLevel::Ring0, PrivilegeLevel::Ring3] {
+            for code in codes {
+                let mut memory = CodeMemory::new(code);
+                let mut cpu = state(privilege);
+                let before = cpu.clone();
+                let mut calls = 0;
+                let mut source = || {
+                    calls += 1;
+                    Some(0xfeed_face)
+                };
+                let result = if privilege == PrivilegeLevel::Ring0 {
+                    run_with_cpl0_profile_set_and_rdrand(
+                        &mut cpu,
+                        &mut memory,
+                        config(privilege),
+                        INTEGER_FLAGS,
+                        &set(&profile),
+                        None,
+                        &mut source,
+                        || false,
+                    )
+                    .unwrap()
+                } else {
+                    run_with_cpl3_profile_set_and_rdrand(
+                        &mut cpu,
+                        &mut memory,
+                        config(privilege),
+                        INTEGER_FLAGS,
+                        &set(&profile),
+                        None,
+                        Some(&mut source),
+                        || false,
+                    )
+                    .unwrap()
+                };
+                assert_eq!(result.instructions_executed, 0, "{privilege:?} {code:02x?}");
+                assert_eq!(
+                    result.exit,
+                    Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0xc7 }),
+                    "{privilege:?} {code:02x?}"
+                );
+                assert_eq!(calls, 0, "{privilege:?} {code:02x?}");
+                assert_eq!(cpu, before, "{privilege:?} {code:02x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rdrand_source_survives_steps_with_and_without_rdtsc_source() {
+        let profile = CpuidProfile::RdrandTestV1;
+        for with_rdtsc in [false, true] {
+            let mut memory = CodeMemory::new(&[0x0f, 0xc7, 0xf0]);
+            let mut cpu = state(PrivilegeLevel::Ring0);
+            let mut samples = 0;
+            let mut rdrand = || {
+                samples += 1;
+                Some(0xfeed_face)
+            };
+            let mut rdtsc = || 0x1234_5678u64;
+            let rdtsc_source = with_rdtsc.then_some(&mut rdtsc as &mut dyn FnMut() -> u64);
+            let result = run_with_cpl0_profile_set_and_rdrand(
+                &mut cpu,
+                &mut memory,
+                config(PrivilegeLevel::Ring0),
+                0,
+                &set(&profile),
+                rdtsc_source,
+                &mut rdrand,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(result.instructions_executed, 1);
+            assert_eq!(cpu.gpr[crate::Register::Rax as usize], 0xfeed_face);
+            assert_eq!(samples, 1);
+        }
+    }
+}
+
+#[cfg(test)]
 mod invlpg_tests {
     use super::tests::Memory;
     use super::*;
@@ -194932,6 +196399,59 @@ mod fxsave_rip_tests {
             ));
             assert!(memory.writes.is_empty());
         }
+    }
+
+    #[test]
+    fn xsave_osxsave_and_ts_gates_precede_component_state_access() {
+        let context = AccessContext::default();
+        let mut memory = TraceMemory::new(None);
+        memory.code = vec![0x48, 0x0f, 0xae, 0x23];
+        let decoded = long_decode::decode(&mut memory, RIP, context).unwrap();
+        let mut state = fixture_state(0, 0, 0);
+        state.gpr[Register::Rbx as usize] = AREA;
+        state.gpr[Register::Rax as usize] = 7;
+        state.xcr0 = Some(7);
+        state.cr4 = Some(1 << 9); // OSXSAVE clear
+        let outcome = step_xsave_family(
+            &mut state,
+            &mut memory,
+            context,
+            decoded.operation,
+            0xae,
+            RIP + 4,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+        ));
+        assert_eq!(memory.reads, 0);
+        assert!(memory.writes.is_empty());
+
+        let mut memory = TraceMemory::new(None);
+        memory.code = vec![0x48, 0x0f, 0xae, 0x23];
+        let decoded = long_decode::decode(&mut memory, RIP, context).unwrap();
+        let mut state = fixture_state(0, 0, 0);
+        state.gpr[Register::Rbx as usize] = AREA;
+        state.gpr[Register::Rax as usize] = 7;
+        state.xcr0 = Some(7);
+        state.cr0 = Some(1 << 3); // TS
+        state.cr4 = Some((1 << 9) | (1 << 18));
+        let outcome = step_xsave_family(
+            &mut state,
+            &mut memory,
+            context,
+            decoded.operation,
+            0xae,
+            RIP + 4,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault { vector: 7, .. })
+        ));
+        assert_eq!(memory.reads, 0);
+        assert!(memory.writes.is_empty());
     }
 
     struct RestoreMemory {

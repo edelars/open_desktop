@@ -13530,6 +13530,26 @@ fn gs_rip_relative_qword_load_into_r12_reads_at_gs_base_plus_effective_address()
 }
 
 #[test]
+fn gs_rip_relative_qword_load_with_66_prefix_still_loads_r12() {
+    // REX.W takes precedence over 66 for this MOV, so the transfer remains 64-bit.
+    let code = [0x66, 0x65, 0x4c, 0x8b, 0x25, 0x34, 0x12, 0x00, 0x00];
+    let gs_base = 0xffff_8880_1234_0000u64;
+    let mut state = board_state();
+    state.gs_base = gs_base;
+    state.fs_base = 0xffff_8880_9999_0000;
+    let mut expected = state.clone();
+    let mut memory = LoadMemory::code(&code);
+    let result = run_load_set(&mut state, &mut memory).unwrap();
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 1);
+    let at = gs_base + RIP + code.len() as u64 + 0x1234;
+    assert_eq!(memory.reads, vec![(at, 8)]);
+    expected.gpr[Register::R12 as usize] = pattern_qword(at);
+    expected.rip += code.len() as u64;
+    assert_eq!(state, expected, "only R12 and RIP change");
+}
+
+#[test]
 fn fs_rip_relative_qword_load_reads_at_fs_base_plus_effective_address() {
     let fs_base = 0xffff_8880_4321_0000u64;
     let mut state = board_state();
@@ -13686,7 +13706,7 @@ fn segment_load_forms_outside_the_slice_are_refused_without_mutation() {
     // (code, expected refused opcode): the load forms refuse with 0x8b,
     // the byte load refuses with its own opcode 0x8a.
     // (The dword load without REX.W became supported in S4-38L7m.)
-    let cases: [(&[u8], u8); 8] = [
+    let cases: [(&[u8], u8); 7] = [
         // Byte load.
         (&[0x65, 0x4c, 0x8a, 0x25, 0x34, 0x12, 0x00, 0x00], 0x8a),
         // Register source (mod = 11).
@@ -13695,10 +13715,6 @@ fn segment_load_forms_outside_the_slice_are_refused_without_mutation() {
         // LOCK, 0x66, 0x67 and REP.
         (
             &[0xf0, 0x65, 0x4c, 0x8b, 0x25, 0x34, 0x12, 0x00, 0x00],
-            0x8b,
-        ),
-        (
-            &[0x66, 0x65, 0x4c, 0x8b, 0x25, 0x34, 0x12, 0x00, 0x00],
             0x8b,
         ),
         (
@@ -13742,10 +13758,7 @@ fn segment_load_forms_outside_the_slice_are_refused_without_mutation() {
 
 #[test]
 fn unsupported_segment_load_forms_report_the_load_opcode() {
-    for code in [
-        &[0x65, 0x4c, 0x8b, 0xe3][..],
-        &[0x66, 0x65, 0x4c, 0x8b, 0x25, 0x34, 0x12, 0x00, 0x00][..],
-    ] {
+    for code in [&[0x65, 0x4c, 0x8b, 0xe3][..]] {
         let mut state = board_state();
         let before = state.clone();
         let mut memory = LoadMemory::code(code);

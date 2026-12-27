@@ -1,0 +1,90 @@
+{
+  "base_revision": "d6d50b5",
+  "profile": "windows",
+  "inputs_sha256": {
+    "init": "46534b6ad55bb255864a09279a4713128c9cb4f4ce4cec1fc40d1ccd38e7041f",
+    "init.c": "467e809b5afe0611122675253fe4ad888041255725f48f2c83420328aa143dc6",
+    "initrd.img": "5950cb09c9cddbb6f3fb81eef1808452a9d3b4f0da900b002fbe77737c44c535",
+    "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "esp.raw": "adea5ce1c647f327b7138c152ed6adb9be412d9b613127ac154e05875cce7d2e",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "runs": [
+    {
+      "sample": "E",
+      "build": "VMOVDQU across two pages, VMOVDQA, VPINSRQ, VPEXTRQ/W and addr32 VXORPS",
+      "runner_sha256": "ad2aad2dd0a2cb7703587ce3e4faef8f9e177fab3596f850ff984b694385d8ff",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3381683155,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000340",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK PASS",
+        "VECTOR PASS",
+        "MOVBE SELFTEST PASS",
+        "RESULT PASS"
+      ]
+    },
+    {
+      "sample": "F",
+      "build": "E with the ARM64 MOVBE template including segment overrides",
+      "runner_sha256": "fc13b19dce6dd7ff252fd5e1011ff2b07b02ac9a2e4aba3da19a2c0e40122a7b",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3208585746,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000340",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK PASS",
+        "VECTOR PASS",
+        "MOVBE SELFTEST PASS",
+        "RESULT PASS"
+      ]
+    },
+    {
+      "sample": "G",
+      "build": "F with VM4 scalar span checks for adjacent MOVBE and MOV loads",
+      "runner_sha256": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311",
+      "uid": 501,
+      "nice": -5,
+      "vcpus": 4,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3117626413,
+      "guest_records": [
+        "CPUID.MAX=0x0000000D",
+        "CPUID.1.ECX=0x3ED83203",
+        "CPUID.7.0.EBX=0x20000108",
+        "CPUID.7.1.EAX=0x00000000",
+        "CPUID.D.0.EAX=0x00000007",
+        "CPUID.D.0.EBX=0x00000340",
+        "CPUID.D.0.ECX=0x00000340",
+        "XGETBV.0=0x0000000000000007",
+        "FEATURE-CHECK PASS",
+        "VECTOR PASS",
+        "MOVBE SELFTEST PASS",
+        "RESULT PASS"
+      ]
+    }
+  ]
+}

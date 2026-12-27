@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Create a one-ESP GPR/SSE control driver from the prepared VM4 driver."""
+from pathlib import Path
+
+ROOT = Path.cwd().resolve()
+SOURCE = ROOT / "work/tmp/vm4-tlb-20261226/bench.py"
+OUT = ROOT / "work/tmp/avx-a72e-vm4-control-20261226"
+if not SOURCE.is_file():
+    raise SystemExit(f"missing prepared VM4 driver: {SOURCE}")
+if OUT.exists():
+    raise SystemExit(f"refusing to overwrite existing control directory: {OUT}")
+OUT.mkdir(parents=True)
+
+driver = SOURCE.read_text()
+def replace_once(old: str, new: str) -> None:
+    global driver
+    if driver.count(old) != 1:
+        raise SystemExit(f"expected one VM4 driver anchor: {old[:80]!r}")
+    driver = driver.replace(old, new, 1)
+
+replace_once('    working_clone = output / "working-clone.raw"\n', '')
+replace_once('''        working_source = guest / "working.raw"
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw stat changed before clone")
+        copy_clone(guest / "esp.raw", esp_clone)
+        copy_clone(working_source, working_clone)
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw changed while cloning")
+''',
+             '        working_source = guest / "working.raw"\n        if file_stat(working_source) != expected_working_stat:\n            raise ValidationError("working.raw stat changed before run")\n        copy_clone(guest / "esp.raw", esp_clone)\n')
+replace_once('''            "--disk", str(esp_clone), "--disk", str(working_clone),
+            "--disk-write-cache", str(working_clone), "--nvme-pci",
+''',
+             '            "--disk", str(esp_clone), "--nvme-pci",\n')
+replace_once('''        for clone in (esp_clone, working_clone):
+            clone.unlink(missing_ok=True)''',
+             '        esp_clone.unlink(missing_ok=True)')
+replace_once('''        identity = child_identity(child_pid)
+        record["runner_uid_nice_rss_kib_at_start"] = identity''',
+             '''        time.sleep(0.2)
+        identity = child_identity(child_pid)
+        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(child_pid)], text=True).strip()
+        record["runner_uid_nice_rss_kib_at_start"] = identity
+        record["runner_comm_after_exec"] = comm''')
+replace_once('''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")''',
+             '''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")
+        if Path(comm).name != runner.name:
+            raise ValidationError(f"runner did not exec expected binary {runner.name!r}; comm={comm!r}")''')
+
+(OUT / "bench.py").write_text(driver)
+print(f"Prepared one-ESP GPR/SSE control driver: {OUT / 'bench.py'}")

@@ -65,6 +65,7 @@ chroot /rootfs apt-get install -y --no-install-recommends \
 test -x /rootfs/usr/bin/setarch
 test -x /rootfs/usr/bin/stdbuf
 test -x /rootfs/usr/bin/unshare
+test -x /rootfs/usr/bin/sha256sum
 
 # Geekbench 6 payload (provenance and hashes are in the documentation).
 mkdir -p /rootfs/opt/geekbench
@@ -104,10 +105,18 @@ exec >/dev/console 2>&1 </dev/console
 mkdir -p /var/bench
 MODE=none
 RIP_HIT_EXPECTED_BIAS=
+RIP_HIT_EXPECTED_ELF=
+RIP_HIT_EXPECTED_SHA256=
+SECTION_WINDOW_EXPECTED_ELF=
+SECTION_WINDOW_EXPECTED_SHA256=
 for word in $(cat /proc/cmdline); do
     case "$word" in
         od.nonce=bench-*) MODE=${word#od.nonce=bench-} ;;
         od.rip-hit-load-bias=*) RIP_HIT_EXPECTED_BIAS=${word#od.rip-hit-load-bias=} ;;
+        od.rip-hit-elf=*) RIP_HIT_EXPECTED_ELF=${word#od.rip-hit-elf=} ;;
+        od.rip-hit-elf-sha256=*) RIP_HIT_EXPECTED_SHA256=${word#od.rip-hit-elf-sha256=} ;;
+        od.section-window-elf=*) SECTION_WINDOW_EXPECTED_ELF=${word#od.section-window-elf=} ;;
+        od.section-window-elf-sha256=*) SECTION_WINDOW_EXPECTED_SHA256=${word#od.section-window-elf-sha256=} ;;
     esac
 done
 echo "ODBENCH-BEGIN mode=$MODE cpus=$(nproc) kernel=$(uname -r) date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -133,6 +142,34 @@ read_section_bench_status() {
         ''|*[!0-9]*) return 1 ;;
     esac
     printf '%s\n' "$value"
+}
+rip_hit_progress() {
+    awk -v last_marker="$1" '
+        {
+            line=$0
+            sub(/\r$/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            marker=""
+            if (line == "Single-Core" || line == "Multi-Core") marker=line
+            else if (line ~ /^Running .+$/) marker=line
+            if (marker != "") current_marker=marker
+            if (line == "Multi-Core") {
+                multicore=1
+                object_detection=0
+            } else if (multicore && line == "Running Object Detection") {
+                object_detection=1
+            } else if (multicore && object_detection && line == "Running Background Blur") {
+                found=1
+                exit
+            }
+        }
+        END {
+            if (current_marker != "" && current_marker != last_marker)
+                print "RIP_HIT_PROGRESS marker=" current_marker
+            if (found) print "RIP_HIT_FOUND"
+        }
+    ' "$2"
 }
 case "$MODE" in
     geekbench)
@@ -259,6 +296,11 @@ case "$MODE" in
         cd /opt/geekbench
         log=/tmp/geekbench-section-window.log
         status_file=/tmp/geekbench-section-window.status
+        case "$SECTION_WINDOW_EXPECTED_ELF" in
+            geekbench_x86_64|geekbench_avx2) elf_path="/opt/geekbench/$SECTION_WINDOW_EXPECTED_ELF" ;;
+            '') SECTION_WINDOW_EXPECTED_ELF=geekbench_x86_64; elf_path=/opt/geekbench/geekbench_x86_64 ;;
+            *) elf_path= ;;
+        esac
         : > "$log"
         rm -f "$status_file"
         # Keep the full licensed CPU run isolated from uploads. Tee each line to
@@ -278,7 +320,7 @@ case "$MODE" in
             for proc in /proc/[0-9]*; do
                 [ -r "$proc/exe" ] || continue
                 executable=$(readlink "$proc/exe" 2>/dev/null) || continue
-                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                if [ -n "$elf_path" ] && [ "$executable" = "$elf_path" ]; then
                     target=${proc#/proc/}
                     break
                 fi
@@ -288,11 +330,13 @@ case "$MODE" in
             sleep 0.1
         done
         if [ -n "$target" ]; then
+            executable=$(readlink "/proc/$target/exe" 2>/dev/null || true)
             personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
-            if [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ]; then
-                mapping=$(awk -v pid="$target" -v personality="$personality" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+            observed_sha256=$(sha256sum "/proc/$target/exe" 2>/dev/null | cut -d ' ' -f 1)
+            if [ "$executable" = "$elf_path" ] && [ -n "$observed_sha256" ] && [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ]; then
+                mapping=$(awk -v pid="$target" -v personality="$personality" -v elf_path="$elf_path" -v sha256="$observed_sha256" '$2 ~ /x/ && $3 == "00000000" && $6 == elf_path { \
                     split($1, range, "-"); \
-                    printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s\n", pid, range[1], range[2], $2, $3, personality, $6; exit \
+                    printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s sha256=%s\n", pid, range[1], range[2], $2, $3, personality, $6, sha256; exit \
                 }' \
                     "/proc/$target/maps")
                 if [ -n "$mapping" ]; then
@@ -302,15 +346,22 @@ case "$MODE" in
                         *"start=$expected_bias "*) map_status=verified ;;
                         *) map_status=bias-mismatch ;;
                     esac
+                    if [ "$map_status" = verified ]; then
+                        if [ -z "$SECTION_WINDOW_EXPECTED_SHA256" ]; then
+                            map_status=legacy-unverified
+                        elif [ "$observed_sha256" != "$SECTION_WINDOW_EXPECTED_SHA256" ]; then
+                            map_status=sha256-mismatch
+                        fi
+                    fi
                 else
-                    echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=/opt/geekbench/geekbench_x86_64"
+                    echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=$elf_path"
                 fi
             else
-                echo "ELF_MAP status=addr-no-randomize-not-set pid=$target personality=${personality:-unavailable} launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
-                map_status=addr-no-randomize-not-set
+                echo "ELF_MAP status=process-or-personality-mismatch pid=$target personality=${personality:-unavailable} launch=setarch-addr-no-randomize path=${elf_path:-unavailable}"
+                map_status=process-or-personality-mismatch
             fi
         else
-            echo "ELF_MAP status=not-found path=/opt/geekbench/geekbench_x86_64"
+            echo "ELF_MAP status=not-found path=${elf_path:-unavailable}"
         fi
         # Do not terminate Geekbench at either receipt marker. The guest budget is
         # the outer bound; wait for its full Single-Core + Multi-Core CPU run.
@@ -321,7 +372,7 @@ case "$MODE" in
             benchmark_status=2
         fi
         STATUS=$benchmark_status
-        if [ "$map_status" != verified ]; then
+        if [ "$map_status" != verified ] && [ "$map_status" != legacy-unverified ]; then
             STATUS=2
         fi
         echo "SECTION_WINDOW_END mode=$MODE map_status=$map_status benchmark_status=$benchmark_status"
@@ -330,8 +381,25 @@ case "$MODE" in
         cd /opt/geekbench
         log=/tmp/geekbench-rip-hit.log
         : > "$log"
-        unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --multi-core >"$log" 2>&1 &
+        case "$RIP_HIT_EXPECTED_ELF" in
+            geekbench_x86_64|geekbench_avx2) elf_path="/opt/geekbench/$RIP_HIT_EXPECTED_ELF" ;;
+            *) elf_path= ;;
+        esac
+        if [ -z "$elf_path" ]; then
+            STATUS=2
+            echo "RIP_HIT_STOP mode=$MODE status=expected-elf-invalid"
+        else
+            actual_sha256=$(sha256sum "$elf_path" 2>/dev/null | cut -d ' ' -f 1)
+            if [ -z "$RIP_HIT_EXPECTED_SHA256" ] || [ "$actual_sha256" != "$RIP_HIT_EXPECTED_SHA256" ]; then
+                STATUS=2
+                echo "RIP_HIT_STOP mode=$MODE status=expected-elf-hash-mismatch path=$elf_path"
+                elf_path=
+            fi
+        fi
+        if [ -n "$elf_path" ]; then
+        unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu >"$log" 2>&1 &
         launcher=$!
+        echo "RIP_HIT_LOAD status=started elf=$RIP_HIT_EXPECTED_ELF"
         target=
         attempt=0
         marker_seen=0
@@ -356,7 +424,7 @@ case "$MODE" in
             for proc in /proc/[0-9]*; do
                 [ -r "$proc/exe" ] || continue
                 executable=$(readlink "$proc/exe" 2>/dev/null) || continue
-                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                if [ "$executable" = "$elf_path" ]; then
                     target=${proc#/proc/}
                     break
                 fi
@@ -373,7 +441,7 @@ case "$MODE" in
             while kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 100 ]; do
                 personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
                 if [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ]; then
-                    mapping=$(awk -v pid="$target" -v personality="$personality" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                    mapping=$(awk -v pid="$target" -v personality="$personality" -v elf_path="$elf_path" '$2 ~ /x/ && $3 == "00000000" && $6 == elf_path { \
                         split($1, range, "-"); \
                         printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s\n", pid, range[1], range[2], $2, $3, personality, $6; exit \
                     }' \
@@ -394,25 +462,38 @@ case "$MODE" in
         attempt=0
         # The runner's finite retired-instruction budget is the outer bound. Stop at
         # the Multi-Core Object Detection -> Background Blur boundary only.
+        last_marker=
         while [ "$map_ok" -eq 1 ] && [ -n "$target" ] && kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 36000 ]; do
-            if awk '
-                {
-                    line=$0
-                    sub(/\r$/, "", line)
-                    sub(/^[[:space:]]+/, "", line)
-                    sub(/[[:space:]]+$/, "", line)
-                }
-                line == "Multi-Core" { multicore=1; object_detection=0; next }
-                multicore && line == "Running Object Detection" { object_detection=1; next }
-                multicore && object_detection && line == "Running Background Blur" { found=1; exit }
-                END { if (!found) exit 1 }
-            ' "$log"; then
+            progress_output=$(rip_hit_progress "$last_marker" "$log")
+            progress_status=$?
+            if [ "$progress_status" -ne 0 ]; then
+                STATUS=2
+                echo "RIP_HIT_PROGRESS status=error source=awk"
+                break
+            fi
+            progress_found=0
+            while IFS= read -r progress_line; do
+                case "$progress_line" in
+                    "RIP_HIT_PROGRESS marker="*)
+                        echo "$progress_line"
+                        last_marker=${progress_line#RIP_HIT_PROGRESS marker=}
+                        ;;
+                    RIP_HIT_FOUND) progress_found=1 ;;
+                esac
+            done <<EOF
+$progress_output
+EOF
+            if [ "$progress_found" -eq 1 ]; then
                 marker_seen=1
                 break
             fi
             attempt=$((attempt + 1))
-            sleep 0.1
+            sleep 1
         done
+        stop_process "$target"
+        stop_process "$launcher"
+        wait "$launcher" 2>/dev/null || true
+        cat "$log"
         if [ "$launch_failed" -eq 1 ]; then
             STATUS=2
             echo "RIP_HIT_STOP mode=$MODE status=launch-failed reason=target-not-found-or-network-isolation-unavailable"
@@ -427,10 +508,7 @@ case "$MODE" in
                 echo "RIP_HIT_STOP mode=$MODE status=marker-not-reached section=Multi-Core sequence=Running Object Detection>Running Background Blur"
             fi
         fi
-        stop_process "$target"
-        stop_process "$launcher"
-        wait "$launcher" 2>/dev/null || true
-        cat "$log"
+        fi
         ;;
     disk)
         cd /var/bench

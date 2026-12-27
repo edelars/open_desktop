@@ -1,0 +1,96 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12295,8 +12295,8 @@
+         asm.cbnz_to(false, 11, bad);
+         let safe = asm.label();
+         asm.tbz_to(12, 15, safe);
+-        // With DAZ and FTZ enabled reject denormals, NaNs (which suppress
+-        // DE), and exponents 0/1 at the x86 tininess boundary.
++        // With DAZ and FTZ enabled reject denormals and NaNs (which suppress
++        // DE). Exponent 0/1 results replay except for exact scalar32 ±0 below.
+         asm.tbnz_to(17, 63, bad);
+         asm.tbnz_to(10, if wide { 63 } else { 31 }, bad);
+         if wide {
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -30232,11 +30232,10 @@
+                                 "normal must use native op={opcode:x} bytes={bytes}"
+                             );
+                         }
+-                        let exact_scalar32_zero =
+-                            bytes == 4
+-                                && (index == 9
+-                                    || (index == 6 && opcode == 0x5c)
+-                                    || (index == 11 && opcode == 0x5c));
++                        let exact_scalar32_zero = bytes == 4
++                            && (index == 9
++                                || (index == 6 && opcode == 0x5c)
++                                || (index == 11 && opcode == 0x5c));
+                         if exact_scalar32_zero {
+                             assert_eq!(
+                                 out.stats.retired, 1,
+@@ -30266,7 +30265,7 @@
+     }
+ }
+ 
+-fn or24_scalar32_register_case(
++fn object_remover_scalar32_register_case(
+     name: &str,
+     opcode: u8,
+     lhs: u32,
+@@ -30298,7 +30297,7 @@
+ }
+ 
+ #[test]
+-fn or24_scalar32_exact_zero_and_cancellation_are_native_in_every_rounding_mode() {
++fn object_remover_scalar32_exact_zero_and_cancellation_are_native_in_every_rounding_mode() {
+     for rounding in 0..4u32 {
+         for sticky in [0, 0x3f] {
+             let mxcsr = 0x9fc0 | (rounding << 13) | sticky;
+@@ -30319,8 +30318,8 @@
+                 (0x59, 0x8000_0000, 0x8000_0000, true), // alias, exact +0
+             ];
+             for &(opcode, lhs, rhs, alias) in cases {
+-                let out = or24_scalar32_register_case(
+-                    "OR24 exact scalar32 zero",
++                let out = object_remover_scalar32_register_case(
++                    "Object Remover scalar32 exact zero",
+                     opcode,
+                     lhs,
+                     rhs,
+@@ -30344,7 +30343,7 @@
+ }
+ 
+ #[test]
+-fn or24_scalar32_denormal_and_underflow_results_still_replay() {
++fn object_remover_scalar32_denormal_and_underflow_results_still_replay() {
+     let cases = [
+         (0x58, 0x0000_0001, 0x3f80_0000, "positive denormal"),
+         (0x58, 0x8000_0001, 0x3f80_0000, "negative denormal"),
+@@ -30355,7 +30354,7 @@
+         (0x59, 0x0080_0000, 0x3f00_0000, "underflow to subnormal"),
+     ];
+     for &(opcode, lhs, rhs, label) in &cases {
+-        let out = or24_scalar32_register_case(label, opcode, lhs, rhs, 0x9fc0, false);
++        let out = object_remover_scalar32_register_case(label, opcode, lhs, rhs, 0x9fc0, false);
+         assert_eq!(out.stats.retired, 0, "{label}");
+         assert_eq!(out.stats.general_steps, 1, "{label}");
+         if label == "underflow to zero" {
+@@ -30365,7 +30364,7 @@
+ }
+ 
+ #[test]
+-fn or24_scalar32_memory_zero_and_pending_carry_match_general() {
++fn object_remover_scalar32_memory_zero_and_pending_carry_match_general() {
+     let code = [
+         0xf3, 0x0f, 0x58, 0x03, // ADDSS xmm0,[rbx]: +0 + -0 = +0
+         0xeb, 0x00, // direct branch bounds the block
+@@ -30382,7 +30381,7 @@
+         fp.sse.ymm_hi[0] = [0x96; 16];
+         put(&machine.bus, DATA_PTR, &0x8000_0000u32.to_le_bytes());
+     };
+-    let out = Case::new("OR24 scalar32 memory zero", 0xa24, &prepare)
++    let out = Case::new("Object Remover scalar32 memory zero", 0xa24, &prepare)
+         .program(&code)
+         .budget(2)
+         .calls(1)

@@ -1,0 +1,56 @@
+[
+  {
+    "run": "or21-packed-20261225-a1",
+    "pid": 83542,
+    "uid": 501,
+    "nice": -5,
+    "runner_sha256": "b840dfb4863f85914296b166370ec78e4f35d6d8fe3c605635735ea8f3d2835a",
+    "maxrss": 4914348032,
+    "marker_lf_offset": 31013,
+    "marker_retired": 1264842239298,
+    "final_retired": 1282381768333,
+    "section_retired": 17539529035,
+    "section_elapsed_ns": 68432654458,
+    "transcript_bytes": 31014,
+    "lfs": 459,
+    "lf_sha256": "851092266329de85bd43c581eda1d9f937a7f34269609f20b25919807d63612c",
+    "trace_sha256": "78c854cb96181e81714a37d22d730b7c7125f0b278f6644ea644a0cce1a96e02",
+    "stdout_sha256": "cd8c84e44997720051872d5a5b85e6d7f2ab9ba06bde30e053c6134ba98ffcc8",
+    "normalized_sha256": "223f796e91529104336e414e4b8acfc08ba8546295228116d30809dfb1b3f6a2",
+    "transcript_sha256": "d7f8ad40d8ebea20ff47d579bd549908be663fe579641dcc1ac4295e649b4de1",
+    "elf": {
+      "pid": 230,
+      "start": 93824990838784,
+      "end": 93825058070528,
+      "personality": 262144,
+      "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa"
+    }
+  },
+  {
+    "run": "or21-packed-20261225-b1",
+    "pid": 10597,
+    "uid": 501,
+    "nice": -5,
+    "runner_sha256": "acdaa87e68cae03aff603cf5a3a27f538659e0691f9503c6a31b48e6489f00ad",
+    "maxrss": 4405493760,
+    "marker_lf_offset": 31013,
+    "marker_retired": 1264842239298,
+    "final_retired": 1282381768333,
+    "section_retired": 17539529035,
+    "section_elapsed_ns": 104492329583,
+    "transcript_bytes": 31014,
+    "lfs": 459,
+    "lf_sha256": "851092266329de85bd43c581eda1d9f937a7f34269609f20b25919807d63612c",
+    "trace_sha256": "ea4c24af42e3fdb3c659b6dd312ed6f91087de44f29b1b5f49bda4241096e11d",
+    "stdout_sha256": "60c582d0d2ec7ebd58e8366086f9adb2654141d1ed61b55141c81ea79bfffbbc",
+    "normalized_sha256": "223f796e91529104336e414e4b8acfc08ba8546295228116d30809dfb1b3f6a2",
+    "transcript_sha256": "d7f8ad40d8ebea20ff47d579bd549908be663fe579641dcc1ac4295e649b4de1",
+    "elf": {
+      "pid": 230,
+      "start": 93824990838784,
+      "end": 93825058070528,
+      "personality": 262144,
+      "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa"
+    }
+  }
+]

@@ -1,0 +1,16 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8384,11 +8384,10 @@
+         self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
+         self.asm
+             .emit(a64::and_imm(false, 13, 12, 0xffff_ffc0).unwrap());
+-        self.asm.emit(a64::movz(false, 10, 0x9fc0, 0));
+         self.asm
+-            .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
++            .emit(a64::eor_imm(false, 11, 13, 0x1f80).expect("MXCSR control mask is encodable"));
+         self.asm.cbz_to(false, 11, accepted);
+-        self.asm.emit(a64::movz(false, 10, 0x1f80, 0));
++        self.asm.emit(a64::movz(false, 10, 0x9fc0, 0));
+         self.asm
+             .emit(a64::eor_reg_shift(false, 11, 13, 10, a64::LSL, 0));
+         self.asm.cbnz_to(false, 11, exit);

@@ -1,0 +1,253 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29020,12 +29020,53 @@
+ }
+ 
+ fn object_remover_sse_fpsr_fixture(iters: u64) {
++    object_remover_interblock_configured(iters, 16, 4, None);
++}
++
++/// Synthetic packed and scalar sums of squared differences spanning more than four JIT blocks.
++/// The guest runs through the existing Machine::user paging and CPL3 setup.
++#[test]
++#[ignore = "synthetic inter-block performance screening; run under nice -5"]
++fn object_remover_interblock_relaxed_microbench() {
++    object_remover_interblock_fixture(32_000, super::MemoryOrder::Relaxed);
++}
++
++#[test]
++fn object_remover_interblock_relaxed_smoke() {
++    object_remover_interblock_fixture(2, super::MemoryOrder::Relaxed);
++}
++
++#[test]
++#[ignore = "synthetic inter-block performance screening; run under nice -5"]
++fn object_remover_interblock_tso_microbench() {
++    object_remover_interblock_fixture(32_000, super::MemoryOrder::Tso);
++}
++
++#[test]
++fn object_remover_interblock_tso_smoke() {
++    object_remover_interblock_fixture(2, super::MemoryOrder::Tso);
++}
++
++fn object_remover_interblock_fixture(iters: u64, order: super::MemoryOrder) {
++    object_remover_interblock_configured(iters, 48, 12, Some(order));
++}
++
++fn object_remover_interblock_configured(
++    iters: u64,
++    packed_groups: u64,
++    scalar_groups: u64,
++    order: Option<super::MemoryOrder>,
++) {
+     use std::time::Instant;
++    let user = order.is_some();
++    let order = order.unwrap_or(super::MemoryOrder::Relaxed);
++    let instructions_per_iteration = packed_groups * 5 + scalar_groups * 4 + 3;
++
+     let mut asm = Asm::new(CODE);
+     asm.mov_imm(R9, 0);
+     asm.mov_imm(RDI, iters);
+-    let start = asm.bytes.len();
+-    for _ in 0..16 {
++    let loop_start = asm.bytes.len();
++    for _ in 0..packed_groups {
+         for bytes in [
+             &[0x0f, 0x10, 0x03][..],   // movups xmm0,[rbx]
+             &[0x0f, 0x10, 0x4b, 0x10], // movups xmm1,[rbx+16]
+@@ -29039,12 +29080,12 @@
+             asm.raw(bytes);
+         }
+     }
+-    for _ in 0..4 {
++    for _ in 0..scalar_groups {
+         for bytes in [
+-            &[0xf3, 0x0f, 0x10, 0x03][..],
+-            &[0xf3, 0x0f, 0x5c, 0x43, 0x10],
+-            &[0xf3, 0x0f, 0x59, 0xc0],
+-            &[0xf3, 0x0f, 0x58, 0xe8],
++            &[0xf3, 0x0f, 0x10, 0x03][..],   // movss xmm0,[rbx]
++            &[0xf3, 0x0f, 0x5c, 0x43, 0x10], // subss xmm0,[rbx+16]
++            &[0xf3, 0x0f, 0x59, 0xc0],       // mulss xmm0,xmm0
++            &[0xf3, 0x0f, 0x58, 0xe8],       // addss xmm5,xmm0
+         ] {
+             let decoded = decode_all(CODE, bytes).unwrap();
+             assert_eq!(decoded.len(), 1);
+@@ -29052,14 +29093,21 @@
+             asm.raw(bytes);
+         }
+     }
+-    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]);
+-    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
+-    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]); // jne loop_start
+     asm.raw(&disp.to_le_bytes());
++    let hlt_rip = CODE + asm.bytes.len() as u64;
+     asm.hlt();
+-    let mut machine = Machine::new(0xa91);
++
++    let mut machine = if user {
++        Machine::user(0xa91)
++    } else {
++        Machine::new(0xa91)
++    };
+     machine.code(CODE, &asm.bytes);
+     machine.sse(29);
++    machine.fp_sse_declared = user;
+     machine.state.gpr[RBX as usize] = DATA;
+     let mut left = Vec::new();
+     for n in [2.0f32, -1.0, 4.0, 0.0] {
+@@ -29075,60 +29123,128 @@
+     fp.sse.mxcsr = 0x1f80;
+     fp.sse.xmm[4] = [0; 16];
+     fp.sse.xmm[5] = [0; 16];
++    if user {
++        assert_eq!(machine.state.cs_selector.map(|cs| cs & 3), Some(3));
++    }
++
+     let initial_state = machine.state.clone();
+     let initial_fp = machine.fp.clone();
+     let initial_defined = machine.defined;
+-    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let mut engine = Engine::fresh(&machine, order);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = if user {
++        iters * instructions_per_iteration + 2
++    } else {
++        iters * instructions_per_iteration + 10
++    };
+     let t = (iters > 2).then(Instant::now);
+-    let cold = run_turbo(&mut machine, engine.get(), iters * 99 + 10);
++    let cold = run_turbo(&mut machine, engine.get(), budget);
+     let cold_elapsed = t.map(|t| t.elapsed());
+     let cold_stats = engine.get().stats.clone();
+     let cold_state = machine.state.clone();
+     let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let compiled_cold = cold_stats.compiled_blocks;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
++
+     machine.state = initial_state;
+     machine.fp = initial_fp;
+     machine.defined = initial_defined;
+     engine.get().stats = super::TurboStats::default();
+     let t = (iters > 2).then(Instant::now);
+-    let warm = run_turbo(&mut machine, engine.get(), iters * 99 + 10);
++    let warm = run_turbo(&mut machine, engine.get(), budget);
+     let warm_elapsed = t.map(|t| t.elapsed());
+     let warm_stats = engine.get().stats.clone();
+-    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    let max_block = if user {
++        Some(
++            engine
++                .get()
++                .lookup_page
++                .iter()
++                .map(|page| page.block_len())
++                .max()
++                .unwrap(),
++        )
++    } else {
++        None
++    };
++
++    if user {
++        assert_eq!(
++            cold.exit,
++            PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++        );
++        assert_eq!(machine.state.rip, hlt_rip);
++        assert_eq!(cold.instructions_executed, budget);
++        assert_eq!(cold_stats.retired, budget);
++        assert_eq!(cold_stats.general_steps, 0);
++        assert_eq!(warm_stats.general_steps, 0);
++    } else {
++        assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++        assert_eq!(
++            cold.instructions_executed,
++            iters * instructions_per_iteration + 3
++        );
++        assert_eq!(cold_stats.retired, iters * instructions_per_iteration + 2);
++        assert_eq!(cold_stats.general_steps, 1);
++        assert_eq!(warm_stats.general_steps, 1);
++    }
+     assert_eq!(cold.exit, warm.exit);
+-    assert_eq!(cold.instructions_executed, iters * 99 + 3);
+     assert_eq!(cold.instructions_executed, warm.instructions_executed);
++    assert_eq!(cold_stats.retired, warm_stats.retired);
+     assert_eq!(machine.state, cold_state);
+     assert_eq!(machine.fp, cold_fp);
+-    assert_eq!(cold_stats.retired, iters * 99 + 2);
+-    assert_eq!(cold_stats.retired, warm_stats.retired);
+-    assert_eq!(cold_stats.general_steps, 1);
+-    assert_eq!(warm_stats.general_steps, 1);
+-    assert!(cold_stats.compiled_blocks > 0 && warm_stats.compiled_blocks == 0);
++    assert_eq!(machine.defined, cold_defined);
++    assert!(compiled_cold > 0);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++
+     let fp = machine.fp.as_ref().unwrap();
+     for (lane, square) in [1u64, 4, 9, 1].into_iter().enumerate() {
++        let sum = packed_groups * iters * square;
++        assert!(sum <= (1 << 24));
+         assert_eq!(
+             &fp.sse.xmm[4][lane * 4..lane * 4 + 4],
+-            &((16 * iters * square) as f32).to_bits().to_le_bytes()
++            &(sum as f32).to_bits().to_le_bytes()
+         );
+     }
++    let scalar_sum = scalar_groups * iters;
++    assert!(scalar_sum <= (1 << 24));
+     assert_eq!(
+         &fp.sse.xmm[5][..4],
+-        &((4 * iters) as f32).to_bits().to_le_bytes()
++        &(scalar_sum as f32).to_bits().to_le_bytes()
+     );
+     assert_eq!(&fp.sse.xmm[5][4..], &[0; 12]);
+     assert_eq!(machine.state.gpr[R9 as usize], iters);
+     assert_eq!(fp.sse.mxcsr, 0x1f80);
+     if let (Some(cold_elapsed), Some(warm_elapsed)) = (cold_elapsed, warm_elapsed) {
+-        println!(
+-            "cold_ns={} warm_ns={} iterations={} instructions={} retired={} general_cold={} general_warm={}",
+-            cold_elapsed.as_nanos(),
+-            warm_elapsed.as_nanos(),
+-            iters,
+-            cold.instructions_executed,
+-            cold_stats.retired,
+-            cold_stats.general_steps,
+-            warm_stats.general_steps
+-        );
++        if user {
++            println!(
++                "cold_ns={} warm_ns={} iterations={} instructions={} retired={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={} max_block={}",
++                cold_elapsed.as_nanos(),
++                warm_elapsed.as_nanos(),
++                iters,
++                cold.instructions_executed,
++                cold_stats.retired,
++                cold_stats.general_steps,
++                warm_stats.general_steps,
++                compiled_cold,
++                warm_stats.compiled_blocks,
++                code_bytes,
++                max_block.unwrap()
++            );
++        } else {
++            println!(
++                "cold_ns={} warm_ns={} iterations={} instructions={} retired={} general_cold={} general_warm={}",
++                cold_elapsed.as_nanos(),
++                warm_elapsed.as_nanos(),
++                iters,
++                cold.instructions_executed,
++                cold_stats.retired,
++                cold_stats.general_steps,
++                warm_stats.general_steps
++            );
++        }
+     }
+ }
+ 

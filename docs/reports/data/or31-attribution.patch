@@ -1,0 +1,508 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2499,6 +2499,69 @@
+     )
+ }
+ 
++#[cfg(test)]
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
++pub(crate) enum Or31XmmRouteCause {
++    FpArith,
++    MovupsLoad,
++    MovupsStore,
++    OtherSse,
++    NonSse,
++}
++
++#[cfg(test)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) enum Or31XmmRouteEvent {
++    Invalidate {
++        k: usize,
++        cause: Or31XmmRouteCause,
++        valid: u16,
++        dirty: u16,
++        overwritten: u16,
++        overwrite_known: bool,
++    },
++    Ensure {
++        xmm: u8,
++    },
++    Exit {
++        valid: u16,
++        dirty: u16,
++        ctx_load: u16,
++        invalidations: u16,
++        inner_pairs: u16,
++        ensure_loads: u16,
++        dirty_saves: u16,
++    },
++}
++
++#[cfg(test)]
++std::thread_local! {
++    static OR31_XMM_ROUTE_TRACE: std::cell::RefCell<Option<Vec<Or31XmmRouteEvent>>> = const {
++        std::cell::RefCell::new(None)
++    };
++}
++
++#[cfg(test)]
++pub(crate) fn or31_xmm_route_trace_start() {
++    OR31_XMM_ROUTE_TRACE.with(|trace| {
++        assert!(trace.borrow_mut().replace(Vec::new()).is_none());
++    });
++}
++
++#[cfg(test)]
++pub(crate) fn or31_xmm_route_trace_finish() -> Vec<Or31XmmRouteEvent> {
++    OR31_XMM_ROUTE_TRACE.with(|trace| trace.borrow_mut().take().unwrap_or_default())
++}
++
++#[cfg(test)]
++fn or31_xmm_route_trace(event: Or31XmmRouteEvent) {
++    OR31_XMM_ROUTE_TRACE.with(|trace| {
++        if let Some(events) = trace.borrow_mut().as_mut() {
++            events.push(event);
++        }
++    });
++}
++
+ /// The SSE template of `insn`, if it has one.
+ pub(super) fn sse_form_of(insn: &Instruction) -> bool {
+     sse_form(insn).is_some()
+@@ -8003,6 +8066,46 @@
+     /// the post-flush dirty mask (branches emitted before still target the old record,
+     /// whose snapshot the binding flushes while the homes are still resident).
+     fn xmm_flush_invalidate(&mut self) {
++        #[cfg(test)]
++        {
++            let (cause, overwritten, overwrite_known) = self
++                .insns
++                .get(self.k)
++                .map(|(_, insn, plan)| match plan.sse {
++                    Some(SseForm::FpArith { .. }) => {
++                        // FP arithmetic is RMW: emit_sse ensures the old destination
++                        // after invalidation, so it is not an overwrite boundary here.
++                        (Or31XmmRouteCause::FpArith, 0, true)
++                    }
++                    Some(SseForm::Move128 {
++                        store: false, xmm, ..
++                    }) if matches!(insn.operation, Operation::MovupsLoadMemory { .. }) => {
++                        (Or31XmmRouteCause::MovupsLoad, 1 << xmm, true)
++                    }
++                    Some(SseForm::Move128 { store: true, .. })
++                        if matches!(insn.operation, Operation::MovupsStoreMemory { .. }) =>
++                    {
++                        (Or31XmmRouteCause::MovupsStore, 0, true)
++                    }
++                    Some(SseForm::Move128 {
++                        store: false, xmm, ..
++                    }) => (Or31XmmRouteCause::OtherSse, 1 << xmm, true),
++                    Some(SseForm::Move128 { store: true, .. }) => {
++                        (Or31XmmRouteCause::OtherSse, 0, true)
++                    }
++                    Some(_) => (Or31XmmRouteCause::OtherSse, 0, false),
++                    None => (Or31XmmRouteCause::NonSse, 0, true),
++                })
++                .unwrap_or((Or31XmmRouteCause::NonSse, 0, true));
++            or31_xmm_route_trace(Or31XmmRouteEvent::Invalidate {
++                k: self.k,
++                cause,
++                valid: xmm_home_mask(&self.home_valid),
++                dirty: self.home_dirty_mask(),
++                overwritten,
++                overwrite_known,
++            });
++        }
+         let flushed = self.home_dirty_mask() != 0;
+         let dirty = self.home_dirty_mask();
+         self.xmm_tail_invalidations = self.xmm_tail_invalidations.saturating_add(1);
+@@ -8033,6 +8136,8 @@
+ 
+     fn xmm_ensure_with_scratch(&mut self, xmm: u8, base: u32) {
+         if !self.home_valid[usize::from(xmm)] {
++            #[cfg(test)]
++            or31_xmm_route_trace(Or31XmmRouteEvent::Ensure { xmm });
+             let bit = 1u16 << xmm;
+             self.xmm_tail_ensure_loads = self.xmm_tail_ensure_loads.saturating_add(1);
+             if self.xmm_tail_first_segment {
+@@ -19899,6 +20004,16 @@
+             {
+                 ctx.emit_object_remover_xmm_tail_counter(rip, end_rip, block_bytes, true);
+             }
++            #[cfg(test)]
++            or31_xmm_route_trace(Or31XmmRouteEvent::Exit {
++                valid: xmm_home_mask(&ctx.home_valid),
++                dirty: ctx.home_dirty_mask(),
++                ctx_load: ctx.xmm_tail_ctx_load,
++                invalidations: ctx.xmm_tail_invalidations,
++                inner_pairs: ctx.xmm_tail_inner_pairs,
++                ensure_loads: ctx.xmm_tail_ensure_loads,
++                dirty_saves: ctx.xmm_tail_dirty_saves,
++            });
+             ctx.xmm_flush();
+             // The terminator's definedness is applied before it (none of them change it).
+             ctx.defined = ctx.defined.then(effects_of(insn));
+@@ -19969,6 +20084,16 @@
+         {
+             ctx.emit_object_remover_xmm_tail_counter(rip, end_rip, block_bytes, false);
+         }
++        #[cfg(test)]
++        or31_xmm_route_trace(Or31XmmRouteEvent::Exit {
++            valid: xmm_home_mask(&ctx.home_valid),
++            dirty: ctx.home_dirty_mask(),
++            ctx_load: ctx.xmm_tail_ctx_load,
++            invalidations: ctx.xmm_tail_invalidations,
++            inner_pairs: ctx.xmm_tail_inner_pairs,
++            ensure_loads: ctx.xmm_tail_ensure_loads,
++            dirty_saves: ctx.xmm_tail_dirty_saves,
++        });
+         ctx.xmm_flush();
+         let defined = ctx.defined;
+         ctx.emit_defined(defined);
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29588,6 +29588,343 @@
+ }
+ 
+ #[test]
++#[ignore = "compile-only OR31 route classification; requires OD_OR29_ELF"]
++fn or31_classify_xmm_invalidations() {
++    use super::jit::{Or31XmmRouteCause as Cause, Or31XmmRouteEvent as Event};
++    use sha2::{Digest, Sha256};
++    use std::collections::BTreeMap;
++
++    const PAGE_RIP: u64 = 0x4e_9000;
++    const SOURCE_RIP: u64 = 0x4e_978e;
++    const SOURCE_END: u64 = 0x4e_9c76;
++    const BLOCKS: [(u64, usize, u16, u16, u16, u16, u16); 5] = [
++        (0x4e_978e, 64, 0x0000, 0x0000, 0x0000, 33, 18),
++        (0x4e_988b, 64, 0x0008, 0x0008, 0x0000, 34, 32),
++        (0x4e_9988, 64, 0x0000, 0x0000, 0x000f, 27, 22),
++        (0x4e_9a86, 64, 0x000c, 0x000c, 0x0000, 35, 30),
++        (0x4e_9b83, 63, 0x0000, 0x0000, 0x0000, 24, 22),
++    ];
++
++    #[derive(Default)]
++    struct CauseStats {
++        invalidations: u32,
++        valid_or: u16,
++        dirty_or: u16,
++        overwritten_or: u16,
++        dirty_saves: u32,
++        inner_pairs: u32,
++        reloads: u32,
++        dirty_reloads: u32,
++        uncertain_reloads: u32,
++        uncertain_overwrites: u32,
++        masks: BTreeMap<(u16, u16), u32>,
++    }
++
++    fn pairs(dirty: u16) -> u32 {
++        let mut remaining = dirty;
++        let mut count = 0;
++        while remaining & (remaining >> 1) != 0 {
++            let first = (remaining & (remaining >> 1)).trailing_zeros();
++            remaining &= !(0b11u16 << first);
++            count += 1;
++        }
++        count
++    }
++
++    fn cause_name(cause: Cause) -> &'static str {
++        match cause {
++            Cause::FpArith => "fp_arith",
++            Cause::MovupsLoad => "movups_load",
++            Cause::MovupsStore => "movups_store",
++            Cause::OtherSse => "other_sse",
++            Cause::NonSse => "other_non_sse",
++        }
++    }
++
++    let path = std::env::var("OD_OR29_ELF").expect("set OD_OR29_ELF to the verified local ELF");
++    let file = std::fs::read(path).expect("read OD_OR29_ELF");
++    let sha = Sha256::digest(&file)
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    assert_eq!(
++        sha,
++        "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa"
++    );
++    let u16_at = |offset: usize| u16::from_le_bytes(file[offset..offset + 2].try_into().unwrap());
++    let u32_at = |offset: usize| u32::from_le_bytes(file[offset..offset + 4].try_into().unwrap());
++    let u64_at = |offset: usize| u64::from_le_bytes(file[offset..offset + 8].try_into().unwrap());
++    let phoff = usize::try_from(u64_at(32)).unwrap();
++    let phentsize = usize::from(u16_at(54));
++    let phnum = usize::from(u16_at(56));
++    let source_len = usize::try_from(SOURCE_END - SOURCE_RIP).unwrap();
++    let source = (0..phnum)
++        .find_map(|index| {
++            let header = phoff + index * phentsize;
++            if u32_at(header) != 1 {
++                return None;
++            }
++            let file_offset = usize::try_from(u64_at(header + 8)).unwrap();
++            let segment_vaddr = u64_at(header + 16);
++            let file_size = usize::try_from(u64_at(header + 32)).unwrap();
++            (segment_vaddr <= SOURCE_RIP && SOURCE_END <= segment_vaddr + file_size as u64).then(
++                || {
++                    let offset = file_offset + usize::try_from(SOURCE_RIP - segment_vaddr).unwrap();
++                    file[offset..offset + source_len].to_vec()
++                },
++            )
++        })
++        .expect("selected ELF virtual range is file-backed");
++    let mut page_bytes = vec![0u8; 0x1000];
++    let page_offset = usize::try_from(SOURCE_RIP - PAGE_RIP).unwrap();
++    page_bytes[page_offset..page_offset + source.len()].copy_from_slice(&source);
++
++    for (
++        block_index,
++        (
++            start,
++            expected_len,
++            expected_valid,
++            expected_dirty,
++            expected_ctx_load,
++            expected_invalidations,
++            expected_dirty_saves,
++        ),
++    ) in BLOCKS.into_iter().enumerate()
++    {
++        for (hint, expected_pairs, expected_ensures) in [
++            (
++                false,
++                [5, 7, 6, 7, 6][block_index],
++                [11, 21, 16, 20, 16][block_index],
++            ),
++            (
++                true,
++                [5, 7, 6, 7, 6][block_index],
++                [11, 21, 16, 20, 16][block_index],
++            ),
++        ] {
++            let mut machine = Machine::user(0x31);
++            machine.sse(0x31);
++            machine.fp_sse_declared = true;
++            let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++            super::jit::or31_xmm_route_trace_start();
++            let compiled = super::jit::compile(
++                engine.get(),
++                start,
++                start >> 12,
++                page_bytes.as_ptr(),
++                context(),
++                super::CodeMode::User,
++                hint,
++            );
++            let events = super::jit::or31_xmm_route_trace_finish();
++            let len = match compiled {
++                super::jit::Compiled::Block(_, len, _) => len,
++                _ => panic!("compile-only route fixture did not produce a block"),
++            };
++            assert_eq!(len, expected_len, "start={start:#x} hint={hint}");
++
++            let mut stats = BTreeMap::<Cause, CauseStats>::new();
++            let mut total_invalidations = 0u32;
++            let mut total_saves = 0u32;
++            let mut total_pairs = 0u32;
++            let mut total_ensures = 0u32;
++            let mut first_segment_loads = 0u16;
++            let mut saw_invalidation = false;
++            let mut exits = Vec::new();
++            for event in &events {
++                match *event {
++                    Event::Invalidate {
++                        k: _,
++                        cause,
++                        valid,
++                        dirty,
++                        overwritten,
++                        overwrite_known,
++                    } => {
++                        saw_invalidation = true;
++                        total_invalidations += 1;
++                        total_saves += dirty.count_ones();
++                        total_pairs += pairs(dirty);
++                        let current = stats.entry(cause).or_default();
++                        current.invalidations += 1;
++                        current.valid_or |= valid;
++                        current.dirty_or |= dirty;
++                        current.overwritten_or |= overwritten;
++                        current.dirty_saves += dirty.count_ones();
++                        current.inner_pairs += pairs(dirty);
++                        *current.masks.entry((valid, dirty)).or_default() += 1;
++                        if !overwrite_known {
++                            current.uncertain_overwrites += 1;
++                        }
++                    }
++                    Event::Ensure { xmm } => {
++                        total_ensures += 1;
++                        if !saw_invalidation {
++                            first_segment_loads |= 1 << xmm;
++                        }
++                    }
++                    Event::Exit {
++                        valid,
++                        dirty,
++                        ctx_load,
++                        invalidations,
++                        inner_pairs,
++                        ensure_loads,
++                        dirty_saves,
++                    } => {
++                        exits.push((
++                            valid,
++                            dirty,
++                            ctx_load,
++                            invalidations,
++                            inner_pairs,
++                            ensure_loads,
++                            dirty_saves,
++                        ));
++                        break;
++                    }
++                }
++            }
++            assert_eq!(exits.len(), 1, "start={start:#x} hint={hint}");
++            let exit = exits[0];
++            assert_eq!(exit.0, expected_valid, "exit valid start={start:#x}");
++            assert_eq!(exit.1, expected_dirty, "exit dirty start={start:#x}");
++            assert_eq!(exit.2, expected_ctx_load, "ctx_load start={start:#x}");
++            assert_eq!(
++                exit.3, expected_invalidations,
++                "invalidations start={start:#x}"
++            );
++            assert_eq!(exit.4, expected_pairs, "inner_pairs start={start:#x}");
++            assert_eq!(exit.5, expected_ensures, "ensure_loads start={start:#x}");
++            assert_eq!(exit.6, expected_dirty_saves, "dirty_saves start={start:#x}");
++            assert_eq!(
++                first_segment_loads, expected_ctx_load,
++                "first segment start={start:#x}"
++            );
++            assert_eq!(
++                total_invalidations,
++                u32::from(expected_invalidations),
++                "trace invalidations start={start:#x}"
++            );
++            assert_eq!(
++                total_saves,
++                u32::from(expected_dirty_saves),
++                "trace dirty saves start={start:#x}"
++            );
++            assert_eq!(
++                total_pairs,
++                u32::from(expected_pairs),
++                "trace pairs start={start:#x}"
++            );
++            assert_eq!(
++                total_ensures,
++                u32::from(expected_ensures),
++                "trace ensures start={start:#x}"
++            );
++
++            let mut owner = [None; 16];
++            let mut owner_dirty = [false; 16];
++            let mut owner_uncertain = [false; 16];
++            let mut owner_k = None;
++            for event in &events {
++                match *event {
++                    Event::Invalidate {
++                        k,
++                        cause,
++                        valid,
++                        dirty,
++                        overwritten,
++                        overwrite_known,
++                    } => {
++                        if owner_k != Some(k) {
++                            owner = [None; 16];
++                            owner_dirty = [false; 16];
++                            owner_uncertain = [false; 16];
++                            owner_k = Some(k);
++                        }
++                        // A second invalidation at this same instruction can be empty
++                        // after the first flush. Preserve that first snapshot for reload
++                        // attribution instead of erasing its candidates.
++                        if valid != 0 {
++                            for xmm in 0..16 {
++                                let bit = 1u16 << xmm;
++                                if overwrite_known && overwritten & bit != 0 {
++                                    owner[xmm] = None;
++                                    owner_dirty[xmm] = false;
++                                    owner_uncertain[xmm] = false;
++                                } else if !overwrite_known && owner[xmm].is_some() {
++                                    owner_uncertain[xmm] = true;
++                                }
++                                if valid & bit != 0 && (!overwrite_known || overwritten & bit == 0)
++                                {
++                                    owner[xmm] = Some(cause);
++                                    owner_dirty[xmm] = dirty & bit != 0;
++                                    owner_uncertain[xmm] = !overwrite_known;
++                                }
++                            }
++                        }
++                    }
++                    Event::Ensure { xmm } => {
++                        let index = usize::from(xmm);
++                        if let Some(cause) = owner[index].take() {
++                            let category = stats.entry(cause).or_default();
++                            if owner_uncertain[index] {
++                                category.uncertain_reloads += 1;
++                            } else {
++                                category.reloads += 1;
++                                if owner_dirty[index] {
++                                    category.dirty_reloads += 1;
++                                }
++                            }
++                            owner_dirty[index] = false;
++                            owner_uncertain[index] = false;
++                        }
++                    }
++                    Event::Exit { .. } => break,
++                }
++            }
++
++            println!(
++                "start={start:#x} hint={} len={len} exit_valid={:#06x} exit_dirty={:#06x} ctx_load={:#06x} invalidations={} dirty_saves={} ensure_loads={} inner_pairs={}",
++                u8::from(hint),
++                exit.0,
++                exit.1,
++                exit.2,
++                exit.3,
++                exit.6,
++                exit.5,
++                exit.4
++            );
++            for (cause, category) in stats {
++                let mask_hist = category
++                    .masks
++                    .iter()
++                    .map(|((valid, dirty), count)| format!("{valid:04x}/{dirty:04x}x{count}"))
++                    .collect::<Vec<_>>()
++                    .join(",");
++                println!(
++                    "  cause={} events={} valid_or={:#06x} dirty_or={:#06x} masks=[{}] saves={} pairs={} reloads={} dirty_reloads={} overwritten={:#06x} unknown_overwrites={} uncertain_reloads={}",
++                    cause_name(cause),
++                    category.invalidations,
++                    category.valid_or,
++                    category.dirty_or,
++                    mask_hist,
++                    category.dirty_saves,
++                    category.inner_pairs,
++                    category.reloads,
++                    category.dirty_reloads,
++                    category.overwritten_or,
++                    category.uncertain_overwrites,
++                    category.uncertain_reloads,
++                );
++            }
++        }
++    }
++}
++
++#[test]
+ fn or29_xmm_tail_counter_skips_a_closed_fp_gate() {
+     let mut turbo = Machine::user(0xa29);
+     turbo.code(CODE, &[0x90, 0xeb, 0x00]);

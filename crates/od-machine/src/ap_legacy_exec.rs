@@ -2313,6 +2313,13 @@ mod tests {
         assert_eq!(&protected.1[6..11], &[0xB8, 0xB0, 0x06, 0x00, 0x00]);
         protected.1[7..11].copy_from_slice(&0x406B8u32.to_le_bytes());
         let mut board = board_with(2, &patches);
+        board.set_cpuid_profile(CpuidProfile::OdX8664V2Windows);
+        board.vcpu_mut(1).unwrap().state.xcr0 = Some(7);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, INIT_ASSERT)
+            .unwrap();
         board
             .local_apic_of(0)
             .unwrap()
@@ -2328,6 +2335,7 @@ mod tests {
         );
         let ap = board.vcpu(1).unwrap();
         assert!(ap.legacy.is_none());
+        assert_eq!(ap.state.xcr0, Some(7));
         assert_eq!(ap.state.cr4, Some(0x406B8));
         assert_eq!(ap.state.rip, COMPAT_AT);
     }

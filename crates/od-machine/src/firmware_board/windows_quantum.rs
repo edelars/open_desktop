@@ -541,6 +541,7 @@ pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,
+                rdrand_source: parts.rdrand_source,
                 parallel_time: None,
                 com1: &com1,
                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),
@@ -1231,6 +1232,7 @@ mod tests {
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
+            rdrand_source,
             owner,
             com1,
             ..
@@ -1254,6 +1256,7 @@ mod tests {
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
+            rdrand_source,
             parallel_time: parallel_deadline.map(|deadline| {
                 let domain = owner.enable_parallel_time();
                 domain.publish_deadline(Some(deadline));
@@ -2876,6 +2879,7 @@ mod tests {
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,
+                rdrand_source: parts.rdrand_source,
                 parallel_time: None,
                 com1: &com1,
                 uart_pump_active: std::sync::atomic::AtomicBool::new(false),

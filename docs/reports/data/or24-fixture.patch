@@ -1,0 +1,239 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -30799,6 +30799,67 @@
+ }
+ 
+ fn hdr_scalar_daz_ftz_fixture(iters: u64, dual: bool, expected_native: Option<bool>) {
++    hdr_scalar_daz_ftz_fixture_case(iters, dual, false, false, false, expected_native, None);
++}
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn or24_scalar_zero_daz_ftz_microbench() {
++    hdr_scalar_daz_ftz_fixture_case(
++        1_024,
++        true,
++        true,
++        true,
++        true,
++        None,
++        Some(or24_expected_general()),
++    );
++}
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn or24_scalar_nonzero_daz_ftz_control_microbench() {
++    hdr_scalar_daz_ftz_fixture_case(
++        32_000,
++        true,
++        false,
++        true,
++        true,
++        None,
++        Some(or24_expected_general()),
++    );
++}
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn or24_scalar_zero_normal_control_microbench() {
++    hdr_scalar_daz_ftz_fixture_case(
++        32_000,
++        false,
++        true,
++        true,
++        true,
++        None,
++        Some(or24_expected_general()),
++    );
++}
++
++fn or24_expected_general() -> u64 {
++    std::env::var("OD_OR24_EXPECT_GENERAL")
++        .expect("driver must set OD_OR24_EXPECT_GENERAL")
++        .parse()
++        .expect("OD_OR24_EXPECT_GENERAL must be a decimal u64")
++}
++
++fn hdr_scalar_daz_ftz_fixture_case(
++    iters: u64,
++    dual: bool,
++    zero_inputs: bool,
++    stop_before_hlt: bool,
++    user: bool,
++    expected_native: Option<bool>,
++    expected_general: Option<u64>,
++) {
+     use std::time::Instant;
+     let mut asm = Asm::new(CODE);
+     asm.mov_imm(R9, 0);
+@@ -30823,15 +30884,28 @@
+     let disp = start as i32 - (asm.bytes.len() as i32 + 6);
+     asm.raw(&[0x0f, 0x85]);
+     asm.raw(&disp.to_le_bytes());
++    let hlt_rip = CODE + asm.bytes.len() as u64;
+     asm.hlt();
+-    let mut machine = Machine::new(0xa96);
++    let mut machine = if user {
++        Machine::user(0xa96)
++    } else {
++        Machine::new(0xa96)
++    };
+     machine.code(CODE, &asm.bytes);
+     machine.sse(29);
+     machine.fp_sse_declared = true;
+     machine.state.gpr[RBX as usize] = DATA;
+     let mut input = Vec::new();
+-    input.extend_from_slice(&1.0f32.to_bits().to_le_bytes());
+-    input.extend_from_slice(&5.0f32.to_bits().to_le_bytes());
++    input.extend_from_slice(
++        &(if zero_inputs { 3.0f32 } else { 1.0 })
++            .to_bits()
++            .to_le_bytes(),
++    );
++    input.extend_from_slice(
++        &(if zero_inputs { 3.0f32 } else { 5.0 })
++            .to_bits()
++            .to_le_bytes(),
++    );
+     input.extend_from_slice(&2.0f64.to_bits().to_le_bytes());
+     input.extend_from_slice(&12.0f64.to_bits().to_le_bytes());
+     put(&machine.bus, DATA, &input);
+@@ -30851,29 +30925,58 @@
+     let initial_fp = machine.fp.clone();
+     let initial_defined = machine.defined;
+     let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = iters * 51 + if stop_before_hlt { 2 } else { 10 };
+     let t = (iters > 2).then(Instant::now);
+-    let cold = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let cold = run_turbo(&mut machine, engine.get(), budget);
+     let cold_elapsed = t.map(|t| t.elapsed());
+     let cold_stats = engine.get().stats.clone();
+     let cold_state = machine.state.clone();
+     let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
+     machine.state = initial_state.clone();
+     machine.fp = initial_fp.clone();
+     machine.defined = initial_defined;
+     engine.get().stats = super::TurboStats::default();
+     let t = (iters > 2).then(Instant::now);
+-    let warm = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let warm = run_turbo(&mut machine, engine.get(), budget);
+     let warm_elapsed = t.map(|t| t.elapsed());
+     let warm_stats = engine.get().stats.clone();
+-    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(
++        cold.exit,
++        PagedCpl0SetExit::Run(if stop_before_hlt {
++            RunExit::InstructionBudgetExhausted
++        } else {
++            RunExit::Halted
++        })
++    );
+     assert_eq!(warm.exit, cold.exit);
+-    assert_eq!(cold.instructions_executed, iters * 51 + 3);
++    assert_eq!(
++        cold.instructions_executed,
++        if stop_before_hlt {
++            budget
++        } else {
++            iters * 51 + 3
++        }
++    );
+     assert_eq!(warm.instructions_executed, cold.instructions_executed);
+     assert_eq!(machine.state, cold_state);
+     assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.defined, cold_defined);
+     assert_eq!(cold_stats.retired, warm_stats.retired);
+     assert_eq!(cold_stats.general_steps, warm_stats.general_steps);
+-    assert!(cold_stats.compiled_blocks > 0 && warm_stats.compiled_blocks == 0);
++    assert!(cold_stats.compiled_blocks > 0);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++    assert_eq!(
++        cold_stats.retired + cold_stats.general_steps,
++        cold.instructions_executed
++    );
++    assert_eq!(
++        warm_stats.retired + warm_stats.general_steps,
++        warm.instructions_executed
++    );
+     assert_eq!(machine.state.gpr[R9 as usize], iters);
+     let mut expected_gpr = initial_state.gpr;
+     expected_gpr[R9 as usize] = iters;
+@@ -30888,6 +30991,13 @@
+     assert_eq!(fp.sse.ymm_hi[0], [0x35; 16]);
+     assert_eq!(fp.sse.ymm_hi[2], [0x53; 16]);
+     assert_eq!(fp.sse.mxcsr, if dual { 0x9fc0 } else { 0x1f80 });
++    if stop_before_hlt {
++        assert_eq!(machine.state.rip, hlt_rip);
++        assert_eq!(
++            machine.state.cs_selector.map(|selector| selector & 3),
++            Some(3)
++        );
++    }
+     for (offset, chunk) in input.chunks_exact(8).enumerate() {
+         assert_eq!(
+             get_qword(&machine.bus, DATA + offset as u64 * 8),
+@@ -30899,17 +31009,47 @@
+         assert_eq!(cold_stats.general_steps, general);
+         assert_eq!(cold_stats.retired + general, cold.instructions_executed);
+     }
+-    if let (Some(cold), Some(warm)) = (cold_elapsed, warm_elapsed) {
+-        println!(
+-            "mode={} iterations={} cold_ns={} warm_ns={} instructions={} turbo_retired={} general_steps={}",
+-            if dual { "dual" } else { "normal" },
+-            iters,
+-            cold.as_nanos(),
+-            warm.as_nanos(),
+-            warm_stats.retired + warm_stats.general_steps,
+-            warm_stats.retired,
+-            warm_stats.general_steps
+-        );
++    if let Some(general) = expected_general {
++        assert_eq!(cold_stats.general_steps, general);
++        assert_eq!(warm_stats.general_steps, general);
++    }
++    if let (Some(cold_duration), Some(warm_duration)) = (cold_elapsed, warm_elapsed) {
++        if let Some(general) = expected_general {
++            use sha2::{Digest, Sha256};
++            let state_debug = format!("{:?}", (&machine.state, &machine.fp, &machine.defined));
++            let state_sha256 = Sha256::digest(state_debug.as_bytes())
++                .iter()
++                .map(|byte| format!("{byte:02x}"))
++                .collect::<String>();
++            println!(
++                "cold_ns={} warm_ns={} iterations={} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={} exit_budget={} state_sha256={}",
++                cold_duration.as_nanos(),
++                warm_duration.as_nanos(),
++                iters,
++                warm.instructions_executed,
++                cold_stats.retired,
++                warm_stats.retired,
++                cold_stats.general_steps,
++                warm_stats.general_steps,
++                cold_stats.compiled_blocks,
++                warm_stats.compiled_blocks,
++                code_bytes,
++                u8::from(stop_before_hlt),
++                state_sha256
++            );
++            assert_eq!(cold_stats.general_steps, general);
++        } else {
++            println!(
++                "mode={} iterations={} cold_ns={} warm_ns={} instructions={} turbo_retired={} general_steps={}",
++                if dual { "dual" } else { "normal" },
++                iters,
++                cold_duration.as_nanos(),
++                warm_duration.as_nanos(),
++                warm_stats.retired + warm_stats.general_steps,
++                warm_stats.retired,
++                warm_stats.general_steps
++            );
++        }
+     }
+ }
+ 

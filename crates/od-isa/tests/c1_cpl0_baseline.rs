@@ -30,6 +30,11 @@ const VARIANTS: [(u8, u64); 4] = [(0, CR4), (0, CR4 & !CR4_DE), (3, CR4), (3, CR
 /// printed). A group that gains or loses an encoding outside these predicates differs.
 const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
     (
+        "0F C7 /6 register (RDRAND)",
+        "A7.3 RDRAND: the decoder now recognizes the register forms, but these frozen C1 profiles clear CPUID.1.ECX[30], so execution remains Unsupported before retirement; the separately targeted disabled-profile test checks no source call and no state change",
+        cpl3_sweep::is_rdrand_sweep_encoding,
+    ),
+    (
         "0F 00 /3 memory (LTR m16)",
         "S7-32 M1b-i8: `LTR m16` memory forms were not decoded on G0; these newly admitted forms are excluded from the historical baseline",
         |bytes| {
@@ -458,4 +463,56 @@ fn cpl0_outcomes_match_the_recorded_baseline() {
         differing.len(),
         differing.join("\n")
     );
+}
+
+#[test]
+fn rdrand_decodes_are_exactly_the_c1_allowlist() {
+    use od_isa::{Register, long_decode::Operation};
+
+    let actual: std::collections::BTreeSet<Vec<u8>> = cpl3_sweep::encodings_with_groups()
+        .into_iter()
+        .filter_map(|(bytes, _)| {
+            cpl3_sweep::decode(&bytes)
+                .is_ok_and(|instruction| matches!(instruction.operation, Operation::Rdrand { .. }))
+                .then_some(bytes)
+        })
+        .collect();
+    let expected: std::collections::BTreeSet<Vec<u8>> = cpl3_sweep::RDRAND_SWEEP_ENCODINGS
+        .iter()
+        .map(|bytes| bytes.to_vec())
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 18);
+
+    for bytes in cpl3_sweep::RDRAND_SWEEP_ENCODINGS {
+        let instruction = cpl3_sweep::decode(bytes).expect("allowlisted RDRAND decodes");
+        let Operation::Rdrand { destination } = instruction.operation else {
+            panic!("{bytes:02x?}: {instruction:?}");
+        };
+        let reg = bytes[bytes.len() - 1] & 7;
+        let rex_b = bytes
+            .iter()
+            .any(|byte| (0x40..=0x4f).contains(byte) && byte & 1 != 0);
+        let register = match (reg, rex_b) {
+            (0, false) => Register::Rax,
+            (1, false) => Register::Rcx,
+            (7, false) => Register::Rdi,
+            (0, true) => Register::R8,
+            (1, true) => Register::R9,
+            (7, true) => Register::R15,
+            _ => unreachable!(),
+        };
+        let expected_size = if bytes.contains(&0x66) && !bytes.contains(&0x48) {
+            od_isa::OperandSize::Word
+        } else if bytes
+            .iter()
+            .any(|byte| byte & 8 != 0 && (0x40..=0x4f).contains(byte))
+        {
+            od_isa::OperandSize::Qword
+        } else {
+            od_isa::OperandSize::Dword
+        };
+        assert_eq!(destination.register(), register, "{bytes:02x?}");
+        assert_eq!(destination.size(), expected_size, "{bytes:02x?}");
+    }
 }

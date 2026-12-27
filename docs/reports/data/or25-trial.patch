@@ -1,0 +1,35 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11684,6 +11684,16 @@
+         // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
+         asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        Self::admit_packed_with_loaded_mxcsr(asm, carry, allow_sticky_de, slow);
++    }
++
++    /// Complete packed admission when x9/w12 already contain guest MXCSR.
++    fn admit_packed_with_loaded_mxcsr(
++        asm: &mut Asm,
++        carry: bool,
++        allow_sticky_de: bool,
++        slow: Label,
++    ) {
+         if allow_sticky_de && carry {
+             // Re-entry must restore the cutoff even when PE skips the upper test.
+             asm.emit(a64::movz(false, 11, 0xfe00, 1));
+@@ -12568,7 +12578,14 @@
+             if packed32_chain {
+                 Self::packed32_chain_strict_range(&mut self.asm, range_miss.unwrap());
+             }
+-            let reenter = self.bounded_fp_env(slow, carry, add_sub);
++            let reenter = if packed32_chain && !reuse_admission {
++                // The Object Remover fast admission gate already loaded x9/w12 from the live
++                // guest MXCSR. Bounds checks preserve both, so avoid a second identical load.
++                Self::admit_packed_with_loaded_mxcsr(&mut self.asm, false, add_sub, slow);
++                None
++            } else {
++                self.bounded_fp_env(slow, carry, add_sub)
++            };
+             let retry = if packed32_chain {
+                 None
+             } else if memory_pair || next.m128_add_sub_pair {

@@ -1,0 +1,397 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -31135,6 +31135,394 @@
+ }
+ 
+ #[test]
++#[ignore = "OR27 scalar boundary A/B screening; run under nice -5"]
++fn or27_carry_a_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Boundary,
++        Or27Pair::Carry,
++        Or27Filler::Nop,
++        0x1f80,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 scalar boundary A/B screening; run under nice -5"]
++fn or27_carry_b_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Inside,
++        Or27Pair::Carry,
++        Or27Filler::Nop,
++        0x1f80,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 scalar boundary A/B screening; run under nice -5"]
++fn or27_carry_a_dual_microbench() {
++    or27_fixture(
++        Or27Placement::Boundary,
++        Or27Pair::Carry,
++        Or27Filler::Nop,
++        0x9fc0,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 scalar boundary A/B screening; run under nice -5"]
++fn or27_carry_b_dual_microbench() {
++    or27_fixture(
++        Or27Placement::Inside,
++        Or27Pair::Carry,
++        Or27Filler::Nop,
++        0x9fc0,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 independent SSE boundary control; run under nice -5"]
++fn or27_independent_a_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Boundary,
++        Or27Pair::Independent,
++        Or27Filler::Nop,
++        0x1f80,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 independent SSE boundary control; run under nice -5"]
++fn or27_independent_b_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Inside,
++        Or27Pair::Independent,
++        Or27Filler::Nop,
++        0x1f80,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 independent SSE boundary control; run under nice -5"]
++fn or27_independent_a_dual_microbench() {
++    or27_fixture(
++        Or27Placement::Boundary,
++        Or27Pair::Independent,
++        Or27Filler::Nop,
++        0x9fc0,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 independent SSE boundary control; run under nice -5"]
++fn or27_independent_b_dual_microbench() {
++    or27_fixture(
++        Or27Placement::Inside,
++        Or27Pair::Independent,
++        Or27Filler::Nop,
++        0x9fc0,
++        240_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 XMM-filled scalar carry boundary control; run under nice -5"]
++fn or27_xmm_fill_a_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Boundary,
++        Or27Pair::Carry,
++        Or27Filler::Movaps,
++        0x1f80,
++        24_000,
++    );
++}
++
++#[test]
++#[ignore = "OR27 XMM-filled scalar carry boundary control; run under nice -5"]
++fn or27_xmm_fill_b_normal_microbench() {
++    or27_fixture(
++        Or27Placement::Inside,
++        Or27Pair::Carry,
++        Or27Filler::Movaps,
++        0x1f80,
++        24_000,
++    );
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Or27Placement {
++    Boundary,
++    Inside,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Or27Pair {
++    Carry,
++    Independent,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Or27Filler {
++    Nop,
++    Movaps,
++}
++
++struct Or27Program {
++    bytes: Vec<u8>,
++    hlt_rip: u64,
++    sub_position: u64,
++    second_position: u64,
++}
++
++fn or27_program(placement: Or27Placement, pair: Or27Pair, filler: Or27Filler) -> Or27Program {
++    let before = if placement == Or27Placement::Boundary {
++        63
++    } else {
++        62
++    };
++    let after = 128 - before - 2;
++    let filler_bytes: &[u8] = match filler {
++        Or27Filler::Nop => &[0x90],
++        Or27Filler::Movaps => &[0x0f, 0x28, 0xf7], // movaps xmm6,xmm7
++    };
++    let mut asm = Asm::new(CODE);
++    for _ in 0..before {
++        asm.raw(filler_bytes);
++    }
++    let sub_position = (before + 1) as u64;
++    asm.raw(&[0xf3, 0x0f, 0x5c, 0x03]); // subss xmm0,[rbx]
++    let second_position = (before + 2) as u64;
++    match pair {
++        Or27Pair::Carry => asm.raw(&[0xf3, 0x0f, 0x59, 0xc1]), // mulss xmm0,xmm1
++        Or27Pair::Independent => asm.raw(&[0x0f, 0x28, 0xd3]), // movaps xmm2,xmm3
++    }
++    for _ in 0..after {
++        asm.raw(filler_bytes);
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++    let disp = -(asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]); // jne loop_start (CODE)
++    asm.raw(&disp.to_le_bytes());
++    let hlt_rip = CODE + asm.bytes.len() as u64;
++    asm.hlt();
++    assert_eq!(
++        sub_position,
++        if placement == Or27Placement::Boundary {
++            64
++        } else {
++            63
++        }
++    );
++    assert_eq!(
++        second_position,
++        if placement == Or27Placement::Boundary {
++            65
++        } else {
++            64
++        }
++    );
++    Or27Program {
++        bytes: asm.bytes,
++        hlt_rip,
++        sub_position,
++        second_position,
++    }
++}
++
++fn or27_machine(
++    placement: Or27Placement,
++    pair: Or27Pair,
++    filler: Or27Filler,
++    mxcsr: u32,
++    iters: u64,
++) -> (Machine, Or27Program) {
++    let program = or27_program(placement, pair, filler);
++    let mut machine = Machine::user(0xa97);
++    machine.code(CODE, &program.bytes);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[R9 as usize] = 0;
++    machine.state.gpr[RDI as usize] = iters;
++    machine.state.gpr[RBX as usize] = DATA;
++    put(&machine.bus, DATA, &0.5f32.to_bits().to_le_bytes());
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = mxcsr;
++    fp.sse.xmm[0] = [0xa5; 16];
++    fp.sse.xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
++    fp.sse.xmm[1] = 2.0f32.to_bits().to_le_bytes().repeat(4).try_into().unwrap();
++    fp.sse.xmm[2] = [0x62; 16];
++    fp.sse.xmm[3] = [0x37; 16];
++    fp.sse.xmm[6] = [0x63; 16];
++    fp.sse.xmm[7] = [0x37; 16];
++    (machine, program)
++}
++
++fn or27_fixture(
++    placement: Or27Placement,
++    pair: Or27Pair,
++    filler: Or27Filler,
++    mxcsr: u32,
++    iters: u64,
++) {
++    use sha2::{Digest, Sha256};
++    use std::time::Instant;
++
++    const INSTRUCTIONS_PER_ITERATION: u64 = 131;
++    let (mut machine, program) = or27_machine(placement, pair, filler, mxcsr, iters);
++    assert_eq!(
++        program.sub_position,
++        if placement == Or27Placement::Boundary {
++            64
++        } else {
++            63
++        }
++    );
++    assert_eq!(
++        program.second_position,
++        if placement == Or27Placement::Boundary {
++            65
++        } else {
++            64
++        }
++    );
++    assert_eq!(
++        machine.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    assert_eq!(
++        machine.state.rip, CODE,
++        "timed execution starts at loop entry"
++    );
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let initial_code_bytes = engine.get().arena.used;
++    let budget = iters * INSTRUCTIONS_PER_ITERATION;
++
++    let started = Instant::now();
++    let cold = run_turbo(&mut machine, engine.get(), budget);
++    let cold_ns = started.elapsed().as_nanos();
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    let cold_defined = machine.defined;
++    let code_bytes = engine.get().arena.used - initial_code_bytes;
++    assert!(code_bytes > 0);
++
++    machine.state = initial_state.clone();
++    machine.fp = initial_fp.clone();
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let started = Instant::now();
++    let warm = run_turbo(&mut machine, engine.get(), budget);
++    let warm_ns = started.elapsed().as_nanos();
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(engine.get().arena.used - initial_code_bytes, code_bytes);
++
++    let exit = PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted);
++    assert_eq!(cold.exit, exit);
++    assert_eq!(warm.exit, exit);
++    assert_eq!(cold.instructions_executed, budget);
++    assert_eq!(warm.instructions_executed, budget);
++    assert_eq!(machine.state.rip, program.hlt_rip);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.defined, cold_defined);
++    assert_eq!(cold_stats.general_steps, 0);
++    assert_eq!(warm_stats.general_steps, 0);
++    assert_eq!(cold_stats.retired + cold_stats.general_steps, budget);
++    assert_eq!(warm_stats.retired + warm_stats.general_steps, budget);
++    assert_eq!(cold_stats.compiled_blocks, 3);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(machine.state.gpr[R9 as usize], iters);
++    let fp = machine.fp.as_ref().unwrap();
++    assert_eq!(fp.sse.mxcsr, mxcsr);
++    let expected_low = match pair {
++        Or27Pair::Carry => 1.0f32,
++        Or27Pair::Independent => 1.0f32 - 0.5f32 * iters as f32,
++    };
++    assert_eq!(&fp.sse.xmm[0][..4], &expected_low.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[0][4..], &[0xa5; 12]);
++    if filler == Or27Filler::Movaps {
++        assert_eq!(fp.sse.xmm[6], fp.sse.xmm[7]);
++    } else {
++        assert_eq!(fp.sse.xmm[6], [0x63; 16]);
++    }
++    if pair == Or27Pair::Independent {
++        assert_eq!(fp.sse.xmm[2], fp.sse.xmm[3]);
++    }
++
++    let digest_input = format!("{:?}", (&machine.state, &machine.fp, &machine.defined));
++    let state_sha256 = Sha256::digest(digest_input.as_bytes())
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<String>();
++    println!(
++        "cold_ns={cold_ns} warm_ns={warm_ns} iterations={iters} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={code_bytes} exit_budget=1 state_sha256={state_sha256} prime_instructions=0 prime_general=0 prime_compiled=0 prime_code_bytes=0",
++        cold.instructions_executed,
++        cold_stats.retired,
++        warm_stats.retired,
++        cold_stats.general_steps,
++        warm_stats.general_steps,
++        cold_stats.compiled_blocks,
++        warm_stats.compiled_blocks,
++    );
++}
++
++#[test]
++fn or27_boundary_layout_and_scalar_carry_match_general() {
++    for mxcsr in [0x1f80, 0x9fc0] {
++        for pair in [Or27Pair::Carry, Or27Pair::Independent] {
++            for placement in [Or27Placement::Boundary, Or27Placement::Inside] {
++                let (mut reference, program) =
++                    or27_machine(placement, pair, Or27Filler::Nop, mxcsr, 4);
++                let (mut turbo, _) = or27_machine(placement, pair, Or27Filler::Nop, mxcsr, 4);
++                let budget = 4 * 131;
++                let expected = run_reference(&mut reference, budget);
++                let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++                let actual = run_turbo(&mut turbo, engine.get(), budget);
++                let expected_exit = PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted);
++                assert_eq!(expected.exit, expected_exit);
++                assert_eq!(actual.exit, expected_exit);
++                assert_eq!(expected.instructions_executed, budget);
++                assert_eq!(actual.instructions_executed, budget);
++                assert_eq!(turbo.state.rip, program.hlt_rip);
++                assert_eq!(reference.state, turbo.state);
++                assert_eq!(reference.fp, turbo.fp);
++                assert_eq!(reference.defined, turbo.defined);
++                assert_eq!(engine.get().stats.general_steps, 0);
++                assert_eq!(engine.get().stats.retired, budget);
++            }
++        }
++    }
++    for placement in [Or27Placement::Boundary, Or27Placement::Inside] {
++        let (mut reference, _) =
++            or27_machine(placement, Or27Pair::Carry, Or27Filler::Movaps, 0x1f80, 4);
++        let (mut turbo, program) =
++            or27_machine(placement, Or27Pair::Carry, Or27Filler::Movaps, 0x1f80, 4);
++        let budget = 4 * 131;
++        let expected = run_reference(&mut reference, budget);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        let actual = run_turbo(&mut turbo, engine.get(), budget);
++        let expected_exit = PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted);
++        assert_eq!(expected.exit, expected_exit);
++        assert_eq!(actual.exit, expected_exit);
++        assert_eq!(actual.instructions_executed, budget);
++        assert_eq!(turbo.state.rip, program.hlt_rip);
++        assert_eq!(reference.state, turbo.state);
++        assert_eq!(reference.fp, turbo.fp);
++        assert_eq!(reference.defined, turbo.defined);
++        assert_eq!(engine.get().stats.general_steps, 0);
++    }
++}
++
++#[test]
+ fn bg58_register_gate_reuse_matches_general() {
+     // Copy establishes a dirty home; aliases, arithmetic and the HLT exit must retain it.
+     let code = [

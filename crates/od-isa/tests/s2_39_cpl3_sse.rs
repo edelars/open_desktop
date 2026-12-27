@@ -1089,11 +1089,12 @@ fn byte_form(prefix: Option<u8>, map: u8, opcode: u8) -> bool {
     prefix == Some(0x66) && map == 2 && matches!(opcode, 0x14 | 0x20)
 }
 
-fn word_form(prefix: Option<u8>, map: u8, opcode: u8) -> bool {
+fn word_form(prefix: Option<u8>, map: u8, opcode: u8, rex_w: bool) -> bool {
     (prefix == Some(0x66)
         && ((map == 0 && opcode == 0xc4)
             || (map == 1 && matches!(opcode, 0x22 | 0x32))
             || (map == 2 && opcode == 0x15)))
+        || (!rex_w && prefix == Some(0x66) && map == 1 && matches!(opcode, 0xf0 | 0xf1))
         // Default-prefix `0F C4 /r ib` is the MMX PINSRW form; its memory source remains m16.
         || (prefix.is_none() && map == 0 && opcode == 0xc4)
 }
@@ -1109,6 +1110,7 @@ fn eight_byte_form(prefix: Option<u8>, map: u8, opcode: u8, rex_w: bool) -> bool
             true
         }
         (Some(0x66), 1, 0x20 | 0x23 | 0x25 | 0x30 | 0x33 | 0x35) => true,
+        (None | Some(0x66), 1, 0xf0 | 0xf1) => rex_w,
         (Some(0x66), 0, 0x6e | 0x7e)
         | (Some(0x66), 2, 0x16 | 0x22)
         | (Some(0xf2 | 0xf3), 0, 0x2a) => rex_w,
@@ -1142,7 +1144,7 @@ fn misaligned_for_its_size(
         )
     {
         false
-    } else if word_form(prefix, map, opcode) {
+    } else if word_form(prefix, map, opcode, rex_w) {
         offset % 2 != 0
     } else if eight_byte_form(prefix, map, opcode, rex_w) {
         offset % 8 != 0

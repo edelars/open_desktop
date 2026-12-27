@@ -1,0 +1,166 @@
+/* Insert before _start in avx-a72e-init.c.txt, after avx-a73-xsave.c.txt.
+   Uses its SC/text/cpuid helpers. Compile with -mgeneral-regs-only; every
+   vector instruction below is explicit inline assembly, never compiler output. */
+static long a73_candidate_pin(u32 cpu) {
+ unsigned long mask[16]={0}; mask[cpu/64]|=1UL<<(cpu%64);
+ return SC(203,0,sizeof(mask),mask,0,0,0);
+}
+static void a73_candidate_vnni(u32 opcode,const a73_u8 *acc,const a73_u8 *s8,
+                               const a73_u8 *u8,a73_u8 *out) {
+ if(opcode==0x50) __asm__ volatile(
+  "vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\tvmovdqu (%2), %%ymm3\n\t"
+  ".byte 0xc4,0xe2,0x6d,0x50,0xcb\n\tvmovdqu %%ymm1,(%3)"
+  ::"r"(acc),"r"(u8),"r"(s8),"r"(out):"ymm1","ymm2","ymm3","memory");
+ else if(opcode==0x51) __asm__ volatile(
+  "vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\tvmovdqu (%2), %%ymm3\n\t"
+  ".byte 0xc4,0xe2,0x6d,0x51,0xcb\n\tvmovdqu %%ymm1,(%3)"
+  ::"r"(acc),"r"(u8),"r"(s8),"r"(out):"ymm1","ymm2","ymm3","memory");
+ else if(opcode==0x52) __asm__ volatile(
+  "vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\tvmovdqu (%2), %%ymm3\n\t"
+  ".byte 0xc4,0xe2,0x6d,0x52,0xcb\n\tvmovdqu %%ymm1,(%3)"
+  ::"r"(acc),"r"(u8),"r"(s8),"r"(out):"ymm1","ymm2","ymm3","memory");
+ else __asm__ volatile(
+  "vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\tvmovdqu (%2), %%ymm3\n\t"
+  ".byte 0xc4,0xe2,0x6d,0x53,0xcb\n\tvmovdqu %%ymm1,(%3)"
+  ::"r"(acc),"r"(u8),"r"(s8),"r"(out):"ymm1","ymm2","ymm3","memory");
+}
+static int a73_candidate_math(void) {
+ static const a73_u8 sxbytes[16] __attribute__((aligned(32)))={0x80,0x7f,0xfe,1,0x80,1,0xff,0x7f};
+ static const a73_u8 sxbd[32] __attribute__((aligned(32)))={
+  0x80,0xff,0xff,0xff,0x7f,0,0,0,0xfe,0xff,0xff,0xff,1,0,0,0,
+  0x80,0xff,0xff,0xff,1,0,0,0,0xff,0xff,0xff,0xff,0x7f,0,0,0};
+ static const a73_u8 sxdq[16] __attribute__((aligned(32)))={
+  0,0,0,0x80,0xff,0xff,0xff,0x7f,0xfe,0xff,0xff,0xff,1,0,0,0};
+ static const a73_u8 sxdq_expect[32] __attribute__((aligned(32)))={
+  0,0,0,0x80,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f,0,0,0,0,
+  0xfe,0xff,0xff,0xff,0xff,0xff,0xff,0xff,1,0,0,0,0,0,0,0};
+ static const u32 mul_a[8] __attribute__((aligned(32)))={0xffffffffU,0x80000000U,7,0x12345678,3,0xfffffff0U,99,0x80000001U};
+ static const u32 mul_b[8] __attribute__((aligned(32)))={3,2,9,0x10203040,0xfffffffdU,2,77,0x80000001U};
+ static const u32 mul_expect[8]={0xfffffffdU,0,63,0xac4c1e00U,0xfffffff7U,0xffffffe0U,7623,1};
+ static const u32 dq_a[8] __attribute__((aligned(32)))={0xffffffffU,3,0x80000000U,4,0xfffffffeU,5,7,6};
+ static const u32 dq_b[8] __attribute__((aligned(32)))={2,11,2,13,0xffffffffU,17,19,23};
+ static const u64 dq_expect[4]={0xfffffffffffffffeUL,0xffffffff00000000UL,
+                                0x0000000000000002UL,0x0000000000000085UL};
+ static const u32 shifts[8] __attribute__((aligned(32)))={1,31,32,0,4,33,63,2};
+ static const u32 shifts_expect[8]={0xfffffffeU,0,0,0x12345678U,0x30,0,0,4};
+ static const u32 broadcast_src[4] __attribute__((aligned(32)))={0x81234567};
+ static const u32 broadcast_expect[8]={0x81234567,0x81234567,0x81234567,0x81234567,
+                                            0x81234567,0x81234567,0x81234567,0x81234567};
+ static const a73_u8 perm_a[32] __attribute__((aligned(32)))={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                                                               16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};
+ static const a73_u8 perm_b[32] __attribute__((aligned(32)))={0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+                                                               0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+                                                               0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,
+                                                               0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf};
+ static const a73_u8 perm2_expect[32]={16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
+                                        0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+                                        0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf};
+ static const a73_u8 insert_expect[32]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                                         0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+                                         0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf};
+ a73_u8 out[32] __attribute__((aligned(32)))={0};
+ __asm__ volatile("vmovdqu (%0), %%xmm1\n\t.byte 0xc4,0xe2,0x79,0x21,0xc1\n\tvmovdqu %%xmm0,(%1)"
+  ::"r"(sxbytes),"r"(out):"xmm0","xmm1","memory");
+ if(!a73_equal(out,sxbd,16)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%xmm1\n\t.byte 0xc4,0xe2,0x7d,0x21,0xc1\n\tvmovdqu %%ymm0,(%1)"
+  ::"r"(sxbytes),"r"(out):"ymm0","xmm1","memory");
+ if(!a73_equal(out,sxbd,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%xmm1\n\t.byte 0xc4,0xe2,0x7d,0x25,0xc1\n\tvmovdqu %%ymm0,(%1)"
+  ::"r"(sxdq),"r"(out):"ymm0","xmm1","memory");
+ if(!a73_equal(out,sxdq_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\t.byte 0xc4,0xe2,0x75,0x40,0xc2\n\tvmovdqu %%ymm0,(%2)"
+  ::"r"(mul_a),"r"(mul_b),"r"(out):"ymm0","ymm1","ymm2","memory");
+ if(!a73_equal(out,(const a73_u8*)mul_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\t.byte 0xc4,0xe2,0x75,0x28,0xc2\n\tvmovdqu %%ymm0,(%2)"
+  ::"r"(dq_a),"r"(dq_b),"r"(out):"ymm0","ymm1","ymm2","memory");
+ if(!a73_equal(out,(const a73_u8*)dq_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\t.byte 0xc4,0xe2,0x75,0x47,0xc2\n\tvmovdqu %%ymm0,(%2)"
+  ::"r"(mul_a),"r"(shifts),"r"(out):"ymm0","ymm1","ymm2","memory");
+ if(!a73_equal(out,(const a73_u8*)shifts_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%xmm1\n\t.byte 0xc4,0xe2,0x7d,0x58,0xc1\n\tvmovdqu %%ymm0,(%1)"
+  ::"r"(broadcast_src),"r"(out):"ymm0","xmm1","memory");
+ if(!a73_equal(out,(const a73_u8*)broadcast_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%ymm2\n\t.byte 0xc4,0xe3,0x75,0x46,0xc2,0x21\n\tvmovdqu %%ymm0,(%2)"
+  ::"r"(perm_a),"r"(perm_b),"r"(out):"ymm0","ymm1","ymm2","memory");
+ if(!a73_equal(out,perm2_expect,32)) return 0;
+ __asm__ volatile("vmovdqu (%0), %%ymm1\n\tvmovdqu (%1), %%xmm2\n\t.byte 0xc4,0xe3,0x75,0x38,0xca,0x01\n\tvmovdqu %%ymm1,(%2)"
+  ::"r"(perm_a),"r"(perm_b),"r"(out):"ymm1","xmm2","memory");
+ if(!a73_equal(out,insert_expect,32)) return 0;
+
+ /* Independent scalar expectations cover wrap and signed saturation. */
+ u32 acc[8] __attribute__((aligned(32)))={0x7ffffff0U,0x80000010U,100,0xffffff9cU,
+                                               0x7ffffff0U,0x80000010U,100,0xffffff9cU};
+ a73_u8 sb[32] __attribute__((aligned(32))),ub[32] __attribute__((aligned(32)));
+ u32 wrap8[8],sat8[8];
+ for(u32 lane=0;lane<8;lane++) for(u32 j=0;j<4;j++) {
+  sb[lane*4+j]=lane==0?127:(lane==1?0x80:(lane&1?0x80:127)); ub[lane*4+j]=255;
+ }
+ for(u32 lane=0;lane<8;lane++) {
+  long sum=0; for(u32 j=0;j<4;j++) sum+=(long)(signed char)sb[lane*4+j]*ub[lane*4+j];
+  long value=(long)(int)acc[lane]+sum;
+  wrap8[lane]=acc[lane]+(u32)sum;
+  if(value>2147483647L) value=2147483647L;
+  if(value<(-2147483647L-1)) value=(-2147483647L-1);
+  sat8[lane]=(u32)value;
+ }
+ a73_candidate_vnni(0x50,(const a73_u8*)acc,sb,ub,out);
+ if(!a73_equal(out,(const a73_u8*)wrap8,32)) return 0;
+ a73_candidate_vnni(0x51,(const a73_u8*)acc,sb,ub,out);
+ if(!a73_equal(out,(const a73_u8*)sat8,32)) return 0;
+ u16 wa[16] __attribute__((aligned(32))),wb[16] __attribute__((aligned(32)));
+ u32 wrap16[8],sat16[8];
+ for(u32 i=0;i<16;i++) { wa[i]=(i<4?32767:(i<8?-32768:(i&1?1234:-2345))); wb[i]=32767; }
+ for(u32 lane=0;lane<8;lane++) {
+  long sum=0; for(u32 j=0;j<2;j++) sum+=(long)(short)wa[lane*2+j]*(long)(short)wb[lane*2+j];
+  long value=(long)(int)acc[lane]+sum;
+  wrap16[lane]=acc[lane]+(u32)sum;
+  if(value>2147483647L) value=2147483647L;
+  if(value<(-2147483647L-1)) value=(-2147483647L-1);
+  sat16[lane]=(u32)value;
+ }
+ a73_candidate_vnni(0x52,(const a73_u8*)acc,(const a73_u8*)wa,(const a73_u8*)wb,out);
+ if(!a73_equal(out,(const a73_u8*)wrap16,32)) return 0;
+ a73_candidate_vnni(0x53,(const a73_u8*)acc,(const a73_u8*)wa,(const a73_u8*)wb,out);
+ if(!a73_equal(out,(const a73_u8*)sat16,32)) return 0;
+ return 1;
+}
+
+static int a73_candidate_all(void) {
+ int ok=1,ran=0,skipped=0;
+ for(u32 cpu=0;cpu<4;cpu++) {
+  u32 a,b,c,d,actual=0,node=0,leaf7max=0,maxleaf=0;
+  long pin=a73_candidate_pin(cpu);
+  long got=SC(309,&actual,&node,0,0,0,0);
+  cpuid(0,0,&a,&b,&c,&d); maxleaf=a;
+  cpuid(1,0,&a,&b,&c,&d); u32 leaf1=c;
+  u32 avx2=0;
+  if(maxleaf>=7) { cpuid(7,0,&a,&b,&c,&d); leaf7max=a; avx2=b; }
+  u32 vnni=0; if(leaf7max>=1) { cpuid(7,1,&a,&b,&c,&d); vnni=a; }
+  int have_both=(avx2&(1U<<5)) && (vnni&(1U<<4));
+  int osxsave=(leaf1&(1U<<27))!=0;
+  u64 xcr0=osxsave?xgetbv0():0;
+  char line[160]; u32 n=0;
+  n=a73_append(line,n,"OD-AVX CANDIDATE CPU="); n=a73_append_hex32(line,n,cpu);
+  n=a73_append(line,n," ACTUAL="); n=a73_append_hex32(line,n,actual);
+  n=a73_append(line,n," C1="); n=a73_append_hex32(line,n,leaf1);
+  n=a73_append(line,n," EBX="); n=a73_append_hex32(line,n,avx2);
+  n=a73_append(line,n," EAX="); n=a73_append_hex32(line,n,vnni);
+  n=a73_append(line,n," XCR0="); n=a73_append_hex64(line,n,xcr0);
+  if(pin<0 || got<0 || actual!=cpu) {
+   n=a73_append(line,n," FAIL\n"); write_all(line,n); ok=0; continue;
+  }
+  if(!have_both) {
+   if((avx2&(1U<<5)) || (vnni&(1U<<4))) {
+    n=a73_append(line,n," FAIL\n"); write_all(line,n); ok=0;
+   } else { n=a73_append(line,n," SKIP\n"); write_all(line,n); skipped=1; }
+   continue;
+  }
+  int gate=pin>=0 && got>=0 && actual==cpu && osxsave &&
+           (leaf1&(1U<<28)) && (leaf1&(1U<<26)) && xcr0==7;
+  int pass=gate && a73_candidate_math();
+  n=a73_append(line,n,pass?" PASS\n":" FAIL\n"); write_all(line,n);
+  ran=1;
+  if(!pass) ok=0;
+ }
+ return ok?(ran?(skipped?0:1):2):0; /* 0=FAIL, 1=PASS, 2=all CPUs SKIP */
+}

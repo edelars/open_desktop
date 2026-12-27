@@ -1,0 +1,436 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -33646,3 +33646,433 @@
+         }
+     }
+ }
++
++fn or28_scalar_cut_program(prefix_nops: usize, previous_scalar: bool, next_mul: bool) -> Vec<u8> {
++    let mut asm = Asm::new(CODE);
++    for _ in 0..prefix_nops {
++        asm.raw(&[0x90]); // NOP
++    }
++    if previous_scalar {
++        asm.raw(&[0xf3, 0x0f, 0x58, 0xc1]); // ADDSS xmm0,xmm1
++    }
++    asm.raw(&[0xf3, 0x0f, 0x5c, 0x03]); // SUBSS xmm0,[rbx]
++    asm.raw(if next_mul {
++        &[0xf3, 0x0f, 0x59, 0xc1] // MULSS xmm0,xmm1
++    } else {
++        &[0xf3, 0x0f, 0x58, 0xc1] // ADDSS xmm0,xmm1
++    });
++    for _ in 0..128 {
++        asm.raw(&[0x90]);
++    }
++    asm.hlt();
++    asm.bytes
++}
++
++fn or28_prepare_scalar_cut(machine: &mut Machine, start: u64, program: &[u8], data: u64) {
++    machine.code(start, program);
++    machine.state.rip = start;
++    machine.sse(0x28);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[RBX as usize] = data;
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = 0x9fc0;
++    fp.sse.xmm[0] = [0xa5; 16];
++    fp.sse.xmm[0][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
++    fp.sse.xmm[1] = [0x5a; 16];
++    fp.sse.xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
++    fp.sse.ymm_hi[0] = [0x3c; 16];
++    put(&machine.bus, data, &0.5f32.to_bits().to_le_bytes());
++}
++
++#[test]
++fn object_remover_scalar_memory_then_register_mul_splits_full_prefix() {
++    const PREFIX_NOPS: usize = 63;
++    const BUDGET: u64 = 130;
++    let program = or28_scalar_cut_program(PREFIX_NOPS, false, true);
++    let start = CODE;
++    let scalar_rip = start + PREFIX_NOPS as u64;
++    let mut reference = Machine::user(0x28a);
++    let mut turbo = Machine::user(0x28a);
++    or28_prepare_scalar_cut(&mut reference, start, &program, DATA);
++    or28_prepare_scalar_cut(&mut turbo, start, &program, DATA);
++    assert_eq!(
++        turbo.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++
++    let left = run_reference(&mut reference, BUDGET);
++    let right = run_turbo(&mut turbo, engine.get(), BUDGET);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(
++        right.exit,
++        PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++    );
++    assert_eq!(right.instructions_executed, BUDGET);
++    assert_eq!(engine.get().stats.general_steps, 0);
++    assert!(engine.get().stats.compiled_blocks >= 2);
++    let e = engine.get();
++    let start_entry = e.lookup_index(start).unwrap();
++    let scalar_entry = e.lookup_index(scalar_rip).unwrap();
++    assert_eq!(e.lookup_page[start_entry].block_len(), 63);
++    assert_eq!(e.lookup_page[scalar_entry].block_len(), 64);
++    let fp = turbo.fp.as_ref().unwrap();
++    assert_eq!(&fp.sse.xmm[0][..4], &3.0f32.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[0][4..], &[0xa5; 12]);
++    assert_eq!(fp.sse.ymm_hi[0], [0x3c; 16]);
++}
++
++#[test]
++fn object_remover_scalar_memory_cut_controls_preserve_reference_boundaries() {
++    let run = |start: u64, program: &[u8], order: super::MemoryOrder, budget: u64, data: u64| {
++        let mut reference = Machine::user(0x28b);
++        let mut turbo = Machine::user(0x28b);
++        or28_prepare_scalar_cut(&mut reference, start, program, data);
++        or28_prepare_scalar_cut(&mut turbo, start, program, data);
++        let mut engine = Engine::fresh(&turbo, order);
++        let left = run_reference(&mut reference, budget);
++        let right = run_turbo(&mut turbo, engine.get(), budget);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "order={order:?} budget={budget} start={start:#x}"
++        );
++        (right, engine, turbo)
++    };
++    let compile_len = |start: u64, program: &[u8], order: super::MemoryOrder, limited: bool| {
++        let mut machine = Machine::user(0x28d);
++        or28_prepare_scalar_cut(&mut machine, start, program, DATA);
++        let page = start >> 12;
++        let host_page = machine
++            .bus
++            .physical_memory()
++            .ram_page_host_ptr(at(page << 12))
++            .unwrap();
++        let mut engine = Engine::fresh(&machine, order);
++        let compiled = if limited {
++            super::jit::compile_limited(
++                engine.get(),
++                start,
++                page,
++                host_page as *const u8,
++                context(),
++                super::CodeMode::User,
++                64,
++                None,
++            )
++        } else {
++            super::jit::compile(
++                engine.get(),
++                start,
++                page,
++                host_page as *const u8,
++                context(),
++                super::CodeMode::User,
++                false,
++            )
++        };
++        match compiled {
++            super::jit::Compiled::Block(_, len, _) => Some(len),
++            super::jit::Compiled::Slow => None,
++            _ => panic!("unexpected direct compile result"),
++        }
++    };
++
++    // A preceding scalar operation carries the FP environment into SUBSS, so the full
++    // 64-instruction prefix is kept intact.
++    let carried = or28_scalar_cut_program(62, true, true);
++    assert_eq!(
++        compile_len(CODE, &carried, super::MemoryOrder::Relaxed, false),
++        Some(64)
++    );
++    let (report, _, _) = run(CODE, &carried, super::MemoryOrder::Relaxed, 130, DATA);
++    assert_eq!(report.instructions_executed, 130);
++
++    // A different 65th form and TSO each retain the original full prefix.
++    let wrong_successor = or28_scalar_cut_program(63, false, false);
++    assert_eq!(
++        compile_len(CODE, &wrong_successor, super::MemoryOrder::Relaxed, false),
++        Some(64)
++    );
++    let (report, _, _) = run(
++        CODE,
++        &wrong_successor,
++        super::MemoryOrder::Relaxed,
++        130,
++        DATA,
++    );
++    assert_eq!(report.instructions_executed, 130);
++    let eligible = or28_scalar_cut_program(63, false, true);
++    assert_eq!(
++        compile_len(CODE, &eligible, super::MemoryOrder::Relaxed, false),
++        Some(63)
++    );
++    assert_eq!(
++        compile_len(CODE, &eligible, super::MemoryOrder::Tso, false),
++        Some(64)
++    );
++    assert_eq!(
++        compile_len(CODE, &eligible, super::MemoryOrder::Relaxed, true),
++        Some(64)
++    );
++    let (report, _, _) = run(CODE, &eligible, super::MemoryOrder::Tso, 130, DATA);
++    assert_eq!(report.instructions_executed, 130);
++
++    // The exact full-block threshold and the first instruction after the cut both retain
++    // reference work counts at the 64/65 boundaries.
++    for budget in [64, 65] {
++        let (report, mut engine, _) =
++            run(CODE, &eligible, super::MemoryOrder::Relaxed, budget, DATA);
++        assert_eq!(report.instructions_executed, budget);
++        let stats = engine.get().stats.clone();
++        assert_eq!(stats.retired + stats.general_steps, budget);
++        assert_eq!(stats.general_steps, 0);
++    }
++
++    // A 63-instruction budget stops before SUBSS and preserves the exact guest work count.
++    let (report, mut engine, _) = run(CODE, &eligible, super::MemoryOrder::Relaxed, 63, DATA);
++    assert_eq!(report.instructions_executed, 63);
++    let stats = engine.get().stats.clone();
++    assert_eq!(stats.retired + stats.general_steps, 63);
++    assert_eq!(stats.general_steps, 0);
++
++    // The explicit limited translator with max=64 must retain all 64 instructions too.
++    let mut limited_machine = Machine::user(0x28c);
++    or28_prepare_scalar_cut(&mut limited_machine, CODE, &eligible, DATA);
++    let mut limited_engine = Engine::fresh(&limited_machine, super::MemoryOrder::Relaxed);
++    let host_page = limited_machine
++        .bus
++        .physical_memory()
++        .ram_page_host_ptr(at(CODE))
++        .unwrap();
++    match super::jit::compile_limited(
++        limited_engine.get(),
++        CODE,
++        CODE >> 12,
++        host_page as *const u8,
++        context(),
++        super::CodeMode::User,
++        64,
++        None,
++    ) {
++        super::jit::Compiled::Block(_, len, _) => assert_eq!(len, 64),
++        _ => panic!("limited compile did not publish its 64-instruction prefix"),
++    }
++
++    // The candidate memory operand faults before MULSS; both engines expose the same delivered
++    // page fault, saved RIP, CR2 and CPL3 retired count.
++    let mut fault_reference = Machine::user(0x28b);
++    let mut fault_turbo = Machine::user(0x28b);
++    or28_prepare_scalar_cut(&mut fault_reference, CODE, &eligible, DATA);
++    or28_prepare_scalar_cut(&mut fault_turbo, CODE, &eligible, DATA);
++    fault_reference.state.gpr[RBX as usize] = UNMAPPED;
++    fault_turbo.state.gpr[RBX as usize] = UNMAPPED;
++    let mut fault_engine = Engine::fresh(&fault_turbo, super::MemoryOrder::Relaxed);
++    let left = run_reference(&mut fault_reference, 130);
++    let right = run_turbo(&mut fault_turbo, fault_engine.get(), 130);
++    assert_eq!(
++        difference(&fault_reference, &fault_turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(left.delivered_page_faults, 1);
++    assert_eq!(right.delivered_page_faults, 1);
++    assert_eq!(left.cpl3_retired, 63);
++    assert_eq!(right.cpl3_retired, 63);
++    for (machine, report) in [(&fault_reference, &left), (&fault_turbo, &right)] {
++        assert_eq!(machine.state.cr2, Some(UNMAPPED));
++        let rsp = machine.state.gpr[RSP as usize];
++        assert_eq!(get_qword(&machine.bus, rsp), 4);
++        assert_eq!(get_qword(&machine.bus, rsp + 8), CODE + 63);
++        assert_eq!(report.delivered_exceptions, 1);
++    }
++    assert_eq!(
++        right.exit,
++        PagedCpl0SetExit::Run(RunExit::Halted),
++        "the CPL3 #PF should enter the fixture handler"
++    );
++
++    // A denormal source at the cut still takes the general step and matches its interpreter
++    // result after the preceding 63 native NOPs.
++    let mut replay_reference = Machine::user(0x28b);
++    let mut replay_turbo = Machine::user(0x28b);
++    or28_prepare_scalar_cut(&mut replay_reference, CODE, &eligible, DATA);
++    or28_prepare_scalar_cut(&mut replay_turbo, CODE, &eligible, DATA);
++    for machine in [&mut replay_reference, &mut replay_turbo] {
++        machine.fp.as_mut().unwrap().sse.xmm[0][..4]
++            .copy_from_slice(&1.0f32.to_bits().to_le_bytes());
++        put(&machine.bus, DATA, &1u32.to_le_bytes());
++    }
++    let mut replay_engine = Engine::fresh(&replay_turbo, super::MemoryOrder::Relaxed);
++    let replay_left = run_reference(&mut replay_reference, 130);
++    let replay_right = run_turbo(&mut replay_turbo, replay_engine.get(), 130);
++    assert_eq!(
++        difference(
++            &replay_reference,
++            &replay_turbo,
++            &view(&replay_left),
++            &view(&replay_right)
++        ),
++        None
++    );
++    assert_eq!(replay_right.instructions_executed, 130);
++    assert_eq!(replay_engine.get().stats.retired, 129);
++    assert_eq!(replay_engine.get().stats.general_steps, 1);
++    assert_eq!(
++        &replay_turbo.fp.as_ref().unwrap().sse.xmm[0][..4],
++        &2.0f32.to_bits().to_le_bytes()
++    );
++
++    // A terminal directly after SUBSS is not the required 65th MULSS candidate.
++    let mut terminal = Asm::new(CODE);
++    for _ in 0..63 {
++        terminal.raw(&[0x90]);
++    }
++    terminal.raw(&[0xf3, 0x0f, 0x5c, 0x03]);
++    terminal.raw(&[0xeb, 0x00]); // JMP to the following instruction: a block terminator.
++    assert_eq!(
++        compile_len(CODE, &terminal.bytes, super::MemoryOrder::Relaxed, false),
++        Some(64)
++    );
++    let (terminal_report, mut terminal_engine, _) =
++        run(CODE, &terminal.bytes, super::MemoryOrder::Relaxed, 65, DATA);
++    assert_eq!(terminal_report.instructions_executed, 65);
++    assert_eq!(
++        terminal_report.exit,
++        PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++    );
++    assert_eq!(terminal_engine.get().stats.retired, 65);
++
++    // SUBSS ends on the last byte of a page and the MULSS lookahead starts on the next page.
++    let crossing_start = CODE + 0x0fbd;
++    let mut crossing_machine = Machine::user(0x28e);
++    or28_prepare_scalar_cut(&mut crossing_machine, crossing_start, &eligible, DATA);
++    let next_page = (crossing_start & !0xfff) + 0x1000;
++    assert_ne!(
++        get_qword(&crossing_machine.bus, PT_A + (next_page >> 12) * 8) & P,
++        0,
++        "MULSS lookahead page must be mapped for the crossing execution control"
++    );
++    assert_eq!(
++        compile_len(
++            crossing_start,
++            &eligible,
++            super::MemoryOrder::Relaxed,
++            false
++        ),
++        Some(64)
++    );
++    let (report, _, _) = run(
++        crossing_start,
++        &eligible,
++        super::MemoryOrder::Relaxed,
++        130,
++        DATA,
++    );
++    assert_eq!(report.instructions_executed, 130);
++}
++
++#[test]
++fn object_remover_scalar_boundary_recompiles_after_smc_changes_the_peeked_successor() {
++    const PATCH: u64 = CODE;
++    // `mov rsi, imm64` (10 bytes), `mov byte [rsi], imm8` (3), then `jmp +0` (2).
++    const TARGET: u64 = PATCH + 15;
++    const MULSS_OPCODE: u64 = TARGET + 69;
++
++    let mut patch = Asm::new(PATCH);
++    patch.mov_imm(RSI, MULSS_OPCODE);
++    patch.raw(&[0xc6, 0x06, 0x58]); // SMC changes only the 65th instruction: MULSS -> ADDSS.
++    patch.raw(&[0xeb, 0x00]); // JMP +0 lands directly on TARGET.
++    assert_eq!(patch.pc(), TARGET);
++    let patch = patch.bytes;
++
++    let mut target = vec![0x90; 63];
++    target.extend_from_slice(&[0xf3, 0x0f, 0x5c, 0x03]); // SUBSS xmm0,[rbx]
++    target.extend_from_slice(&[0xf3, 0x0f, 0x59, 0xc1]); // MULSS xmm0,xmm1 (instruction 65)
++    target.extend_from_slice(&[0xeb, 0x00]); // JMP +0 after the arithmetic pair.
++    target.resize(target.len() + 128, 0x90);
++
++    let prepare = |machine: &mut Machine| {
++        machine.code(PATCH, &patch);
++        machine.code(TARGET, &target);
++        machine.sse(0x28c);
++        machine.fp_sse_declared = true;
++        machine.state.rip = TARGET;
++        machine.state.gpr[RBX as usize] = DATA;
++        machine.state.gpr[RSP as usize] = STACK_TOP;
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = [0xa5; 16];
++        fp.sse.xmm[0][..4].copy_from_slice(&0.5f32.to_bits().to_le_bytes());
++        fp.sse.xmm[1] = [0x5a; 16];
++        fp.sse.xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
++        put(&machine.bus, DATA, &0.5f32.to_bits().to_le_bytes());
++    };
++
++    let mut reference = Machine::user(0x28c);
++    let mut turbo = Machine::user(0x28c);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++
++    // The first full prefix sees SUBSS at 64 and a supported MULSS peek at 65, so it emits 63.
++    let left = run_reference(&mut reference, 66);
++    let right = run_turbo(&mut turbo, engine.get(), 66);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 66);
++    let entry = engine.get().lookup_index(TARGET).unwrap();
++    assert_eq!(engine.get().lookup_page[entry].block_len(), 63);
++    carry(&mut reference, &left);
++    carry(&mut turbo, &right);
++
++    // Execute the three-instruction guest patch. Its write invalidates the code page;
++    // JMP +0 transfers back to TARGET while the same TurboEngine and cache remain in use.
++    for machine in [&mut reference, &mut turbo] {
++        machine.state.rip = PATCH;
++    }
++    let left = run_reference(&mut reference, 3);
++    let right = run_turbo(&mut turbo, engine.get(), 3);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(right.instructions_executed, 3);
++    assert_eq!(get_qword(&turbo.bus, MULSS_OPCODE) as u8, 0x58);
++    assert_eq!(
++        engine.get().lookup_index(TARGET),
++        None,
++        "SMC invalidated the page"
++    );
++    carry(&mut reference, &left);
++    carry(&mut turbo, &right);
++
++    // Re-enter with the original FP inputs. ADDSS is not a candidate successor,
++    // so the recompiled first prefix keeps all 64 instructions.
++    for machine in [&mut reference, &mut turbo] {
++        machine.state.rip = TARGET;
++        machine.state.gpr[RBX as usize] = DATA;
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = [0xa5; 16];
++        fp.sse.xmm[0][..4].copy_from_slice(&0.5f32.to_bits().to_le_bytes());
++        fp.sse.xmm[1] = [0x5a; 16];
++        fp.sse.xmm[1][..4].copy_from_slice(&2.0f32.to_le_bytes());
++    }
++    let left = run_reference(&mut reference, 66);
++    let right = run_turbo(&mut turbo, engine.get(), 66);
++    assert_eq!(
++        difference(&reference, &turbo, &view(&left), &view(&right)),
++        None
++    );
++    let entry = engine.get().lookup_index(TARGET).unwrap();
++    assert_eq!(engine.get().lookup_page[entry].block_len(), 64);
++    assert_eq!(
++        &turbo.fp.as_ref().unwrap().sse.xmm[0][..4],
++        &2.0f32.to_bits().to_le_bytes()
++    );
++}

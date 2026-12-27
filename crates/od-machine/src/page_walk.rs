@@ -1626,11 +1626,12 @@ pub(crate) fn access_long64_2m_ram_vector(
     };
     let length = match &access {
         VectorRamAccess::Read(_) | VectorRamAccess::Write(_) => 16,
-        VectorRamAccess::Write256(_) => {
-            debug_assert_eq!(address.get() & 31, 0);
-            debug_assert!((address.get() & 0xfff) + 32 <= 0x1000);
-            32
-        }
+        VectorRamAccess::Write256(_) => 32,
+    };
+    let write_source = match &access {
+        VectorRamAccess::Write(source) => Some(&source[..]),
+        VectorRamAccess::Write256(source) => Some(&source[..]),
+        VectorRamAccess::Read(_) => None,
     };
     let first = (4096 - (address.get() as usize & 0xfff)).min(length);
     let mut spans = [None, None];
@@ -1697,7 +1698,8 @@ pub(crate) fn access_long64_2m_ram_vector(
             }
             *destination = bytes;
         }
-        VectorRamAccess::Write(source) => {
+        VectorRamAccess::Write(_) | VectorRamAccess::Write256(_) => {
+            let source = write_source.expect("vector write source was captured");
             for (translation, _, _) in spans.iter().flatten() {
                 commit_leaf_dirty(
                     memory,
@@ -1740,50 +1742,6 @@ pub(crate) fn access_long64_2m_ram_vector(
                         source,
                     })?;
             }
-        }
-        VectorRamAccess::Write256(source) => {
-            for (translation, _, _) in spans.iter().flatten() {
-                commit_leaf_dirty(
-                    memory,
-                    &mut compare_replace_table_entry,
-                    committed_write,
-                    translation.leaf_level,
-                    translation.leaf_address,
-                    translation.leaf_value,
-                )?;
-            }
-            for (translation, _, region) in spans.iter().flatten() {
-                if *region != MemoryRegionKind::Ram {
-                    continue;
-                }
-                let physical = translation.physical;
-                let generation = memory.code_page_generation(physical).map_err(|source| {
-                    TrackedAccessError::OperandPhysical {
-                        address: physical,
-                        source,
-                    }
-                })?;
-                if generation.checked_add(1).is_none() {
-                    return Err(TrackedAccessError::OperandPhysical {
-                        address: physical,
-                        source: MemoryAccessError::CodeGenerationExhausted,
-                    });
-                }
-            }
-            debug_assert!(
-                spans[1].is_none(),
-                "aligned 32-byte store stays in one page"
-            );
-            let Some((translation, _, _)) = &spans[0] else {
-                unreachable!("non-empty vector store has a validated page span")
-            };
-            let physical = translation.physical;
-            memory
-                .store_bytes(physical, source, &mut *committed_write)
-                .map_err(|source| TrackedAccessError::OperandPhysical {
-                    address: physical,
-                    source,
-                })?;
         }
     }
     Ok(())

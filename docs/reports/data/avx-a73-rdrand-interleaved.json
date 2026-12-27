@@ -1,0 +1,45 @@
+{
+  "purpose": "Interleaved CPL3 RDRAND width, flags and capability check in Debian on four vCPUs. No random values recorded. No timing or application completion claim.",
+  "guest": "windows",
+  "quantum": 4096,
+  "budget": 20000000000,
+  "inputs_sha256": {
+    "init": "c08615324785b97d37a9a7904ff100dcc0e5403f5847eb1d34ab02a47b5c7a0c",
+    "init.c": "1d1bfcbd7fed862074eddfd1a2696aa5924225246dcdfb36dd4444d6bbc0ba50",
+    "initrd.img": "5331c5848b307f1a866d216dc7a66ca15e61231a7d432d18c36b0460eecc9ba5",
+    "esp.raw": "b766230d0bfc72d905afd7ddf93e4cbda0483f37dc4295edb306e5c00124a6cb",
+    "seed.nv": "1ad84f37cf111b5f8d8a2a8413a1a2d6fc1f858542c12b9f14125679ab5b457b",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "avx-a73-prepare-rdrand.py.txt": "616829a83f5c061ddbcfcf13871a045006debfaac1afa0c4df885ab52eaa2938",
+    "avx-a73-rdrand.c.txt": "57be487cbc551cfefc7fab93f11f2d786fa1dda5b0343454ea98c7d46da56fbb",
+    "avx-a73-rdrand-k.patch": "e3c030e8930723b6f51bca6f17e3ef05f961738e0311c47857e9e7b13bbbf367",
+    "avx-a73-rdrand-host.patch": "2cc984a4c6e84b2fe2821a2cb5865dff006fd53acf6fad5c18e3c39fb537e277"
+  },
+  "runs": [
+    {
+      "build": "Kh",
+      "runner_sha256": "d318df7526fd50f9916c164be31aea50710578d304ddf782be34c94780822616",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3297256874,
+      "cpl3_retired": [
+        797,
+        771,
+        771,
+        862
+      ],
+      "com1_sha256": "eb9ba207b1552d5d2a9734c90bd09b8ff67afbd010893553377f33f0b51593db",
+      "records": [
+        "OD-AVX RDRAND CPU=0x00000000 ACTUAL=0x00000000 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000001 ACTUAL=0x00000001 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000002 ACTUAL=0x00000002 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000003 ACTUAL=0x00000003 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND RESULT PASS"
+      ]
+    }
+  ]
+}

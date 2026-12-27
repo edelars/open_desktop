@@ -1,0 +1,298 @@
+{
+  "purpose": "CPL3 RDRAND width, flags and capability check in Debian on four vCPUs. No random values recorded. No timing or application completion claim.",
+  "guest": "windows",
+  "quantum": 65536,
+  "budget": 20000000000,
+  "inputs_sha256": {
+    "init": "c08615324785b97d37a9a7904ff100dcc0e5403f5847eb1d34ab02a47b5c7a0c",
+    "init.c": "1d1bfcbd7fed862074eddfd1a2696aa5924225246dcdfb36dd4444d6bbc0ba50",
+    "initrd.img": "5331c5848b307f1a866d216dc7a66ca15e61231a7d432d18c36b0460eecc9ba5",
+    "esp.raw": "b766230d0bfc72d905afd7ddf93e4cbda0483f37dc4295edb306e5c00124a6cb",
+    "seed.nv": "1ad84f37cf111b5f8d8a2a8413a1a2d6fc1f858542c12b9f14125679ab5b457b",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "avx-a73-prepare-rdrand.py.txt": "616829a83f5c061ddbcfcf13871a045006debfaac1afa0c4df885ab52eaa2938",
+    "avx-a73-rdrand.c.txt": "57be487cbc551cfefc7fab93f11f2d786fa1dda5b0343454ea98c7d46da56fbb",
+    "avx-a73-rdrand-k.patch": "e3c030e8930723b6f51bca6f17e3ef05f961738e0311c47857e9e7b13bbbf367"
+  },
+  "runs": [
+    {
+      "build": "J",
+      "runner_sha256": "dbbce7f1b68d9a9416c508ddb584824a1455bd19a2c300a458cadb250bfc2121",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3392137588,
+      "cpl3_retired": [
+        718,
+        764,
+        692,
+        711
+      ],
+      "com1_sha256": "2050188de56f00eb17ae379028853e5acb49ae4140906fe1d6367998357756ae",
+      "records": [
+        "OD-AVX RDRAND CPU=0x00000000 ACTUAL=0x00000000 C1C=0x3ED83203 MASK=0x06007DFF SKIP",
+        "OD-AVX RDRAND CPU=0x00000001 ACTUAL=0x00000001 C1C=0x3ED83203 MASK=0x06007DFF SKIP",
+        "OD-AVX RDRAND CPU=0x00000002 ACTUAL=0x00000002 C1C=0x3ED83203 MASK=0x06007DFF SKIP",
+        "OD-AVX RDRAND CPU=0x00000003 ACTUAL=0x00000003 C1C=0x3ED83203 MASK=0x06007DFF SKIP",
+        "OD-AVX RDRAND RESULT SKIP"
+      ],
+      "sidecar_sha256": "50c0bdec57b42c57db0a082a125c161c555d7aa15e38974ca5d309fe6dba3e9b",
+      "capture": {
+        "candidate_count": 3,
+        "capture_status": "not_observed",
+        "diagnostic_only": true,
+        "elf_sha256": "c08615324785b97d37a9a7904ff100dcc0e5403f5847eb1d34ab02a47b5c7a0c",
+        "load_bias": "0x0",
+        "load_bias_status": "explicit_bias_no_candidate_match",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "counters": [
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 0
+        }
+      ],
+      "overflowed": false
+    },
+    {
+      "build": "K",
+      "runner_sha256": "27a1d75dbb30d99c6c83acb5a3ef3b52774e9968f922ce2efb27f35b9e466daf",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "retired": 3282684070,
+      "cpl3_retired": [
+        869,
+        771,
+        771,
+        790
+      ],
+      "com1_sha256": "d0ea9cda2912ff0e57fb9ce0899d1318ec8822f7c4bd12c68aaa8a075a20bd11",
+      "records": [
+        "OD-AVX RDRAND CPU=0x00000000 ACTUAL=0x00000000 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000001 ACTUAL=0x00000001 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000002 ACTUAL=0x00000002 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND CPU=0x00000003 ACTUAL=0x00000003 C1C=0x7ED83203 MASK=0x06007FFF PASS",
+        "OD-AVX RDRAND RESULT PASS"
+      ],
+      "sidecar_sha256": "293101869a1ccd88d548120afafa34110d7113e5c8eacf2ac6f4701f6f0c68d3",
+      "capture": {
+        "candidate_count": 3,
+        "capture_status": "captured",
+        "diagnostic_only": true,
+        "elf_sha256": "c08615324785b97d37a9a7904ff100dcc0e5403f5847eb1d34ab02a47b5c7a0c",
+        "load_bias": "0x0",
+        "load_bias_status": "runtime_bytes_verified",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "counters": [
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 0,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 1,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r10w",
+          "elf_vaddr": "0x38001713",
+          "expected_bytes": "66410fc7f2",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r11d",
+          "elf_vaddr": "0x38001773",
+          "expected_bytes": "410fc7f3",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        },
+        {
+          "vcpu": 3,
+          "form_tag": "rdrand-r12",
+          "elf_vaddr": "0x380017d3",
+          "expected_bytes": "490fc7f4",
+          "native_retired": 0,
+          "slow_step_retired": 1
+        }
+      ],
+      "overflowed": false
+    }
+  ]
+}

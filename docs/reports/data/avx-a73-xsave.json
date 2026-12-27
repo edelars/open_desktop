@@ -1,0 +1,118 @@
+{
+  "purpose": "Functional check of standard XSAVE and XRSTOR in a four-vCPU Debian guest. No timing measurement.",
+  "inputs_sha256": {
+    "init.c": "a093c98c0c03e1967677dca34ca313ed94d043b9ab09fe0c21e21e77af41ef0b",
+    "init": "a10bcf36b3ef6578e8511d224b41a3ed8d84a845e696ddd231928ccb4330cee1",
+    "initrd.img": "c4a5013b280f9f8c7c2654578f572b1b2b194006c2c17eea10df1e37ddf42544",
+    "esp.raw": "fc68244f507de1e8fc8e52fa5bd239c728eea1514a86ef22451fefaf65026b68",
+    "seed.nv": "46a3d5f370ff6b60eb964f8068298aaa13de5020fadacc5a2dd3cf4902760a02",
+    "prepare.py": "3802646fdc025f3371eb4ae7ea24665799cfef745bda7daee6d538b6e1ac2d6e",
+    "firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "avx-a73-xsave.c.txt": "3b1788abc2e206b590a6662c018d4d3b37b28a278194f4d2a0f96a784d32a506"
+  },
+  "runs": [
+    {
+      "build": "G",
+      "runner_sha256": "492a5898ad30ae9015d05073c4ab6c0beec35bb7865ee7e6f3ac5988b32fd311",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "retired": 3546859588,
+      "cpl3_retired_by_vcpu": [
+        4721,
+        3049,
+        3049,
+        3255
+      ],
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "com1_sha256": "467bed0e6449ed97cadb42ad214dec20a2148c0dcb614dfa7fdf5a5904e1dc40",
+      "records": [
+        "OD-AVX CPUID.MAX=0x0000000D",
+        "OD-AVX CPUID.1.ECX=0x3ED83203",
+        "OD-AVX CPUID.7.0.EBX=0x20000108",
+        "OD-AVX CPUID.7.1.EAX=0x00000000",
+        "OD-AVX CPUID.D.0.EAX=0x00000007",
+        "OD-AVX CPUID.D.0.EBX=0x00000340",
+        "OD-AVX CPUID.D.0.ECX=0x00000340",
+        "OD-AVX XGETBV.0=0x0000000000000007",
+        "OD-AVX FEATURE-CHECK PASS",
+        "OD-AVX XSAVE CPU=0x00000000 ACTUAL=0x00000000 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x000003F0 FAIL",
+        "OD-AVX XSAVE CPU=0x00000001 ACTUAL=0x00000001 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x000003F0 FAIL",
+        "OD-AVX XSAVE CPU=0x00000002 ACTUAL=0x00000002 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x000003F0 FAIL",
+        "OD-AVX XSAVE CPU=0x00000003 ACTUAL=0x00000003 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x000003F0 FAIL",
+        "OD-AVX MOVBE SELFTEST PASS",
+        "OD-AVX RESULT FAIL"
+      ]
+    },
+    {
+      "build": "H",
+      "runner_sha256": "d8848ffc2e10c3adaaa7518f80404d2d0d59b5a8c4598262691e367b6adcf1f1",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "retired": 3311403864,
+      "cpl3_retired_by_vcpu": [
+        14134,
+        14134,
+        14134,
+        16014
+      ],
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "com1_sha256": "cc1fb1e3033fd8e232834d522a6357b71d6a011dba629c9fdfb54d68c210dff0",
+      "records": [
+        "OD-AVX CPUID.MAX=0x0000000D",
+        "OD-AVX CPUID.1.ECX=0x3ED83203",
+        "OD-AVX CPUID.7.0.EBX=0x20000108",
+        "OD-AVX CPUID.7.1.EAX=0x00000000",
+        "OD-AVX CPUID.D.0.EAX=0x00000007",
+        "OD-AVX CPUID.D.0.EBX=0x00000340",
+        "OD-AVX CPUID.D.0.ECX=0x00000340",
+        "OD-AVX XGETBV.0=0x0000000000000007",
+        "OD-AVX FEATURE-CHECK PASS",
+        "OD-AVX XSAVE CPU=0x00000000 ACTUAL=0x00000000 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000001 ACTUAL=0x00000001 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000002 ACTUAL=0x00000002 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000003 ACTUAL=0x00000003 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX MOVBE SELFTEST PASS",
+        "OD-AVX RESULT PASS"
+      ]
+    },
+    {
+      "build": "I",
+      "runner_sha256": "2eb67dfa4f147bac23ca4f5342384b62c6fe39163403e2f1c68d2670b464193e",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "retired": 3416361847,
+      "cpl3_retired_by_vcpu": [
+        15806,
+        14134,
+        14134,
+        14342
+      ],
+      "status": "completed",
+      "stop_reason": "Shutdown",
+      "com1_sha256": "0bea23c2f01e8277a2ea14e5f086839bef432fabbb1eaa1a8cc1f441e40508fb",
+      "records": [
+        "OD-AVX CPUID.MAX=0x0000000D",
+        "OD-AVX CPUID.1.ECX=0x3ED83203",
+        "OD-AVX CPUID.7.0.EBX=0x20000108",
+        "OD-AVX CPUID.7.1.EAX=0x00000000",
+        "OD-AVX CPUID.D.0.EAX=0x00000007",
+        "OD-AVX CPUID.D.0.EBX=0x00000340",
+        "OD-AVX CPUID.D.0.ECX=0x00000340",
+        "OD-AVX XGETBV.0=0x0000000000000007",
+        "OD-AVX FEATURE-CHECK PASS",
+        "OD-AVX XSAVE CPU=0x00000000 ACTUAL=0x00000000 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000001 ACTUAL=0x00000001 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000002 ACTUAL=0x00000002 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX XSAVE CPU=0x00000003 ACTUAL=0x00000003 D0_EBX=0x00000340 D0_ECX=0x00000340 XCR0=0x0000000000000007 ERR=0x00000000 PASS",
+        "OD-AVX MOVBE SELFTEST PASS",
+        "OD-AVX RESULT PASS"
+      ]
+    }
+  ]
+}

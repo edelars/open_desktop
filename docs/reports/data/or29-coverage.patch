@@ -1,0 +1,67 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -31479,6 +31479,64 @@
+ }
+ 
+ #[test]
++#[ignore = "counts emitted STP Q instructions in the local OR29 prototype"]
++fn or29_count_pair_stores() {
++    use od_jit::arm64::a64;
++
++    for mxcsr in [0x1f80, 0x9fc0] {
++        let iters = 2;
++        let (mut machine, end_rip) = or29_machine(iters, mxcsr);
++        let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++        let budget = iters * OR29_INSTRUCTIONS_PER_ITERATION;
++        let report = run_turbo(&mut machine, engine.get(), budget);
++        assert_eq!(
++            report.exit,
++            PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++        );
++        assert_eq!(report.instructions_executed, budget);
++        assert_eq!(machine.state.rip, end_rip);
++        assert_eq!(engine.get().stats.general_steps, 0);
++        assert_eq!(engine.get().stats.compiled_blocks, 6);
++
++        let (arena_base, stubs_end, used) = {
++            let turbo = engine.get();
++            (turbo.arena.base, turbo.stubs_end, turbo.arena.used)
++        };
++        let code_bytes = used - stubs_end;
++        assert_eq!(code_bytes % std::mem::size_of::<u32>(), 0);
++        // SAFETY: the live executable arena owns this initialized range, from the end of its
++        // immutable stubs through `used`; the engine remains alive for the complete read.
++        let words = unsafe {
++            std::slice::from_raw_parts(
++                (arena_base + stubs_end) as *const u32,
++                code_bytes / std::mem::size_of::<u32>(),
++            )
++        };
++        let mut xmm_pairs = Vec::new();
++        for xmm in 0u8..15 {
++            let expected = a64::stp_q(
++                16 + u32::from(xmm),
++                17 + u32::from(xmm),
++                16,
++                16 * i32::from(xmm),
++            );
++            xmm_pairs.extend(
++                std::iter::repeat(xmm).take(words.iter().filter(|&&word| word == expected).count()),
++            );
++        }
++        println!(
++            "pairs={} xmm={}",
++            xmm_pairs.len(),
++            xmm_pairs
++                .iter()
++                .map(|xmm| format!("{xmm}-{}", xmm + 1))
++                .collect::<Vec<_>>()
++                .join(",")
++        );
++    }
++}
++
++#[test]
+ fn bg58_register_gate_reuse_matches_general() {
+     // Copy establishes a dirty home; aliases, arithmetic and the HLT exit must retain it.
+     let code = [

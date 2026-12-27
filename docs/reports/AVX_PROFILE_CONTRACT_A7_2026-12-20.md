@@ -1,6 +1,16 @@
 # A7.1 in-progress AVX profile inventory (2026-12-20)
 
-Status: in-progress exact-form inventory; no CPUID values changed. The AVX2
+The [26 December follow-up](#a72e-20261226) records changes since the
+original worksheet, including the status of the AVX2-only forms in
+Tables 14-19 and 14-20.
+The [A7.3 audit](#a73-state-and-addressing) covers additional Long64
+address forms and the state a guest can observe before enabling AVX.
+See the [27 December checkpoint](#admission-evidence-on-27-december)
+for the current scope, measured paths and remaining acceptance criteria.
+The [Windows development build](#windows-development-build) describes
+the subsequent CPUID change and the boundaries of manual testing.
+
+The original inventory of 20 December made no CPUID changes. The AVX2
 promoted/VEX-only families, AVX-base Tables 14-1 through 14-7, and
 AVX-VNNI/INT8/INT16 forms are inventoried with encoding worksheets. A7.1 is
 not complete until every advertised AVX-base form's opcode/prefix, reserved
@@ -60,15 +70,15 @@ and test evidence; any row marked partial or unverified remains a profile gate.
 | SDM table and exact forms | Shared encoding and dependency envelope | Current local route / tests | Status |
 | --- | --- | --- | --- |
 | **14-1 packed/scalar moves and unpack:** `VMOVUPS`, `VMOVSS`, `VMOVUPD`, `VMOVSD`, `VMOVLPS/LPD`, `VMOVHPS/HPD`, `VMOVLHPS`, `VMOVHLPS`, `VMOVDDUP`, `VMOVSLDUP`, `VUNPCKLPS/LPD`, `VUNPCKHPS/HPD`, `VMOVAPS`, `VMOVSHDUP`, `VMOVAPD` | AVX + XCR0 SSE/YMM, `0F` map with opcode/prefix from each legacy mnemonic. Scalar and partial-lane moves are VEX.128 only; packed entries marked yes in both columns have L=0/1. Load/store direction and vvvv-reserved vs merge/source roles are per Vol.2 form. | `VexMove128/Reg/Scalar/ScalarStore`; tests cover representative VMOVDQU, MOVNTDQ, scalar moves, not every listed form. | Partial; lane merge, alignment, register/memory, reserved-vvvv and width cases remain per-form work. |
-| **14-2 packed arithmetic, vector:** `VSQRTPS/PD`, `VRSQRTPS`, `VRCPPS`, `VADDPS/PD`, `VSUBPS/PD`, `VMULPS/PD`, `VDIVPS/PD`, `VCVTPS2PD`, `VCVTPD2PS`, `VCVTDQ2PS`, `VCVTPS2DQ`, `VCVTTPS2DQ`, `VCVTTPD2DQ`, `VCVTPD2DQ`, `VCVTDQ2PD`, `VMINPS/PD`, `VMAXPS/PD`, `VHADDPS/PD`, `VHSUBPS/PD`, `VCMPPS/PD`, `VADDSUBPS/PD`, `VDPPS`, `VROUNDPS/PD` | AVX + XCR0. Most packed arithmetic forms have VEX.128/256; map/pp selects opcode types, ModRM.reg is destination and ModRM.r/m is source2; three-source forms use vvvv=src1. Packed unary sqrt/reciprocal forms reserve vvvv; scalar reciprocal forms use vvvv as merge source. Compare/DP/round forms carry imm8; 0F3A is used by imm forms. Per-form SDM Vol.2 entry controls exact pp/W/L and scalar-size conversions. | `VexFpArith` and `VexFpMisc` + `step_vex_fp`; ROUND, VHADD/VHSUB, packed and scalar reciprocal forms have named direct tests. | Partial; packed and scalar VRCP/Rsqrt forms have direct coverage; VADDSUBPS/PD and VDPPS routes remain open. No claim that all arithmetic/exception encodings are covered. |
-| **14-5 scalar arithmetic and conversions:** `VCVTSI2SS/SD`, `VCVTTSS/SD2SI`, `VCVTSS/SD2SI`, `VUCOMISS/SD`, `VRSQRTSS`, `VRCPSS`, `VCOMISS/SD`, `VADDSS/SD`, `VSUBSS/SD`, `VMULSS/SD`, `VDIVSS/SD`, `VSQRTSS/SD`, `VCVTSS2SD`, `VCVTSD2SS`, `VMINSS/SD`, `VMAXSS/SD` | AVX + XCR0, VEX scalar. Opcode map/prefix chooses SS/SD; scalar L may be LIG; vvvv is merge/source for vector destinations and reserved for GPR/flags outputs; GPR conversion variants change ModRM direction and W sizing. | `VexCvtFromInt`, `VexCvtToInt`, `VexFpArith`, `VexMoveScalar`; selected directed tests. | Partial; VCVTSI2SS/SD, VCVTSS2SD/VCVTSD2SS, and VRCPSS/VRSQRTSS now have directed coverage. Other Table 14-5 forms still need row-level validation. |
+| **14-2 packed arithmetic, vector:** `VSQRTPS/PD`, `VRSQRTPS`, `VRCPPS`, `VADDPS/PD`, `VSUBPS/PD`, `VMULPS/PD`, `VDIVPS/PD`, `VCVTPS2PD`, `VCVTPD2PS`, `VCVTDQ2PS`, `VCVTPS2DQ`, `VCVTTPS2DQ`, `VCVTTPD2DQ`, `VCVTPD2DQ`, `VCVTDQ2PD`, `VMINPS/PD`, `VMAXPS/PD`, `VHADDPS/PD`, `VHSUBPS/PD`, `VCMPPS/PD`, `VADDSUBPS/PD`, `VDPPS`, `VROUNDPS/PD` | AVX + XCR0. Most packed arithmetic forms have VEX.128/256; map/pp selects opcode types, ModRM.reg is destination and ModRM.r/m is source2; three-source forms use vvvv=src1. Packed unary sqrt/reciprocal forms reserve vvvv; scalar reciprocal forms use vvvv as merge source. Compare/DP/round forms carry imm8; 0F3A is used by imm forms. Per-form SDM Vol.2 entry controls exact pp/W/L and scalar-size conversions. | `VexFpArith` and `VexFpMisc` + `step_vex_fp`; ROUND, VHADD/VHSUB, packed and scalar reciprocal forms have named direct tests. | See [A7.3 arithmetic](#basic-avx-arithmetic), [VADDSUB and VDPPS](#packed-alternating-arithmetic-and-floating-point-dot-products) and the per-form worksheets below. |
+| **14-5 scalar arithmetic and conversions:** `VCVTSI2SS/SD`, `VCVTTSS/SD2SI`, `VCVTSS/SD2SI`, `VUCOMISS/SD`, `VRSQRTSS`, `VRCPSS`, `VCOMISS/SD`, `VADDSS/SD`, `VSUBSS/SD`, `VMULSS/SD`, `VDIVSS/SD`, `VSQRTSS/SD`, `VCVTSS2SD`, `VCVTSD2SS`, `VMINSS/SD`, `VMAXSS/SD` | AVX + XCR0, VEX scalar. Opcode map/prefix chooses SS/SD; scalar L may be LIG; vvvv is merge/source for vector destinations and reserved for GPR/flags outputs; GPR conversion variants change ModRM direction and W sizing. | `VexCvtFromInt`, `VexCvtToInt`, `VexFpArith`, `VexMoveScalar`; selected directed tests. | See [A7.3 arithmetic](#basic-avx-arithmetic) and the per-form scalar worksheet. The new arithmetic checks use L=0 for scalar forms. |
 | **14-3 packed moves and data processing:** `VMOVAPS/APD/DQA`, `VMOVUPS/UPD/DQU`, `VMOVMSKPS/PD`, `VLDDQU`, `VMOVNTPS/PD/DQ`, `VMOVSHDUP/SLDUP/DDUP`, `VUNPCKHPD/HPS/LPD/LPS`, `VBLENDPS/PD`, `VSHUFPD/PS`, `VBLENDVPS/PD`, `VPTEST`, `VXORPS/PD`, `VORPS/PD`, `VANDNPD/NPS`, `VANDPD/PS` | AVX + XCR0; Table14-3 gives VEX.128/256 for these packed forms. `VPTEST` writes flags; blends use immediate or extra mask source as specified; normal logical forms use destination/vvvv/rm. Aligned vs unaligned/non-temporal memory rules are separate per opcode. | `VexMove128/Reg`, `VexLogicPermute`, `VexCross` and common move/logic steps; bitwise logic and both immediate/variable blend families have direct tests. | Partial; `VLDDQU` and remaining move/data-processing forms still need exact route/test verification. |
 | **14-3 with Table14-18 AVX2-width exception:** `VMOVNTDQA` | VEX.128 is AVX-owned; VEX.256 is AVX2-owned. Non-temporal aligned memory form; exact opcode and vvvv reserved value from the Vol.2 entry. | `VexMove128` aligned-load route; `vex_movntdqa_loads_exact_aligned_width_and_faults_before_commit` proves exact L0/L1 lane reads, alignment, second-lane fault, high destination and XCR0 gate. | Direct interpreter evidence exists for both widths; no feature-bit or performance claim follows. |
 | **14-4/14-6 AVX new forms:** `VBROADCASTF128`, `VBROADCASTSD`, `VBROADCASTSS` memory-source forms, `VMASKMOVPS/PD` load and store, `VEXTRACTF128`, `VINSERTF128`, `VPERMILPD` register and imm8 forms, `VPERMILPS` register and imm8 forms, `VPERM2F128`, `VTESTPS/PD`, `VZEROALL`, `VZEROUPPER` | AVX + XCR0; broadcast rows here are memory-source forms (XMM-register broadcast forms are AVX2). `VBROADCASTF128` is `66.0F38 1A`, `VBROADCASTSD` `66.0F38 19`, `VBROADCASTSS` `66.0F38 18`; `VINSERTF128`/`VEXTRACTF128` are `66.0F3A 18/19 /r ib`; `VPERM2F128` is `66.0F3A 06 /r ib`; `VPERMILPS/PD` register-control forms are `66.0F38 0C/0D /r`, immediate forms are `66.0F3A 04/05 /r ib`. Widths are as explicitly listed (mostly VEX.256; masked move and VPERMIL/VTEST include VEX.128). Immediate forms add imm8; VEX.vvvv is reserved for broadcasts/extract/zero and source-bearing for permutes/mask moves. Memory destinations occur for extracts and masked stores. | `VexCross`, `VexZeroUpper`, and handlers; tests cover selected broadcasts, permutes, extract/insert and zeroing. No mask-move route confirmed. | Partial; masked memory suppression/fault behavior and flags/operand restrictions remain open. |
 | **14-5 SSE/SSE2 VEX.128 integer forms:** `VPAND/PANDN/POR/PXOR`, `VPCMPEQB/W/D`, `VPCMPGTB/W/D`, `VPADDQ`, `VPSUBQ`, `VPMADDWD`, `VPAVGB/W`, `VPMULUDQ`, `VPMULLW`, `VPMULHUW/HW`, `VPSUBSW`, `VPADDSW`, `VPSADBW`, `VPADDUSB/USW`, `VPADDSB`, `VPSUBUSB/USW/SB`, `VPMINUB/SW`, `VPMAXUB/SW`, `VPADDB/W/D/Q`, `VPSUBB/W/D/Q`, immediate and variable `VPSLLW/D/Q`, `VPSRLW/D/Q`, `VPSRAW/D`, `VPSLLDQ`, `VPSRLDQ` | AVX state. L=0 is AVX; valid L=1 forms are AVX2-owned. Most use 0F/66, ModRM.reg destination, vvvv src1 and ModRM.r/m src2. Immediate shifts instead encode destination in VEX.vvvv and use ModRM.reg as opcode extension; variable shifts use NDS and an XMM/m128 count. | `VexSse2Int`/`step_vex_sse2_int` contains a partial kind filter. The six integer compare forms have direct real-byte L=0/1 execution/fault coverage in `a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically`; other listed rows remain unevenly covered. | Partial; unimplemented VEX.128 rows keep the AVX base profile uncertified. |
 | **14-5 SSSE3 VEX forms:** `VPHADDW/D/SW`, `VPHSUBW/D/SW`, `VPMULHRSW`, `VPSIGNB/W/D`, `VPABSB/W/D`, `VPALIGNR`, `VPSHUFB`, `VPMADDUBSW` | AVX + XCR0; historical SSSE3 mnemonic family does not add a CPUID.1 ECX[9] prerequisite to these VEX forms. `VPHADDW/D/SW`, `VPHSUBW/D/SW`, `VPSHUFB`, `VPALIGNR`, `VPMADDUBSW`, `VPSIGNB/W/D` and `VPABSB/W/D` have L=0 AVX and L=1 AVX2 forms. Most are map 0F38/pp=66, with immediate `VPALIGNR` using 0F3A. Operand source roles/reserved vvvv are per form. | `VexCross` includes PABS; the NDS integer route includes the listed forms. Direct L1 evidence for VPHADD, VPHSUB, VPSHUFB, VPALIGNR, VPMADDUBSW, VPSIGN and PABS is in their named `a7_2e_*` tests, including `a7_2e_vpabs_byte_word_dword_widths_memory_and_gates`; the PABS matrix also closes the previously missing L0 VPABSW case. | Partial; no global AVX VEX-base completeness. |
 | **14-5 SSE4.1 VEX.128 forms:** `VDPPD`, `VPHMINPOSUW`, `VMPSADBW`, `VPMAXSB/SD/UD/UW`, `VPMINSB/SD/UD/UW`, `VPMOVSXBW/BD/BQ/WD/WQ/DQ`, `VPMOVZXBW/BD/BQ/WD/WQ/DQ`, `VPMULDQ`, `VPMULLD`, `VROUNDSS/SD` | AVX + XCR0; historical SSE4.1 mnemonic family does not add CPUID.1 ECX[19] to these VEX forms. VEX.128 only in Table14-5. Opcode maps include 0F38/0F3A; widening sources are narrower than destinations; scalar round is LIG (recommended L=0); opcode-specific pp/W and vvvv are per Vol.2 entry. | VEX `VPMOVSXBD`, `VPMOVSXDQ`, `VPMULLD`, `VPMULDQ` are decoded by `VexAvx2` kind handling with L=0 accepted; a directed `VPMOVSXBD m32` test exercises a VEX.128 form. Other VEX.128 routes remain incomplete. | Partial/unverified; legacy SSE4.1 routes do not establish all VEX implementation. |
-| **14-5 SSE4.2 VEX.128 forms:** `VPCMPGTQ`, `PCMPESTRI/M`, `PCMPISTRI/M` | AVX + XCR0; historical SSE4.2 mnemonic family does not add a CPUID.1 ECX[20] prerequisite to these VEX forms. VEX.128 only. Vector compare uses two vector sources; string forms have imm8 and GPR/index outputs; individual Vol.2 entries define reserved fields and memory widths. | No VEX decoder route confirmed for these forms; legacy string/compare paths exist. | Unverified. |
+| **14-5 SSE4.2 VEX.128 forms:** `VPCMPGTQ`, `PCMPESTRI/M`, `PCMPISTRI/M` | AVX + XCR0; historical SSE4.2 mnemonic family does not add a CPUID.1 ECX[20] prerequisite to these VEX forms. VEX.128 only. Vector compare uses two vector sources; string forms have imm8 and GPR/index outputs; individual Vol.2 entries define reserved fields and memory widths. | No VEX decoder route confirmed for these forms; legacy string/compare paths exist. | [Qword and string comparisons](#b14-5-string-qword) have direct tests. Only the qword comparison has an AVX2 YMM form. |
 | **14-5 separate CPUID VEX forms:** `VPCLMULQDQ`, `VAESDEC/DECLAST`, `VAESENC/ENCLAST`, `VAESIMC`, `VAESKEYGENASSIST` | VEX.128 AES-round forms require AVX state + CPUID.01H:ECX[25] AES; VEX.256 VAES round forms use CPUID.07H:0:ECX[9] VAES plus AVX state. VEX.128 VPCLMULQDQ requires CPUID.01H:ECX[1] PCLMULQDQ plus AVX; VEX.256 VPCLMULQDQ uses CPUID.07H:0:ECX[10]. AESIMC/KEYGEN are VEX.128 only. | VPCLMUL returns `Operation::Evex` with VEX metadata; VAES routes to `Operation::Aes`; separate feature paths. | Separate feature contracts; must not be implied by AVX base. |
 | **14-5 POPCNT row:** legacy `POPCNT` | `CPUID.01H:ECX[23]`; GPR instruction, not AVX vector state even though listed in the promotion table. | Separate GPR route. | Excluded from AVX SIMD/XCR0 contract. |
 | **14-7 VEX.128 non-arithmetic:** `VLDMXCSR`, `VSTMXCSR`, `VMOVSS/SD`, `VCMPSS/SD`, `VMOVHPS/HPD`, `VMOVLPS/LPD`, `VMOVLHPS/HLPS`, `VMOVQ/D`, `VPACKUSWB`, `VPACKSSDW`, `VPACKSSWB`, `VPUNPCKHBW/HWD/HDQ/HQDQ`, `VPUNPCKLBW/LWD/LDQ/LQDQ`, `VPSHUFHW/LW/D`, `VPMOVMSKB`, `VMASKMOVDQU`, `VPAND/PANDN/POR/PXOR`, `VPINSRW`, `VPEXTRW`, `VPALIGNR`, `VPSHUFB`, `VEXTRACTPS`, `VINSERTPS`, `VPACKUSDW`, `VPCMPEQQ`, `VPBLENDVB/W`, `VPEXTRW/B/D/Q`, `VPINSRB/D/Q` | AVX state; historical SSSE3/SSE4.1 family names do not add their legacy CPUID bits to VEX forms unless an individual Vol. 2 entry explicitly assigns that dependency. Direction, map 0F/0F38/0F3A, immediate, vvvv reservation, GPR/memory size and L ownership differ by mnemonic. | VEX integer subset includes direct row evidence for PUNPCK/PACK, SSSE3/SSE4.1 promotions, blends and string forms; VEX MOV/FP paths and MXCSR tests are separate. Integer insertion/extraction still has open forms. | Partial overall; this task closes PUNPCK/PACK result/width/fault rows, with wrong-pp architectural #UD mapping still unresolved. |
@@ -132,15 +142,15 @@ the AVX XCR0 state contract.
 
 | Exact VEX forms | Map/opcode/pp/W/L | ModRM and vvvv contract | Local route / validation |
 | --- | --- | --- | --- |
-| `VADDPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VSUBPS/PD`; `VMULPS/PD`; `VDIVPS/PD` | `0F 58` add, `5C` sub, `59` mul, `5E` div; pp=NP for PS, `66` for PD; WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. | `VexFpArith`; tests cover selected arithmetic forms, not every pp/width/memory variant. |
-| `VADDSS/SD xmm, xmm, xmm/m32/m64`; `VSUBSS/SD`; `VMULSS/SD`; `VDIVSS/SD` | Same arithmetic opcodes as packed forms; pp=`F3` for SS, `F2` for SD; WIG; LIG (recommended L=0) | NDS: ModRM.reg=dst, vvvv=merge/src1, r/m=scalar src2. Scalar result merges upper XMM lanes from vvvv; upper YMM is zeroed. | `VexFpArith`; selected scalar arithmetic coverage only. |
-| `VSQRTPS/PD xmm/ymm, xmm/ymm/m128/m256` | `0F 51`; pp=NP (PS), `66` (PD); WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; VEX.vvvv reserved. | `VexFpArith`; selected sqrt tests only. |
-| `VSQRTSS/SD xmm, xmm, xmm/m32/m64` | `0F 51`; pp=`F3` (SS), `F2` (SD); WIG; LIG (recommended L=0) | ModRM.reg=dst, vvvv=merge source, r/m=scalar source. | `VexFpArith`; scalar merge/fault cases incomplete. |
+| `VADDPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VSUBPS/PD`; `VMULPS/PD`; `VDIVPS/PD` | `0F 58` add, `5C` sub, `59` mul, `5E` div; pp=NP for PS, `66` for PD; WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. | [A7.3 arithmetic](#basic-avx-arithmetic) checks both lengths, WIG, high registers, aliases, memory width and #PF. |
+| `VADDSS/SD xmm, xmm, xmm/m32/m64`; `VSUBSS/SD`; `VMULSS/SD`; `VDIVSS/SD` | Same arithmetic opcodes as packed forms; pp=`F3` for SS, `F2` for SD; WIG; LIG (recommended L=0) | NDS: ModRM.reg=dst, vvvv=merge/src1, r/m=scalar src2. Scalar result merges upper XMM lanes from vvvv; upper YMM is zeroed. | [A7.3 arithmetic](#basic-avx-arithmetic) checks the low result, src1 merge, upper zero and scalar memory widths at L=0. |
+| `VSQRTPS/PD xmm/ymm, xmm/ymm/m128/m256` | `0F 51`; pp=NP (PS), `66` (PD); WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; VEX.vvvv reserved. | [A7.3 arithmetic](#basic-avx-arithmetic) checks C4 and C5, unary source routing and both lengths. |
+| `VSQRTSS/SD xmm, xmm, xmm/m32/m64` | `0F 51`; pp=`F3` (SS), `F2` (SD); WIG; LIG (recommended L=0) | ModRM.reg=dst, vvvv=merge source, r/m=scalar source. | [A7.3 arithmetic](#basic-avx-arithmetic) checks the scalar result and merge, including aliased registers and m32/m64 faults. |
 | `VRCPPS xmm/ymm, xmm/ymm/m128/m256`; `VRSQRTPS` | `0F 53` reciprocal, `0F 52` reciprocal sqrt; NP; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; VEX.vvvv reserved=1111b. | `VexFpMisc`/`step_vex_fp` reuses `sse_fp::reciprocal`; `a7_2b_vex_reciprocal_packed_*` covers decode, WIG, error-bound/special values, memory width/fault and XCR0. |
 | `VRCPSS xmm, xmm, xmm/m32`; `VRSQRTSS` | `0F 53` reciprocal, `0F 52` reciprocal sqrt; `F3`; WIG; LIG | ModRM.reg=dst, vvvv=merge source, r/m=scalar m32 or XMM source. | `VexFpMisc`/`step_vex_fp` reuses `sse_fp::reciprocal`; `a7_2b_vex_reciprocal_scalar_*` covers L=0/1, WIG, live vvvv merge, exact m32/fault, high registers, special values, flags/MXCSR, and XCR0. |
-| `VMINPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VMAXPS/PD` | `0F 5D` min, `0F 5F` max; pp=NP (PS), `66` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. NaN and signed-zero semantics must match SDM. | `VexFpArith`; exact NaN/MXCSR differential coverage not established. |
-| `VMINSS/SD xmm, xmm, xmm/m32/m64`; `VMAXSS/SD` | `0F 5D` min, `0F 5F` max; pp=`F3` (SS), `F2` (SD); WIG; LIG (recommended L=0) | NDS scalar merge: ModRM.reg=dst, vvvv=src1/merge, r/m=src2. | `VexFpArith`; exact scalar NaN/MXCSR coverage not established. |
-| `VHADDPS/PD`, `VHSUBPS/PD`, `VADDSUBPS/PD` (xmm/ymm) | `0F 7C` HADD, `7D` HSUB with pp=`F2` (PS), `66` (PD); `0F D0` ADDSUB with pp=`F2` (PS), `66` (PD); WIG; L=0/1 | NDS, ModRM.reg=dst, vvvv=src1, r/m=src2. | `VHADD`/`VHSUB` now route through `VexFpArith` and have direct decode/execute, width, memory-fault, alias, MXCSR and exception-priority tests (`a7_2c_vex_horizontal_fp_*`). `VADDSUBPS/PD` still have no VEX route; legacy SSE routes are separate. |
+| `VMINPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VMAXPS/PD` | `0F 5D` min, `0F 5F` max; pp=NP (PS), `66` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. NaN and signed-zero semantics must match SDM. | [A7.3 arithmetic](#basic-avx-arithmetic) checks both zero orders, QNaN/SNaN in each operand, masked and unmasked invalid and mixed exceptions across YMM halves. |
+| `VMINSS/SD xmm, xmm, xmm/m32/m64`; `VMAXSS/SD` | `0F 5D` min, `0F 5F` max; pp=`F3` (SS), `F2` (SD); WIG; LIG (recommended L=0) | NDS scalar merge: ModRM.reg=dst, vvvv=src1/merge, r/m=src2. | [A7.3 arithmetic](#basic-avx-arithmetic) covers signed zeros, NaNs, merge and #XM without destination writeback. |
+| `VHADDPS/PD`, `VHSUBPS/PD`, `VADDSUBPS/PD` (xmm/ymm) | `0F 7C` HADD, `7D` HSUB with pp=`F2` (PS), `66` (PD); `0F D0` ADDSUB with pp=`F2` (PS), `66` (PD); WIG; L=0/1 | NDS, ModRM.reg=dst, vvvv=src1, r/m=src2. | `a7_2c_vex_horizontal_fp_*` covers VHADD and VHSUB with aliases, exact widths, MXCSR and fault priority. The [VADDSUB tests](#packed-alternating-arithmetic-and-floating-point-dot-products) cover both lengths and both element widths. |
 
 Source for this subsection: Intel SDM rev. 090 Vol. 2 entries `ADDPS/PD/SS/SD`,
 `SUBPS/PD/SS/SD`, `MULPS/PD/SS/SD`, `DIVPS/PD/SS/SD`, `SQRTPS/PD/SS/SD`,
@@ -157,12 +167,12 @@ does not certify these operations for a feature bit.
 | `VCVTPS2DQ xmm/ymm, xmm/ymm/m128/m256`; `VCVTTPS2DQ` | `66.0F 5B` (round per MXCSR), `F3.0F 5B` (truncate); WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; vvvv reserved. | `VexFpMisc`; directed rounding, signed bounds, m128/m256 widths, XCR0 order, and second-half #PF no-commit tests pass. Unmasked IE suppresses PE from either YMM half on the first #XM; this row remains partial for the full AVX contract. |
 | `VCVTPD2DQ xmm, xmm/m128`; `VCVTTPD2DQ` | `F2.0F.WIG E6` (round per MXCSR), `66.0F.WIG E6` (truncate); L=0 | Unary, ModRM.reg=dst XMM, r/m=XMM/m128 source; vvvv reserved and must encode 1111b. Result is two dwords in low 64 bits; bits 127:64 and upper YMM are zero. | `VexFpMisc`; tie rounding, truncation, upper zero, WIG, 16-byte memory width, and isolated signed lower-bound cases pass. Mixed-half unmasked IE/PE fault coverage is L=1 only. |
 | `VCVTPD2DQ xmm, ymm/m256`; `VCVTTPD2DQ` | Same pp/map/opcode as preceding row; WIG; L=1 | L selects four-double YMM/m256 source, result remains XMM with four dwords; vvvv reserved and must encode 1111b; upper YMM is zero. | `VexFpMisc`; four-lane result, 32-byte source, signed bounds/indefinite, and low/high unmasked-IE vs opposite-half PE tests pass. |
-| `VCVTDQ2PD xmm/ymm, xmm/m64/m128` | `F3.0F E6`; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m source is half-width integer vector; vvvv reserved. | `VexFpMisc`; exact narrow-source memory width needs test. |
+| `VCVTDQ2PD xmm/ymm, xmm/m64/m128` | `F3.0F E6`; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m source is half-width integer vector; vvvv reserved. | [A7.3 widening test](#basic-avx-arithmetic) covers both widths and W values, high registers, #PF and reserved vvvv. |
 | `VCVTPS2PD xmm, xmm/m64`; `VCVTPS2PD ymm, xmm/m128` | `0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 64/128 bits, destination width 128/256 bits. | `VexFpMisc`; exact-width reads, normal/subnormal/NaN behavior, DAZ/DE, upper zero and #PF atomicity now have directed coverage. |
 | `VCVTPD2PS xmm, xmm/m128`; `VCVTPD2PS xmm, ymm/m256` | `66.0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 128/256 bits, XMM destination carries 64/128 result bits and zeroes the remainder. | `VexFpMisc`; all MXCSR rounding modes, range/NaN exceptions, both source widths and #PF atomicity now have directed coverage. |
 | `VCMPPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `VEX.NDS.128/256.0F.WIG C2` (PS), `VEX.NDS.128/256.66.0F.WIG C2` (PD); L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8[4:0] selects one of 32 predicates; [7:5] reserved. Each true lane is all ones, false is zero; VEX.128 clears YMM upper state. | `VexFpMisc` + `sse_fp::compare_mask_lane`; all 32 predicates across PS/PD and L=0/1, WIG, operand order/aliases, QNaN signaling matrix, SNaN IE, m128/m256 #PF atomicity and unmasked mixed-lane IE/DE are directed. Nonzero reserved imm8[7:5] remains fail-closed Unsupported because SDM does not specify a #UD. Intel SDM rev. 090, VCMPPS/VCMPPD entries. |
 | `VCMPSS xmm, xmm, xmm/m32, imm8`; `VCMPSD xmm, xmm, xmm/m64, imm8` | `VEX.NDS.128.F3.0F.WIG C2` (SS), `VEX.NDS.128.F2.0F.WIG C2` (SD); canonical L=0; L=1 is unpredictable and rejected as Unsupported. | ModRM.reg=dst, vvvv=src1 merge, r/m=src2; imm8[4:0] selects all 32 predicates; [7:5] reserved. Low 32/64 result bits are an all-ones/zero mask; remaining XMM bits merge from src1, YMM upper is zero. Memory width is exactly m32/m64. | `VexFpMisc` + `sse_fp::compare_mask_lane`; all predicates and relation classes for SS/SD, both W encodings, NaN signaling, aliases, merge/zero, exact memory width/#PF, #XM, EFLAGS preservation and OSXSAVE/XCR0 gates are directed. High imm8 bits remain Unsupported without a synthetic #UD. |
-| `VDPPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VDPPD xmm, xmm, xmm/m128, imm8` | `66.0F3A 40` (DPPS), `66.0F3A 41` (DPPD); WIG; DPPS L=0/1, DPPD L=0 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; immediate controls multiply/add masks. | No VEX decoder route in current matcher. |
+| `VDPPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VDPPD xmm, xmm, xmm/m128, imm8` | `66.0F3A 40` (DPPS), `66.0F3A 41` (DPPD); WIG; DPPS L=0/1, DPPD L=0 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; immediate controls multiply/add masks. | [VDPPS](#packed-alternating-arithmetic-and-floating-point-dot-products) has imm8, width, exception priority and fault tests. `a7_2d_vdppd_*` covers VDPPD controls, aliases, NaNs and memory faults. |
 | `VROUNDPS xmm/ymm, xmm/ymm/m128/m256, imm8`; `VROUNDPD` | `VEX.128/256.66.0F3A.WIG 08` (PS), `09` (PD); L=0/1 | Unary, ModRM.reg=dst, r/m=source; vvvv reserved (`1111b`); memory width is 16/32 bytes. Imm[1:0]=explicit RC; imm[2]=Round Select (1 uses MXCSR.RC); imm[3]=suppress PE; imm[7:4] ignored. | `VexFpMisc` + `step_vex_fp` + `sse_fp::round`; W=0/1 and L=0/1, all 256 imm values × four MXCSR.RC values, signed zero/qNaN/sNaN, PE suppression and exact m128/m256 fault atomicity are covered. |
 | `VROUNDSS xmm, xmm, xmm/m32, imm8`; `VROUNDSD xmm, xmm, xmm/m64, imm8` | `VEX.LIG.66.0F3A.WIG 0A` (SS), `0B` (SD); scalar operations always use XMM | ModRM.reg=dst, vvvv=merge source, r/m=scalar source; low element is rounded, the rest of XMM is copied from vvvv and YMM upper is zero. Memory width is exactly 4/8 bytes. Imm8 fields match the packed forms. | Same route as packed ROUND. Both L encodings, W=0/1, all imm8 values, merge/upper-zero, qNaN/sNaN and masked/unmasked PE/IE are covered. |
 
@@ -352,20 +362,20 @@ fields, memory width, exception and CPUID checks.
 
 | Exact forms / opcode set | VEX encoding contract | Current route / tests |
 | --- | --- | --- |
-| <a id="b14-5-logical"></a>`VPAND`, `VPANDN`, `VPOR`, `VPXOR` | `66.0F.WIG DB`, `DF`, `EB`, `EF /r`; L=0; NDS binary | `VexSse2Int`; `a7_2e_vex256_integer_logicals_cover_order_aliases_and_exact_memory` covers YMM L1 opcodes DB/DF/EF. It does not cover POR (EB) or L0 for this four-op family; those remain direct-evidence gaps. |
-| <a id="b14-5-compare"></a>`VPCMPEQB/W/D`, `VPCMPGTB/W/D` | `66.0F.WIG 74/75/76` (equal B/W/D), `64/65/66` (signed greater-than B/W/D); L=0 AVX and valid L=1 AVX2; NDS binary, ModRM.reg=dst, vvvv=src1, r/m=src2 | `a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically` runs all six exact opcodes at L=0/1 and W=0/1; checks equality and signed boundaries, aliases, unchanged flags/MXCSR, unaligned exact m128/m256 reads and page-crossing fault no-commit. Wrong pp is refused before operand reads as internal `Unsupported`; architectural #UD classification remains open. |
-| <a id="b14-5-arithmetic-shuffle"></a>`VPMADDWD`, `VPMULUDQ`, `VPMULLW`, `VPMULHUW`, `VPMULHW`, `VPSADBW` | `66.0F.WIG F5`, `F4`, `D5`, `E4`, `E5`, `F6 /r`; L=0; NDS binary | Candidate routes exist, but direct per-form lane, overflow/signedness and fault evidence remains incomplete; randomized `od-machine` comparisons are not per-form proof. |
+| <a id="b14-5-logical"></a>`VPAND`, `VPANDN`, `VPOR`, `VPXOR` | `66.0F.WIG DB`, `DF`, `EB`, `EF /r`; L=0; NDS binary | `a7_2e_vex256_integer_logicals_cover_order_aliases_and_exact_memory` and the [logical checks](#promoted-integer-forms) cover all four operations including VPOR. |
+| <a id="b14-5-compare"></a>`VPCMPEQB/W/D`, `VPCMPGTB/W/D` | `66.0F.WIG 74/75/76` (equal B/W/D), `64/65/66` (signed greater-than B/W/D); L=0 AVX and valid L=1 AVX2; NDS binary, ModRM.reg=dst, vvvv=src1, r/m=src2 | `a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically` exercises all six opcodes, both L and W values, signed boundaries, aliases, flags, MXCSR and m128/m256 faults. [Wrong pp raises #UD](#promoted-integer-prefixes). |
+| <a id="b14-5-arithmetic-shuffle"></a>`VPMADDWD`, `VPMULUDQ`, `VPMULLW`, `VPMULHUW`, `VPMULHW`, `VPSADBW` | `66.0F.WIG F5`, `F4`, `D5`, `E4`, `E5`, `F6 /r`; L=0; NDS binary | The [lane tests](#promoted-integer-forms) compute results independently at both lengths. They cover PMADDWD wrap, all immediate shuffle controls, m128/m256 sources and a second-half page fault. |
 | <a id="b14-5-average"></a>`VPAVGB/W` | `66.0F.WIG E0/E3 /r`; L=0 AVX, valid L=1 AVX2; NDS binary | `a7_2d_vex_unsigned_averages_decode_execute_and_fault_atomically` covers both exact opcodes, widths, WIG, rounded-up edge values, aliases, unaligned m128/m256 and #PF no-commit. |
-| <a id="b14-5-minmax-multiply"></a>`VPMINUB/SW`, `VPMAXUB/SW` | `66.0F.WIG DA/EA`, `DE/EE /r`; L=0; NDS binary | Candidate route exists; direct per-form signedness/choice and boundary/fault matrix remains incomplete. |
+| <a id="b14-5-minmax-multiply"></a>`VPMINUB/SW`, `VPMAXUB/SW` | `66.0F.WIG DA/EA`, `DE/EE /r`; L=0; NDS binary | The [lane tests](#promoted-integer-forms) check signed word and unsigned byte comparisons at both lengths, including register aliases, memory and faults. |
 | <a id="b14-5-saturating"></a>`VPADDSB/W`, `VPADDUSB/USW`, `VPSUBSB/W`, `VPSUBUSB/USW` | `66.0F.WIG EC/ED`, `DC/DD`, `E8/E9`, `D8/D9 /r`; L=0 AVX, valid L=1 AVX2; NDS binary, ModRM.reg=dst, vvvv=src1, r/m=src2 | `a7_2d_vex_sse2_saturating_add_sub_forms_decode_execute_and_fault_atomically` exercises all eight forms at L=0/1 and W=0/1 with signed/unsigned clamp edges, aliases, exact m128/m256 reads and #PF no-commit. |
 | <a id="b14-5-wrapping"></a>`VPADDB/W/D`, `VPSUBB/W/D` | `66.0F.WIG FC/FD/FE` for add B/W/D; `F8/F9/FA` for sub B/W/D; L=0 AVX, valid L=1 AVX2; NDS binary | Covered by `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically`; Q forms have their own row. |
 | <a id="b14-5-wrapping-q"></a>`VPADDQ`, `VPSUBQ` | `66.0F.WIG D4/FB /r`; L=0 AVX, valid L=1 AVX2; NDS binary | Dedicated qword cases in `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically`. |
-| <a id="b14-5-shifts"></a>`VPSLLW/D/Q`, `VPSRLW/D/Q`, `VPSRAW/D` immediate forms | `66.0F.WIG 71 /6,/2`, `72 /6,/2`, `73 /6,/2`, `71 /4`, `72 /4` plus imm8; L=0; destination in VEX.vvvv, ModRM.reg is opcode extension, r/m is register source | `VexShiftImm`; targeted shifts exist, but exact register-only constraints and all imm values need audit. |
-| `VPSLLDQ`, `VPSRLDQ` immediate forms | `66.0F.WIG 73 /7` (left), `/3` (right) + imm8; L=0; destination in VEX.vvvv, ModRM.reg is extension, r/m is register source | `VexShiftImm`; targeted lane-local tests exist. |
-| <a id="b14-5-variable-shifts"></a>`VPSRLW/D/Q`, `VPSRAW/D`, `VPSLLW/D/Q` variable-count forms | `66.0F.WIG D1/D2/D3` (PSRL), `E1/E2` (PSRA), `F1/F2/F3` (PSLL) `/r`; L=0; NDS; ModRM.r/m is XMM or m128 count vector. | `Sse2IntKind` passes these shifts through `sse2_vex_lane_local`; `step_vex_sse2_int` has shift execution. Memory-count/fault cases need directed checks. |
+| <a id="b14-5-shifts"></a>`VPSLLW/D/Q`, `VPSRLW/D/Q`, `VPSRAW/D` immediate forms | `66.0F.WIG 71 /6,/2`, `72 /6,/2`, `73 /6,/2`, `71 /4`, `72 /4` plus imm8; L=0; destination in VEX.vvvv, ModRM.reg is opcode extension, r/m is register source | The [immediate-shift matrix](#immediate-shifts-and-narrow-widening) checks all eight element shifts with each imm8, W value and length. The memory forms are invalid. |
+| `VPSLLDQ`, `VPSRLDQ` immediate forms | `66.0F.WIG 73 /7` (left), `/3` (right) + imm8; L=0; destination in VEX.vvvv, ModRM.reg is extension, r/m is register source | The [same tests](#immediate-shifts-and-narrow-widening) check both byte shifts within each 128-bit lane. |
+| <a id="b14-5-variable-shifts"></a>`VPSRLW/D/Q`, `VPSRAW/D`, `VPSLLW/D/Q` variable-count forms | `66.0F.WIG D1/D2/D3` (PSRL), `E1/E2` (PSRA), `F1/F2/F3` (PSLL) `/r`; L=0; NDS; ModRM.r/m is XMM or m128 count vector. | All eight [scalar-count shifts](#promoted-integer-forms) have XMM and YMM tests. Each uses the low 64 bits of XMM or m128. The tests cover count boundaries, high bits, aliases and faults. |
 | <a id="b14-5-ssse3"></a>SSSE3 `VPSHUFB`; `VPHADDW/D/SW`; `VPMADDUBSW`; `VPHSUBW/D/SW`; `VPSIGNB/W/D`; `VPMULHRSW`; `VPABSB/W/D` | `66.0F38.WIG 00` (PSHUFB); `01/02/03` (PHADDW/D/SW); `04` (PMADDUBSW); `05/06/07` (PHSUBW/D/SW); `08/09/0A` (PSIGNB/W/D); `0B` (PMULHRSW); `1C/1D/1E` (PABSB/W/D) `/r`; VPHADD, VPSHUFB, VPMADDUBSW, PSIGNB/W/D and PABSB/W/D have valid L=0/1. Binary operations use NDS, unary PABS reserves vvvv. | VEX.128 direct tests cover VPSHUFB (`a7_2d_vpshufb_*`), VPHADD/VPHSUB, VPMADDUBSW, VPSIGN and VPMULHRSW (`a7_2d_vphadd_vphsub_*`, `a7_2d_vpmaddubsw_*`, `a7_2d_vpsign_*`, `a7_2d_vpmulhrsw_*`). L1 direct coverage is in the named per-form `a7_2e_*` tests, including `a7_2e_vpabs_byte_word_dword_widths_memory_and_gates`. That PABS test covers B/W/D at both widths, including L0 VPABSW, exact m128/m256 reads, alias/high-register, XCR0 and #PF no-commit cases. Other SSSE3 rows remain independently partial or unverified. |
 | SSSE3 `VPALIGNR xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `66.0F3A.WIG 0F /r ib`; L=0 AVX, valid L=1 AVX2; NDS binary + imm8, 128-bit lane-local concatenation | `VexSsse3Int`; L0 `a7_2d_vpalignr_vex128_exhausts_imm8_and_source_order` plus separate alias/fault/invalid test; L1 `a7_2e_vpalignr_vex256_exhausts_imm8_and_memory_contract` exhausts imm8×W and covers aliases, high registers with both inputs consumed, exact unaligned m256, second-chunk #PF atomicity, wrong-pp and XCR0 gates. |
-| <a id="b14-5-widening"></a>SSE4.1 `VPMOVSXBW/BD/BQ/WD/WQ/DQ` and `VPMOVZXBW/BD/BQ/WD/WQ/DQ` | `66.0F38.WIG 20–25 /r` (sign extend), `30–35 /r` (zero extend); L=0; unary, vvvv reserved; source is narrower than XMM destination | Direct VEX.128 evidence covers the BW, WD, WQ and BQ sign/zero pairs, plus ZXBD and ZXDQ (`a7_2d_vex128_pmovsxzx_*`); separate existing tests cover the SXBD/SXDQ routes. BW L1 AVX2 is now directly tested by `a7_2e_vex256_pmovsxzx_bw_extend_m128_with_aliases_faults_and_gates`, including exact m128, #PF/no-commit and XCR0; its L0 m64 path retains CPL3 #AC-before-read evidence in `a7_2d_pmovsxzx_bw_l0_alignment_check_faults_before_m64_read`. Other legal L1 siblings remain fail-closed/unverified and use distinct narrower source widths. |
+| <a id="b14-5-widening"></a>SSE4.1 `VPMOVSXBW/BD/BQ/WD/WQ/DQ` and `VPMOVZXBW/BD/BQ/WD/WQ/DQ` | `66.0F38.WIG 20–25 /r` (sign extend), `30–35 /r` (zero extend); L=0; unary, vvvv reserved; source is narrower than XMM destination | The VEX.128 tests include the sign and zero extension pairs for BW, WD, WQ and BQ. SXBD, ZXBD, SXDQ and ZXDQ have separate checks. [SXDQ uses m64 for XMM](#immediate-shifts-and-narrow-widening). [All twelve YMM operations](#a72e-20261226) have routes. The source width depends on both element sizes and L. |
 | <a id="b14-5-minmax-multiply-detail"></a>SSE4.1 `VPMULDQ`, `VPMULLD`; `VPMAXSB/SD/UW/UD`, `VPMINSB/SD/UW/UD` | `66.0F38.WIG 28`, `40`, `3C/3D/3E/3F` (max SB/SD/UW/UD), `38/39/3A/3B` (min SB/SD/UW/UD) `/r`; L=0/1 for min/max and multiply; binary NDS | `VPMULDQ/LLD` have direct L0 AVX and L1 AVX2 register/memory tests (`a7_2e_vpmulld_pmuldq_cover_l1_memory_faults_aliases_and_fields`). All eight VEX.128 min/max forms are directly tested by `a7_2d_vex128_sse41_minmax_covers_all_signed_and_unsigned_forms`; all eight VEX.256 AVX2 forms are directly tested by `a7_2e_vex256_sse41_minmax_covers_l1_forms_memory_aliases_and_gates`, including both W values, lane-distinct results, aliases/high registers, exact m256 reads, second-chunk #PF no-commit, wrong-pp no-read and missing-XCR0 no-read. |
 | <a id="b14-5-reduction"></a>SSE4.1 `VPHMINPOSUW`; `VMPSADBW`; `VDPPD` | `66.0F38.WIG 41 /r` (PHMINPOS, unary reserved vvvv); `66.0F3A.WIG 42 /r ib` (MPSADBW, NDS); `66.0F3A.WIG 41 /r ib` (DPPD, NDS) | All three have narrow VEX.128 routes and directed tests. MPSADBW L=1 is its valid AVX2 sibling; VPHMINPOSUW and VDPPD explicitly #UD at L=1. |
 | <a id="b14-5-string-qword"></a>SSE4.2 `VPCMPGTQ`; `VPCMPESTRM/I`; `VPCMPISTRM/I` | `66.0F38.WIG 37 /r` (PCMPGTQ; L=0 AVX and L=1 AVX2); `66.0F3A.WIG 60/61 /r ib` (explicit string compare mask/index), `62/63 /r ib` (implicit string compare mask/index; strings L=0 only). String VEX.vvvv is reserved `1111`; ModRM.reg/rm are the string sources. Explicit W=0 uses signed EAX/EDX; W=1 uses signed RAX/RDX. | Qword compare tests `a7_2d_vex128_qword_compare_forms_are_binary_signed_and_transactional` and `a7_2e_vex256_qword_compares_cover_signed_lanes_memory_aliases_and_gates` cover both widths, including the AVX2 signed-lane and m256 fault/gate cases. All four string forms use `VexSse42String` and the existing string core after OSXSAVE/XCR0 gates. Tests exhaust all imm8 values for both explicit and implicit opcodes, W0/W1, length sign/saturation, flags/output, aliases, unaligned exact m128, #PF and invalid-field no-access. Bit 7 has no defined control meaning and is ignored. |
@@ -386,10 +396,10 @@ authority for reserved bits, memory source size and exception conditions.
 | Exact form(s) | Map/opcode/pp/W/L | ModRM/vvvv and immediate/memory contract | Current route / validation |
 | --- | --- | --- | --- |
 | <a id="b14-7-mxcsr"></a>`VLDMXCSR m32`; `VSTMXCSR m32` | `0F AE /2` load, `/3` store; NP; WIG; L=0 | Memory-only; vvvv reserved. | VEX MXCSR path maps to existing MXCSR operations; machine-state tests cover some behavior. |
-| <a id="b14-7-pack"></a>`VPACKSSWB`; `VPACKSSDW`; `VPACKUSWB` | `66.0F.WIG 63`, `6B`, `67 /r`; L=0 | NDS, ModRM.reg=dst, vvvv=src1, r/m=src2. | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` exercises each form with L=0/1, W=0/1, decode fields, aliases/high R/B, independent saturation/order, unaligned m128/m256 reads and page-crossing #PF no-commit. Wrong pp is refused before operand access but returns internal `Unsupported`; #UD mapping remains uncertified. |
-| <a id="b14-7-unpack"></a>`VPUNPCKLBW/LWD/LDQ/LQDQ`; `VPUNPCKHBW/HWD/HDQ/HQDQ` | `66.0F.WIG 60` (LBW), `61` (LWD), `62` (LDQ), `6C` (LQDQ); `68` (HBW), `69` (HWD), `6A` (HDQ), `6D` (HQDQ) `/r`; L=0 | NDS binary, lane-local interleave. | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` exercises each form with L=0/1, W=0/1, exact kind/dst/vvvv/rm, independent source/lane order, aliases/high R/B, unaligned m128/m256 reads and page-crossing #PF no-commit. Wrong pp refusal is no-access but internally `Unsupported`; #UD mapping remains uncertified. |
+| <a id="b14-7-pack"></a>`VPACKSSWB`; `VPACKSSDW`; `VPACKUSWB` | `66.0F.WIG 63`, `6B`, `67 /r`; L=0 | NDS, ModRM.reg=dst, vvvv=src1, r/m=src2. | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` checks both lengths and W values, aliases, saturation, operand order, unaligned reads and a page fault before commit. [Wrong pp raises #UD](#promoted-integer-prefixes). |
+| <a id="b14-7-unpack"></a>`VPUNPCKLBW/LWD/LDQ/LQDQ`; `VPUNPCKHBW/HWD/HDQ/HQDQ` | `66.0F.WIG 60` (LBW), `61` (LWD), `62` (LDQ), `6C` (LQDQ); `68` (HBW), `69` (HWD), `6A` (HDQ), `6D` (HQDQ) `/r`; L=0 | NDS binary, lane-local interleave. | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` checks both lengths and W values, aliases, high registers, source and lane order, unaligned reads and a page fault before commit. [Wrong pp raises #UD](#promoted-integer-prefixes). |
 | <a id="b14-7-shuffle"></a>`VPSHUFD`, `VPSHUFHW`, `VPSHUFLW` | `66.0F 70` (D), `F3.0F 70` (HW), `F2.0F 70` (LW); WIG; L=0; `ib` | Unary r/m source, vvvv reserved; imm8 selects elements. | `Sse2IntKind` VEX route recognizes these prefix forms; immediate and lane behavior tests are partial. |
-| <a id="b14-7-movmskb"></a>`VPMOVMSKB r32, xmm` | `66.0F.WIG D7 /r`; L=0 | ModRM.reg=GPR destination, r/m=XMM register source; vvvv reserved. | `VexCross::Pmovmskb`; targeted test exists; memory r/m must be rejected. |
+| <a id="b14-7-movmskb"></a>`VPMOVMSKB r32, xmm` | `66.0F.WIG D7 /r`; L=0 | ModRM.reg=GPR destination, r/m=XMM register source; vvvv reserved. | The [byte-mask test](#promoted-integer-prefixes) checks XMM9 and YMM9, both W values, the zero-extended GPR result, the reserved source field and rejection of memory operands. |
 | `VMASKMOVDQU xmm, xmm` | `66.0F.WIG F7 /r`; L=0 | Two XMM register operands only; VEX.vvvv reserved. Masked byte stores use implicit DS:(E/R)DI destination. | `VexSse2Int`; `a7_2c_vmaskmovdqu_wig_store_mask_and_unaligned_contract`, `a7_2c_vmaskmovdqu_uses_edi_and_extended_registers`, `a7_2c_vmaskmovdqu_gates_and_invalid_encodings_precede_memory`, and `a7_2c_vmaskmovdqu_zero_mask_writes_nothing_but_keeps_range_fault_model` directly test VEX gates, address-size, mask/store and invalid forms. The model retains its documented full-range fault behavior; hardware masked-off fault suppression is implementation-dependent. |
 | <a id="b14-7-scalar-transfers"></a>`VPINSRW xmm1, xmm2, r32/m16, imm8` | `66.0F.WIG C4 /r ib`; L=0 | NDS: ModRM.reg=dst, vvvv=merge src1, r/m=GPR or m16 source; imm8 selects word lane. In 64-bit mode W=1 is ignored by the SDM note. | No route confirmed for VPINSRW; separate VPINSRD path does not imply VPINSRW. |
 | <a id="b14-7-extractw-register"></a>`VPEXTRW r32, xmm, imm8` | `66.0F.WIG C5 /r ib`; L=0 | ModRM.reg=GPR destination, r/m=XMM register source; vvvv reserved; imm8 selects word. In 64-bit mode W=1 is ignored by the SDM note. | No VEX decoder route confirmed. |
@@ -398,12 +408,12 @@ authority for reserved bits, memory source size and exception conditions.
 | <a id="b14-7-insertps"></a>`VINSERTPS xmm, xmm, xmm/m32, imm8` | `66.0F3A.WIG 21 /r ib`; L=0 | NDS: ModRM.reg=dst, vvvv=src1, r/m=register or m32 source; imm8 controls insertion and zeroing. | No VEX decoder route confirmed. |
 | <a id="b14-7-qword-pack"></a>`VPACKUSDW`; `VPCMPEQQ` | `66.0F38.WIG 2B` (pack), `29` (compare); L=0 AVX and L=1 AVX2 for both | NDS binary; vvvv=src1 and r/m=src2. Each 128-bit lane packs four SRC1 dwords to its low four words and four SRC2 dwords to its high four words. | `VPACKUSDW` has L0/L1 saturation/order, WIG, alias/high R/B, unaligned exact m128/m256, second-chunk #PF no-commit, wrong-pp/map and XCR0 no-read evidence in `a7_2d_vpackusdw_saturates_and_packs_src1_low_src2_high` and `a7_2e_vpackusdw_vex256_packs_each_lane_with_memory_aliases_and_gates`. `VPCMPEQQ` has binary lane, alias, memory-fault and invalid-encoding evidence in `a7_2d_vex128_qword_compare_forms_are_binary_signed_and_transactional` and `a7_2e_vex256_qword_compares_cover_signed_lanes_memory_aliases_and_gates`. |
 | <a id="b14-7-blends"></a>`VPBLENDVB xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, xmm/ymm`; `VPBLENDW xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `66.0F3A.W0 4C /r /is4`; `66.0F3A.WIG 0E /r ib`; L=0 AVX, L=1 AVX2 | Both are NDS. VPBLENDVB uses imm8[7:4] to select a mask XMM/YMM (low nibble ignored); each mask byte's sign bit selects SRC2 and the two YMM halves use distinct mask halves. VPBLENDW uses imm8 bit i for word i, repeated independently in each 128-bit lane. | `VexSse41Binary`/`step_vex_sse41_binary`; VPBLENDVB has exhaustive selector/ignored-nibble L0/L1, distinct masks per YMM half, aliases, high registers, exact m128/m256, second-chunk #PF, malformed pp/W and XCR0 no-read evidence in `a7_2d_vpblendvb_exhausts_mask_selector_and_ignored_nibble`, `a7_2d_vpblendvb_alias_extended_memory_fault_and_invalid_forms`, and `a7_2e_vpblendvb_vex256_uses_selected_ymm_mask_with_memory_and_gates`. VPBLENDW has all L0/L1 immediate values, aliases, high registers, exact memory, fault and gate evidence in its named `a7_2d_*`/`a7_2e_*` tests. |
-| <a id="b14-7-pinsr-scalar"></a>`VPINSRB xmm, xmm, r32/m8, imm8`; `VPINSRD xmm, xmm, r32/m32, imm8`; `VPINSRQ xmm, xmm, r64/m64, imm8` | `66.0F3A.WIG 20 /r ib` (RB); `.W0 22` (RD); `.W1 22` (RQ); L=0 | NDS destination/merge in ModRM.reg/vvvv; scalar source in r/m; imm8 selects lane. In 64-bit mode W=1 is ignored for RB. | Only VPINSRD has a focused VEX decoder/general-step path; RB/RQ remain unsupported. |
-| <a id="b14-7-extr-scalar"></a>`VPEXTRB r32/m8, xmm, imm8`; `VPEXTRD r32/m32, xmm, imm8`; `VPEXTRQ r64/m64, xmm, imm8` | `66.0F3A.WIG 14 /r ib` (RB); `.W0 16` (RD); `.W1 16` (RQ); L=0 | Source XMM in ModRM.reg; scalar/GPR/memory destination in r/m; vvvv reserved; imm8 selects lane. In 64-bit mode W=1 is ignored for RB. | `VPEXTRD` has a VEX.128 decoder/general-step path and direct captured-byte, all-lane, zero-extension, exact m32 store, write-fault, invalid-field and XCR0-before-write tests in `vpextrd_*`. `VPEXTRB` remains unimplemented; valid `VPEXTRQ` W=1 remains fail-closed as Unsupported. |
-| <a id="b14-7-movd-gpr"></a>`VMOVD xmm, r32/m32`; `VMOVQ xmm, r64/m64` | `66.0F.W0 6E /r` (D), `66.0F.W1 6E /r` (Q); VEX.128 only, L=0 | ModRM.reg=XMM destination, r/m=GPR/memory source; vvvv reserved. Upper XMM/YMM bits zeroed according to form. | `Sse2IntKind` has `MovdLoad`/`MovqFromGeneral` candidates; exact VEX width and vvvv checks require tests. |
-| `VMOVD r/m32, xmm`; `VMOVQ r/m64, xmm` | `66.0F.W0 7E /r` (D), `66.0F.W1 7E /r` (Q); VEX.128 only, L=0 | ModRM.reg=XMM source, r/m=GPR/memory destination; vvvv reserved. | `Sse2IntKind` has `MovdStore`/`MovqToGeneral` candidates; exact VEX width and fault behavior need coverage. |
-| <a id="b14-7-movq-vector"></a>`VMOVQ xmm, xmm/m64` | `F3.0F.WIG 7E /r`; VEX.128, L=0 | ModRM.reg=XMM destination, r/m=XMM/m64 source; vvvv reserved; upper destination bits zeroed. | `Sse2IntKind::MovqLoad` candidate route; memory/register forms and zeroing not exhaustively tested. |
-| `VMOVQ xmm/m64, xmm` | `66.0F.WIG D6 /r`; VEX.128, L=0 | ModRM.reg=XMM source, r/m=XMM/m64 destination; vvvv reserved. | Current `Sse2IntKind` VEX lane filter does not establish this store direction; route/test remains unverified. |
+| <a id="b14-7-pinsr-scalar"></a>`VPINSRB xmm, xmm, r32/m8, imm8`; `VPINSRD xmm, xmm, r32/m32, imm8`; `VPINSRQ xmm, xmm, r64/m64, imm8` | `66.0F3A.WIG 20 /r ib` (RB); `.W0 22` (RD); `.W1 22` (RQ); L=0 | NDS destination/merge in ModRM.reg/vvvv; scalar source in r/m; imm8 selects lane. In 64-bit mode W=1 is ignored for RB. | VPINSRB/D/Q and the additional map 0F C4 VPINSRW route are covered in the [element tests](#avx-element-transfers). |
+| <a id="b14-7-extr-scalar"></a>`VPEXTRB r32/m8, xmm, imm8`; `VPEXTRD r32/m32, xmm, imm8`; `VPEXTRQ r64/m64, xmm, imm8` | `66.0F3A.WIG 14 /r ib` (RB); `.W0 16` (RD); `.W1 16` (RQ); L=0 | Source XMM in ModRM.reg; scalar/GPR/memory destination in r/m; vvvv reserved; imm8 selects lane. In 64-bit mode W=1 is ignored for RB. | VPEXTRB/D/Q and both VPEXTRW encodings are covered in the [element tests](#avx-element-transfers). |
+| <a id="b14-7-movd-gpr"></a>`VMOVD xmm, r32/m32`; `VMOVQ xmm, r64/m64` | `66.0F.W0 6E /r` (D), `66.0F.W1 6E /r` (Q); VEX.128 only, L=0 | ModRM.reg=XMM destination, r/m=GPR/memory source; vvvv reserved. Upper XMM/YMM bits zeroed according to form. | MovdLoad and MovqFromGeneral. See [VMOVD/Q tests](#avx-scalar-moves-between-xmm-gpr-and-memory) for register extension, upper bits and memory widths. |
+| `VMOVD r/m32, xmm`; `VMOVQ r/m64, xmm` | `66.0F.W0 7E /r` (D), `66.0F.W1 7E /r` (Q); VEX.128 only, L=0 | ModRM.reg=XMM source, r/m=GPR/memory destination; vvvv reserved. | MovdStore and MovqToGeneral. See [VMOVD/Q tests](#avx-scalar-moves-between-xmm-gpr-and-memory) for store widths and GPR zero-extension. |
+| <a id="b14-7-movq-vector"></a>`VMOVQ xmm, xmm/m64` | `F3.0F.WIG 7E /r`; VEX.128, L=0 | ModRM.reg=XMM destination, r/m=XMM/m64 source; vvvv reserved; upper destination bits zeroed. | MovqLoad. See [VMOVD/Q tests](#avx-scalar-moves-between-xmm-gpr-and-memory) for register and memory sources. |
+| `VMOVQ xmm/m64, xmm` | `66.0F.WIG D6 /r`; VEX.128, L=0 | ModRM.reg=XMM source, r/m=XMM/m64 destination; vvvv reserved. | MovqStore is now admitted. See [VMOVD/Q tests](#avx-scalar-moves-between-xmm-gpr-and-memory) for XMM and m64 destinations and faults. |
 
 This Table14-7 worksheet exposes remaining exact-form work rather than
 implying support from legacy routes. VPEXTRD W0 now has direct decoder and
@@ -464,7 +474,7 @@ listed edge tests are required before that form can count toward a CPUID bit.
 | Exact worksheet family and current route | Existing direct test evidence (VEX-specific unless identified as prerequisite-only) | Row-level gaps to close before certification |
 | --- | --- | --- |
 | Table 14-1 move/unpack (`VexMove128` / `step_vex_move`; FP `VUNPCK*` maps to `VexLogicPermute`) | `vex256_moves_and_logic`, `vex_movdqu_unaligned_load_store`, `vex_movntdq_stores_aligned_128_and_256_bit_operands`, `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`; FP unpack tests plus integer PUNPCK/PACK test `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` | Remaining move gaps: alignment/misalignment #GP for aligned forms; complete R/B memory addressing matrix; all VEX move families outside this slice. Partial/scalar forms cover exact narrow widths, merge/load/store direction, upper-zero, aliases, L=1 #UD for partial forms, reserved-vvvv and fault behavior. FP and integer unpack rows are separate evidence. |
-| Table 14-2 packed/scalar FP (`VexFpArith` / `VexFpMisc`; `step_vex_fp`) | `vex128_addps_decodes_and_zeroes_upper`, `vex256_addps_writes_both_lanes`; test names for selected conversions, rounds, and packed/scalar reciprocal below | Missing direct VEX coverage for most listed opcodes and PD forms; prove exact reserved vvvv and W/L policy, immediate constraints, MXCSR rounding/flags/masks, NaN and signed-zero rules, scalar lane merge, and source-width fault atomicity. Packed and scalar VRCP/Rsqrt now have direct coverage. VADDSUB and VDPPS remain open; HADD/HSUB have separate direct coverage. |
+| Table 14-2 packed/scalar FP (`VexFpArith` / `VexFpMisc`; `step_vex_fp`) | `vex128_addps_decodes_and_zeroes_upper`, `vex256_addps_writes_both_lanes`; test names for selected conversions, rounds, and packed/scalar reciprocal below | See [A7.3 arithmetic](#basic-avx-arithmetic) for C4/C5, register and memory, SS/SD, PS/PD and exception checks. |
 | Table 14-2 comparisons/conversions/rounding (`VexFpMisc`; `step_vex_fp`) | `vex256_cvtpd2ps_narrows_into_low`, `vex128_cvttpd2dq_truncates_and_zeroes_upper`, `vex128_cvtpd2dq_rounds_and_cvtdq2pd_widens`, `vex256_e6_conversions_match_the_legacy_kernels`, `vex_roundsd_uses_src1_for_merge_and_src2_for_rounding`, `vex_roundsd_memory_reads_unaligned_m64_and_merges_src1`, `vex_e6_conversions_memory_sources_read_the_exact_operand` | Add direct VCMP predicate/immediate cases (including ignored upper imm bits); all conversion directions, packed widths, signed boundaries, indefinite/exception results, MXCSR modes, NaN/EFLAGS for COMI/UCOMI; exact GPR width and reserved vvvv for scalar/GPR forms; memory source exact-width/page-fault cases. Current tests cover selected forms only. |
 | Table 14-3 logical/move, `VBLEND*`, `VSHUF*`, `VPTEST` and `VTESTPS/PD` (`step_vex_sse2_int`, `step_vex_cross`, selected move route) | `vex256_moves_and_logic`, bitwise logic tests, immediate/variable blend test families, `vex_vptest_sets_only_cf_zf_for_all_results_and_widths`, `vex_vptest_memory_fault_gate_and_reserved_vvvv_preserve_state`, `vex_vtestps_pd_uses_only_sign_bits_for_cf_zf`, `vex_vtest_memory_fault_and_invalid_fields_are_side_effect_free`, and `vex_permute_oracle_cases` | Immediate VBLENDPS/PD cover all imm8 values and selectors; VBLENDVPS/PD cover all mask registers and ignored low nibbles, sign-bit selection, aliases, widths and faults. VPTEST and VTESTPS/PD have exact ZF/CF results, required flag clearing, unrelated-flag preservation, no vector/MXCSR writes, memory fault atomicity and #UD/gate evidence. Remaining `/is4` or memory admissibility outside these blend forms and other Table14-3 rows stay open. Bitwise AND/ANDN/OR/XOR PS/PD retain exact WIG/pp/L, result, alias, width, fault and state-preservation evidence. |
 | Table 14-4/14-6 broadcasts/permutations/inserts/extracts, `VTEST*`, masked moves (`step_vex_cross`, `step_vex_avx2`) | `vex_cross_lane_forms`, `vex_permute_oracle_cases`, `vextractf128_store_needs_no_read`, `vex_broadcastss_unaligned_memory_executes`; `vex_pbroadcastq_register_and_memory_forms` is AVX2-specific evidence | Reconcile each AVX-owned memory broadcast against AVX2 register-source ownership; validate W/L/vvvv and immediate bit behavior, memory-only/register-only ModRM forms, inserted/extracted lane and upper state, VTEST flags. VMASKMOV byte/dword/qword families and their per-element fault suppression/restart are unimplemented or unverified; do not infer them from ordinary vector loads. |
@@ -544,8 +554,9 @@ The first bounded admission/state sub-slice is implemented in
 Known-invalid C4 map values and selected already-routed VEX forms now return
 `DecodeError::Invalid` for reserved `vvvv`, illegal L/W, and a register-only
 ModRM violation; general stepping maps these invalid encodings to #UD. Unknown
-but otherwise syntactically valid/unimplemented opcodes remain `Unsupported`;
-in particular the valid W=1 VPINSRQ sibling of VPINSRD remains unsupported.
+but otherwise syntactically valid unimplemented opcodes remain `Unsupported`.
+The W=1 VPINSRQ example from the original checkpoint now has an
+[element-transfer route](#avx-element-transfers).
 Real-byte tests assert #UD before any operand read and no state commit for
 reserved-`vvvv` VPERMPD/VPSHUFD memory forms, plus decode-invalid results for
 the focused cross-form W/L/ModRM cases.
@@ -580,20 +591,20 @@ handler alone does not close a row.
 
 | Table 14-18 promoted family | Linked base worksheet row | L=0 owner / direct evidence | L=1 owner / direct evidence | Remaining exact gap |
 | --- | --- | --- | --- | --- |
-| Unpack low/high byte, word, dword and qword (`PUNPCKL/H*`) | [B14-7 unpack](#b14-7-unpack) | AVX; all 8 opcodes run in `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` | AVX2; same test covers L=1, WIG, aliases, high registers, m256 and fault | Result/width/fault covered. Wrong-pp status is per-form; only the confirmed `VPUNPCKLBW` guard is architectural Invalid/#UD. |
-| Signed/unsigned byte/word/dword packs (`PACKSSWB`, `PACKSSDW`, `PACKUSWB`) | [B14-7 pack](#b14-7-pack) | AVX; exact forms in same table-driven test | AVX2; L=1 in same test | Result/width/fault covered; wrong-pp forms currently fail closed as Unsupported, not certified #UD. |
-| Logical integer operations (`PAND`, `PANDN`, `POR`, `PXOR`) | [B14-5 logical](#b14-5-logical) | AVX; L=0 is a direct-evidence gap for this family | AVX2; L=1 test covers `PAND`, `PANDN`, `PXOR`; `POR` is not covered | L0 all four; L1 POR; preserve ANDN operand order. |
-| Equality and signed greater-than B/W/D comparisons | [B14-5 compare](#b14-5-compare) | AVX; all six forms directly tested | AVX2; all six forms directly tested | Wrong-pp architectural #UD classification remains open. |
+| Unpack low/high byte, word, dword and qword (`PUNPCKL/H*`) | [B14-7 unpack](#b14-7-unpack) | All eight AVX opcodes run in `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically`. | The same test covers AVX2 L=1, WIG, aliases, high registers, m256 and fault. | [Wrong pp raises #UD](#promoted-integer-prefixes). |
+| Signed/unsigned byte/word/dword packs (`PACKSSWB`, `PACKSSDW`, `PACKUSWB`) | [B14-7 pack](#b14-7-pack) | AVX forms in the same test | AVX2 L=1 in the same test | [Wrong pp raises #UD](#promoted-integer-prefixes). |
+| Logical integer operations (`PAND`, `PANDN`, `POR`, `PXOR`) | [B14-5 logical](#b14-5-logical) | AVX. All four operations have a VEX.128 result check. | AVX2. PAND, PANDN, POR and PXOR have VEX.256 evidence. | See [lane tests](#promoted-integer-forms) for source order and wrong-pp handling. |
+| Equality and signed greater-than B/W/D comparisons | [B14-5 compare](#b14-5-compare) | All six AVX forms directly tested | All six AVX2 forms directly tested | [Wrong pp raises #UD](#promoted-integer-prefixes). |
 | Wrapping add/sub B/W/D/Q | [B14-5 wrapping B/W/D](#b14-5-wrapping) and [wrapping Q](#b14-5-wrapping-q) | AVX; all eight forms directly tested | AVX2; all eight forms directly tested | Result/width/fault covered; wrong-pp classification is separate. |
 | Saturating signed/unsigned add/sub B/W | [B14-5 saturating](#b14-5-saturating) | AVX; all eight forms directly tested | AVX2; all eight forms directly tested | Result/width/fault covered. |
 | Rounded unsigned average B/W | [B14-5 average](#b14-5-average) | AVX; both forms directly tested | AVX2; both forms directly tested | Result/width/fault covered. |
-| Integer multiply, multiply-add, SAD, min/max and shuffles (`PMULHUW/HW`, `PMULLW`, `PMULUDQ`, `PMADDWD`, `PSADBW`, `PMINUB/MAXUB/MINSW/MAXSW`, `PSHUF*`) | [B14-5 arithmetic/SAD](#b14-5-arithmetic-shuffle), [B14-5 min/max](#b14-5-minmax-multiply), and [B14-7 shuffle](#b14-7-shuffle) | AVX; route exists for subsets; per-form directed evidence incomplete | AVX2; no complete per-form L1 proof | Close exact opcode semantics, lane edges, source width and memory/fault behavior per form. |
-| Immediate and variable packed shifts (`PSLL*`, `PSRL*`, `PSRA*`, `PSLLDQ/PSRLDQ`) | [B14-5 immediate shifts](#b14-5-shifts) and [variable shifts](#b14-5-variable-shifts) | AVX; direct tests cover selected immediate forms; remaining base forms open | AVX2; direct L1 evidence covers VPSRLD/VPSRAD/VPSRLQ immediate and selected variable forms | Per-form legal L1 siblings, memory-count forms and reserved extension fields remain to audit. |
+| Integer multiply, multiply-add, SAD, min/max and shuffles (`PMULHUW/HW`, `PMULLW`, `PMULUDQ`, `PMADDWD`, `PSADBW`, `PMINUB/MAXUB/MINSW/MAXSW`, `PSHUF*`) | [B14-5 arithmetic/SAD](#b14-5-arithmetic-shuffle), [B14-5 min/max](#b14-5-minmax-multiply), and [B14-7 shuffle](#b14-7-shuffle) | The [lane tests](#promoted-integer-forms) cover all 13 XMM register forms. | The same tests cover all 13 YMM register forms. | The [independent checks](#promoted-integer-forms) cover both W values, aliases, exact memory widths and a fault during the second YMM read for all 13 forms. |
+| Immediate and variable packed shifts (`PSLL*`, `PSRL*`, `PSRA*`, `PSLLDQ/PSRLDQ`) | [B14-5 immediate shifts](#b14-5-shifts) and [variable shifts](#b14-5-variable-shifts) | AVX. All ten immediate and eight scalar-count forms have XMM tests. | AVX2. The same forms have YMM tests. | See the [immediate matrix](#immediate-shifts-and-narrow-widening) and [scalar-count tests](#promoted-integer-forms) for separate register and memory evidence. |
 | SSSE3 horizontal, shuffle, sign, absolute, align, multiply and blend families | [B14-5 SSSE3](#b14-5-ssse3) and [B14-7 blends](#b14-7-blends) | AVX; named VEX.128 tests cover the listed tested forms, including PABSB/W/D | AVX2 for valid L=1 siblings; named L1 direct coverage now includes PABSB/W/D as well as the other rows called out in B14-5 | Remaining per-form L1 gaps are listed in B14-5; do not infer coverage for untested mnemonics from a shared route. |
 | SSE4.1 min/max | [B14-5 min/max/multiply worksheet](#b14-5-minmax-multiply-detail) | AVX; all eight VEX.128 min/max forms directly tested | AVX2; all eight VEX.256 forms now directly tested | L0/L1 owner split and per-form semantics are covered; this does not establish target retirement or feature-bit readiness. |
-| SSE4.1 widening byte/word/dword forms | [B14-5 widening](#b14-5-widening) | AVX; direct VEX.128 tests exist for listed BW/WD/WQ/BQ pairs, ZXBD/ZXDQ and SXBD; SXDQ L0 is not covered by the cited YMM-only test | AVX2; direct YMM memory evidence exists for BW, SXBD and SXDQ; other L1 siblings are not certified | Reconcile every source width and fault case. In particular, do not extend BW/SXBD/SXDQ evidence to all widening rows. |
+| SSE4.1 widening byte/word/dword forms | [B14-5 widening](#b14-5-widening) | AVX. Direct tests cover the BW, WD, WQ, BQ, BD and DQ pairs. | AVX2. All twelve YMM variants are routed, including the eight added in [A7.2e](#a72e-20261226). | The [L0 SXDQ check](#immediate-shifts-and-narrow-widening) uses m64. Keep narrow memory widths distinct at both lengths. |
 | `PMULLD`, `PMULDQ` | [B14-5 min/max/multiply worksheet](#b14-5-minmax-multiply-detail) | AVX; L0 direct register/memory tests | AVX2; L1 direct register/memory tests | Paired test covers widths, WIG, source roles, aliases and faults. Owner split is AVX L0 / AVX2 L1. |
-| `MPSADBW` | [B14-5 reduction](#b14-5-reduction) | AVX; VEX.128 selectors/results have direct coverage in `a7_2d_vmpsadbw_exhausts_controls_and_ignores_high_immediate_bits` and `a7_2d_vmpsadbw_alias_extended_memory_fault_and_invalid_forms` | AVX2; VEX.256 is a valid sibling and remains fail-closed/without direct L1 evidence | Add or locate the VEX.256 route and exact m256/fault/control-field coverage; do not label L1 #UD. |
+| `MPSADBW` | [B14-5 reduction](#b14-5-reduction) | AVX; VEX.128 selectors/results have direct coverage in `a7_2d_vmpsadbw_exhausts_controls_and_ignores_high_immediate_bits` and `a7_2d_vmpsadbw_alias_extended_memory_fault_and_invalid_forms` | AVX2. The VEX.256 form now selects independent controls in imm8[2:0] and imm8[5:3]. | See `a7_2d_vmpsadbw_ymm_uses_independent_imm_fields_per_lane`. |
 | `PCMPEQQ`, `PCMPGTQ` | [B14-7 qword compare/pack](#b14-7-qword-pack) and [B14-5 string/qword compare](#b14-5-string-qword) | AVX; VEX.128 direct tests | AVX2; VEX.256 direct tests cover signed/equality lane patterns, aliases, WIG, extended R/X/B with SIB, exact unaligned m256, second-chunk #PF atomicity, missing-XCR0 no-read, and malformed pp/map no-read | L0/L1 result and operand-fault evidence is present; no runtime retirement or performance claim. |
 | `PACKUSDW` | [B14-7 qword compare/pack](#b14-7-qword-pack) | AVX; VEX.128 direct tests cover saturation and operand order | AVX2; VEX.256 direct tests cover lane-local packing, saturation edges, WIG, aliases/high registers, exact unaligned m256, second-chunk #PF atomicity and XCR0-before-read | L0 and L1 results and memory-fault evidence are present; no runtime retirement or performance claim. |
 | `MOVDQA`, `MOVDQU`, `MOVNTDQ` promotion rows marked AVX in Table 14-18 | [B14-3 aligned move](#b14-3-movdqa), [unaligned move](#b14-3-movdqu), and [non-temporal move](#b14-3-movntdq) | AVX | AVX (not AVX2), per Table 14-18 | Exact 256-bit aligned/unaligned/non-temporal contracts remain part of the AVX-base audit. |
@@ -619,18 +630,18 @@ SDM instruction forms; `vvvv` and W constraints are instruction-specific.
 
 | Exact AVX2 form family | Width / form shape | CPUID/XCR0 | Current decode/execution and tests | Status |
 | --- | --- | --- | --- | --- |
-| `VBROADCASTI128`, `VBROADCASTSD ymm,xmm`, `VBROADCASTSS xmm-source` | `VBROADCASTI128`/`VBROADCASTSD` are VEX.256; register-source `VBROADCASTSS` is VEX.128/256 and AVX2-owned, while its memory-source form is AVX-owned | AVX2 or AVX according to exact source form; AVX base + XCR0[2:1] | `VexCrossKind` contains `Broadcasti128`, `Broadcastsd`, `Broadcastss`; tests in `turbo_avx.rs` | Partial; exact register/memory forms and `vvvv=1111` are not fully audited. |
-| `VPBROADCASTB/W/D/Q` | VEX.128/256 integer broadcast forms, source XMM or scalar memory according to form | AVX2 + AVX base; XCR0[2:1] | Current `VexCrossKind` has dword/qword and selected scalar broadcasts, but B/W coverage is not confirmed | Partial / missing; enumerate width/source combinations and reserved fields per Vol. 2. |
+| `VBROADCASTI128`, `VBROADCASTSD ymm,xmm`, `VBROADCASTSS xmm-source` | `VBROADCASTI128`/`VBROADCASTSD` are VEX.256; register-source `VBROADCASTSS` is VEX.128/256 and AVX2-owned, while its memory-source form is AVX-owned | AVX2 or AVX according to exact source form; AVX base + XCR0[2:1] | `VexCrossKind` contains `Broadcasti128`, `Broadcastsd`, `Broadcastss`; tests in `turbo_avx.rs` | The [broadcast tests](#broadcasts-and-permutations) check the register and memory forms separately, including reserved fields and the memory-only I128 source. |
+| `VPBROADCASTB/W/D/Q` | VEX.128/256 integer broadcast forms, source XMM or scalar memory according to form | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind` implements byte, word, dword and qword broadcasts. | See [A7.2e](#a72e-20261226) for exact scalar widths, W and register versus memory forms. |
 | VEX.256 `VMOVNTDQA ymm, m256` | AVX2 form (VEX.128 `VMOVNTDQA xmm,m128` is AVX-owned); aligned non-temporal load, ModRM.r/m memory only, VEX.vvvv reserved | AVX2 + AVX base; XCR0[2:1] | `VexMove128`; `vex_movntdqa_loads_exact_aligned_width_and_faults_before_commit` covers exact lane reads, alignment, fault-before-commit and XCR0 gating | Direct interpreter coverage exists; retain separate AVX2 ownership. |
-| `VEXTRACTI128`, `VINSERTI128` | VEX.256, imm8 selects 128-bit lane; insert has destination merge source plus register/memory source | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Inserti128` is present; extract route currently names only `Extractf128` | Partial; do not treat the FP extract opcode route as proof of the distinct integer opcode. |
-| `VPMASKMOVD/Q` | VEX.128/256 vector load/store forms; mask-vector controls per-element access | AVX2 + AVX base; XCR0[2:1] | no AVX2 mask-move operation in current `VexCrossKind` inventory | Missing; masked memory partial-fault semantics and restart behavior not implemented by this slice. |
-| `VPERMD`, `VPERMPS`, `VPERMQ`, `VPERMPD` | VEX.256 cross-lane permutation; register index or memory data forms as specified; immediate vs vector control differs | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Permd/Permps/Permpd` (no `Permq` listed); tests cover selected forms | Partial; `VPERMQ`, memory forms, and all index/immediate encodings need confirmation. |
-| `VPMOVMSKB ymm` | VEX.256 source register, GPR result; no memory source form | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Pmovmskb`; memory source rejected; directed VEX tests | Partial; exact W/L and GPR-width rules require per-form test evidence. |
-| `VPSLLDQ ymm`, `VPSRLDQ ymm` | VEX.256 immediate byte shifts, 128-bit lane-local behavior | AVX2 + AVX base; XCR0[2:1] | `VexShiftImmKind` has `Pslldq` and `Psrldq`; targeted shift tests | Partial; check all W/L, imm8 and lane behavior cases. |
-| `VPBLENDD` | VEX.128/256, immediate element mask, two data sources | AVX2 + AVX base; XCR0[2:1] | no dedicated current route identified in `VexCrossKind` or `VexAvx2Kind` | Missing/unverified. |
-| `VPSLLVD/Q`, `VPSRLVD/Q`, `VPSRAVD` | VEX.128/256 variable per-lane shifts; source vector, count vector or memory, destination | AVX2 + AVX base; XCR0[2:1] | `VPSLLVD` and `VPSRAVD` have distinct `VexAvx2Kind` routes; `VPSRAVD` is W0, VEX.vvvv is data and r/m is count | Partial; `VPSLLVQ` and logical-right forms remain absent; remaining forms require their own exact SDM contracts. |
-| `VGATHERDPD/QPD`, `VGATHERDPS/QPS`, `VPGATHERDD/DQ/QD/QQ` | VEX.128/256 indexed memory gather, VSIB; ModRM.reg is a read/write destination and VEX.vvvv is a separate read/write mask vector | AVX2 + AVX base; XCR0[2:1] | no gather operation route identified in current VEX decoder | Missing; element-by-element faults and restart state are part of the contract. |
-| `VPERM2I128` | VEX.256, two vector sources, imm8 selects/zeros 128-bit lanes | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Perm2i128`; targeted tests exist | Partial; source form and all imm8 controls still require full directed coverage. |
+| `VEXTRACTI128`, `VINSERTI128` | VEX.256, imm8 selects 128-bit lane; insert has destination merge source plus register/memory source | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Extracti128` and `Inserti128` have separate routes. | `a7_2e_vextracti128_decodes_selects_and_stores_exactly` and `a7_2e_vinserti128_memory_selector_and_fault_contract` cover integer operand direction and width. |
+| `VPMASKMOVD/Q` | VEX.128/256 vector load/store forms; mask-vector controls per-element access | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind` has D/Q loads and stores. | `avx2_vpmaskmovd_q_load_store_matrix_is_sparse_and_lane_exact` covers zero masks, partial stores and active faults. |
+| `VPERMD`, `VPERMPS`, `VPERMQ`, `VPERMPD` | VEX.256 cross-lane permutation; register index or memory data forms as specified; immediate vs vector control differs | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind` implements all four operations. | See [A7.2e](#a72e-20261226) for VPERMQ. The [A7.3 permutation checks](#broadcasts-and-permutations) cover register and memory data for the other three forms. |
+| `VPMOVMSKB ymm` | VEX.256 source register, GPR result; no memory source form | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Pmovmskb`; memory source rejected; directed VEX tests | [The byte-mask test](#promoted-integer-prefixes) uses a high source and destination register, both lengths, WIG and malformed forms. |
+| `VPSLLDQ ymm`, `VPSRLDQ ymm` | VEX.256 immediate byte shifts, 128-bit lane-local behavior | AVX2 + AVX base; XCR0[2:1] | `VexShiftImmKind` has `Pslldq` and `Psrldq`; targeted shift tests | [The immediate-shift matrix](#immediate-shifts-and-narrow-widening) covers the lane boundaries, both W values and every imm8 at both lengths. |
+| `VPBLENDD` | VEX.128/256, immediate element mask, two data sources | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Blendd` at 0F3A 02 W0. | See [A7.2e](#a72e-20261226) and `a7_vpermq_blendd_and_broadcast_bw_cross_forms_execute_and_reject_bad_fields`. |
+| `VPSLLVD/Q`, `VPSRLVD/Q`, `VPSRAVD` | VEX.128/256 variable per-lane shifts; source vector, count vector or memory, destination | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind` distinguishes all five forms. W selects dword or qword for logical shifts. VPSRAVD is W0. | The [A7.2e](#a72e-20261226) checks cover both widths and per-element counts. |
+| `VGATHERDPD/QPD`, `VGATHERDPS/QPS`, `VPGATHERDD/DQ/QD/QQ` | VEX.128/256 indexed memory gather, VSIB; ModRM.reg is a read/write destination and VEX.vvvv is a separate read/write mask vector | AVX2 + AVX base; XCR0[2:1] | `Operation::VexGather` keeps the VSIB vector index separate from the base GPR. | See [VSIB and restart](#vsib-loads-and-restart) for all eight kinds, both vector lengths and partial faults. |
+| `VPERM2I128` | VEX.256, two vector sources, imm8 selects/zeros 128-bit lanes | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Perm2i128`; targeted tests exist | `a7_2e_vperm2i128_exhausts_selectors_memory_width_and_faults_atomically` covers the full imm8 space, memory width and fault behavior. |
 | VEX.256 `VPMOVSXBD`, `VPMOVSXDQ`, `VPMULLD`, `VPMULDQ` | VEX.256 AVX2 forms; the corresponding VEX.128 legacy-instruction promotions are AVX-owned; widening memory source is narrower than destination | AVX2 for L=1; AVX for L=0; AVX base + XCR0[2:1] | `VexAvx2Kind` currently includes these four kinds and tests the AVX2 forms | Implemented AVX2 subset; still needs per-form opcode/W/L, memory-width, `vvvv`, and #UD matrix validation. |
 | VEX.128/256 `VPSLLVD` | Variable per-lane logical dword shift; ModRM.reg destination, VEX.vvvv data source, ModRM.r/m count vector or memory | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind::Psllvd`; targeted tests | Implemented subset; exact W constraint and memory/fault forms require remaining audit. |
 | VEX.128/256 `VPSRAVD` | VEX.128/256.66.0F38.W0 `46 /r`; per-dword arithmetic right shift with lane-local counts | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind::Psravd`; directed test covers both widths, source aliases, sign-fill counts, memory widths and fault/gate ordering | Implemented semantic subset; no CPUID change or kernel-retirement claim. |
@@ -650,10 +661,10 @@ otherwise. These prerequisites do not merge the extension feature owners.
 
 | Form / opcode | Exact owner and VEX contract | Local route and direct evidence | Remaining gap |
 | --- | --- | --- | --- |
-| `VPDPBUSD` / `50` | AVX-VNNI, `CPUID.07H:1:EAX[4]`; VEX.128/256 `66.0F38.W0 50 /r`, L=0/1. ModRM.reg is read/write i32 accumulator; vvvv/src1 is unsigned bytes; r/m/src2 is signed bytes. Four products plus accumulator wrap modulo 2^32. | `Operation::Vpdpbusd`, `step_vpdpbusd`; decoder unit `vpdpbusd_decodes_assembler_bytes` and executor unit `vpdpbusd_executes_signed_dot_product`. | No named real-byte general-step test currently establishes both widths, exact memory reads/fault atomicity, full field rejection and OSXSAVE/XCR0 ordering. Static kernel does not contain opcode 50. |
+| `VPDPBUSD` / `50` | AVX-VNNI, `CPUID.07H:1:EAX[4]`; VEX.128/256 `66.0F38.W0 50 /r`, L=0/1. ModRM.reg is read/write i32 accumulator; vvvv/src1 is unsigned bytes; r/m/src2 is signed bytes. Four products plus accumulator wrap modulo 2^32. | `Operation::Vpdpbusd`, `step_vpdpbusd`; decoder unit `vpdpbusd_decodes_assembler_bytes` and executor unit `vpdpbusd_executes_signed_dot_product`. | The [four-form matrix](#four-vex-dot-products) covers register and memory forms at both widths. The static kernel uses opcode 51. |
 | `VPDPBUSDS` / `51` | Same AVX-VNNI owner; VEX.128/256 `66.0F38.W0 51 /r`, L=0/1. Same accumulator and unsigned-src1 × signed-src2 roles; sum clamps to signed i32. | `Operation::Vpdpbusds`, `step_vpdpbusd`; `vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0` and `vex_vpdpbusds_128_256_memory_forms_saturate_atomically` exercise register and m128/m256 forms, both saturation endpoints, aliases, R/X/B, invalid fields and source-fault no-commit. | Interpreter semantics are directly covered. Runtime dispatch/retirement is unobserved; feature bit remains clear pending all AVX-VNNI siblings and full AVX-base contract. This is the opcode present in the static target kernel. |
-| `VPDPWSSD` / `52` | AVX-VNNI owner; VEX.128/256 `66.0F38.W0 52 /r`, L=0/1. ModRM.reg is read/write i32 accumulator; vvvv/src1 and r/m/src2 are signed words; pairwise products accumulate with wrapping i32 result. | Decoder maps the mnemonic to `Operation::Evex { kind: Vpdpwssd, ... }` while the enclosing instruction has VEX metadata; execution enters `step_evex`. | No direct VEX byte/decode/step proof. EVEX operation routing does not establish VEX prefix, L/W, memory, fault or AVX-VNNI gate semantics. |
-| `VPDPWSSDS` / `53` | Same AVX-VNNI owner; VEX.128/256 `66.0F38.W0 53 /r`, L=0/1. Same signed-word products and accumulator; result saturates to signed i32. | Decoder maps to `Operation::Evex { kind: Vpdpwssds, ... }` with VEX metadata; execution enters `step_evex`. | No direct VEX contract tests; distinguish from EVEX and from the INT16 extension rows below. |
+| `VPDPWSSD` / `52` | AVX-VNNI owner; VEX.128/256 `66.0F38.W0 52 /r`, L=0/1. ModRM.reg is read/write i32 accumulator; vvvv/src1 and r/m/src2 are signed words; pairwise products accumulate with wrapping i32 result. | `Operation::Vpdpwssd` uses the unmasked word-dot helper with VEX state checks. | The [four-form matrix](#four-vex-dot-products) exercises XMM and YMM. Guest selection is unverified. |
+| `VPDPWSSDS` / `53` | Same AVX-VNNI owner; VEX.128/256 `66.0F38.W0 53 /r`, L=0/1. Same signed-word products and accumulator; result saturates to signed i32. | `Operation::Vpdpwssds` uses the same VEX checks and signed saturation. | See the [four-form matrix](#four-vex-dot-products). This form remains on the general step. |
 | AVX-VNNI-INT8 signed×signed: `VPDPBSSD` / `50`, `VPDPBSSDS` / `51` | Owner `CPUID.07H:1:EDX[4]` (319433-059 Table 1-3), plus base AVX state; VEX.128/256 `F2.0F38.W0`, L=0/1. Both sources are signed bytes in vvvv/src1 and r/m/src2 order. Opcode 50 wraps; 51 saturates accumulator to signed i32. | No distinct opcode+pp decoder ownership or direct tests confirmed; existing AVX-VNNI route handles only pp=66. | Exact signedness, memory/fault, malformed-field and feature-gate proof required. |
 | AVX-VNNI-INT8 signed×unsigned: `VPDPBSUD` / `50`, `VPDPBSUDS` / `51` | Same INT8 owner; VEX.128/256 `F3.0F38.W0`, L=0/1. vvvv/src1 is signed bytes; r/m/src2 is unsigned bytes. Opcode 50 wraps; 51 saturates accumulator to signed i32. | No distinct opcode+pp route or direct tests confirmed. | Exact source roles, memory/fault and feature-gate proof required. |
 | AVX-VNNI-INT8 unsigned×unsigned: `VPDPBUUD` / `50`, `VPDPBUUDS` / `51` | Same INT8 owner; VEX.128/256 `NP.0F38.W0`, L=0/1. Both source vectors are unsigned bytes. Opcode 50 wraps; 51 saturates accumulator to unsigned u32 (`0xFFFF_FFFF` maximum), not signed i32 ([Intel 319433-052, pp. 120–123](https://cdrdv2-public.intel.com/819680/architecture-instruction-set-extensions-programming-reference.pdf#page=120)). | No distinct opcode+pp route or direct tests confirmed. | Exact source roles, unsigned saturation, memory/fault and feature-gate proof required. |
@@ -1210,6 +1221,9 @@ surface. The handler's missing AVX2 predicate makes this especially important.
 
 ### Remaining evidence and contract closure triage
 
+This table describes the original inventory. For changes to the AVX2-only
+families, see [the 26 December follow-up](#a72e-20261226).
+
 The kernel table above separates direct instruction semantics from static ELF
 presence. This table records the remaining gaps without treating missing
 retirement data as a semantic defect.
@@ -1520,5 +1534,2277 @@ ELF hash, no-ASLR load bias `0x555555400000`, exact bytes, spec construction
 command, and one-run command are recorded in
 [DEBIAN_BENCH.md](../testing/DEBIAN_BENCH.md). The wrapper and guest recipe have
 unit coverage for exact spec forwarding, no host signal hook, bounded marker
-stop, no-ASLR launch, and fresh sidecar output. No VM run has yet been made for
-this reachability probe; no hit count or performance claim is established.
+stop, no-ASLR launch, and fresh sidecar output. A subsequent run with
+the 15-point fallback spec was stopped after 14:44:22. The local
+`geekbench-rip-hit-multicore-r3-20261221-140537/censored-run.json`
+records no final COM1 output or hit counts. This provides no evidence
+about either branch. The [16-point AVX-VNNI spec](#avx-vnni-dispatch-diagnostic)
+targets the other branch.
+
+<a id="a72e-20261226"></a>
+## A7.2e. AVX2 interpreter additions and MOVBE (2026-12-26)
+
+The baseline is `d6d50b5`. The decoder and interpreter changes are in
+[long_decode.rs](../../crates/od-isa/src/long_decode.rs) and
+[execute.rs](../../crates/od-isa/src/execute.rs).
+The [AVX tests](../../crates/od-isa/tests/turbo_avx.rs) use instruction bytes,
+register snapshots and traced guest memory. The encoding reference is the
+[SDM baseline](#pinned-sources-and-feature-ownership), supplemented by the
+[Intel instruction reference, 325383-080US](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf).
+
+| Forms | Scope of the general step |
+| --- | --- |
+| VPSRLVD/Q and VPSLLVQ | Map 0F38, pp=66, opcodes 45 and 47. W selects dwords or qwords. XMM and YMM counts come from a register or a full-width memory operand. Counts at least as large as the element width produce zero. |
+| VPERMQ and VPBLENDD | Map 0F3A, pp=66. Opcode 00 W1 selects four qwords across the entire YMM with imm8. Opcode 02 W0 uses one immediate bit per dword in XMM or YMM. |
+| VPBROADCASTB/W | Map 0F38, pp=66, W0, opcodes 78 and 79. Replicate the low byte or word from XMM or read precisely one or two bytes from memory. |
+| VPMOVSX and VPMOVZX | Added the YMM forms of SXBQ, SXWD, SXWQ, ZXBD, ZXBQ, ZXWD, ZXWQ and ZXDQ. BQ consumes four bytes. BD and WQ consume eight bytes. WD and DQ consume sixteen bytes. |
+| VPMULHRSW and VMPSADBW | The wide forms use the existing 128-bit integer operations on each half. VMPSADBW selects the low half with imm8[2:0] and the high half with imm8[5:3]. |
+| VPMASKMOVD/Q | Map 0F38, pp=66, opcodes 8C and 8E. W selects 4 or 8 bytes per active element. The mask comes from vvvv. A masked-off element produces zero on load and leaves memory unchanged on store. A zero mask requires no operand access. |
+| VBROADCASTI128 and VPBROADCASTD/Q | Reject W=1 on these VEX forms. VBROADCASTI128 requires L=1 and m128. The dword and qword forms accept an XMM register or exactly m32 or m64. See also [Intel SDM changes, broadcast table](https://cdrdv2-public.intel.com/835748/252046-sdm-change-document.pdf#page=1246). |
+| MOVBE | Legacy 0F 38 F0 and F1 transfer 16, 32 or 64 bits between memory and a GPR with byte reversal. F2 still selects CRC32. The [MOVBE tests](../../crates/od-isa/tests/s2_56_movbe.rs) exercise loads and stores at CPL0 and CPL3. |
+
+### Current coverage of the AVX2 tables
+
+The 26 December review found decoder and general-step routes in all
+instruction families in tables 14-18 through 14-20. These include the
+promoted SSE2, SSSE3 and SSE4 integer instructions, all twelve widening
+operations, broadcasts, integer lane insertion and extraction, permutations,
+shifts, masked memory operations and all eight gather forms. Earlier rows
+that describe missing routes record the state at the date of each review.
+
+The review was by instruction family. A7.3 still requires the individual
+encoding fields, invalid encodings, exact operand widths, fault behavior
+and [addressing modes](../KNOWN_ISSUES.md#issue-904) to be checked. The
+AVX prerequisites are a separate gate. Neither the presence of a decoder
+route nor a Turbo test establishes which kernel an application chooses.
+
+### Promoted integer forms
+
+The [integer tests](../../crates/od-isa/tests/turbo_avx.rs) exercise VPOR
+alongside VPAND, VPANDN and VPXOR. They check the byte results, source order,
+aliases, memory accesses and upper-zero behavior. The VEX form of opcode EB
+requires pp=66. A different pp now raises #UD before any operand read.
+
+These matrices cover XMM and YMM forms from Table 14-18.
+
+| Test | Register or memory contract |
+| --- | --- |
+| `a7_2e_promoted_sse2_integer_ymm_matches_sse2_lane_primitive` | VPMULHUW, VPMULHW, VPMULLW, VPMULUDQ, VPMADDWD, VPSADBW, VPMINUB, VPMAXUB, VPMINSW, VPMAXSW and VPSHUFD/HW/LW use separate 128-bit lanes. The test calculates results with scalar operations. Two pairs of signed −32768 inputs exercise VPMADDWD wrap to 0x80000000. |
+| `a7_2e_promoted_sse2_variable_shifts_use_lane_local_scalar_counts` | VPSLLW/D/Q, VPSRLW/D/Q and VPSRAW/D use the low qword of one XMM or m128 count for both halves. Each form has independent expectations for 0, 1, width minus one, width, width plus one, 2^32 and 2^64−1. The test covers aliases, a nonzero upper count qword, a 16-byte read and a fault before commit. |
+
+Two additional checks expand the first row.
+`a7_2e_promoted_sse2_shuffles_cover_all_immediates_and_lengths`
+exercises all 256 controls for VPSHUFD, VPSHUFHW and VPSHUFLW.
+`a7_2e_promoted_sse2_integer_wig_and_high_register_aliases` checks both
+W values in the decoded instruction, high registers, aliases, m128
+and m256 for all 13 forms. An injected fault on the second read
+of each m256 operand must preserve both halves of the destination.
+Both halves start with sentinels distinct from the expected results.
+
+### AVX element transfers
+
+The [element tests](../../crates/od-isa/tests/turbo_avx_elements.rs) exercise
+VEX.128 with pp=66 and imm8. The insert forms use vvvv for the merge source.
+Extract forms require the reserved vvvv field and zero-extend narrow results
+in a GPR. Unless specified otherwise, the XMM operand is in ModRM.reg.
+
+| Form | Map and opcode | Operands and selection |
+| --- | --- | --- |
+| VPINSRB/W/D/Q | 0F3A 20, 0F C4, 0F3A 22 W0/W1 | Insert the low byte, word, dword or qword from the GPR or exact-width memory operand. Only the low bits of imm8 needed to index XMM select the lane. |
+| VPEXTRB/W/D/Q | 0F3A 14, 15, 16 W0/W1 | Extract to the GPR or memory operand in r/m. Only opcode 16 uses W to select the width. |
+| VPEXTRW | 0F C5 | Register only. ModRM.reg is the destination GPR and r/m is the XMM source. Both the short and extended VEX encodings are checked separately from 0F3A 15. |
+| VINSERTPS | 0F3A 21 | Bits 7–6 select a register source lane and are ignored for m32. Bits 5–4 select the destination lane. Bits 3–0 zero the selected lanes after insertion. |
+| VEXTRACTPS | 0F3A 17 | Copy the selected dword to a GPR or m32. No floating-point conversion occurs. |
+
+### AVX scalar moves between XMM, GPR and memory
+
+The [VMOVD/Q tests](../../crates/od-isa/tests/turbo_avx_movdq.rs) distinguish
+the two register files even when the register numbers are equal. The
+VEX.128 forms reserve vvvv. Writes to XMM clear the remainder of XMM and
+the upper YMM half. A dword write to a GPR clears its high dword.
+
+| Prefix and opcode | Direction |
+| --- | --- |
+| 66 0F 6E / 7E | W=0 transfers a dword and W=1 a qword. 6E loads XMM from a GPR or memory. 7E writes a GPR or memory from XMM. |
+| F3 0F 7E | WIG. Load XMM from XMM or m64. |
+| 66 0F D6 | WIG. Write the low qword of the ModRM.reg XMM to XMM or m64 in r/m. This direction was absent from the VEX integer dispatch. |
+
+### Packed moves and page boundaries
+
+The [packed move matrix](../../crates/od-isa/tests/turbo_avx_packed_moves.rs)
+uses VEX.128 and VEX.256 with both W values, the reserved vvvv field,
+extended register numbers, memory and register operands. Within each
+opcode pair the first opcode writes ModRM.reg and the second writes r/m.
+
+| Forms | Map 0F opcodes | Memory alignment |
+| --- | --- | --- |
+| VMOVUPS / VMOVUPD | NP / 66, 10 and 11 | Unaligned access permitted. F3 and F2 select the separate scalar moves. |
+| VMOVAPS / VMOVAPD | NP / 66, 28 and 29 | 16 or 32 bytes according to L. A misaligned operand raises #GP. |
+| VMOVDQU / VMOVDQA | F3 / 66, 6F and 7F | DQU permits unaligned access. DQA requires 16 or 32 bytes according to L. |
+
+Previously an unaligned 256-bit store could issue its low half before
+discovering that the high half was inaccessible. The general step now
+submits one operand to the [paged adapter](../../crates/od-machine/src/paged_memory_adapter.rs).
+The [RAM walk](../../crates/od-machine/src/page_walk.rs) retains the
+translations for both spans before copying any operand data. It uses
+the same page-generation checks for 16- and 32-byte writes.
+
+The adapter tests use an unaligned address within a page and a write at
+offset 0xff0 across two nonadjacent physical frames. With a supervisor-only
+second page, a CPL3 write faults at the next page and the first page's
+sentinel bytes survive. This checks the instruction's fault behavior in
+paged RAM. It makes no guarantee of 32-byte atomic visibility to another
+vCPU and does not model device-memory writes.
+
+### Address-size override for vector logic
+
+The [Intel rule for VEX prefix conflicts](https://intel.github.io/SDM/definition/Check_Extended_Prefix_Conflicts.html)
+(checked 26 December 2026) permits segment and address-size overrides.
+LOCK, REX, operand-size and repeat prefixes before VEX are invalid.
+The pp field inside VEX is separate from a preceding legacy prefix.
+
+In Long64 the 67 prefix selects a 32-bit effective address. The processor
+truncates the starting offset once. A 32-byte operand starting at
+0xfffffff0 continues at 0x1_00000000. Truncating the address of the upper
+half separately would read the wrong page.
+
+The [ISA tests](../../crates/od-isa/tests/turbo_avx.rs) cover this boundary
+for `VexLogicPermute`, including the fault address for #PF and preservation
+of the destination on failure. They also check extended SIB registers,
+VSHUFPD and invalid prefix combinations. The [Turbo comparison](../../crates/od-machine/src/turbo/tests_stage4.rs)
+requires VXORPS to match the general step with nonzero upper bits in
+the base register and zero fallback steps in both Relaxed and TSO.
+
+The next four groups, `VexSse3Duplicate`, `VexSsse3Int`,
+`VexSse41Binary` and `VexAvx2`, use readers that already handle
+the two halves as one address range. The ISA matrix exercises 67 with
+VMOVSLDUP, VPSHUFB, VPMINSD, VPMOVSXBD and VPMULLD. It checks m32,
+m128 and m256 accesses, XCR0 rejection before reading the operand and
+the fault at 4 GiB for the second half of a 32-byte read. For each group
+the tested YMM memory form takes one general step in both memory orders.
+Other addressing restrictions are tracked in [ISSUE-904](../KNOWN_ISSUES.md#issue-904).
+
+### Packed integer and floating-point loads at the address boundary
+
+The [integer tests](../../crates/od-isa/tests/turbo_avx_addr32_int.rs)
+distinguish a full-width VPADDD source from the 128-bit count operand
+of a variable packed shift. In particular, VPSLLW with a YMM destination
+and a memory count reads 16 bytes. VPADDD with a YMM destination reads
+32. In both cases the start is truncated only once.
+
+The [floating-point tests](../../crates/od-isa/tests/turbo_avx_addr32_fp.rs)
+cover address-size override on arithmetic, floating-point dot products
+and fused multiply-adds. Full YMM operands use one range check before
+the two chunks are read. Conversions that widen m128 into YMM still
+read 16 bytes. Narrowing a YMM source to XMM reads all 32. The test
+compares the traced addresses with the expected addresses at 4 GiB,
+including a fault in the second half and state rejection before access.
+
+The immediate word shifts at VEX 0F 71 require a register source.
+The [Intel SDM, VPSLLW entry](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf#page=1172)
+distinguishes the VEX register form with imm8 from the form that reads
+a variable count. Previously the decoder allowed memory for 71 while
+rejecting it for 72 and 73. The new test requires #UD before any data
+read for `67 C5 ED 71 32 03`. The register form `67 C5 F9 71 F1 03`
+still executes with no data access. A separate CPL3 case checks #AC
+before an unaligned VMOVD data read with AC set and a 32-bit address.
+The [Turbo generator](../../crates/od-machine/src/turbo/tests.rs)
+now uses low and high registers for the immediate forms. It retains
+all 40 combinations of shift kind, register group and vector length.
+The existing mandatory-prefix check for 71–73 precedes ModRM decoding.
+The negative tests exercise all three other pp values with an otherwise
+valid register source. The redundant later check for 72 was removed.
+
+### Address-size override for transfers and masked accesses
+
+The [packed transfer tests](../../crates/od-isa/tests/turbo_avx_packed_moves.rs)
+cover VMOVUPS across 4 GiB and across a second page at 0x3000.
+Both faults leave the entire YMM destination unchanged. They also
+check a 32-byte store, #GP for a misaligned aligned move and #UD for
+a disabled YMM state. The [scalar and partial transfer tests](../../crates/od-isa/tests/turbo_avx_movdq.rs)
+exercise 4-byte VMOVSS, 8-byte VMOVSD and the 8-byte VMOVLPS forms in
+both directions. The operand starts at the low 32 bits of the effective
+offset, independently of the high bits of the base register.
+
+The [masked memory cases](../../crates/od-isa/tests/turbo_avx_addr32_mask.rs)
+exercise VMASKMOVPS/PD and VPMASKMOVD/Q on XMM and YMM, in both
+directions. The decoder previously refused these forms with 67.
+Recomputing the effective offset per element would have wrapped
+the high half of a vector starting at 0xfffffff0 to zero. The executor
+now resolves the offset at the first active element, applies the
+address-size mask once, then checks each active element separately.
+It keeps the original base register and segment for exception delivery.
+A zero mask needs no data access. A fault in an active load leaves
+the destination and RIP unchanged. A store can have written earlier
+active elements by the time another element faults.
+
+Two 64-bit address tests check a lane starting at address zero after
+wraparound and a noncanonical RSP reference that must raise #SS.
+The [address helper test](../../crates/od-isa/src/long_decode.rs)
+uses distinct DS and SS bases in compatibility mode. With the same
+precomputed offset of 0x30, EAX gives 0x1030 and EBP and ESP give
+0x2030. This checks the segment selection in the range helper only.
+The test does not run compatibility-mode vector instructions.
+The [Turbo test](../../crates/od-machine/src/turbo/tests_stage4.rs)
+checks a masked dword load with alternating active elements in low
+RAM in both Relaxed and TSO. It uses the general step. The 4 GiB
+boundary cases run in the interpreter with a traced memory backend.
+
+### Segment overrides on broadcasts
+
+The [ISA address tests](../../crates/od-isa/tests/turbo_avx.rs) exercise
+VBROADCASTSS m32, VBROADCASTSD m64 and VBROADCASTF128 m128 with nonzero
+segment bases and a 32-bit address. The decoder now passes those memory
+operands to the existing segment handler. The tests check the exact read
+width, #PF before either destination half changes and XCR0 rejection
+before data access.
+
+The [Turbo regression](../../crates/od-machine/src/turbo/tests.rs) executes
+`64 C4 E2 7D 18 03` with FS.base=0x1000 in both Relaxed and TSO.
+One general step retires the instruction and broadcasts the dword to
+both halves of YMM0. This resolves [ISSUE-865](../KNOWN_ISSUES.md#issue-865).
+Other cross-lane and sparse memory operations need separate checks.
+
+### MXCSR and zeroing
+
+The [control tests](../../crates/od-isa/tests/turbo_avx_control.rs) run
+against the CPL0 profile with an FP state cell and XCR0=7. VLDMXCSR and
+VSTMXCSR use VEX.128 with no mandatory prefix. Both W values are accepted.
+Opcode 0F AE selects /2 for loading m32 and /3 for storing m32.
+The tests check the extended base and a scaled index with displacement,
+reserved fields, memory faults and #GP when loading a reserved MXCSR bit.
+Other 0F AE groups keep separate decoding rules.
+
+VZEROUPPER and VZEROALL share opcode 0F 77 without a ModRM byte.
+The former clears the upper halves and preserves XMM. The latter clears
+both halves of all sixteen vector registers. Both reserve vvvv and
+require the no-prefix encoding.
+
+### Packed alternating arithmetic and floating-point dot products
+
+The VEX arithmetic table now recognizes VADDSUBPS and VADDSUBPD
+(map 0F, D0, F2 and 66 respectively). Both subtract on even elements
+and add on odd elements. VDPPS uses map 0F3A, 66, opcode 40 and an
+immediate. All three forms support both 128 and 256 bits. VDPPD at
+opcode 41 remains restricted to 128 bits.
+
+The [dot-product arithmetic](../../crates/od-isa/src/sse_fp.rs) applies
+the same MXCSR rule to every operation at a given stage. For VDPPS.256
+the products in both halves belong to the same stage. The two sets of
+pairwise sums form the next stage. No sum crosses a 128-bit boundary.
+An unmasked exception stops subsequent stages and preserves the destination.
+
+The [instruction tests](../../crates/od-isa/tests/a7_2c_vaddsub_dpps.rs)
+exercise all 256 immediate values at both VDPPS widths, high registers,
+source aliases, upper-half clearing, invalid prefixes and a second-page
+memory fault. The CPL0 case combines a signaling NaN in the high half
+with a product that would overflow in the low half. With both exceptions
+unmasked it reports #XM with only the invalid flag set, retires zero
+instructions and leaves both halves of the destination unchanged.
+
+### Four VEX dot products
+
+The [VNNI tests](../../crates/od-isa/tests/turbo_avx_vnni.rs) cover the
+four VEX.128/256.66.0F38.W0 encodings. In all four forms ModRM.reg
+identifies both the input accumulator and the output. The first source
+is vvvv. The second is r/m with a register or m128/m256 operand.
+
+| Opcodes | Products per output dword | Accumulation |
+| --- | --- | --- |
+| 50 VPDPBUSD and 51 VPDPBUSDS | Four unsigned bytes from source 1 times signed bytes from source 2 | 50 wraps and 51 saturates to signed dword range after adding all products. |
+| 52 VPDPWSSD and 53 VPDPWSSDS | Two pairs of signed words | 52 wraps and 53 saturates after the full sum. Two products of −32768 by −32768 exercise the intermediate value 2³¹ before adding the accumulator. |
+
+Opcodes 52 and 53 now have distinct VEX operations. They share arithmetic
+with the unmasked word-dot helper, bypassing the EVEX-only state check.
+The VEX operations require SSE and YMM state at both widths. Only the
+EVEX path requires the extra XCR0 components. The separate INT8/INT16
+extensions remain outside this change. For the encoding constraints see
+[Intel SDM revision 090, VPDPBUSD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2525).
+
+The `vex_without_osxsave_is_ud` matrix in the [main AVX suite](../../crates/od-isa/tests/turbo_avx.rs)
+executes the new forms with CR4.OSXSAVE clear via the configured Windows
+profile. It checks #UD, zero retirement, no operand access and unchanged state.
+
+All four memory forms check the full linear range before the first data
+read. With a 32-byte operand at `0x00007fff_ffff_fff0`, a page fault
+injected on the first read must never fire. The operand crosses the
+canonical boundary, so the expected outcome is #GP with zero data reads.
+The address-size test separately starts at `0xfffffff0` with a 32-bit SIB.
+The second read continues at 4 GiB. A failure at that address leaves
+the accumulator unchanged. The VNNI memory matrix also injects page
+faults and checks the reported address for each width.
+
+The split into VEX operations initially removed the existing Turbo route
+for opcode 52. The [admission code](../../crates/od-machine/src/turbo/jit.rs)
+now reuses its word-dot template with the VEX state check.
+`vex_vpdpwssd_uses_native_template_at_both_widths_and_memory_orders` in the
+[Turbo suite](../../crates/od-machine/src/turbo/tests_stage4.rs) checks the
+result against the general step at 128 and 256 bits in Relaxed and TSO.
+Each register case retires one generated instruction with zero general
+steps. This preserves an existing path. Opcode 53 and the nine forms in
+`geekbench_avx2_vnni_kernel_forms_fall_back_to_general_step` still use the
+interpreter. The kernel in the static inventory uses opcode 51.
+
+### Comparing the CPL0 regression data
+
+The two C1 tests passed on a clean checkout of the baseline. The main
+sweep had 160,820 encodings, two fewer than its historical header. C1
+already accounts for the change in the C5 group. MOVBE adds 594
+encodings across nine prefix sets. Each set adds two members to the
+0F 38 group and 32 members to each of 0F38 F0 and 0F38 F1. The extra
+sweep adds two members to each of the FS and GS qword groups.
+The [main](../../crates/od-isa/tests/data/c1_cpl0_baseline.txt) and
+[extra](../../crates/od-isa/tests/data/c1_cpl0_baseline_extra.txt)
+snapshots initially changed in those 27 and two groups. Both tests
+passed again. No exclusions were added. The static filter corpus
+gained 28 decodes with unchanged admission count and hash.
+
+Enabling 67 on packed transfers later added the group `P C5 [67]`.
+The main total went from 161,414 to 161,416, with 3,493 intentional
+encodings unchanged. With `OD_DUMP_C1_GROUP='P C5 [67]'`, the only
+two new entries were `67 C5 F8 11 11` and `67 C5 F9 11 11`, the
+VMOVUPS and VMOVUPD stores from XMM2 to [ECX]. All four IOPL/CR4
+variants have OSXSAVE clear. Both instructions now decode and raise
+#UD with zero retirement. The group digest is `892edc051847ac65`.
+In the [positive store test](../../crates/od-isa/tests/turbo_avx_packed_moves.rs)
+the very same bytes write 16 bytes from XMM2 at the low 32 bits of
+RCX and leave both neighboring ranges intact. Clearing XCR0.YMM
+instead leaves all memory and architectural state unchanged on #UD.
+
+The larger [CPL0 profile suite](../../crates/od-isa/tests/cpl0_profile_set.rs)
+had two baseline failures for the same nine-byte instruction
+`66 65 4C 8B 25 34 12 00 00`. The clean baseline executed the load,
+while both tests expected an unsupported opcode. REX.W selects a qword
+despite 66. The positive regression checks the value of R12 and the
+address computed from GS, the end of the instruction and the displacement.
+This correction does not change the MOV execution path.
+
+An initial lookahead for FS/GS before VEX consumed bytes from ordinary
+legacy instructions. The CPL0 and CPL3 suites caught the regression.
+Segment-prefixed gathers now use the existing segment-override decoder.
+The original prefix reader is unchanged. The VSIB index is held separately
+from the base operand so scalar address computation cannot use it as a GPR.
+
+### Comparing the CPL3 regression data
+
+The old CPL3 sweep failed on an unmodified `git archive d6d50b5`.
+Its `P C5 []` group recorded five encodings and the decoder accepted three.
+Commit `b7c1637` had stopped executing scalar VMOVSD loads and stores
+with L=1. The two omitted sweep candidates use `C5 7F 10 11` and
+`C5 FF 11 11`. The scalar-move tests preserve the distinction between
+an unpredictable L=1 form and an invalid instruction.
+
+The ignored `write_legacy_golden` generator in
+[c2a_cpl3_legacy_forms.rs](../../crates/od-isa/tests/c2a_cpl3_legacy_forms.rs)
+was run in separate baseline and candidate trees with `OD_WRITE_C2A_GOLDEN`
+set. The initial MOVBE changes affected only the `0F 38` and
+`0F38 F0/F1` groups. The sweep grew from 3,758 to 3,778 groups.
+Regenerating the data in an isolated copy after enabling 67 on packed
+transfers added just `P C5 [67]|ff4dc0c18e5d2145|fc0*2`, bringing
+the total to 3,779. The standalone corpus folds, masks and decision-2
+rows are identical. Only the [sweep data](../../crates/od-isa/tests/data/c2a_cpl3_legacy_sweep_golden.txt)
+changed. All three active legacy tests passed after the update.
+
+The [neutral differential tests](../../crates/od-isa/tests/c2a_cpl3_neutral_differential.rs)
+now supply explicit L=0 VMOVSD memory encodings. Both unpredictable L=1
+encodings still fail closed. The old suite had lost its only encoding of
+`VexMoveScalarStore`. That failure was reproduced independently on the
+baseline, as was the stale S2-58 expectation that OSXSAVE would be set
+while CR4.OSXSAVE was clear.
+
+### VSIB loads and restart
+
+[The gather tests](../../crates/od-isa/tests/turbo_avx_gather.rs) use literal
+VEX.128 and VEX.256 instructions. Map 0F38 with pp=66 selects VPGATHERDD/DQ
+(90), VPGATHERQD/QQ (91), VGATHERDPS/DPD (92) and VGATHERQPS/QPD (93).
+W selects 32- or 64-bit data. The opcode selects 32- or 64-bit signed indices.
+The number of elements is the vector width divided by the larger of the two
+element widths. The vector index is distinct from the base GPR, including
+when the SIB index field is four. Destination, index and mask must be distinct.
+
+The common step visits active elements from low to high. It clears the
+completed mask elements, retains earlier values after a later fault and
+leaves RIP on the gather instruction. Re-execution reads only outstanding
+active elements. A successful instruction clears the mask and zeros the
+unused destination tail. This differs from the all-or-nothing destination
+commit of a masked load. See the Intel [VPGATHER reference](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=1991)
+and [VPMASKMOV reference](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=2010).
+
+The 27 December [VSIB checks](../../crates/od-isa/tests/turbo_avx_gather.rs)
+add negative indices at scales 2, 4 and 8 for VGATHERDPS, VPGATHERDD,
+VGATHERQPD and VPGATHERQQ. With 64-bit addressing a compensating base
+gives the same target for a signed dword index of −1 and a qword index
+of −4,294,967,297. Truncating the latter to a signed dword would miss the
+target by 2³² times the scale. Each case checks one exact read, the
+result and inactive destination lanes. With `67`, base 4 and index −1
+at scale 8 give the effective address `0xfffffffc`. The four-byte
+element ends at `0xffffffff`. The eight-byte element crosses 4 GiB in
+one read. The [Intel SDM rev. 090, VGATHERDPS/QPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2414)
+describes signed indices and the address-size rule.
+
+### Firmware guest probe and XSAVE size
+
+A Debian kernel boots the [freestanding init](data/avx-a72e-init.c.txt)
+as PID 1 through the project firmware. It reads the profile from CPL3,
+checks the state actually enabled by the kernel and executes MOVBE
+load and store instructions for each width only when bit 22 is present.
+A skipped MOVBE check cannot produce a passing result for the candidate.
+The same init and ESP contents are used for all runs.
+
+On `d6d50b5`, CPUID.0D:0 reported a maximum size of 576 bytes even
+though the active state required 832 bytes. The first build with MOVBE
+still reported the inconsistent sizes. It passed the six MOVBE operations
+and failed the profile check. See [ISSUE-903](../KNOWN_ISSUES.md#issue-903)
+and [Intel 319433-059, Table 1-3](https://cdrdv2-public.intel.com/865891/319433-059-architecture-instruction-set-extensions-programming-reference_2025-0930.pdf#page=30).
+
+The corrected profile reports the maximum in ECX. Both CPUID execution
+paths use the XSAVE executor's size calculation for EBX. With XCR0=1 or 3
+the standard area occupies 576 bytes. With XCR0=7 it occupies 832 bytes,
+including 256 bytes of upper YMM state at offset 576. Subleaf 1 reports
+zero because the profile exposes neither XSAVEC nor XSAVES. The template
+and executed tests are in [S2-57](../../crates/od-isa/tests/s2_57_cpuid_windows.rs)
+and [S2-58](../../crates/od-isa/tests/s2_58_cpuid_windows.rs). The latter
+also checks that an unrelated profile with no leaf D continues to return
+zeros and that a configured CPL0 guest executes MOVBE with OSXSAVE clear.
+
+The [boot records](data/avx-a72e-profile.json) include input and runner
+hashes and the guest's eleven serial records per run. The runners were built
+from separate copies of `d6d50b5` with the relevant changes in B3, C and D.
+All runs reached Shutdown with four vCPUs. Each runner executed as
+UID 501 with nice −5. XCR0 was 7 throughout.
+
+| Build | CPUID.1 ECX | CPUID.D.0 EBX / ECX (bytes) | MOVBE | Profile check | Overall |
+| --- | --- | --- | --- | --- | --- |
+| A2, original | 0x3E983203 | 832 / 576 | SKIP | FAIL | FAIL |
+| B3, MOVBE added | 0x3ED83203 | 832 / 576 | PASS | FAIL | FAIL |
+| C, XSAVE sizes corrected | 0x3ED83203 | 832 / 832 | PASS | PASS | PASS |
+| D, element moves, VMOVQ and VNNI integrated | 0x3ED83203 | 832 / 832 | PASS | PASS | PASS |
+
+All guests reported CPUID.7.0 EBX=0x20000108 and CPUID.7.1 EAX=0.
+The probe checks that AVX2 and AVX-VNNI remain hidden at this stage.
+Run D includes the opcode 52 Turbo admission repair. The guest init
+only executes the six MOVBE operations and the feature checks shown
+above. It does not execute the new VNNI test vectors.
+
+#### Reproducing the profile probe
+
+Use the project firmware, Debian kernel and VM4 preparation tools described
+in [the VM4 report](TURBO_DEBIAN_SCALAR_LOADS_VM4_2026-12-26.md).
+Build each runner in a separate tree with `cargo build --release --offline -p od-runner`.
+Use a fresh directory on the same APFS volume for every repetition.
+The preparation script also creates a private clone of the root disk.
+Only the ESP containing the kernel and initramfs is attached. This works
+with the default single-controller build. Run from the project root with
+`RUNNER` set to the absolute path of the selected binary.
+
+```sh
+set -eu
+p=$(mktemp -d "$PWD/work/tmp/avx-a72e-XXXXXXXX")
+cp docs/reports/data/avx-a72e-init.c.txt "$p/init.c"
+cp docs/reports/data/geekbench-bg64-longpages-prepare.py.txt "$p/prepare.py"
+python3 -B "$p/prepare.py"
+cp -c "$p/esp.raw" "$p/boot.raw"
+sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" /bin/sh -ec '
+  test "$(id -u)" != 0
+  test "$(ps -p $$ -o nice= | tr -d " ")" = -5
+  p=$1
+  exec env OD_WINDOWS_2P_QUANTUM=65536 "$2" boot-firmware \
+    --image work/debian-bench/firmware.bin --disk "$p/boot.raw" --nvme-pci \
+    --nvram-in "$p/seed.nv" --nvram-out "$p/nvram-out" \
+    --com1-out "$p/com1" --com1-live "$p/live" --budget 20000000000 \
+    --ram-mib 2048 --cpu-loop unified --guest windows --msr-unknown gp \
+    --parallel --vcpus 4
+' sh "$p" "$RUNNER" >"$p/stdout" 2>"$p/stderr"
+grep -a 'OD-AVX ' "$p/live"
+```
+
+Require an intact record for every field and check `status=completed`,
+`stop_reason=Shutdown` and the four vCPU entries in the JSON report.
+An interleaved kernel message invalidates that run's record. See
+[ISSUE-902](../KNOWN_ISSUES.md#issue-902). The boot is a functional test.
+It does not measure application performance or prove Geekbench dispatch.
+
+### Guest vector check
+
+Build E used the same firmware and a second initramfs. The guest inserted
+a 64-bit value with VPINSRQ and read both qwords and two words back.
+It then moved 32 distinct bytes through offset 0xff0 in a two-page buffer
+with VMOVDQU, verified both adjacent sentinels and compared all 32 output
+bytes. Finally it executed `67 C5 FC 57 02` with bit 32 set in RDX and
+checked every byte of the XOR result. VZEROUPPER ran after the YMM
+sequences. The separate control tests check the upper register contents.
+
+The [twelve guest records per build](data/avx-a72e-vector.json) include
+`FEATURE-CHECK PASS`, `VECTOR PASS`, `MOVBE SELFTEST PASS` and
+`RESULT PASS`. The four-vCPU Debian guest shut down normally after
+3,381,683,155 retired instructions in E. Build F added the direct MOVBE
+template to E and repeated the check on identical inputs. It produced
+the same records and shut down after 3,208,585,746 retired instructions.
+The profile still hides AVX2 and
+AVX-VNNI. This test exercises the advertised AVX instructions at CPL3.
+
+The runners are isolated release builds based on `d6d50b5`. E includes
+the initial AVX2, MOVBE and XSAVE changes, packed transfers and the
+first 32-bit address changes. F adds direct MOVBE generation. G adds
+the shared TLB check. The runs exclude concurrent workspace changes
+and the later work on VADDSUB, VDPPS, FS/GS broadcasts, additional
+32-bit address forms and VEX 0F 71. The results below apply to these
+snapshots. The Rust tests also exercise the subsequent changes.
+
+To reconstruct the measured production sources, use separate clean
+copies of `d6d50b5` and apply the patches in the order below with
+`git apply`. Each patch is relative to the preceding build. Their
+forward and reverse application was checked against the original
+snapshots. Starting with seven production files from `d6d50b5`, applying
+the patches in sequence reproduced all seven files byte for byte in
+each build. Build each runner with the release settings below.
+
+| Runner | Last change included | SHA-256 prefix of the measured binary |
+| --- | --- | --- |
+| Original | `d6d50b5` | `d60180d46987` |
+| E | [ISA, CPU profile, RAM transfers and the initial JIT changes](data/avx-a72e-vector.patch) | `ad2aad2dd0a2` |
+| F | [Direct MOVBE](data/avx-a72e-rev3.patch) | `fc13b19dce6d` |
+| G | [Shared TLB checks](data/avx-a72e-rev4.patch) | `492a5898ad30` |
+
+For the later [four-vCPU XSAVE check](#four-vcpu-guest-check-of-the-standard-xsave-area),
+H adds [the state and addressing changes](data/avx-a73-state.patch) to
+G. Its binary digest starts with `d8848ffc2e10`. All four patches were
+applied to the eleven affected files from `d6d50b5`. The resulting
+files matched the G and H sources at each corresponding step, and
+reversing the patches reproduced the original files byte for byte.
+
+To reproduce E use a fresh directory and the preceding shell commands.
+Insert the following step before invoking `prepare.py`. It combines the
+[profile init](data/avx-a72e-init.c.txt) and [vector checks](data/avx-a72e-vector.c.txt).
+
+```sh
+python3 -B - "$p" <<'PY'
+from pathlib import Path
+import sys
+data=Path('docs/reports/data')
+src=(data/'avx-a72e-init.c.txt').read_text()
+v=(data/'avx-a72e-vector.c.txt').read_text()
+assert src.count('__asm__(".global _start') == src.count(' int movbe_ok=1;') == 1
+src=src.replace('__asm__(".global _start',v+'\n__asm__(".global _start',1)
+src=src.replace(' int movbe_ok=1;',r''' if(feature_ok) feature_ok=avx_vector_smoke();
+ else text("OD-AVX VECTOR SKIP\n");
+ int movbe_ok=1;''',1)
+(Path(sys.argv[1])/'init.c').write_text(src)
+PY
+```
+
+### MOVBE dispatch in a Debian guest
+
+The [guest loop](data/avx-a72e-movbe.c.txt) reads two 32-bit words
+and two 64-bit words on each iteration. It selects MOVBE or MOV plus
+BSWAP once from CPUID.1:ECX[22]. A second timed phase always runs
+MOV plus BSWAP on the same data. The guest checks all four sums and
+the iteration count after each repetition. There are four repetitions,
+alternating between N−1 and N+1 iterations. The control phase runs
+second in each boot. The main comparison therefore uses the first
+phase across interleaved builds. The control helps identify changes
+in the rest of the VM.
+
+The [recorded runs](data/avx-a72e-movbe.json) use a single CPL3 worker
+in Debian with four vCPUs, 2 GiB of RAM, a 65,536-instruction quantum
+and the Windows CPU profile. The host is an Apple M3 Max with 36 GiB,
+macOS 26.7.4 and Rust 1.99.0. All runners use the default release
+features, fat LTO and one codegen unit. The launcher verifies real and
+effective UID 501 and nice −5 after exec. Each boot uses a fresh ESP
+clone. Each result requires four online CPUs, matching serial records,
+guest checksums, the expected CPUID test and a completed Shutdown.
+
+The pilot used N=262,144 or 4,194,304 byte-reversed loads per phase.
+Build A was `d6d50b5` and B was build E of the vector check above.
+The same ELF ran in both builds. These builds differ in several ISA
+changes. The control phase on B also isolates the behavior of the
+previous instruction sequence with the new CPU profile.
+
+| Pilot, four boots per build in ABBA and BAAB order | Selected phase, median (range), ms | Control median, ms | Full runner median, ms |
+| --- | ---: | ---: | ---: |
+| A, MOV and BSWAP | 3.04 (3.03–3.07) | 3.05 | 1,839 |
+| B, MOVBE via the general step | 2,073 (1,994–2,131) | 3.04 | 3,964 |
+
+The host reads COM1 every 2 ms. This resolves the delay in the general
+step but cannot establish a precise ratio between millisecond-scale
+loops. The test exercises repeated loads from a small RAM buffer. It
+does not measure stores, cold-cache loads or an application benchmark.
+
+#### Direct MOVBE and the same-profile comparison
+
+The [Turbo template](../../crates/od-machine/src/turbo/jit.rs) computes
+the address with the scalar helpers, including 32-bit truncation before
+the FS or GS base is added. It uses REV16, REV W or REV X for the byte
+reversal. A load commits its destination only after memory succeeds.
+The template uses the existing RAM access checks. Device accesses are
+left to the general step. It does not modify RFLAGS.
+
+The [five differential tests](../../crates/od-machine/src/turbo/tests_stage4.rs)
+exercise both memory orders. They require zero fallback steps on valid
+RAM accesses, including register/address aliases and FS/GS plus 67.
+They also compare invalid prefixes, a load fault and a store crossing into
+a missing page. The [CPL3 alignment sweep](../../crates/od-isa/tests/s2_39_cpl3_sse.rs)
+now accounts for the MOVBE width in 52,940 cases across the opcode space.
+REX.W overrides 66 for MOVBE. The two new failures at addresses aligned
+to four but not eight bytes were correct #AC exceptions for qword accesses.
+The test's previous width classification assumed four bytes.
+
+The second short series used E (`vector`) and F (`rev3`), both advertising
+MOVBE. Only the Turbo admission and emitter for MOVBE changed. Clean
+release builds excluded unrelated changes in the working tree. With
+N=262,144 and four boots per build, the selected phase went from a
+median of 1,996.82 ms (1,994.26–2,006.40) to 3.04 ms (3.03–6.13).
+The complete runner medians were 3,799 and 1,808 ms. This comparison
+measures the cost of executing MOVBE through the general step.
+
+#### Longer comparison against the original guest path
+
+The third series compared `d6d50b5` and F. Only the iteration count
+changed in the C input. N=33,554,432 gives 536,870,912 loads per phase.
+Two attempts at a 16-boot series lost the boot marker to an interleaved
+ACPI message, at points 14 and 10 respectively. Both incomplete series
+were excluded in full. See [ISSUE-902](../KNOWN_ISSUES.md#issue-902).
+Two independent eight-boot series then completed in ABBA BAAB order.
+
+| Eight boots per build | Selected median (range), ms | BSWAP control median, ms | Full runner median (range), ms | Median peak RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Original MOV and BSWAP | 414.50 (412.64–417.49) | 398.37 | 2,591 (2,576–2,654) | 2,383 |
+| Direct MOVBE | 389.66 (387.58–395.89) | 400.49 | 2,582 (2,570–2,636) | 2,394 |
+
+The selected phase took **5.99% less time** across the two builds.
+All eight adjacent pairs favored F, by 4.28–7.13%. The two series
+separately showed reductions of 5.92% and 6.09%. The second phase
+occupies a different position in the ELF and always runs after the
+selected loop. Within F, the selected median was 2.71% below that
+control. CPU 0 retired 3.490 billion CPL3 instructions per boot in F
+compared with 4.027 billion in the original. The difference agrees with
+eliminating one BSWAP per load. Full runner medians differed by only
+0.34% and ranges overlapped. No general VM or application speedup
+follows from this experiment.
+
+#### Sharing the TLB check between adjacent loads
+
+Build G (`rev4`) extends the [VM4 scalar-load path](TURBO_DEBIAN_SCALAR_LOADS_VM4_2026-12-26.md)
+to MOVBE loads of 4 and 8 bytes. A group may contain MOV and MOVBE.
+The addresses must be adjacent and use the same base and width. An
+indexed or segmented operand, a 32-bit address, or a write to the
+address base disqualifies the operand. A tag check covers the first
+and last bytes on one page. Under TSO, misaligned groups take the
+individual access paths. Each instruction still performs its own load,
+reverses its bytes if required and writes its own register. Stores and
+word loads stay on the individual path.
+
+The [code-generation tests](../../crates/od-machine/src/turbo/tests.rs)
+inspect four load offsets in the emitted code for mixed dword and qword
+sequences in both memory orders. A second pass on the same engine
+changes the input data and checks all four results. The cold pass
+requires a helper read and a TLB fill. Both counters must stay
+unchanged during the warm pass. The [differential tests](../../crates/od-machine/src/turbo/tests_stage4.rs)
+check the address-base alias and a fault on the second page. The
+first MOV retires before the faulting MOVBE. Build G also passed the
+[same twelve guest checks as F](data/avx-a72e-vector.json).
+
+Each comparison below uses two fresh ABBA BAAB series, eight boots per
+build, with N=33,554,432. The [full results](data/avx-a72e-movbe.json)
+include each individual interval, CPL3 and total instruction counts,
+process wall and CPU times, peak RSS and hashes. The two comparisons
+share no boot samples.
+
+| Comparison | A, selected median (range), ms | B, selected median (range), ms | Change | Range of paired reductions |
+| --- | ---: | ---: | ---: | ---: |
+| F to G, identical CPUID and ELF | 390.54 (388.09–402.60) | 346.20 (344.31–355.93) | −11.35% | 11.00–12.29% |
+| Original to G, CPUID selects guest branch | 418.46 (416.05–429.64) | 348.70 (344.78–389.43) | **−16.67%** | 9.36–18.96% |
+
+The final comparison measured the original and new binaries directly.
+The two medians for the fixed MOV and BSWAP control were 403.60 and
+403.71 ms. Median runner wall time fell from 2,635 to 2,571 ms
+(−2.43%) with overlapping ranges. Median peak RSS was 2,383 and
+2,374 MiB. The speed result applies to the CPUID-selected loop on
+this host. It does not establish a Geekbench result or the effect on
+programs that spend little time on these loads.
+
+#### Regression checks on ordinary scalar loads
+
+Two [VM4 loops](TURBO_DEBIAN_SCALAR_LOADS_VM4_2026-12-26.md)
+exercise the shared load path without MOVBE. The GPR loop uses MOV.
+The SSE loop uses MOVSS, MOVSD and MOVQ. The comparisons below use
+one worker, four online vCPUs, the same kernel and firmware, a fresh
+ESP clone for each boot, and the same two runners as the F/G comparison.
+The interval begins at the warm marker and ends at the last D record.
+The [48 original boots and 32 longer repeats](data/avx-a72e-control.json)
+passed the guest checks and ended with Shutdown. The longer tests
+increased the count from 16,777,216 to 134,217,728 iterations per
+repetition. Each loop ran four times.
+
+| Control | Pairs | F, median (range), ms | G, median (range), ms | Change | Pairs slower in G |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GPR | 8 | 240.09 (238.45–259.17) | 240.50 (237.91–264.03) | +0.17% | 5 |
+| GPR repeat | 8 | 236.37 (234.81–256.37) | 243.03 (234.14–256.97) | +2.82% | 6 |
+| GPR combined | 16 | 238.98 (234.81–259.17) | 241.80 (234.14–264.03) | +1.18% | 11 |
+| SSE | 8 | 239.54 (234.09–254.40) | 241.73 (236.51–247.86) | +0.91% | 6 |
+| GPR, 8× iterations | 8 | 1,890.70 (1,863.07–1,974.58) | 1,892.66 (1,862.31–1,951.97) | +0.10% | 5 |
+| SSE, 8× iterations | 8 | 1,842.45 (1,836.79–1,866.12) | 1,863.96 (1,834.96–1,875.84) | +1.17% | 5 |
+
+The first GPR series included a +10.73% pair and a −8.08% pair.
+Both are retained. The repeat ranged from −4.93% to +6.27%.
+Longer GPR pairs ranged from −4.36% to +2.71%. The longer SSE pairs
+ranged from −0.81% to +2.07%. A small slowdown, particularly for
+SSE, remains possible. See [ISSUE-907](../KNOWN_ISSUES.md#issue-907).
+The MOVBE result concerns only its selected loop. These runs do not
+test the A7.4 application gate.
+
+The GPR control also ran with four workers at the original iteration
+count. Boot five in `gprp1` joined the PASS record to an ACPI message.
+The [rejected attempt](data/avx-a72e-control.json) was excluded in full
+and repeated as `gprp1b`. The two complete series used opposite starting
+orders. All 16 accepted boots met the CPL3 instruction threshold on all
+four vCPUs. The median across eight boots per build was 282.45 ms
+(274.98–301.88) in F and 286.94 ms (280.44–301.66) in G, a 1.59%
+increase. Six pairs were slower in G. The changes ranged from −4.94%
+to +6.22%. These measurements are separate from the single-worker rows.
+
+Source inspection of the [emitter](../../crates/od-machine/src/turbo/jit.rs)
+found no change to the ARM64 instruction selection for these two loops.
+Both ordinary MOV and SSE pass `reverse=false`. The dword write still
+uses a zero-extended source, and the qword path ignores the extension
+flag. The SSE path has no GPR destination. The span kind has exactly
+two values, so the revised condition for ending a GPR group is equivalent.
+This check does not compare the generated machine code or its alignment
+in the two running processes.
+
+To reproduce, prepare the [VM4 inputs](TURBO_DEBIAN_SCALAR_LOADS_VM4_2026-12-26.md#воспроизведение)
+and set `REV3` and `REV4` as below. The [control recipe](data/avx-a72e-prepare-control.py.txt)
+uses the VM4 driver with one NVMe disk and verifies the running process
+after exec. Run each series once in a fresh directory.
+
+```sh
+set -eu
+python3 -B docs/reports/data/avx-a72e-prepare-control.py.txt
+d="$PWD/work/tmp/avx-a72e-vm4-control-20261226"
+measure_control() {
+  sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" \
+    /opt/homebrew/bin/python3 -B "$d/bench.py" --a "$REV3" --b "$REV4" \
+    --workload "$1" --guest-root "$PWD/work/tmp/vm4-tlb-20261226/$1" \
+    --results "$d/$2" --sequence "$3"
+}
+first="AS BS BS AS BS AS AS BS"
+second="BS AS AS BS AS BS BS AS"
+measure_control GPR gpr1 "$first"
+measure_control GPR gpr2 "$second"
+measure_control SSE sse1 "$first"
+measure_control SSE sse2 "$second"
+measure_control GPR gpr3 "$first"
+measure_control GPR gpr4 "$second"
+measure_control GPR gprp1b "AP BP BP AP BP AP AP BP"
+measure_control GPR gprp2 "BP AP AP BP AP BP BP AP"
+```
+
+To repeat the longer controls, reuse the same shell and change the
+guest iteration count together with the validation threshold. The
+driver checks both image directories but starts only the single-worker
+image. The unused work disk is a local clone of the VM4 input.
+
+```sh
+old="$PWD/work/tmp/vm4-tlb-20261226"
+d="$PWD/work/tmp/avx-a72e-vm4-control-20261226"
+long="$PWD/work/tmp/avx-a72e-vm4-long-control-20261226"
+mkdir "$long"
+sed -e 's/16_777_216/134_217_728/g' -e 's/16777216UL/134217728UL/g' "$d/bench.py" > "$long/bench.py"
+for w in GPR SSE; do
+  for mode in longonepage longpages; do
+    dest="$long/$w/$mode"
+    mkdir -p "$dest"
+    sed 's/16777216UL/134217728UL/g' "$old/$w/$mode/init.c" > "$dest/init.c"
+    sed '/^target=HERE.*working.raw/,$d' "$old/$w/$mode/prepare.py" > "$dest/prepare.py"
+    python3 -B "$dest/prepare.py"
+    cp -c "$old/$w/$mode/working.raw" "$dest/working.raw"
+  done
+done
+measure_long_control() {
+  sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" \
+    /opt/homebrew/bin/python3 -B "$long/bench.py" --a "$REV3" --b "$REV4" \
+    --workload "$1" --guest-root "$long/$1" --results "$long/$2" --sequence "$3"
+}
+measure_long_control GPR longgpr1 "$first"
+measure_long_control GPR longgpr2 "$second"
+measure_long_control SSE longsse1 "$first"
+measure_long_control SSE longsse2 "$second"
+```
+
+#### Reproducing the MOVBE measurement
+
+Use the same inputs as the profile probe and the [preparation recipe](data/avx-a72e-prepare-movbe.py.txt).
+It combines the [single-worker init](data/geekbench-bg64-longonepage-init.c.txt)
+with the loop above and adapts the [VM1 launcher](data/vm1-bench.py.txt).
+Use a fresh output directory for each series. The short recipe and
+`--long` are separate, and each refuses to replace existing inputs.
+Both images use the same C source except for N. Build the binaries in
+separate trees with `cargo build --release --offline -p od-runner`.
+Set `BASE`, `VECTOR`, `REV3` and `REV4` to absolute runner paths for
+`d6d50b5`, E, F and G respectively. The commands assume the
+measurement host's UID 501 and Python 3 installation.
+
+```sh
+set -eu
+recipe=docs/reports/data/avx-a72e-prepare-movbe.py.txt
+python3 -B "$recipe"
+python3 -B "$recipe" --long
+short="$PWD/work/tmp/avx-a72e-movbe-20261226"
+long="$PWD/work/tmp/avx-a72e-movbe-long-20261226"
+measure_movbe() {
+  dir=$1
+  series=$2
+  sequence=$3
+  shift 3
+  sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" \
+    /opt/homebrew/bin/python3 -B "$dir/bench.py" --a "$A" --b "$B" \
+    --guest-root "$dir/MOVBE" --workload MOVBE --results "$dir/$series" \
+    --sequence "$sequence" "$@"
+}
+A=$BASE
+B=$VECTOR
+measure_movbe "$short" abba "AS BS BS AS"
+measure_movbe "$short" baab "BS AS AS BS"
+A=$VECTOR
+B=$REV3
+measure_movbe "$short" samecpuid "AS BS BS AS BS AS AS BS" --allow-same-cpuid
+A=$BASE
+measure_movbe "$long" long1 "AS BS BS AS BS AS AS BS"
+measure_movbe "$long" long2 "AS BS BS AS BS AS AS BS"
+A=$REV3
+B=$REV4
+measure_movbe "$long" span1 "AS BS BS AS BS AS AS BS" --allow-same-cpuid
+measure_movbe "$long" span2 "AS BS BS AS BS AS AS BS" --allow-same-cpuid
+A=$BASE
+measure_movbe "$long" final1 "AS BS BS AS BS AS AS BS"
+measure_movbe "$long" final2 "AS BS BS AS BS AS AS BS"
+```
+
+The default pair must report ECX[22] clear on A and set on B.
+When comparing two builds that both expose MOVBE, pass
+`--allow-same-cpuid` after the sequence. This requires ECX[22] set
+in both builds. The input hashes, identity of the running process and
+both intervals are in `results.jsonl`.
+
+### A7.2e verification on 26 December
+
+The default test configuration passed 5,431 tests in 37 ISA targets
+and 808 tests in the selected machine suites. Eight ISA tests and 17
+machine tests were marked ignored. These counts exclude the separate
+golden-data generator in the isolated checkout. Two additional builds
+passed the same 19 targeted Turbo tests each. They cover the weak
+memory order and frame-pointer configurations separately. The release
+measurements above were built with the default features.
+
+The workspace passed formatting, the offline all-targets check and
+the layout check. Compiler warnings remain. Independent review covered
+the decoder, execution, address and fault paths, code generation, C1/C2
+changes and measurement recipes. The review identified errors in the
+immediate shifts, masked address calculation and test cases. Those
+changes were reviewed again after correction. Remaining address coverage
+and the interpretation of the scalar controls are tracked in
+[ISSUE-904](../KNOWN_ISSUES.md#issue-904) and [ISSUE-907](../KNOWN_ISSUES.md#issue-907).
+
+To reproduce the test selection from the project root, run in Bash
+or Zsh with the debug information settings used for these tests.
+
+```sh
+set -eu
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+python3 tools/check_layout.py
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --offline
+targets=(
+  turbo_avx turbo_avx_gather turbo_avx_elements turbo_avx_movdq
+  turbo_avx_vnni s2_56_movbe s2_56_sse42_popcnt s2_57_cpuid_windows
+  s2_58_cpuid_windows c1_alignment_check c1_cpl0_baseline
+  c1_cpl0_baseline_extra c2a_cpl3_legacy_forms c2a_cpl3_page_rights
+  c2a_cpl3_neutral_differential cpl0_profile_set cpl3_profile_set
+  turbo_avx_packed_moves turbo_avx_control a7_2c_vaddsub_dpps
+  s2_34_sse_moves_memory s2_37_fp_arith s2_38_misc_fp s2_39_cpl0_sse
+  s2_39_cpl0_sse_set s2_39_cpl3_sse s2_39_int_sse2 s2_54_fp_hadd
+  s2_54_sse3_permute s2_54_ssse3_int s2_55_fp s2_55_sse41_int
+  turbo_avx_addr32_int turbo_avx_addr32_fp turbo_avx_addr32_mask
+  s7_32_exception_delivery
+)
+set -- --lib
+for target in "${targets[@]}"; do
+  set -- "$@" --test "$target"
+done
+cargo test --offline -p od-isa --no-fail-fast "$@"
+cargo test --offline -p od-machine --lib -- \
+  turbo::tests:: turbo::tests_stage4:: turbo::tests_cpl3:: \
+  paged_memory_adapter::tests:: cpl3_vector_
+for feature in turbo-weak-order turbo-frame-pointer; do
+  cargo test --offline -p od-machine --lib --features "$feature" -- \
+    movbe_ scalar_load_series vex_addr32_ addr32_vex_fp_ \
+    vex_logic_permute_addr32_ vex_wide_groups_addr32_
+done
+```
+
+<a id="a73-state-and-addressing"></a>
+## A7.3. State and addressing in the Windows profile
+
+The [address-size suite](../../crates/od-isa/tests/turbo_avx_addr32_remaining.rs)
+extends the [earlier checks](#address-size-override-for-vector-logic).
+For an ordinary vector load, `67` truncates the effective offset once.
+A 32-byte operand starting at 0xfffffff0 extends through 0x10000000f.
+The second half must come from the next page above 4 GiB. The suite
+uses VTESTPS, VTESTPD, VPTEST and VPERM2I128 to check that range and
+the fault address when the second page is inaccessible. VINSERTI128
+reads 16 bytes and VEXTRACTI128 writes exactly 16 bytes without a
+destination read. The scalar tests distinguish 1-, 4-, 8- and 16-byte
+accesses for insertion, extraction, conversion, widening and comparison.
+Register-only forms ignore the address size. The immediate shifts at
+VEX.0F 71–73 still require a register source.
+
+### Segment overrides and malformed VEX encodings
+
+The [segment suite](../../crates/od-isa/tests/turbo_avx_segments.rs)
+sets distinct FS and GS bases and verifies the linear address seen by
+guest memory. A single FS or GS prefix adds its base after address-size
+truncation. A register-only VMOVUPS ignores that base. The decoder still
+refuses repeated FS/GS overrides. Tests include failures on the second
+page and checks for #UD before a data access. The
+[Turbo case](../../crates/od-machine/src/turbo/tests_stage4.rs)
+`vex_segmented_addr32_load_store_and_gpr_conversion_use_fs_gs_bases`
+compares a load, a store and a conversion with the general step in
+Relaxed and TSO. It makes no claim about direct ARM64 generation.
+
+The [MASKMOVDQU entry](https://intel.github.io/SDM/instruction/MASKMOVDQU.html)
+permits a segment override on the implicit destination. ModRM names two
+registers, yet the VEX form still writes through RDI or EDI. The segment
+suite checks a partial mask with FS and GS, address-size truncation before
+adding the base, a page fault without a destination write, and #UD before
+memory access when XCR0.YMM is disabled. The shared legacy operation keeps
+its earlier restriction. This change preserves the full-span page-walk
+model of the existing VEX executor.
+
+In Long64 the decoder rejects LOCK, F2, F3, 66 and REX before C4 or
+C5. The malformed-field cases cover map 0F with F2 on 5B, no mandatory
+prefix on E6, F2/F3 on 2E and 2F, and reserved vvvv on packed square
+root and conversions. The scalar square root uses vvvv as its merge
+source. `C5 F2 51 C2` is therefore legal. The
+[arithmetic suite](../../crates/od-isa/tests/turbo_avx.rs) checks both
+the low result and the preserved lanes.
+
+### Promoted integer prefixes
+
+For VEX map 0F the integer operations at 60–6D, 74–76, D1–D5, D7–E5,
+E8–EF, F1–F6 and F8–FE require pp=66. The decoder raises #UD before
+reading a data operand for other values of pp. Opcode 70 differs.
+It admits 66, F3 and F2 for VPSHUFD, VPSHUFHW and VPSHUFLW respectively.
+The same mandatory 66 rule applies to the twelve widening operations
+at 0F38 20–25 and 30–35.
+
+The [prefix matrix](../../crates/od-isa/tests/turbo_avx.rs)
+`promoted_integer_vex_opcodes_require_their_exact_pp_before_access`
+covers 52 newly guarded opcodes in map 0F and all twelve widening
+opcodes. Each C4 encoding runs with both W values, both vector lengths
+and three invalid prefixes. All 768 combinations must decode as invalid,
+raise #UD in the general step, leave the CPU unchanged and make no data
+access. Separate checks cover valid encodings, the opcode 70 alternatives
+and selected C5 forms.
+
+Opcode D7 has a separate register-only check,
+`a7_3_vpmovmskb_covers_xmm_ymm_wig_and_invalid_forms`. The input in
+XMM9 gives 0x8109 and the input in YMM9 gives 0x80118109. Both W
+values must produce the same zero-extended result in R8, initially
+all ones. Invalid pp, a non-reserved vvvv value or a memory source
+must raise #UD without reading or writing the data operand.
+
+### Immediate shifts and narrow widening
+
+The [integer suite](../../crates/od-isa/tests/turbo_avx.rs) checks
+`a7_3_immediate_packed_shifts_cover_all_digits_widths_and_counts` with
+every imm8, both W values and both vector lengths. The ten instruction
+forms give 10,240 combinations before additional alias checks.
+The expected bytes come from a separate calculation in the test.
+
+| Map 0F opcode | ModRM.reg and operation |
+| --- | --- |
+| 71 | /2 VPSRLW, /4 VPSRAW, /6 VPSLLW |
+| 72 | /2 VPSRLD, /4 VPSRAD, /6 VPSLLD |
+| 73 | /2 VPSRLQ, /3 VPSRLDQ, /6 VPSLLQ, /7 VPSLLDQ |
+
+For the byte shifts the two halves of YMM have separate 16-byte
+boundaries. For arithmetic shifts, counts at or above the element
+width give the sign fill. The XMM operations clear the upper half.
+The test checks the decoded kind and operands as well as the result.
+
+In `a7_3_vpmovsxdq_xmm_m64_reads_exactly_and_faults_before_commit`,
+the XMM form sign-extends two dwords from one 8-byte load. The fault
+case rejects the second dword and checks the address and the full
+CPU state. The YMM form has a separate m128 test.
+
+### Broadcasts and permutations
+
+The [VBROADCAST instruction table](https://cdrdv2-public.intel.com/835748/252046-sdm-change-document.pdf#page=832)
+distinguishes memory sources under AVX from register sources under
+AVX2. The [register test](../../crates/od-isa/tests/turbo_avx.rs)
+`a7_2c_float_broadcast_register_sources_use_xmm_and_ymm_forms`
+checks VBROADCASTSS from XMM10 into XMM9 and YMM9 and VBROADCASTSD
+with the same source and destination register number. The low source
+element is replicated without a data read. Register-source SD needs
+L=1. Both instructions require W=0. VBROADCASTI128 takes m128 only.
+For map 0F38 opcodes 58–5A, pp other than 66 or W=1 raises #UD.
+The control case `C4 E2 78 59 00` previously stopped in the decoder.
+
+`a7_3_vpermd_ps_permpd_register_memory_contract` tests
+[VPERMD](https://intel.github.io/SDM/instruction/VPERMD-VPERMW.html)
+and [VPERMPS](https://intel.github.io/SDM/instruction/VPERMPS.html)
+with masked indices selecting across the two halves in both directions.
+The [VPERMPD](https://intel.github.io/SDM/instruction/VPERMPD.html)
+test checks every imm8 twice, once with register data and once with m256.
+It also verifies a fault on the second 16-byte read, unchanged state
+and a disabled YMM component before the first read. The three instructions
+require L=1. For VPERMD and VPERMPS W must be zero. VPERMPD requires
+W=1 and an encoded vvvv of 1111. The W=1 VPERMPS case
+`C4 E2 F5 16 00` previously returned Unsupported. It now raises #UD
+before accessing the data operand.
+
+### Changes to the frozen encoding sweeps
+
+The C1 comparison identified five changed groups, comprising 23 new
+encodings. Each ran in four CPL0 configurations with CR4.OSXSAVE
+clear. All 92 runs stopped with #UD and zero retired instructions.
+For each of the five groups, removing only the new encodings from the
+`OD_DUMP_C1_GROUP` output and folding the remaining per-variant digests
+gave the previous count and digest, or an empty set for a new group.
+
+| Group | Additions |
+| --- | --- |
+| 0F AE [64] and [65] | XSAVE and XRSTOR, four memory encodings for each instruction per segment |
+| P C5 [64] and [65] | VMOVUPS and VMOVUPD stores, VZEROALL |
+| P C5 [67] | VZEROALL |
+
+The main sweep grew from 161,416 to 161,439 encodings. The intentional
+list stayed at 3,493. The extra C1 sweep also adds eight REX.W variants
+of XSAVE64 and XRSTOR64 per segment. For C2a the ignored writer ran in
+an isolated copy. The fixed corpus including decision-2 entries was
+unchanged. Only the five groups shown above changed in the reduced
+sweep, which now has 3,781 groups. The G0 writer was never run.
+
+The [static fast-step filter](../../crates/od-isa/src/fast_step_static_filter_tests.rs)
+has a separate generator. Relative to the original 153,952 decoded
+encodings, MOVBE adds 28 and segmented XSAVE and XRSTOR add 20.
+The latter are two instructions with FS or GS and five prefix
+combinations each. All 20 now decode and have no fast-step handler.
+The test passed at 154,000 decodes. The 33,186 admitted instructions
+and their digest `2f46080a918962f2` stayed unchanged.
+
+### Architectural checks for the standard XSAVE area
+
+The reference for the standard layout is the [Intel SDM, Vol. 1,
+§§13.6–13.8](https://cdrdv2-public.intel.com/671436/253665-sdm-vol-1.pdf).
+The size in CPUID.0D.0:EBX describes the enabled state. The instruction
+selects individual components using `XCR0 & EDX:EAX`. The two quantities
+serve different purposes.
+
+| Component | Standard-format rule |
+| --- | --- |
+| x87, bit 0 | The x87 environment and the eight logical ST values belong to this component. |
+| SSE, bit 1 | Selects the XMM registers. In Long64 the 16 registers occupy bytes 160–415. |
+| YMM, bit 2 | Selects the upper halves of the 16 registers in bytes 576–831. |
+| MXCSR | XSAVE stores MXCSR and MXCSR_MASK if either bit 1 or 2 is requested. Standard XRSTOR loads MXCSR under the same condition even when the corresponding XSTATE_BV bits are clear. |
+| Header | XSAVE merges selected state bits into XSTATE_BV at byte 512. It leaves the rest of the header intact. Standard XRSTOR rejects bits outside XCR0 and nonzero bytes 8–23 of the header. |
+
+The INIT rule is separate from restoring a saved image. Intel's
+[processor initialization table](https://kib.kiev.ua/x86docs/Intel/SDMs/252046-071.pdf#page=170)
+specifies XCR0=1 at power-on and RESET and preservation of XCR0 at INIT.
+At XCR0=1 the guest can set CR4.OSXSAVE and read XCR0 with XGETBV.
+Executing VEX SIMD still requires both bits 1 and 2.
+
+On selection of the Windows profile, [Vcpu::set_cpuid](../../crates/od-machine/src/vcpu.rs)
+supplies 1 for an unset XCR0 on both the bootstrap processor and
+secondary processors. The [AP startup test](../../crates/od-machine/src/ap_legacy_exec.rs)
+carries a previously set 7 through INIT, SIPI and the switch to Long64.
+The [entry tests](../../crates/od-isa/src/long_mode_entry.rs) also
+exercise the opposite case. With the transferred XCR0 set to 1,
+XGETBV reports 1 and VXORPS faults with #UD without changing state.
+XSETBV enables the same VXORPS at XCR0=7. This isolated instruction
+sequence uses a test CPU without a modeled CR4. The AP trampoline
+checks CR4.OSXSAVE separately.
+
+The [XSAVE tests](../../crates/od-isa/tests/turbo_xsave.rs) exercise
+component selection, initialization and faults. Restoring an initial
+x87 component clears FCS and FDS, which a later plain XSAVE verifies
+against nonzero destination bytes. With partial CPU state in the
+standalone step, only requested components are required. A missing
+requested component stops the step before a data access.
+The [Turbo tests](../../crates/od-machine/src/turbo/tests.rs) compare
+the standard area and the restored CPU state with the general step
+in both Relaxed and TSO.
+
+### VEX and legacy SSE exception conditions
+
+The [Intel SDM, Vol. 2A, Tables 2-18 onward](https://cdrdv2-public.intel.com/843847/253666-sdm-vol-2a-dec-24.pdf#page=56)
+separates the checks for legacy SSE and VEX. With XCR0=7 and
+CR4.OSXSAVE set, clearing CR4.OSFXSR or setting CR0.EM can disallow
+legacy XORPS while VXORPS remains available. With CR0.TS set the
+enabled VEX operation takes #NM. A disabled OSXSAVE or missing
+XCR0.SSE or XCR0.YMM takes priority and produces #UD.
+
+Against the H sources, the new
+[control test](../../crates/od-isa/tests/turbo_avx_control.rs)
+reproduced #UD on `C5 F8 77` (VZEROUPPER) with CR4.OSFXSR clear,
+CR4.OSXSAVE set, CR0.EM clear and XCR0=7. The
+[Turbo test](../../crates/od-machine/src/turbo/tests_stage4.rs)
+`vex_and_legacy_sse_controls_follow_table_2_18_in_both_memory_orders`
+installs separate handlers for #UD and #NM. In both memory orders it
+checks the handler address, so agreement on a fault alone is insufficient.
+The production Turbo fast-path conditions are unchanged. A case outside
+those conditions can still use the general step.
+
+The MXCSR instructions use the same internal operations as their
+legacy equivalents. A separate test with address-size override uses
+`64 67 C5 F8 AE 50 10` for VLDMXCSR and `65 67 C5 F8 AE 58 10` for
+VSTMXCSR. Build H rejected the load at decode. With high bits set
+in RAX, the fixed code uses the low 32 bits of the offset and adds
+the FS or GS base. It reads or writes exactly four bytes.
+
+During review, VSTMXCSR still reached a second legacy check after the
+initial VEX checks. The corrected path keeps the shared store and skips
+that second check for VEX. The two MXCSR instructions now have tests
+with EM set and OSFXSR clear, and no-access tests for TS, OSXSAVE
+and XCR0. The legacy STMXCSR controls still produce #UD. Other tests
+exercise VZEROUPPER, VMOVDQU, VADDPS, VPADDD, VPDPBUSD and VPCMPISTRI.
+
+### Four-vCPU guest check of the standard XSAVE area
+
+The [guest probe](data/avx-a73-xsave.c.txt) runs as PID 1 at CPL3 in
+the Debian initramfs on the Windows CPU profile. It requests one
+logical CPU at a time with sched_setaffinity, checks getcpu, reads
+CPUID.1 and CPUID.0D.0 and executes XGETBV. All four CPUs must report
+XCR0=7 and both area sizes equal to 832 bytes. The test then uses
+XSAVE64 and XRSTOR64 on a 64-byte-aligned stack buffer.
+
+| Error bit in the guest record | Failed check |
+| --- | --- |
+| 0x01, 0x02 | Affinity request or actual CPU number |
+| 0x04, 0x08 | CPUID state or XCR0 |
+| 0x10, 0x20 | Save just XMM or just YMM_Hi. Check the other component, MXCSR and MXCSR_MASK, the old header bits and software-owned bytes. |
+| 0x40 | Save with a zero mask. The old XSTATE_BV of 5 and the component data must survive. |
+| 0x80 | Save both halves and restore the lower half, upper half and full register with XSTATE_BV=7. |
+| 0x100, 0x200 | Restore with XSTATE_BV=0. The selected half must become zero and the other half must retain the second pattern. The SSE case also checks MXCSR. |
+
+#### Rebuilding the initramfs
+
+Start in the project root with the firmware and kernel used for the
+[previous probe](#firmware-guest-probe-and-xsave-size). Use a new
+directory. The ordinary C code uses general registers so the compiler
+cannot allocate an XMM temporary across the assembly sequences.
+Keep the AVX2 and AVX-VNNI feature bits clear for builds G, H and I.
+The check of the selected CPU and the four separate vCPU entries in
+the runner report are required even when kernel logging is reduced.
+
+```sh
+set -eu
+p=$(mktemp -d "$PWD/work/tmp/avx-a73-XXXXXXXX")
+python3 -B - "$p" <<'PY'
+import sys,pathlib
+p=pathlib.Path(sys.argv[1])
+d=pathlib.Path('docs/reports/data')
+src=(d/'avx-a72e-init.c.txt').read_text()
+mark='__asm__(".global _start'
+check=' int movbe_ok=1;'
+assert src.count(mark)==1 and src.count(check)==1
+src=src.replace(mark,(d/'avx-a73-xsave.c.txt').read_text()+'\n'+mark).replace(check," int xsave_ok=feature_ok?a73_xsave_all():0;"+'\n'+check)
+src=src.replace('if(!feature_ok || ((leaf1_ecx','if(!feature_ok || !xsave_ok || ((leaf1_ecx')
+assert src.count('!xsave_ok')==1
+src=src.replace('poweroff:', ' a73_drain_console();\npoweroff:')
+(p/'init.c').write_text(src)
+recipe=(d/'geekbench-bg64-longpages-prepare.py.txt').read_text().split("target=HERE/'working.raw'")[0]
+recipe=recipe.replace('rdinit=/init nokaslr','rdinit=/init nokaslr loglevel=3')
+assert "loglevel=3" in recipe
+flags="-mavx -mno-avx2 -mmovbe -mgeneral-regs-only"
+if flags: recipe=recipe.replace("'-ffreestanding',","'-ffreestanding',"+''.join(repr(s)+',' for s in flags.split()))
+(p/'prepare.py').write_text(recipe)
+PY
+python3 -B "$p/prepare.py"
+```
+
+Use the same ESP and seed for each build. Follow the earlier
+[boot procedure](#firmware-guest-probe-and-xsave-size) from the
+`cp -c` line onward with separate output directories, copying
+`esp.raw` and `seed.nv` from the prepared directory. Verify both
+real and effective user IDs and nice −5 on the running od-runner
+process. Check the full set of 15 lines prefixed with `OD-AVX ` and
+a normal shutdown. With the default kernel log level, shutdown
+messages sometimes interrupted a CPUID or CPU record even after a
+guest delay. Those boots were excluded under
+[ISSUE-902](../KNOWN_ISSUES.md#issue-902). Both sides of the comparison
+use `loglevel=3` and the same delay. The probe has no timing assertions.
+
+#### Guest results
+
+The [recorded runs](data/avx-a73-xsave.json) contain input and binary
+digests, real and effective UID, nice, per-vCPU CPL3 retirement and the
+15 serial records for each build. Build G is the MOVBE version above.
+Apply the [G to H patch](data/avx-a73-state.patch) to its sources for
+the second build. H predates the promoted integer prefix changes.
+Build I adds the [H to I patch](data/avx-a73-controls.patch) covering
+those encodings, the VEX exception checks, MXCSR addressing and the
+additional broadcasts and permutations. Its release digest starts with
+`2eb67dfa4f14`. All five patches from `d6d50b5` through I were checked
+in both directions against the source snapshots. All three builds used the same
+firmware and boot disk, UID 501 and nice −5. The live and final serial
+logs were identical within each accepted run.
+
+| Build | XCR0 on CPUs 0–3 | CPUID.0D.0 EBX / ECX | Error on each CPU | MOVBE | Exit |
+| --- | --- | --- | --- | --- | --- |
+| G | 7 | 832 / 832 | 0x3F0, all six data and restore checks failed | PASS | Shutdown |
+| H | 7 | 832 / 832 | 0, all checks passed | PASS | Shutdown |
+| I | 7 | 832 / 832 | 0, all checks passed | PASS | Shutdown |
+
+An additional H run ended with a power-down message after the CPU 2
+record. The final three records were missing. This run was excluded
+even though the VM shut down normally. None of these builds exposed AVX2 or
+AVX-VNNI. The test checks guest-visible correctness after Linux has
+enabled AVX. It does not measure throughput or observe the value of
+XCR0 before Linux starts.
+
+### AVX-VNNI dispatch diagnostic
+
+The [AVX-VNNI candidate spec](data/avx-a73-rip-hit.json) names 16
+instructions in the [local Geekbench executable](#artifact-and-dispatch-boundary).
+It uses the same ELF hash and no-ASLR load bias as the previous
+15-point fallback diagnostic. These are alternative specs. The runner
+accepts at most 16 addresses in a single capture.
+
+| Evidence sought | ELF addresses |
+| --- | --- |
+| AVX-VNNI predicate, handler selection and alternate AVX2 predicate | 0x4f6f1c, 0x4f6f60, 0x4f6f69 |
+| Call from the AVX-VNNI handler and entry to the kernel | 0x4fbf9c, 0x5445e0 |
+| VPMOVSXBD, VPBROADCASTD and two VPMULLD sources | 0x544780, 0x544937, 0x544a5b, 0x544a6f |
+| VPDPBUSDS in two loop bodies | 0x545453, 0x545765 |
+| VPMOVSXDQ, VPMULDQ, VPERM2I128, VINSERTI128 and VPSLLVD | 0x5458f0, 0x545908, 0x545921, 0x54592c, 0x54593c |
+
+GNU objdump 2.47.20260726 provided the instruction boundaries. All
+16 byte strings were also checked against executable, file-backed
+ELF segments. Each instruction fits in one 4 KiB page. The relative
+call at 0x4fbf9c resolves to 0x5445e0. A hit on the predicate alone
+cannot establish that the handler or either loop executed.
+
+Copy the spec to a fresh run directory as below. Both the ELF path
+and the new sidecar path resolve from the directory of that copy.
+
+```sh
+run=$(mktemp -d "$PWD/work/debian-bench/runs/a73-rip-check-XXXXXXXX")
+cp docs/reports/data/avx-a73-rip-hit.json "$run/rip-hit-spec.json"
+```
+
+For the [negative control](data/avx-a73-rip-check.json), add
+`--rip-hit-spec "$run/rip-hit-spec.json"` to the four-vCPU firmware
+command for build H and the [XSAVE guest](#four-vcpu-guest-check-of-the-standard-xsave-area).
+This initramfs does not run Geekbench. od-runner validated the ELF
+and wrote all 64 address and vCPU pairs. Both retirement counters
+were zero in every row. No counter overflowed. The CPU checks passed,
+all 15 guest records were present and the VM shut down normally. An
+earlier boot with incomplete console records was excluded.
+
+The negative control checks the input and result format. It cannot
+verify the actual load bias of a Geekbench process. For a target run,
+use the [isolated network, no-ASLR procedure](../testing/DEBIAN_BENCH.md)
+with this spec in place of the fallback list. Require a matching process
+map and runtime instruction bytes. Keep any timing run separate because
+the hit diagnostic disables block links.
+
+### Paired AVX2 and AVX-VNNI probe
+
+[The guest check](data/avx-a73-candidate.c.txt) pins the same process to
+CPUs 0–3 in turn. Each iteration checks the actual CPU with getcpu,
+reads the feature leaves and obtains XCR0 on that CPU. Mixed feature
+bits, a failed affinity change or a mix of PASS and SKIP are errors.
+The positive case uses explicit VEX bytes. In particular, the byte
+dot products take unsigned bytes from the first multiplicand and signed
+bytes from the second. The scalar checks distinguish low-32-bit wrap
+from signed saturation for both byte and word products.
+
+[Results and input digests](data/avx-a73-candidate.json) cover two isolated
+release builds. I is the G → H → I snapshot above. J copied I without
+build outputs. Comparing all 15,865 source tree files found only two
+changed constants in `crates/od-isa/src/cpuid.rs`. J added bit 5 to
+`WINDOWS_LEAF7_EBX` and set `WINDOWS_LEAF7_1_EAX` to `1 << 4`.
+Build both with `cargo build --offline --release -p od-runner`.
+No AVX-VNNI-INT8 bit is involved.
+
+| Build | CPUID 7.0 EBX | CPUID 7.1 EAX | CPU 0–3 | Direct retirements | General step |
+| --- | --- | --- | --- | ---: | ---: |
+| I | 0x20000108 | 0 | 4 SKIP | 0 | 0 |
+| J | 0x20000128 | 0x10 | 4 PASS | 8 | 44 |
+
+Both boots reported XCR0=7, 832 bytes for the save area and four
+successful XSAVE checks. Both passed the MOVBE self-test. Each VM
+shut down cleanly with all 19 expected serial records and matching
+live and final logs. The host recorded effective and real UID 501
+and nice −5 on each runner. Earlier attempts with interrupted console
+records were discarded. An initial test had the two byte sources
+reversed at the call site. The first byte dot product failed on every
+CPU and independent review confirmed the probe error. Both recorded
+boots use the corrected test.
+
+The RIP diagnostic checked 13 distinct instructions on each of the
+four CPUs. J retired each exactly once with matching runtime bytes.
+VPDPBUSD and VPDPWSSD used the direct path. Both saturating forms,
+the XMM and YMM VPMOVSXBD, and the seven other YMM instructions
+VPMOVSXDQ, VPMULLD, VPMULDQ, VPSLLVD, VPBROADCASTD, VPERM2I128
+and VINSERTI128 used the general step. No counter overflowed.
+All 52 pairs were unobserved in I. This is an instruction check.
+The counts cannot rank application hotspots or quantify speedup.
+
+#### Reproducing the paired probe
+
+Use the firmware and kernel from the [XSAVE check](#four-vcpu-guest-check-of-the-standard-xsave-area).
+The following changes to the initramfs recipe keep the check at a
+fixed virtual address away from low addresses also visited during
+boot. Using the original base of 2 MiB gave unrelated byte mismatches
+on CPU 0, including in the control.
+
+```sh
+set -eu
+p=$(mktemp -d "$PWD/work/tmp/avx-a73-pair-XXXXXXXX")
+python3 -B - "$p" <<'PY'
+import sys,pathlib
+p=pathlib.Path(sys.argv[1])
+d=pathlib.Path('docs/reports/data')
+src=(d/'avx-a72e-init.c.txt').read_text()
+mark='__asm__(".global _start'
+check=' int movbe_ok=1;'
+assert src.count(mark)==1 and src.count(check)==1
+src=src.replace(mark,(d/'avx-a73-xsave.c.txt').read_text()+'\n'+(d/'avx-a73-candidate.c.txt').read_text()+'\n'+mark).replace(check," int xsave_ok=feature_ok?a73_xsave_all():0;\n int candidate_ok=xsave_ok?a73_candidate_all():0;"+'\n'+check)
+src=src.replace('if(!feature_ok || ((leaf1_ecx','if(!feature_ok || !xsave_ok || !candidate_ok || ((leaf1_ecx')
+off='!(leaf7_0_ebx&(1U<<5)) && !(leaf7_1_eax&(1U<<4))'
+on='(leaf7_0_ebx&(1U<<5)) && (leaf7_1_eax&(1U<<4))'
+assert src.count(off)==1 and src.count('!candidate_ok')==1
+src=src.replace(off,'(('+off+') || ('+on+'))')
+passed=r'else if(leaf1_ecx&(1U<<22)) text("OD-AVX RESULT PASS\n");'
+assert src.count(passed)==1
+src=src.replace(passed,'else if(candidate_ok==2) text("OD-AVX RESULT SKIP\\n");\n '+passed)
+src=src.replace('poweroff:', ' for(int i=0;i<10;i++) a73_drain_console();\npoweroff:')
+(p/'init.c').write_text(src)
+recipe=(d/'geekbench-bg64-longpages-prepare.py.txt').read_text().split("target=HERE/'working.raw'")[0]
+recipe=recipe.replace('rdinit=/init nokaslr','rdinit=/init nokaslr loglevel=3')
+recipe=recipe.replace("'-static','-e'", "'-static','--image-base=0x38000000','-e'")
+assert "loglevel=3" in recipe and "--image-base=0x38000000" in recipe
+flags="-mavx -mno-avx2 -mmovbe -mgeneral-regs-only"
+if flags: recipe=recipe.replace("'-ffreestanding',","'-ffreestanding',"+''.join(repr(s)+',' for s in flags.split()))
+(p/'prepare.py').write_text(recipe)
+PY
+python3 -B "$p/prepare.py"
+```
+
+Disassemble `$p/init` with GNU objdump using `-d -M intel --insn-width=16`.
+Create a fresh RIP spec for each boot. Use that executable's absolute
+path, its SHA-256, zero load bias and a new output path. For each row
+in `counts_per_vcpu_identical`, convert the hexadecimal ELF address to
+an integer and use the recorded bytes, form tag and symbol
+`a73_candidate_math`. Confirm the addresses in the new disassembly
+if the compiler or linker differs. Run the same four-vCPU firmware
+command as above with `--rip-hit-spec` pointing to the fresh spec.
+Check the CPU affinity and all 52 pairs individually before accepting
+the identical per-CPU counts.
+
+### Executable selected by the launcher
+
+On J, the kernel logged the start of `/opt/geekbench/geekbench_avx2`.
+The old probe waited for `/opt/geekbench/geekbench_x86_64`.
+Geekbench 6.3.0 also rejected `--multi-core` on this installation
+because it requires Pro. The script reported launch failure and
+status 2. That boot did not measure the kernel. The first list of
+addresses in this report applies only to the x86_64 ELF.
+
+The [AVX2 executable spec](data/avx-a73-rip-hit-avx2.json) pins SHA-256
+`237d0a6de07971dbed166f8173070fefa14aefb19c02d1890c10673b594e4c0d`.
+GNU objdump and an independent byte comparison against its executable
+PT_LOAD segments verified every instruction boundary and byte sequence.
+All addresses in the table are ELF virtual addresses.
+
+| Evidence sought | ELF addresses in geekbench_avx2 |
+| --- | --- |
+| AVX-VNNI predicate call, then AVX-VNNI or AVX2 vtable selection | 0x503680, 0x5036c4, 0x503708 |
+| Call from the AVX-VNNI handler and entry to gemmNT_lowp_avxvnni | 0x508878, 0x545900 |
+| VPMOVSXBD m64, VPBROADCASTD register and VPMULLD register and m256 | 0x545aa0, 0x545c57, 0x545d7b, 0x545d8f |
+| VPDPBUSDS in two loop bodies | 0x546773, 0x546a85 |
+| VPMOVSXDQ m128, VPMULDQ, VPERM2I128, VINSERTI128 and VPSLLVD | 0x546c10, 0x546c28, 0x546c41, 0x546c4c, 0x546c5c |
+
+The predicate at 0x5ed190 reads byte 10 of the feature object. Its
+constructor checks XCR0 mask 6 at 0x5ed747 and, when leaf 7 is
+available, selects bit 4 of subleaf 1 EAX at 0x5ed76e–0x5ed77e.
+The false branch at 0x503687 leads to the AVX2 handler. The call at
+0x508878 resolves to 0x545900. These addresses identify the alternative
+paths statically. Observing the selected executable alone cannot
+establish execution of either loop.
+
+#### Bounded guest observations
+
+The [startup evidence](data/avx-a73-elf-checks.json) separates an
+[instruction list for program startup](data/avx-a73-entry-avx2.json)
+from the 16 addresses selected for the kernel. All three boots ran the
+stock `geekbench6 --cpu` launcher under `unshare --net` and
+`setarch --addr-no-randomize`. The launcher chose the executable on its
+own. In each boot the guest verified the SHA-256 of the expected file,
+found the exact process and recorded an executable offset-zero mapping
+with personality 0x40000 and start address 0x555555400000. Live COM1
+and final COM1 matched. All runners used UID 501, nice −5, four vCPUs,
+4096 MiB guest RAM and quantum 65536.
+
+| Build | Executable selected | Instruction limit | Nonzero address and CPU pairs | Observation |
+| --- | --- | ---: | ---: | --- |
+| I | geekbench_x86_64 | 12,600,000,000 | 0/64 | No observed hits on the x86_64 kernel list |
+| J | geekbench_avx2 | 12,600,000,000 | 6/52 | Entry and feature detection executed on CPU 2 |
+| J | geekbench_avx2 | 28,000,000,000 | 0/64 | No observed hits on the AVX2 kernel list |
+
+The six matching retirements were the executable entry, constructor
+entry, AVX2 flag store, XCR0 check call, CPUID 7.1 call and AVX-VNNI
+flag store. Each instruction retired once through Turbo with matching
+runtime bytes. The counters establish execution of those instructions,
+not the values returned by CPUID. The paired instruction probe above
+checks those values independently.
+
+All three runs exhausted their specified budgets. The runner returned 5
+and the wrapper returned 1 as expected for an incomplete run. None
+reached the Multi-Core stop sequence. The experiment confirms that the
+launcher changes ELF. It gives no evidence that either GEMM loop ran.
+No time comparison or decision to change the default profile follows.
+
+To repeat the check, use the [RIP diagnostic procedure](../testing/DEBIAN_BENCH.md)
+with the listed spec copied into a fresh run directory, the stated
+instruction budget, the corresponding release runner and `--com1-live`.
+Use a rebuilt diagnostic image. The local Docker daemon was unavailable
+during this check. The test instead used an APFS clone of the
+`out-geekbench-rip-hit-multicore-fullcpu2-20261222` firmware disk and
+replaced only the project-owned `/bench/run.sh` file in that clone.
+The source was a contiguous 13,083-byte script at offset 81,952,768,
+SHA-256 `c599a5803a33d75e7d0585bf3161770b8619f29a3ce9abfb97b0f040a8c10ee3`.
+The replacement used the preamble, rip-hit arm, default arm and
+shutdown code from the [image builder](../../tools/build/make_debian_bench.py)
+with space padding to the same file size. The recorded hash refers to
+the version before progress reporting during the marker wait.
+The original disk and all Geekbench files were unchanged.
+
+### Single-Core dispatch and Ray Tracer
+
+The [longer diagnostic run](data/avx-a73-dispatch.json) used J, the
+[same AVX2 address list](data/avx-a73-rip-hit-avx2.json) and the
+same image procedure as the bounded runs, with the progress-reporting
+script. Set `OD_WINDOWS_2P_QUANTUM=65536`, four vCPUs, live COM1,
+a 6,000,000,000,000 instruction budget and nice −5 as UID 501.
+The launcher started `geekbench_avx2` with PID 252. The executable
+hash, load bias and observed instruction bytes matched. Of the 64
+address and vCPU pairs, 30 had hits, all on vCPUs 0 and 1. No counter
+overflowed. The table sums the four counters at each listed ELF address.
+
+| ELF address | Operation | Turbo | General step |
+|---|---|---:|---:|
+| 503680 | Call AVX-VNNI predicate | 52 | 0 |
+| 5036c4 | Select AVX-VNNI handler | 52 | 0 |
+| 503708 | Select alternate AVX2 handler | 0 | 0 |
+| 508878, 545900 | GEMM call and entry, each | 4,160 | 0 |
+| 545aa0 | VPMOVSXBD m64 | 0 | 16,153,920 |
+| 545c57 | VPBROADCASTD register | 0 | 4,160 |
+| 545d7b, 545d8f | VPMULLD register and m256, each | 0 | 22,863,600 |
+| 546773 | VPDPBUSDS first loop | 0 | 405,766,080 |
+| 546a85 | VPDPBUSDS second loop | 0 | 934,560 |
+| 546c10, 546c28, 546c41, 546c4c, 546c5c | VPMOVSXDQ m128, VPMULDQ, VPERM2I128, VINSERTI128 and VPSLLVD, each | 0 | 91,574,480 |
+
+These observations establish that the application selected the AVX-VNNI
+handler. The first Turbo experiment targets VEX.256 register VPDPBUSDS,
+with 406,700,640 retirements at these two sites. These counters span the
+whole run. They do not measure time spent at a site, all occurrences of a
+mnemonic or the contribution of a specific section.
+
+The Single-Core log ends at the fifteenth start, Ray Tracer. Linux reported
+a user write fault at address zero at ELF offset `0x43e90a`, error 6.
+The guest script reported status 2 and the VM shut down normally after
+749,594,206,541 instructions. The wrapper returned 1. The Multi-Core
+sequence was absent. The run is ineligible for timing comparisons.
+
+At `0x43e75a` the mesh handler calls `rtcSetNewGeometryBuffer` and at
+`0x43e75f` saves RAX in RBX. The faulting instruction after `mov r8d,esi`
+is `vmovss [rbx+r8*4],xmm4` (`c4 a1 7a 11 24 83`). The
+[Turbo tests](../../crates/od-machine/src/turbo/tests_stage4.rs) compare the
+indexed stores with the interpreter at zero and nonzero indices and check
+the fault address and absence of a partial write across an unmapped page.
+Both memory orders pass. The return value of the buffer call is unobserved.
+
+The state constructor calls `getCPUFeatures` at `0x2376a4d` and stores
+the result at offset `0x4cc`. The device constructor loads ISA mask
+`0x06007fff` at `0x23717f0` and calls `hasISA` on this field.
+Its error arm at `0x2371996` constructs an AVX2 support error using
+the message at `0x3d6ec89`. This is the application's composite test.
+It includes SSE through SSE4.2, POPCNT, AVX, F16C, RDRAND, AVX2,
+FMA, LZCNT, BMI1, BMI2 and state availability for XMM and YMM.
+The feature collector tests CPUID.1.ECX bit 30 at `0x236dd96` and
+`0x236df09` and can set mask bit `0x200` at `0x236df16`. J reports
+`0x3ed83203` in that CPUID register and lacks RDRAND. The predicted
+masked result is `0x06007dff`. Testing that branch with a working
+instruction and a separate candidate profile is the next check for
+[ISSUE-914](../KNOWN_ISSUES.md#issue-914). The fault alone cannot
+establish causality.
+
+The [Ray Tracer address list](data/avx-a73-ray-rip-hit.json) distinguishes
+the success and error arms of the ISA check, a null geometry argument,
+the buffer data path, the exception handler returning zero and the first
+two vertex stores. It retains the two VPDPBUSDS sites as controls. All 16
+entries were checked against the ELF executable segment. Counts distinguish
+paths across calls but do not record pointer values at individual calls.
+
+
+### RDRAND experiment for the ISA check
+
+Build K starts from J, independently of Jv. The
+[diagnostic patch](data/avx-a73-rdrand-k.patch) changes six files out of
+15,865 including one CPUID constant. It enables CPUID.1.ECX[30] in
+that build only. It leaves the selected AVX2 and AVX-VNNI bits as in J.
+The unmodified profile does not advertise RDRAND.
+
+The Long64 register encoding is `0f c7 /6`. The default result is a
+dword, `66` selects a word and REX.W selects a qword. REX.B extends
+the destination register. LOCK is invalid. Other memory and opcode
+extensions retain their own handling. The implementation follows
+[Intel's DRNG guide, section 3.3.1](https://www.intel.com/content/www/us/en/developer/articles/guide/intel-digital-random-number-generator-drng-software-implementation-guide.htm)
+and the Intel SDM revision 093, volume 2, RDRAND. CF reports success
+independently of the generated value. A failed request returns zero
+and clears CF. OF, SF, ZF, AF and PF are cleared in either case.
+An absent source or a profile with the bit clear retains the engine's
+unsupported-instruction result. This distinction matters when checking
+the disabled profile.
+
+The ISA step receives a callback. The experimental firmware-board
+quantum opens `/dev/urandom` on first use and reads eight bytes per
+request. No TPM data or reproducible test seed feeds guest entropy.
+This experiment tests availability and instruction semantics only.
+It does not emulate a physical entropy circuit. Both privileged code
+and user programs use the general step, including Turbo fallback.
+
+The first K boot stopped in the Linux kernel at opcode `0f c7`.
+The per-step runtime lost the configured source when reborrowing the
+execution context. The patch above preserves it with and without a TSC
+callback. The corrected K and control J both reached ACPI shutdown.
+
+The [guest program](data/avx-a73-rdrand.c.txt) pins PID 1 to each vCPU
+in turn, checks the actual CPU and computes the feature mask from CPUID
+and XGETBV. It checks CF and the remaining arithmetic flags, the preserved
+high bits of R10 and the zero extension of R11D. It allows up to ten
+attempts per width. A successful zero is valid. No sample values appear
+in the [two boot records](data/avx-a73-rdrand-probe.json).
+
+| Build | CPUID.1.ECX | Computed mask | Per-CPU result | Direct / general executions at the three sites |
+|---|---|---|---|---:|
+| J | 0x3ed83203 | 0x06007dff | 4 SKIP | 0 / 0 |
+| K | 0x7ed83203 | 0x06007fff | 4 PASS | 0 / 12 |
+
+Run the [preparation recipe](data/avx-a73-prepare-rdrand.py.txt)
+from the repository root with an unused output directory. Use the
+single-ESP four-vCPU boot protocol with 2 GiB, TSO, quantum 65,536,
+budget 20 billion and nice −5 as UID 501. Select the three `rdrand`
+instructions from `complete.asm` with explicit load bias zero.
+The recorded ELF places R10W at `0x38001713`, R11D at `0x38001773`
+and R12 at `0x380017d3`. The runtime verified the bytes in K.
+Each instruction retired once per vCPU without a retry or counter overflow.
+
+Earlier verbose controls had incomplete serial records. The accepted
+pair uses compact records, a final drain and identical live and final
+transcripts within each boot. [ISSUE-902](../KNOWN_ISSUES.md#issue-902)
+remains relevant. The mask computed by the test supports the prediction
+for the device constructor. Proving the application's branch choice
+requires its own runtime counters.
+
+### RDRAND source at the host boundary
+
+The [Kh follow-up](data/avx-a73-rdrand-host.patch) moves the host file
+out of the machine layer. The firmware runner opens `/dev/urandom`
+once when the selected guest profile already advertises RDRAND. An
+open failure stops the loader before guest execution. The board owns
+the callback and borrows it for serial and parallel vCPU execution.
+A missing callback still means unsupported. A read failure from an
+installed callback represents an unsuccessful request and clears CF.
+The default profile leaves the bit clear and installs no such source.
+
+The seven ISA tests cover both states of the TSC callback, a disabled
+CPUID bit with a source present, CPL3, width and flag effects, and
+failure paths. The disabled case verifies zero samples and zero
+retirements with RIP, registers, flags and activity unchanged. A success
+test starts with the arithmetic flag definition mask clear. A test-only
+profile selects RDRAND inside the ISA unit tests. The production profiles
+do not use that test variant.
+
+The first host integration looked at the initial board profile before
+the unified loop selected its CPU model. That boot again stopped at
+opcode `0f c7`. The runner now queries the profile selected by
+`UnifiedGuest`, falling back to the board profile for a firmware-only
+loop. The [corrected parallel run](data/avx-a73-rdrand-host-probe.json)
+used the original probe ELF. It reached shutdown with four PASS
+records and one retirement at each of the three sites per vCPU.
+A second [interleaved boot](data/avx-a73-rdrand-interleaved.json)
+omitted `--parallel` and the counter specification. The runner reported
+a quantum of 4,096 instructions. All four pinned checks and the final
+record passed before shutdown. The failed integration attempt and
+these two checks carry no timing claim.
+
+The reduced C1 sweep now recognizes exactly 18 RDRAND encodings.
+The [shared list](../../crates/od-isa/tests/cpl3_sweep/mod.rs) combines
+prefixes `[]`, `66`, `48`, `47`, `4f` and `66 48` with ModRM
+`f0`, `f1` and `f7` after `0f c7`. The historical C1 and C2a
+comparisons exclude only these exact new encodings. An independent
+set equality check covers the decoder, destination register and operand
+width. The disabled-profile unit test runs every encoding at CPL0 and
+CPL3 and compares the complete CPU state. None retires or consumes a
+sample. The three historical fixture files were byte-identical to the
+snapshots before this change.
+
+The separate static filter census grew from 154,000 to 154,005 decoded
+cases. Five `0f c7 f1` forms with prefixes `[]`, `66`, `40`, `48`
+and `66 48` now decode without a fast handler. The 32,208 straight
+instructions, 978 transfers, 33,186 admitted cases and their hash are
+unchanged.
+
+
+### Basic AVX arithmetic
+
+The [arithmetic suite](../../crates/od-isa/tests/turbo_avx_arithmetic.rs)
+runs ADD, SUB, MUL, DIV, SQRT, MIN and MAX using real VEX encodings.
+For each operation the six shapes are PS and PD with 128 and 256 bits
+plus SS and SD at L=0. C5 exercises the ordinary register and memory
+forms. C4 uses both W values and registers 9–11, including overlapping
+sources and destinations. A scalar result check precedes checks of
+the remaining XMM bytes inherited from the first source and the
+zeroed upper half. Packed SQRT reserves vvvv. The memory tests check
+4, 8, 16 and 32 bytes, a fault at the last byte and preservation of
+the destination. The 32-byte operation reads two contiguous halves.
+
+The MIN and MAX cases compare bit patterns for both orders of signed
+zero and for a quiet or signaling NaN in either source. The tests check
+the invalid flag when masked and #XM without destination writeback
+when unmasked. A separate test places a denormal operand and a
+signaling NaN in the same or opposite YMM halves.
+
+The [VCVTDQ2PD test](../../crates/od-isa/tests/turbo_avx.rs)
+`a7_3_vcvtdq2pd_exact_widening_width_wig_and_high_registers`
+checks the narrower m64 and m128 reads, both W values, XMM10 as
+register source and XMM9 or YMM9 as destination. A fault on the last
+source byte leaves the state unchanged. Invalid vvvv raises #UD
+before any operand read. These results address the open arithmetic
+and widening cells in the early worksheets. They concern Long64.
+They do not certify a separate feature family or Compatibility32.
+
+### A7.3 verification on 26 December
+
+The final ISA run passed 5,473 tests in 41 targets, with eight ignored.
+Use the [A7.2e selection](#a72e-verification-on-26-december) and append
+`turbo_avx_addr32_remaining`, `turbo_avx_segments`, `turbo_xsave` and
+`turbo_avx_arithmetic` to `targets`. Formatting, workspace all-targets
+checking offline and the layout check passed. Existing compiler warnings
+remain. All machine tests below ran with the same environment settings
+as the ISA tests.
+
+The selected machine suites passed 940 tests with 19 ignored. Both
+feature configurations passed the same 26 focused tests each.
+The Debian bench wrapper passed 51 tests, including execution of the
+guest marker parser against a fixed log, additional markers and a
+read error. The commands for this selection follow.
+
+```sh
+cargo test --offline -p od-machine --lib --quiet -- \
+  'turbo::tests::' 'turbo::tests_stage4::' 'turbo::tests_cpl3::' 'paged_memory_adapter::tests::' 'cpl3_vector_' \
+  'vcpu::tests::' 'ap_legacy_exec::tests::' \
+  'restart_after_a_guest_reset_returns_the_processors_to_the_entry_state' 'platform_reset_' 'cold_reset_zeroes_ram'
+for feature in turbo-weak-order turbo-frame-pointer; do
+  cargo test --offline -p od-machine --lib --quiet --features "$feature" -- \
+    movbe_ scalar_load_series vex_addr32_ addr32_vex_fp_ \
+    vex_logic_permute_addr32_ vex_wide_groups_addr32_ \
+    privileged_fxsave_xsave_match_the_general_step xsave_component_masks \
+    xrstor_component_masks vex_segmented_addr32 windows_v2_profile_initializes_xcr0 \
+    m1b2_ap_trampoline_sets_cr4_osxsave windows_v2_ vex_and_legacy_sse_controls_follow_table_2_18
+done
+python3 -B -m unittest discover -s tools/bench -p test_debian_bench.py
+```
+
+Independent review caught a signed/unsigned source swap in the guest
+probe, initially zero upper halves in some zeroing tests and an unchecked
+low scalar result in the C4 alias test. All three corrections passed
+repeat review. The two feature bits remain off by default pending the
+workload check. Candidate J chooses a different executable and 11 of
+the 13 instructions in the standalone probe still use the general step.
+A performance decision requires the [A7.4 measurement](../plans/TURBO_AVX.md#a73-проверка-состояния-и-префиксов).
+
+### A7.4 measurement preparation
+
+The [section-window wrapper](../../tools/bench/debian_bench.py) stores
+the Multi-Core Asset Compression start and the time from that receipt
+to Object Detection. Its original elapsed time still covers Object
+Detection to Background Blur. The guest starts the normal launcher.
+`--section-window-elf` specifies the expected outcome. For each run
+[verify the executable and receipt sequence](../testing/DEBIAN_BENCH.md#чистое-окно-object-detection--background-blur).
+A missing manifest on an older x86_64 setup leaves the executable
+unverified. Exclude such runs from A7.4 even if both lists of markers
+are complete. An expected hash without an observed hash fails verification.
+
+The expanded [wrapper suite](../../tools/bench/test_debian_bench.py)
+passed 54 tests. Two distinct synthetic intervals check that the new
+field cannot silently reproduce the previous field. Missing, duplicate
+and reordered entries, decreasing receipt times, conflicting ELF maps,
+wrong hashes and PID zero have negative cases. Independent review found
+the PID check was missing in the initial implementation. Repeat review
+confirmed its correction. This verifies the measurement code. None of
+these synthetic or budget-limited runs qualifies as a timing sample.
+
+### VEX VPDPBUSDS register prototype
+
+Build Jv applies [one routing change](data/avx-a74-vpdpbusds.patch) to
+J. A comparison of all 15,865 input files found only that change.
+The new match in [Turbo](../../crates/od-machine/src/turbo/jit.rs) covers
+VEX.256 register sources. It selects the existing unmasked template
+with `evex_encoding: false`, so VEX admission still applies. The dot
+product of four byte pairs fits in a signed dword. On each 128-bit half
+the template computes the full dot product, then does a single signed
+saturating add to the destination. VEX.128 and memory forms retain the
+general step. The production profile still leaves both feature bits clear.
+
+The [differential tests](../../crates/od-machine/src/turbo/tests_stage4.rs)
+cover `c4 42 1d 51 ce` and `c4 42 15 51 cf`, both saturation limits,
+a partial sum above the limit followed by a negative contribution,
+unequal values across the halves and overlaps with either source.
+Both memory orders check #NM on CR0.TS and #UD priority on invalid XCR0.
+Independent review confirmed the admission boundary and arithmetic.
+
+The two memory orders also cover the separate XMM and m256 fallbacks.
+One test places the saturating instruction between two ADDPS instructions
+that can defer restoration of the ARM floating-point status register.
+With QC initially clear or set, both the cold and cached block return
+with QC set, no leaked IXC, an empty deferred slot and the same guest
+state as the interpreter. This follows the existing saturation contract
+for PACKSSWB. Review prompted this test and explicit checks for the
+two fallback shapes. All four VPDPBUSDS tests and both indexed VMOVSS
+tests passed.
+
+The [Debian probe](data/avx-a74-vpdpbusds-probe.json) repeats the
+[13-instruction experiment](#paired-avx2-and-avx-vnni-probe) using
+the same guest, firmware, instruction addresses and CPUID on J and Jv.
+All 19 guest records matched. Each of the four vCPUs retired the
+VPDPBUSDS site once via the general step on J and once directly on Jv.
+Totals changed from 8 direct and 44 general to 12 direct and 40 general.
+No other site changed path. This verifies routing independently of
+timing and does not show an application speedup.
+
+### Measuring the VPDPBUSDS loop
+
+The [one-worker program](data/avx-a74-vnni.c.txt) runs as Debian PID 1
+at CPL3. It checks AVX, OSXSAVE, XCR0, AVX2 and AVX-VNNI, pins the worker
+to CPU 0 and calls the same function twice. Each call reloads five YMM
+registers, executes 4,194,304 iterations and stores eight dwords.
+Two pairs of the observed encodings share a dependency on YMM9.
+The four instruction addresses in this build are `0x2013e9`, `0x2013ee`,
+`0x2013f3` and `0x2013f8`. Both calls check all lanes against scalar
+expectations, including positive and negative saturation. The test uses
+its own inputs. It does not replicate the mix of operations in GEMM.
+
+Each point starts a new VM with one ESP, four vCPUs, TSO, 2 GiB of RAM
+and a 65,536-instruction quantum. The first call includes initial entry
+and compilation as well as many warm iterations. The second reuses
+the same loop. Neither interval isolates compilation time. The host
+polls live COM1 with a requested 0.5 ms sleep and records one monotonic
+timestamp per read. Delivery and scheduling affect both endpoints.
+A pair of boundaries in the same read invalidates the interval. Live
+and final console transcripts must match. The driver checks UID and
+real UID 501, nice −5 and the runner process name after exec.
+
+Use the [preparation recipe](data/avx-a74-prepare-vnni.py.txt) from the
+repository root. Set `J` and `JV` to the absolute release runner paths
+from the routing check. Use a fresh directory for each preparation.
+The [VM1 harness](data/vm1-bench.py.txt) supplies the common boot code.
+
+```sh
+set -eu
+dir="$PWD/work/tmp/avx-a74-vnni-v3-20261227"
+python3 -B docs/reports/data/avx-a74-prepare-vnni.py.txt "$dir"
+measure_vnni() {
+  sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" \
+    /opt/homebrew/bin/python3 -B "$dir/bench.py" --a "$J" --b "$JV" \
+    --guest-root "$dir/VNNI" --workload VNNI --results "$dir/$1" --sequence "$2"
+}
+measure_vnni control3 'AS AS AS'
+measure_vnni abba1 'AS BS BS AS'
+measure_vnni baab1 'BS AS AS BS'
+measure_vnni abba2 'AS BS BS AS'
+measure_vnni baab2 'BS AS AS BS'
+```
+
+The [19 boots](data/avx-a74-vpdpbusds-timing.json) ran on an Apple M3 Max
+with 36 GiB of RAM, macOS 26.7.4 and Rust 1.99.0. The separate three-boot
+J control ranged from 6,991 to 7,157 ms on first calls and 6,990 to
+7,239 ms on warm calls. The table covers the 16 balanced boots.
+Each phase contains 16,777,216 VPDPBUSDS operations. Values in brackets
+are the minimum and maximum in milliseconds.
+
+| Call | J median [range], ms | Jv median [range], ms | Jv below fastest J | Paired wins |
+|---|---:|---:|---:|---:|
+| First | 6,988.41 [6,952.34–7,094.16] | 67.03 [65.85–68.37] | 8/8 | 8/8 |
+| Warm | 6,976.27 [6,925.08–7,051.79] | 63.90 [62.60–65.29] | 8/8 | 8/8 |
+
+The warm-loop median fell by 99.08% (about 109×). Median host peak RSS
+over the full boots was 2,382 MiB for J and 2,372 MiB for Jv with
+overlapping ranges. Every phase returned the same eight expected dwords.
+The earlier shorter screen was excluded. Review found that its driver
+could assign distinct timestamps to lines from one read. The revised
+driver uses one timestamp, rejects zero intervals and accepts only AS
+and BS. It also removes an inherited saved-run mode that expected a
+different directory layout. Repeat review confirmed these changes.
+
+These data support direct execution of this register form in a tight
+dependent loop. They cannot establish a speedup for Geekbench, a full
+VM or a new CPUID profile. The Multi-Core application comparison still
+requires completed runs through the A7.4 markers.
+
+### Five packed AVX2 forms in Turbo
+
+The [Jp change](data/avx-a74-packed.patch) is relative to Jv. The two
+release trees had the same 15,865 input files, with changes confined
+to `crates/od-machine/src/turbo/jit.rs`. They advertise the same guest
+features. The new forms use VEX.256 and the existing AVX state gate.
+
+| Instruction | Newly admitted source | Behavior checked against the general step |
+|---|---|---|
+| VPMOVSXDQ | m128 | Four signed dwords widen to four qwords. The memory access is exactly 16 bytes. |
+| VPMULDQ | YMM | Signed products of the even dwords produce four qwords. |
+| VPERM2I128 | YMM | The two selectors and their independent zero bits select the output halves before committing the destination. |
+| VINSERTI128 | XMM | Bit 0 selects the half to replace. The other half comes from the first source. |
+| VPSLLVD | YMM | The count is an unsigned dword. All counts of at least 32 produce zero. |
+
+The memory form permits an unaligned address. The first draft used
+the single-page TLB lookup without first proving the entire span fits
+on the page. Review identified the missing check before any timed run.
+Jp tests bit 12 of `(linear_address & 0xfff) + 15` before translation.
+A crossing goes to the general step before any architectural write.
+The same-page load uses the existing 128-bit memory helper and the
+TSO load barrier. The [differential tests](../../crates/od-machine/src/turbo/tests_stage4.rs)
+also exercise the nine exact encodings observed at `0x546c10` through
+`0x546c5c`, register aliases, high registers, zero selectors and count
+limits. One observed site per form does not count other sites in the
+same loop.
+
+Two independent guest checks used the same Jv and Jp runners.
+
+* In the [four-vCPU probe](data/avx-a74-packed-probe.json), both builds
+  returned all 19 expected records. Of 52 checked instructions, direct
+  execution rose from 12 to 28 and general steps fell from 40 to 24.
+  VPMOVSXDQ uses a register source in this probe and stays general.
+  Two Jp boots with truncated serial records were excluded.
+* The [short loop](data/avx-a74-packed-rip.json) exercised the memory
+  form four times per iteration, VPMULDQ twice and each remaining form
+  once. Each of two calls ran two iterations on CPU 0. All nine sites
+  had verified bytes, with four retirements each. Jv used 36 general
+  steps and Jp used 36 direct executions. All other vCPU counters were
+  zero. The aggregate output hash was `0x5e4da10ed4828a06` in both
+  calls on both builds.
+
+The initial address layout produced a byte mismatch at `0x20147b`
+in both short runs. These runs are excluded. Linking both test variants
+at `0x38000000` yielded the recorded set of nine verified addresses
+from `0x3800147b` through `0x380014a8` in the short test. The guest
+and host expected values were also corrected after changing the source
+of VINSERTI128. Dword 4 is 33 with shift count zero.
+
+### Measuring the packed AVX2 loop
+
+The [test program](data/avx-a74-packed.c.txt) keeps the nine operations
+inside a loop and stores all nine YMM results once per call after the
+loop. It checks all 288 result bytes against constants, then emits a
+hash for the host to compare. Both calls execute the same loop on
+vCPU 0. Each long call contains 1,300,000 iterations and 11,700,000
+packed instructions. Its mix and register dependencies are specific
+to this test. As in the VPDPBUSDS experiment, the first call includes
+entry and many warm iterations. The second call reuses the translation.
+
+Use the [preparation recipe](data/avx-a74-prepare-packed.py.txt) with
+the same host, machine and compiler settings as the VPDPBUSDS experiment.
+Set `JV` and `JP` to the absolute release runner paths. The diagnostic
+uses two iterations per call and a separate copy of the nine-address
+specification for each point. The timing runs have no RIP counters.
+
+```sh
+set -eu
+dir="$PWD/work/tmp/avx-a74-packed-20261227-v3"
+recipe=docs/reports/data/avx-a74-prepare-packed.py.txt
+python3 -B "$recipe" "$dir" full
+python3 -B "$recipe" "$dir-mini" mini
+measure_packed() {
+  root="$1"
+  run="$2"
+  sequence="$3"
+  shift 3
+  sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u "$(id -un)" \
+    /opt/homebrew/bin/python3 -B "$root/bench.py" --a "$JV" --b "$JP" \
+    --guest-root "$root/PACKED" --workload PACKED --results "$root/$run" \
+    --sequence "$sequence" "$@"
+}
+measure_packed "$dir-mini" check1 'AS BS' --rip-hit-spec "$dir-mini/rip-hit-spec.json"
+measure_packed "$dir" control3 'AS AS AS'
+measure_packed "$dir" abba1 'AS BS BS AS'
+measure_packed "$dir" baab1 'BS AS AS BS'
+measure_packed "$dir" abba2 'AS BS BS AS'
+measure_packed "$dir" baab2 'BS AS AS BS'
+```
+
+The [19 boots](data/avx-a74-packed-timing.json) used the same M3 Max
+host and 0.5 ms COM1 polling interval as the VPDPBUSDS screen. Three
+separate Jv controls ranged from 5,139 to 5,311 ms on the first call
+and from 5,111 to 5,231 ms on the second. The table covers the 16
+balanced boots. Values in brackets are the minimum and maximum.
+
+| Call | Jv median [range], ms | Jp median [range], ms | Jp below fastest Jv | Paired wins |
+|---|---:|---:|---:|---:|
+| First | 5,262.08 [5,161.09–5,437.41] | 18.62 [17.41–19.53] | 8/8 | 8/8 |
+| Warm | 5,239.01 [5,199.00–5,462.12] | 17.87 [16.71–18.72] | 8/8 | 8/8 |
+
+The median warm duration fell by 99.66% (about 293× for this loop).
+Both sides returned all expected results. Median peak RSS across the
+whole boots was 2,382 MiB for Jv and 2,374 MiB for Jp. Ranges overlap.
+The development host was shared with other work, including test builds
+during part of the series. Scheduling and serial delivery limit how
+precisely the short intervals can be interpreted. This screen supports
+the direct paths for the five forms together. It cannot allocate the
+gain to individual operations or predict an application-wide ratio.
+
+### NEON comparison on the same five forms
+
+The [Jn change](data/avx-a74-neon.patch) is relative to Jp. Of 15,865
+input files, the ARM64 encoder and Turbo emitter differ. The patch
+leaves the memory guard, admission, 128-bit permutations and insertions
+unchanged. The [assembler fixture](../../crates/od-jit/src/arm64/a64.rs)
+checks the four new encodings against the local assembler.
+
+* VPMOVSXDQ uses SSHLL and SSHLL2 on the two pairs of dwords.
+* VPMULDQ extracts even dwords with UZP1, then applies signed SMULL.
+* VPSLLVD builds the limit 32 in a vector register and uses unsigned
+  UMIN before USHL. This makes every count of at least 32 produce zero,
+  including high-bit values whose low byte alone could imply a small or
+  negative shift. No instruction in this sequence updates NZCV.
+
+Two initial implementation errors were caught before measurement.
+The byte-sized multiply and shift opcodes needed the dword size bits.
+The clamp value in a general-purpose register also needed a transfer
+to a vector register before DUP. The corrected encodings and six
+directed machine tests passed. The [short guest check](data/avx-a74-neon-rip.json)
+counted 36 direct executions in both builds and verified all nine
+sites and the same output hash.
+
+The first timing attempt with 1,300,000 iterations was discarded.
+The driver rejected coincident COM1 endpoints on the third boot of
+the first ABBA series. The replacement experiment multiplies the
+iteration count by ten on both sides. Each call now contains 117,000,000
+packed instructions. The timer, result checks, host and machine
+settings are unchanged. To reproduce, use the same `measure_packed`
+function with `JV` set to the Jp executable and `JP` to the Jn
+executable. Prepare the input and run the following sequences.
+
+```sh
+dir="$PWD/work/tmp/avx-a74-neon-20261227"
+sed 's/else 1_300_000$/else 13_000_000/' docs/reports/data/avx-a74-prepare-packed.py.txt |
+  python3 -B - "$dir" full
+measure_packed "$dir" n-control3 'AS AS AS'
+measure_packed "$dir" n-abba1 'AS BS BS AS'
+measure_packed "$dir" n-baab1 'BS AS AS BS'
+measure_packed "$dir" n-abba2 'AS BS BS AS'
+measure_packed "$dir" n-baab2 'BS AS AS BS'
+```
+
+The [19 replacement boots](data/avx-a74-neon-timing.json) returned the
+same 288 result bytes in every phase. The three separate Jp controls
+ranged from 172.49 to 177.35 ms on first calls and 169.40 to 172.37 ms
+on warm calls. The other 16 boots gave the following results.
+
+| Call | Jp median [range], ms | Jn median [range], ms | Jn below fastest Jp | Paired wins |
+|---|---:|---:|---:|---:|
+| First | 173.66 [171.78–181.33] | 101.72 [98.33–104.31] | 8/8 | 8/8 |
+| Warm | 170.60 [168.77–173.28] | 97.10 [95.90–102.07] | 8/8 | 8/8 |
+
+The NEON implementation reduced median warm time by 43.09% relative
+to the first direct implementation. Median peak RSS across the boots
+was 2,379 MiB for Jp and 2,383 MiB for Jn with overlapping ranges.
+This result supports keeping the NEON version. The test length differs
+from the preceding Jv versus Jp comparison. Their absolute times cannot
+be combined into a measured application speedup.
+
+### AVX2 products and byte widening
+
+[Jm](data/avx-a74-products.patch) adds four VEX.256 forms to Jn. The
+isolated release inputs differ in the ARM64 encoder and Turbo emitter
+only. The [application counters](#single-core-dispatch-and-ray-tracer)
+identified 22,863,600 general steps at each of two VPMULLD addresses
+and 16,153,920 at a VPMOVSXBD address. VPBROADCASTD ran 4,160 times
+at the sampled setup site. It is included in the setup of this test.
+There is no separate timing claim for the broadcast.
+
+* VPMULLD uses a pair of NEON MUL operations on four dwords each.
+  For m256, the emitter checks the page offset plus 31 before using a
+  single host translation for two 16-byte reads. It retains the TSO
+  load barriers. A crossing leaves the block before either load.
+* VPMOVSXBD reads exactly eight bytes through the scalar load path.
+  SSHLL first expands signed bytes to halfwords, then SSHLL and
+  SSHLL2 produce the two vectors of four signed dwords.
+* VPBROADCASTD duplicates XMM lane zero into both halves. The source
+  may be the low half of the destination.
+
+The [guest body](data/avx-a74-products.c.txt) uses one broadcast per
+call. Each iteration contains four byte extensions and eight multiplies,
+four with register and four with memory sources. The m256 reads start
+at offsets 1, 34, 67 and 100 from an aligned table. One register chain
+uses the broadcast multiplier `0x81234567`. The other seven chains
+multiply by −3. Results wrap modulo 2³². The guest checks 416 bytes
+and the [preparation recipe](data/avx-a74-prepare-products.py.txt)
+independently computes the expected hash using modular exponentiation.
+
+Use `measure_packed` from the earlier comparison, with `JV` set to the
+Jn release runner and `JP` to Jm. The recipe specializes the shared
+packed guest and driver in a new directory.
+
+```sh
+dir="$PWD/work/tmp/avx-a74-products-20261227-v3"
+recipe=docs/reports/data/avx-a74-prepare-products.py.txt
+python3 -B "$recipe" "$dir" full
+python3 -B "$recipe" "$dir-mini" mini
+measure_packed "$dir-mini" routing 'AS BS' --rip-hit-spec "$dir-mini/rip-hit-spec.json"
+measure_packed "$dir" control3 'AS AS AS'
+measure_packed "$dir" abba1 'AS BS BS AS'
+measure_packed "$dir" baab1 'BS AS AS BS'
+measure_packed "$dir" abba2 'AS BS BS AS'
+measure_packed "$dir" baab2 'BS AS AS BS'
+```
+
+The short [routing check](data/avx-a74-products-rip.json) executed the
+same 13 instruction addresses on vCPU 0 twice with two iterations per
+call. Each load or multiply retired four times and the broadcast twice.
+Jn recorded 50 general steps. Jm recorded 50 direct executions and
+zero general steps at these addresses. No other vCPU recorded a hit.
+Both calls in both guests produced `0xb1ad213c5dca7a5d`. The timing
+runs omit all address counters. Each phase includes 12,000,001 target
+instructions for 1,000,000 iterations.
+
+All [19 boots](data/avx-a74-products-timing.json) reached shutdown
+and returned `0x58727805bea22d1a` for both calls. The three separate
+Jn controls took 5,778.29–5,894.25 ms on first calls and
+5,779.27–5,874.05 ms on warm calls. On the same M3 Max, with the
+same settings and 0.5 ms COM1 polling as the preceding packed tests,
+the 16 balanced boots gave the following measurements.
+
+| Call | Jn median [range], ms | Jm median [range], ms | Jm below fastest Jn | Paired wins |
+|---|---:|---:|---:|---:|
+| First | 5,808.42 [5,775.84–5,900.74] | 12.45 [12.41–13.20] | 8/8 | 8/8 |
+| Warm | 5,780.69 [5,729.62–5,870.65] | 12.41 [11.64–13.00] | 8/8 | 8/8 |
+
+Warm time fell by 99.79% for this loop. The short duration of Jm
+relative to the serial polling interval limits precision. Median peak
+RSS for the full boots was 2,391 MiB for Jn and 2,370 MiB for Jm.
+The ranges overlap. This supports keeping the four direct forms
+together. The measurements cannot establish how much time they save
+in any individual application or separate their contributions.
+
+### Coverage of the sampled instruction sites
+
+The [Turbo tests](../../crates/od-machine/src/turbo/tests_stage4.rs)
+now exercise all 11 packed arithmetic, move and shuffle addresses
+sampled by the [J diagnostic](data/avx-a73-dispatch.json). The other
+five addresses identify dispatch and kernel entry. The tests use
+the bytes captured from the ELF and compare the generated code with
+the general step under both Relaxed and TSO memory ordering.
+
+| ELF addresses | Forms | Directed test |
+|---|---|---|
+| 546773, 546a85 | Two VEX.256 VPDPBUSDS register encodings | `vex256_vpdpbusds_register_prototype_saturates_and_matches_step` |
+| 546c10, 546c28, 546c41, 546c4c, 546c5c | VPMOVSXDQ m128, VPMULDQ, VPERM2I128, VINSERTI128, VPSLLVD | `measured_gemm_avx2_bytes_execute_directly_at_the_observed_kernel_sites` |
+| 545aa0, 545c57, 545d7b, 545d8f | VPMOVSXBD m64, VPBROADCASTD register, VPMULLD register and m256 | `selected_observed_avx2_sites_execute_exact_bytes_in_one_block` |
+
+The final test places four nonadjacent instructions in one block.
+The first reads eight bytes at `R10 + R11 − 24`. The second produces
+YMM12. The last uses that value and reads 32 bytes at `RBX + RCX × 4`.
+All four retire directly and advance RIP by 23 bytes. Separate checks
+exercise a dirty multiply source that also names the destination and
+a `67` form with nonzero upper bits in RDX. Updating the latter test
+required changing the expected route only for VPMULLD. Its three
+neighbors retain their original general-step checks.
+
+For a warm first-page TLB entry and a nonadjacent physical second
+page, m256 takes one general step. The split reads 8 and 24 bytes.
+The m64 form runs through the existing split scalar helper without
+a general step. It reads 4 bytes on each page. With an unmapped
+second page, both checks require a page fault at the second page
+and no modification of either half of the destination. The 11
+addresses describe only the sampled forms and access patterns.
+They do not establish how often the full application will enter
+the generated code on a later build.
+
+### Integrated candidate checks
+
+The isolated build Km combines the host RDRAND source in Kh with
+all four Turbo changes. Start with Kh and apply the patches for
+[VPDPBUSDS](data/avx-a74-vpdpbusds.patch), [packed AVX2](data/avx-a74-packed.patch),
+[NEON](data/avx-a74-neon.patch) and [products](data/avx-a74-products.patch)
+in that order. Use the release command above. Of 15,865 release
+inputs, only the ARM64 encoder and Turbo emitter differ from Kh.
+Both files match Jm byte for byte. The two builds use the same
+experimental CPUID profile, which includes RDRAND, AVX2 and AVX-VNNI.
+
+Repeat the [paired instruction probe](#paired-avx2-and-avx-vnni-probe)
+and the [RDRAND probe](#rdrand-experiment-for-the-isa-check) without
+changing either init binary. The [19 records per accepted boot](data/avx-a74-integrated-probe.json)
+include four XSAVE and four vector PASS records, MOVBE and the final
+result. Both live transcripts matched the final serial output. Two
+earlier Kh boots and one Km boot with truncated console records were
+excluded under [ISSUE-902](../KNOWN_ISSUES.md#issue-902).
+
+| Build | CPUID.1 ECX | CPUID.7.0 EBX | CPUID.7.1 EAX | Direct / general for 13 addresses × 4 vCPUs |
+|---|---|---|---|---:|
+| Kh | 7ed83203 | 20000128 | 00000010 | 8 / 44 |
+| Km | 7ed83203 | 20000128 | 00000010 | 36 / 16 |
+
+The four general steps per vCPU on Km are the register forms of
+VPMOVSXBD at both vector lengths, VPMOVSXDQ with a register source
+and VPDPWSSDS. The measured widening paths use memory sources.
+A [separate Km boot](data/avx-a74-integrated-rdrand.json) completed
+all 12 RDRAND checks with mask `0x06007fff` on CPUs 0–3. No sample
+values are recorded. These boots check compatibility on the VM.
+They carry no timing or native x86 claim.
+
+### Admission evidence on 27 December
+
+The following table updates the early [gap ledger](#per-form-ud-fault-and-test-gap-ledger).
+Earlier reports of absent instruction families describe the original
+inventory. This checkpoint distinguishes implementation, machine
+coverage and application evidence.
+
+| Scope | Current evidence | Boundary |
+|---|---|---|
+| Long64 AVX data movement and arithmetic | [Moves and page boundaries](#packed-moves-and-page-boundaries), [arithmetic](#basic-avx-arithmetic), [MXCSR and exception conditions](#vex-and-legacy-sse-exception-conditions) | Directed encodings and explicit exceptions. The full cross-product of forms and exception priority remains unaudited. |
+| AVX2 tables 14-18 to 14-20 | [Family coverage](#current-coverage-of-the-avx2-tables), [widening](#immediate-shifts-and-narrow-widening), [permutations](#broadcasts-and-permutations), [VSIB sign, scale and restart](#vsib-loads-and-restart) | All listed families have a route. Making a route reachable does not certify every encoding or mode. |
+| AVX-VNNI | [Four VEX dot products](#four-vex-dot-products) and [application dispatch](#single-core-dispatch-and-ray-tracer) | CPUID.7.1 EAX[4] only. AVX-VNNI-INT8 and AVX-VNNI-INT16 have separate feature owners. |
+| Direct ARM64 execution | [11 sampled sites](#coverage-of-the-sampled-instruction-sites) with both memory orders and separate Debian loops | The full-app diagnostic uses a different build. The loops provide no Multi Asset Compression latency or VM-wide estimate. |
+
+The [documented physical x86 stand](../testing/STAND.md) uses an Intel
+Core i5-3210M. [Intel's specification](https://www.intel.com/content/www/us/en/products/sku/67355/intel-core-i53210m-processor-3m-cache-up-to-3-10-ghz-rpga/specifications.html)
+lists AVX. The processor does not provide the AVX2 and AVX-VNNI
+features needed for an independent hardware comparison of those
+forms. The [architecture](../ARCHITECTURE.md) calls for physical x86
+verification. A suitable AVX2 and AVX-VNNI host and a way to compare
+the complete upper YMM state are still needed. At this checkpoint the
+regular Windows profile still hid AVX2, AVX-VNNI and RDRAND. The
+[development build](#windows-development-build) changes the first two bits.
+
+### Verification on 27 December
+
+Using the same [test selection and environment](#a73-verification-on-26-december),
+41 ISA targets passed 5,483 tests with eight ignored. The selected
+machine suites passed 956 with 19 ignored. Each of `turbo-weak-order`
+and `turbo-frame-pointer` passed 43 focused machine tests. Append these
+filters to the earlier feature command.
+
+```text
+vpdpbusds vmovss_addr64_scaled_r8 measured_vex256_avx2 measured_gemm_avx2
+vpmovsxdq_m128 geekbench_avx2_vnni_kernel_forms vpmulld_m256 vpmovsxbd_m64
+vpmulld_memory_destination_aliases_dirty_src1
+selected_observed_avx2_sites_execute_exact_bytes_in_one_block
+```
+
+The ARM64 assembler fixture, runner profile-selection test and 54
+Debian wrapper tests passed. The workspace also passed formatting,
+offline all-targets checking and the layout check. Existing compiler
+warnings remain.
+
+Independent review identified incorrect high-half and sign-extension
+expectations, incomplete second-page data in a split-access test and
+an instruction budget that allowed execution beyond the test body.
+The corrected tests compare complete vectors and use an exact budget
+for successful split reads. The wider regression run caught a stale
+fallback expectation for the address-size override. The revised test
+keeps the other three cases on the general step and checks both halves
+of the direct multiply. The signed VSIB test now distinguishes a true
+qword index from a truncated dword.
+
+### Windows development build
+
+On 27 December we enabled AVX2 and AVX-VNNI together in
+[OdX8664V2Windows](../decisions/ADR-0013-windows-cpu-profile.md#a74-windows).
+This also affects Debian boots with `--guest windows`. RDRAND, AVX-VNNI-INT8
+and AVX-VNNI-INT16 remain off. The Linux profiles are unchanged.
+
+Build the runner from the current workspace with the multi-NVMe feature.
+
+```sh
+cargo build --release --offline --locked -p od-runner \
+  --features od-runner/s8-20-nvme-fixture --target-dir target/install-fixture
+```
+
+The test copy in `outputs/avx2-vnni-windows/OpenDesktop.app` uses the
+installed UI, VMHost and firmware. Only `Contents/Helpers/od-runner` was
+replaced before signing the helper and application locally. The UI
+matches after stripping signatures from temporary copies. VMHost and
+firmware match byte for byte. The multi-NVMe, firmware digest, plist and
+strict signature checks passed. The installed app was left in place.
+
+The [packaged runner check](data/avx-a74-windows-probe.json) used the
+same Linux CPL3 probe as the [integrated checks](#integrated-candidate-checks),
+the firmware from this bundle, 2 GiB RAM, TSO, four vCPUs, quantum 65,536,
+UID 501 and verified nice −5. All 19 serial records matched and the guest
+shut down cleanly. On every vCPU leaf 1 ECX was `3ed83203`, leaf 7.0 EBX
+was `20000128`, leaf 7.1 EAX was `00000010`, XCR0 was 7 and both reported
+XSAVE sizes were 832 bytes. The 13 sites executed once per CPU.
+Of 52 instructions, 36 retired in generated code and 16 in the general
+step. The counters describe this probe only.
+
+After the CPUID change, 36 CPUID unit tests, 66 ISA integration tests
+and 18 targeted machine tests passed. The S2-57 test enumerates all
+four declared EBX bits in leaf 7.0. S2-58 issues CPUID 7.0, 7.1 and
+7.2 with CR4.OSXSAVE clear and set. Its VADDPS test requires #UD and
+unchanged state when OSXSAVE is clear or XCR0 is 1 or 3. With OSXSAVE
+set and XCR0 equal to 7, the XMM operation clears the high YMM half.
+The final source passed `cargo fmt --all -- --check` and
+`cargo check --offline --workspace --all-targets`.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+cargo test --offline -p od-isa --lib -- cpuid
+cargo test --offline -p od-isa --test s2_57_cpuid_windows \
+  --test s2_58_cpuid_windows --test turbo_avx_control --test turbo_avx_gather \
+  --test turbo_avx_vnni --test turbo_xsave
+cargo test --offline -p od-machine --lib --quiet -- windows_v2_ \
+  measured_vex256_avx2 measured_gemm_avx2 selected_observed_avx2_sites \
+  vpdpbusds geekbench_avx2_vnni_kernel_forms vpmulld_m256 vpmovsxbd_m64 \
+  vpmovsxdq_m128 vmovss_addr64_scaled_r8 vpmulld_memory_destination_aliases_dirty_src1
+```
+
+For manual testing, shut down the old VM and quit the installed app.
+From the repository root, run `open -n outputs/avx2-vnni-windows/OpenDesktop.app`
+and cold boot Windows. Start with a 64-bit program. The new build has
+not booted Windows. [WOW64](../KNOWN_ISSUES.md#issue-916) has a separate
+VEX decoder limitation. The [Linux Ray Tracer crash](../KNOWN_ISSUES.md#issue-914)
+and [hardware verification](../KNOWN_ISSUES.md#issue-915) remain open.
+
+#### Why the diagnostic took longer
+
+On the same M3 Max, Kh with RIP counters stopped at the owner's request
+during Single-Core Asset Compression after 7,653.897 s, before Ray Tracer.
+The three older ordinary runs took 5,448.141, 4,963.462 and 4,998.546 s.
+Those runs selected a different executable and allowed block links.
+The [RIP diagnostic](../testing/DEBIAN_BENCH.md) disables direct and
+inline links and returns to the host between blocks.
+
+A short ABBA comparison on identical Kh release binaries used fresh
+disk copies, four vCPUs, 4 GiB RAM, TSO, quantum 65,536, UID 501 and
+verified nice −5. Each invocation of `boot-firmware` had a 15-billion
+instruction budget starting at firmware entry. Only B enabled
+`--rip-hit-spec`. All four runs ended with the expected
+`budget_exhausted` exit at exactly 15 billion instructions. The
+guest scheduler varied the share spent at CPL3.
+
+| Order | RIP counters | Host elapsed (s) | CPL3 instructions |
+| --- | --- | ---: | ---: |
+| A | off | 35.64 | 9,275,310,628 |
+| B | on | 58.36 | 9,395,769,674 |
+| B | on | 61.33 | 9,440,269,599 |
+| A | off | 35.37 | 9,237,595,791 |
+
+The median rose from 35.505 to 59.845 s (+68.6%). The long
+diagnostic was running concurrently. This measures diagnostic overhead
+in the early part of the run. It gives no whole-application speedup
+or estimate of time to completion.

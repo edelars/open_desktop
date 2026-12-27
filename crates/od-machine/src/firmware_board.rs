@@ -1706,6 +1706,7 @@ struct BackgroundSlowWindow {
     remover_seen: bool,
     marker: Option<(std::time::Instant, u64, u64)>,
     start: Option<(std::time::Instant, u64)>,
+    retired_bounds: Option<(u64, u64, u64)>,
     finished: bool,
 }
 
@@ -1778,14 +1779,16 @@ impl BackgroundSlowWindow {
             remover_seen: false,
             marker: None,
             start: None,
+            retired_bounds: None,
             finished: false,
         }
     }
 
     fn reset(&mut self) {
-        let section = self.section;
+        let (section, retired_bounds) = (self.section, self.retired_bounds);
         *self = Self::new(self.path.clone());
         self.section = section;
+        self.retired_bounds = retired_bounds;
     }
 
     /// Consume only complete COM1 lines; a later Running marker invalidates the window.
@@ -1794,7 +1797,9 @@ impl BackgroundSlowWindow {
             let end = self.scanned + relative + 1;
             let line = String::from_utf8_lossy(&bytes[self.scanned..end]);
             let line = line.trim();
-            if self.section == PcSection::Hdr && line == "Multi-Core" {
+            if matches!(self.section, PcSection::Hdr | PcSection::ObjectRemover)
+                && line == "Multi-Core"
+            {
                 self.finished = true;
             } else if line == "Running Object Detection"
                 && !self.object_seen
@@ -1854,6 +1859,47 @@ impl BackgroundSlowWindow {
             }
             self.scanned = end;
         }
+    }
+}
+
+fn publish_slow_window_report(
+    window: &BackgroundSlowWindow,
+    marker: (std::time::Instant, u64, u64),
+    start: (std::time::Instant, u64),
+    end_retired: u64,
+    now: std::time::Instant,
+    header: &str,
+    report: &str,
+) {
+    let (marker_time, marker_retired, marker_offset) = marker;
+    let (start_time, start_retired) = start;
+    let run_id = window
+        .path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let elapsed = now.duration_since(marker_time);
+    let text = format!(
+        "{header}\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} start_retired={start_retired} end_retired={end_retired} start_ns={} end_ns={} duration_ns={}\n{report}",
+        std::process::id(),
+        start_time.duration_since(marker_time).as_nanos(),
+        elapsed.as_nanos(),
+        now.duration_since(start_time).as_nanos()
+    );
+    let temporary = window.path.with_extension("partial");
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &window.path)
+    })();
+    if let Err(error) = result {
+        eprintln!("background slow window: {error}");
     }
 }
 
@@ -1979,6 +2025,8 @@ struct ResetSource {
 /// A loaded firmware board: machine, direct-entry CPU state and handoff block.
 pub struct LoadedFirmwareBoard {
     bus: MachineBus,
+    /// Optional host-provided entropy source for the guest RDRAND instruction.
+    rdrand_source: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
     /// The set of virtual processors (S6-10): exactly one element, index 0; every path takes it.
     vcpus: Vec<Vcpu>,
     /// The state the loader gave the boot processor (the direct entry of the firmware image),
@@ -2240,6 +2288,7 @@ pub(crate) struct ThreadParts<'a> {
     pub(crate) owner: &'a mut ClockOwner,
     pub(crate) clock: &'a VirtualClockHandle,
     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
+    pub(crate) rdrand_source: Option<&'a (dyn Fn() -> Option<u64> + Send + Sync)>,
     pub(crate) tpm: Option<TpmCrbHandle>,
     pub(crate) com1: &'a mut Com1Log,
     /// The board's page-table root (the walk root of a vCPU that has no CR3 of its own).
@@ -2515,6 +2564,7 @@ impl LoadedFirmwareBoard {
             owner,
             clock: &self.clock,
             rdtsc_clock: (force_rdtsc_source || self.rdtsc_tick.is_some()).then_some(&self.clock),
+            rdrand_source: self.rdrand_source.as_deref(),
             tpm: self.tpm.clone(),
             com1: &mut self.com1_log,
             page_table_root: self.page_table_root,
@@ -2755,6 +2805,15 @@ impl LoadedFirmwareBoard {
             let cpuid = VcpuCpuid::new(profile, vcpu.index, count);
             vcpu.set_cpuid(cpuid);
         }
+    }
+
+    /// Install the optional host source used by admitted guest RDRAND instructions.
+    /// The board owns the callback and its host resources for its lifetime.
+    pub fn set_rdrand_source(
+        &mut self,
+        source: Option<Box<dyn Fn() -> Option<u64> + Send + Sync>>,
+    ) {
+        self.rdrand_source = source;
     }
 
     /// The single clock owner, once [`Self::enable_clock_owner`] installed it. The scheduler of
@@ -3113,11 +3172,9 @@ impl LoadedFirmwareBoard {
     pub fn enable_com1_lf_trace(&mut self) -> bool {
         if self.vcpu_count() != 1
             || self.execution_mode() != crate::ExecutionMode::Interleaved
-            || self
-                .com1_log
-                .slow_window
-                .as_ref()
-                .is_some_and(|window| window.section == PcSection::Hdr)
+            || self.com1_log.slow_window.as_ref().is_some_and(|window| {
+                matches!(window.section, PcSection::Hdr | PcSection::ObjectRemover)
+            })
         {
             return false;
         }
@@ -3140,11 +3197,39 @@ impl LoadedFirmwareBoard {
         self.enable_slow_window(path, PcSection::Hdr)
     }
 
+    /// Arm the Object Remover diagnostic before the unified run starts.
+    pub fn enable_object_remover_slow_window(&mut self, path: std::path::PathBuf) -> bool {
+        self.enable_slow_window(path, PcSection::ObjectRemover)
+    }
+
+    /// Arm an Object Remover profile bounded by absolute retired counters.
+    pub fn enable_object_remover_slow_retired_window(
+        &mut self,
+        path: std::path::PathBuf,
+        marker: u64,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        if marker == 0 || marker >= start || start >= end {
+            return false;
+        }
+        if !self.enable_slow_window(path, PcSection::ObjectRemover) {
+            return false;
+        }
+        if let Some(window) = self.com1_log.slow_window.as_mut() {
+            window.retired_bounds = Some((marker, start, end));
+            true
+        } else {
+            false
+        }
+    }
+
     fn enable_slow_window(&mut self, path: std::path::PathBuf, section: PcSection) -> bool {
         if self.vcpu_count() != 1
             || self.execution_mode() != crate::ExecutionMode::Interleaved
             || self.com1_log.pc_snapshot.is_some()
-            || (section == PcSection::Hdr && self.com1_log.lf_trace.is_some())
+            || (matches!(section, PcSection::Hdr | PcSection::ObjectRemover)
+                && self.com1_log.lf_trace.is_some())
             || path.exists()
             || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_some()
             || self.turbo[BOOT_VCPU_INDEX]
@@ -3173,6 +3258,43 @@ impl LoadedFirmwareBoard {
             }
             return;
         }
+        if let Some((expected_marker, start_at, end_at)) = window.retired_bounds {
+            let Some(marker) = window.marker else {
+                self.com1_log.slow_window = Some(window);
+                return;
+            };
+            if marker.1 != expected_marker {
+                return;
+            }
+            if let Some(start) = window.start {
+                if retired >= end_at {
+                    let Some(report) = engine.finish_window_profile(now) else {
+                        return;
+                    };
+                    publish_slow_window_report(
+                        &window,
+                        marker,
+                        start,
+                        retired,
+                        now,
+                        "object-remover-slow-retired-v1",
+                        &report,
+                    );
+                    return;
+                }
+            } else if retired >= end_at {
+                // The whole requested window crossed this boundary; no sample was collected.
+                return;
+            } else if retired >= start_at {
+                if engine.profile_is_enabled() {
+                    return;
+                }
+                engine.enable_object_remover_window_profile();
+                window.start = Some((now, retired));
+            }
+            self.com1_log.slow_window = Some(window);
+            return;
+        }
         if let Some((background, marker_retired, marker_offset)) = window.marker {
             let elapsed = now.duration_since(background);
             if window.start.is_none() && elapsed >= std::time::Duration::from_secs(55) {
@@ -3181,6 +3303,8 @@ impl LoadedFirmwareBoard {
                 }
                 if window.section == PcSection::Hdr {
                     engine.enable_hdr_window_profile();
+                } else if window.section == PcSection::ObjectRemover {
+                    engine.enable_object_remover_window_profile();
                 } else {
                     engine.enable_profile(false);
                 }
@@ -3194,38 +3318,20 @@ impl LoadedFirmwareBoard {
                 if elapsed > std::time::Duration::from_secs(68) {
                     return;
                 }
-                let run_id = window
-                    .path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                let text = format!(
-                    "{}\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} start_retired={start_retired} end_retired={retired} start_ns={} end_ns={} duration_ns={}\n{report}",
-                    if window.section == PcSection::Hdr {
-                        "hdr-slow-window-v1"
-                    } else {
-                        "background-slow-window-v1"
-                    },
-                    std::process::id(),
-                    start.duration_since(background).as_nanos(),
-                    elapsed.as_nanos(),
-                    now.duration_since(start).as_nanos()
+                let header = match window.section {
+                    PcSection::Hdr => "hdr-slow-window-v1",
+                    PcSection::ObjectRemover => "object-remover-slow-window-v1",
+                    _ => "background-slow-window-v1",
+                };
+                publish_slow_window_report(
+                    &window,
+                    (background, marker_retired, marker_offset),
+                    (start, start_retired),
+                    retired,
+                    now,
+                    header,
+                    &report,
                 );
-                let temporary = window.path.with_extension("partial");
-                let result = (|| -> std::io::Result<()> {
-                    use std::io::Write as _;
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temporary)?;
-                    file.write_all(text.as_bytes())?;
-                    file.sync_all()?;
-                    std::fs::rename(&temporary, &window.path)
-                })();
-                if let Err(error) = result {
-                    eprintln!("background slow window: {error}");
-                }
                 return;
             }
         }
@@ -7564,6 +7670,7 @@ impl AssembledBoard {
         let turbo = (0..vcpus.len()).map(|_| None).collect();
         Ok(LoadedFirmwareBoard {
             bus,
+            rdrand_source: None,
             entry_state: Some(state.clone()),
             vcpus,
             uart,
@@ -7681,6 +7788,7 @@ impl AssembledBoard {
         let turbo = (0..vcpus.len()).map(|_| None).collect();
         let mut board = LoadedFirmwareBoard {
             bus,
+            rdrand_source: None,
             entry_state: None,
             vcpus,
             uart,
@@ -12192,6 +12300,153 @@ mod tests {
     }
 
     #[test]
+    fn object_remover_slow_and_lf_trace_reject_both_enable_orders() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let path = std::env::temp_dir().join(format!(
+            "od-object-remover-lf-conflict-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        assert!(board.enable_com1_lf_trace());
+        assert!(!board.enable_object_remover_slow_window(path.clone()));
+        board.com1_log.lf_trace = None;
+        assert!(board.enable_object_remover_slow_window(path.clone()));
+        assert!(!board.enable_com1_lf_trace());
+        board.com1_log.slow_window = None;
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn object_remover_window_uses_ordered_marker_and_report_contract() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-object-remover-window-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("window.txt");
+        assert!(board.enable_object_remover_slow_window(path.clone()));
+        let marker_line = b"  Running Object Remover\n";
+        let transcript = b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n";
+        let marker_offset = transcript
+            .windows(marker_line.len())
+            .position(|line| line == marker_line)
+            .unwrap()
+            + marker_line.len()
+            - 1;
+        board.com1_log.bytes.extend_from_slice(transcript);
+        let marker = std::time::Instant::now() - std::time::Duration::from_secs(56);
+        board
+            .com1_log
+            .slow_window
+            .as_mut()
+            .unwrap()
+            .observe_lines(transcript, marker, 11);
+        assert_eq!(
+            board.com1_log.slow_window.as_ref().unwrap().marker,
+            Some((marker, 11, marker_offset as u64))
+        );
+        board.poll_background_slow_window(20);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+
+        let now = std::time::Instant::now();
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.marker = Some((
+            now - std::time::Duration::from_secs(66),
+            11,
+            marker_offset as u64,
+        ));
+        window.start = Some((now - std::time::Duration::from_secs(10), 20));
+        board.poll_background_slow_window(30);
+
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.starts_with("object-remover-slow-window-v1\n"));
+        assert!(report.contains(&format!(
+            "run_id={} ",
+            dir.file_name().unwrap().to_string_lossy()
+        )));
+        assert!(report.contains(&format!(
+            "marker_offset={marker_offset} marker_retired=11 start_retired=20 end_retired=30"
+        )));
+        assert!(report.contains("turbo profile:"));
+        assert!(report.contains("object-remover mxcsr controls"));
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn object_remover_retired_window_uses_first_boundaries() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-object-remover-retired-window-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("window.txt");
+        assert!(!board.enable_object_remover_slow_retired_window(path.clone(), 0, 20, 30));
+        assert!(board.enable_object_remover_slow_retired_window(path.clone(), 11, 20, 30));
+        board.com1_log.slow_window.as_mut().unwrap().marker =
+            Some((std::time::Instant::now(), 11, 52));
+        board.poll_background_slow_window(19);
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        board.poll_background_slow_window(24);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        board.poll_background_slow_window(29);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        board.poll_background_slow_window(34);
+
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.starts_with("object-remover-slow-retired-v1\n"));
+        assert!(report.contains("marker_retired=11 start_retired=24 end_retired=34"));
+        assert!(report.contains("start_ns="));
+        assert!(report.contains("end_ns="));
+        assert!(report.contains("duration_ns="));
+        assert!(report.contains("turbo profile:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn object_remover_retired_window_rejects_marker_mismatch_and_full_overshoot() {
+        let dir = std::env::temp_dir().join(format!(
+            "od-object-remover-retired-invalid-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, observed_marker, retired) in [("marker", 12, 20), ("overshoot", 11, 30)] {
+            let Some(arena) = crate::turbo::test_arena() else {
+                return;
+            };
+            let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+            assert!(board.enable_turbo(arena));
+            let path = dir.join(format!("{name}.txt"));
+            assert!(board.enable_object_remover_slow_retired_window(path.clone(), 11, 20, 30));
+            board.com1_log.slow_window.as_mut().unwrap().marker =
+                Some((std::time::Instant::now(), observed_marker, 52));
+            board.poll_background_slow_window(retired);
+            assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+            assert!(!path.exists());
+            assert!(board.com1_log.slow_window.is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn hdr_slow_window_bounds_report_and_late_fail_closed() {
         let Some(arena) = crate::turbo::test_arena() else {
             return;
@@ -12326,6 +12581,14 @@ mod tests {
             30,
         );
         assert_eq!(tracker.marker.unwrap().1, 30);
+        let mut multi_core = BackgroundSlowWindow::new("unused".into());
+        multi_core.section = PcSection::ObjectRemover;
+        multi_core.observe_lines(
+            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Multi-Core\n",
+            now,
+            31,
+        );
+        assert!(multi_core.finished && multi_core.marker.is_some());
         for bytes in [
             &b"  Running Object Detection\n  Running Background Blur\n  Running Object Remover\n"[..],
             &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Horizon Detection\n"[..],
@@ -12402,6 +12665,14 @@ mod tests {
             3,
         );
         assert!(window.finished);
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        window.section = PcSection::ObjectRemover;
+        window.observe_lines(
+            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Multi-Core\n",
+            now,
+            4,
+        );
+        assert!(window.finished && window.marker.is_some());
         for name in ["Ray Tracer", "Structure from Motion", "Unknown Future"] {
             let mut window = BackgroundSlowWindow::new("unused".into());
             window.observe_lines(format!("  Running {name}\n").as_bytes(), now, 4);

@@ -47,7 +47,7 @@ impl ProtectedCpu {
     /// `preserved` is the state the processor kept over INIT (an application processor:
     /// `LongModeState::default()` or what the board carried). Only the values INIT leaves alone are
     /// taken from it: `syscall` (STAR/LSTAR/FMASK; its `efer` is replaced by [`ProtectedCpu::efer`]),
-    /// `kernel_gs_base`, `x87` and `sse`. Everything else is built from `self` or is the
+    /// `kernel_gs_base`, `xcr0`, `x87` and `sse`. Everything else is built from `self` or is the
     /// [`LongModeState::default`] value, so a stale register of `preserved` never leaks.
     ///
     /// `EFER` has no field in [`LongModeState`]: the caller keeps `self.efer`.
@@ -116,7 +116,7 @@ impl ProtectedCpu {
             cr0: Some(u64::from(self.cr0)),
             cr2: Some(0),
             cr3: Some(u64::from(self.cr3)),
-            xcr0: None,
+            xcr0: preserved.xcr0,
             cr4: Some(u64::from(self.cr4)),
             syscall: preserved.syscall.map(|mut s| {
                 s.efer = self.efer;
@@ -257,7 +257,7 @@ mod tests {
             cr0: Some(0xBAD),
             cr2: Some(0xBAD),
             cr3: Some(0xBAD),
-            xcr0: None,
+            xcr0: Some(7),
             cr4: Some(0xBAD),
             syscall: Some(SyscallState {
                 efer: 0xBAD0_0000,
@@ -323,6 +323,7 @@ mod tests {
         );
         assert_eq!(state.rip, 0xFFFF_FFFF_8139_C090);
         assert_eq!(state.rflags, 0x46);
+        assert_eq!(state.xcr0, Some(7));
         assert_eq!(
             (state.cr0, state.cr2, state.cr3, state.cr4),
             (Some(0x8005_0033), Some(0), Some(0x4000), Some(0xA0))
@@ -440,10 +441,12 @@ mod tests {
         // Nothing else of `preserved` leaks.
         let default = LongModeState::default();
         let state_default = at_target().into_long_mode(&default).unwrap();
+        assert_eq!(state_default.xcr0, None);
         assert_eq!(
             LongModeState {
                 syscall: None,
                 kernel_gs_base: None,
+                xcr0: None,
                 x87: None,
                 sse: None,
                 ..state
@@ -452,6 +455,76 @@ mod tests {
         );
         assert_eq!(state_default.syscall, None);
         assert_eq!(state_default.kernel_gs_base, None);
+    }
+
+    #[test]
+    fn converted_xcr0_controls_xgetbv_xsetbv_and_vex_admission() {
+        use crate::execute::StepOutcome;
+
+        let mut cpu = at_target();
+        cpu.cr4 |= 1 << 18; // CR4.OSXSAVE
+        let converted = cpu
+            .into_long_mode(&LongModeState {
+                xcr0: Some(1),
+                ..preserved()
+            })
+            .unwrap();
+        let mut state = LongModeState {
+            rip: TARGET,
+            xcr0: converted.xcr0,
+            sse: converted.sse,
+            ..LongModeState::default()
+        };
+        state.gpr[1] = 0; // XCR index 0
+        let mut memory = Code {
+            base: TARGET,
+            bytes: [
+                0x0f, 0x01, 0xd0, // XGETBV
+                0xc5, 0xf8, 0x57, 0xc0, // VXORPS xmm0, xmm0, xmm0
+                0x0f, 0x01, 0xd1, // XSETBV
+                0xc5, 0xf8, 0x57, 0xc0, // VXORPS xmm0, xmm0, xmm0
+            ]
+            .into_iter()
+            .chain([0x90; 24])
+            .collect(),
+        };
+        let context = AccessContext::default();
+        let ring0 = AccessContext {
+            privilege: PrivilegeLevel::Ring0,
+            ..AccessContext::default()
+        };
+
+        assert_eq!(
+            crate::execute::step(&mut state, &mut memory, ring0).unwrap(),
+            StepOutcome::Advanced
+        );
+        assert_eq!(state.gpr[0], 1, "XGETBV exposes the reset XCR0 value");
+        assert_eq!(state.gpr[2], 0);
+        let before_ud = state.clone();
+        let StepOutcome::Fault(fault) =
+            crate::execute::step(&mut state, &mut memory, context).unwrap()
+        else {
+            panic!("VEX without XCR0.SSE|YMM must raise #UD");
+        };
+        assert_eq!(fault.vector, 6);
+        assert_eq!(
+            state, before_ud,
+            "#UD must leave the instruction state unchanged"
+        );
+        assert_eq!(state.rip, TARGET + 3, "the VEX #UD leaves RIP at the fault");
+
+        state.rip = TARGET + 7;
+        state.gpr[0] = 7;
+        assert_eq!(
+            crate::execute::step(&mut state, &mut memory, ring0).unwrap(),
+            StepOutcome::Advanced
+        );
+        assert_eq!(state.xcr0, Some(7));
+        assert_eq!(
+            crate::execute::step(&mut state, &mut memory, context).unwrap(),
+            StepOutcome::Advanced
+        );
+        assert_eq!(state.rip, TARGET + 14);
     }
 
     #[test]

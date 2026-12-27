@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Build the AVX2 products screen by specializing the shared packed V3 preparation."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import subprocess
+import sys
+
+ROOT=Path.cwd().resolve()
+DATA=ROOT/"docs/reports/data"
+if len(sys.argv) not in (2,3):
+    raise SystemExit("usage: python3 -B docs/reports/data/avx-a74-prepare-products.py.txt OUTPUT_DIR [full|mini]")
+OUT=Path(sys.argv[1]).resolve()
+PROFILE=sys.argv[2] if len(sys.argv)==3 else "full"
+if PROFILE not in ("full","mini"): raise SystemExit("profile must be full or mini")
+MINI=PROFILE=="mini"
+ITERATIONS=2 if MINI else 1_000_000
+BASE=DATA/"avx-a74-prepare-packed.py.txt"
+prepared=subprocess.run([sys.executable,"-B",str(BASE),str(OUT),PROFILE],cwd=ROOT,
+                        check=True,text=True,capture_output=True)
+for line in prepared.stdout.splitlines():
+    if not line.startswith("Command: "):
+        print(line)
+if prepared.stderr:
+    sys.stderr.write(prepared.stderr)
+guest=OUT/"PACKED"/"longonepage"
+
+base_c=(DATA/"avx-a74-packed.c.txt").read_text()
+products=(DATA/"avx-a74-products.c.txt").read_text()
+assert base_c.count("#define ITERATIONS 1300000UL")==1
+base_c=base_c.replace("#define ITERATIONS 1300000UL",f"#define ITERATIONS {ITERATIONS}UL",1)
+start="static const int widen_src"
+end="static void result_line"
+assert base_c.count(start)==1 and base_c.count(end)==1
+base_c=base_c[:base_c.index(start)]+products+"\n"+base_c[base_c.index(end):]
+(guest/"init.c").write_text(base_c)
+
+bench=OUT/"bench.py"
+driver=bench.read_text()
+if not MINI:
+    assert driver.count("ITERATIONS = 1300000") == 1
+    driver=driver.replace("ITERATIONS = 1300000","ITERATIONS = 1000000",1)
+if '#define ITERATIONS 1300000UL' in driver:
+    assert driver.count('#define ITERATIONS 1300000UL') == 1
+    driver=driver.replace('#define ITERATIONS 1300000UL',f'#define ITERATIONS {ITERATIONS}UL',1)
+else:
+    assert f'#define ITERATIONS {ITERATIONS}UL' in driver
+driver=driver.replace("22*ITERATIONS","28*ITERATIONS")
+driver=driver.replace("9*ITERATIONS","12*ITERATIONS + 1")
+
+widen_bytes=[[0x80,0x7f,0xff,0,1,0xfe,0x55,0xaa],
+             [0,0x80,0x7e,0x81,0x7f,1,0xfe,2],
+             [0xff,0xff,0x80,0x7f,0x40,0xc0,0x10,0xf0],
+             [0x7f,0x80,1,0xff,0x12,0xed,0x55,0xab]]
+reg_initial=[[0x80000000,0x7fffffff,0xffffffff,0x12345678,0xdeadbeef,0,1,0xfffffffe],
+             [0x7fffffff,0x80000000,0x80000001,0x13579bdf,0x2468ace0,0xffffffff,17,0x40000001],
+             [0xffffffff,0xfffffffe,0x7fffffff,0x80000000,0x01020304,0xfefdfcfb,0x80000001,99],
+             [0x80000000,0x80000001,0x7fffffff,0xffffffff,0x87654321,0,0x40000000,0xfffffffd]]
+sign=lambda x: x-256 if x&128 else x
+widen=[[sign(x)&0xffffffff for x in row] for row in widen_bytes]
+factor_multiplier=pow(0xfffffffd,ITERATIONS,1<<32)
+broadcast_multiplier=pow(0x81234567,ITERATIONS,1<<32)
+regmul=[[x*(broadcast_multiplier if group==0 else factor_multiplier)&0xffffffff for x in row]
+        for group,row in enumerate(reg_initial)]
+memmul=[[x*factor_multiplier&0xffffffff for x in row] for row in reg_initial]
+assert all(out!=initial for out,initial in zip(regmul,reg_initial))
+assert all(out!=initial for out,initial in zip(memmul,reg_initial))
+broadcast=[0x81234567]*8
+payload=b""
+for group in (widen,regmul,memmul):
+    payload+=b"".join(x.to_bytes(4,"little") for row in group for x in row)
+payload+=b"".join(x.to_bytes(4,"little") for x in broadcast)
+h=14695981039346656037
+for byte in payload: h=((h^byte)*1099511628211)&0xffffffffffffffff
+hashes=set(re.findall(r"hash=0x([0-9a-f]{16})",driver))
+assert len(hashes)==1, hashes
+driver=driver.replace(next(iter(hashes)),f"{h:016x}")
+bench.write_text(driver)
+
+# Rebuild only files under OUT after changing this guest's init.c.
+for name in ("init.o","init","initrd.img","esp.raw","seed.nv"):
+    (guest/name).unlink(missing_ok=True)
+subprocess.run([sys.executable,"-B",str(guest/"prepare.py")],cwd=ROOT,check=True)
+
+binary=guest/"init"
+objdump=__import__("shutil").which("llvm-objdump") or __import__("shutil").which("objdump")
+if not objdump: raise SystemExit("guest built, but objdump unavailable")
+disassembly=subprocess.check_output([objdump,"-d",str(binary)],text=True,errors="replace")
+(OUT/"init.disassembly.txt").write_text(disassembly)
+body=disassembly.split("<packed_phase>:",1)[1].split("<packed_validate>:",1)[0]
+expected={"vpmovsxbd":4,"vpmulld":8,"vpbroadcastd":1}
+for mnemonic,count in expected.items():
+    found=len(re.findall(rf"\b{mnemonic}\b",body))
+    if found!=count: raise SystemExit(f"disassembly count for {mnemonic}: {found}, expected {count}")
+
+if MINI:
+    candidates=[]
+    pattern=r"\s*([0-9a-f]+):\s*((?:[0-9a-f]{2}\s+)+)\s*(vpmovsxbd|vpmulld|vpbroadcastd)\b"
+    for line in body.splitlines():
+        match=re.match(pattern,line)
+        if match:
+            candidates.append({"elf_vaddr":int(match[1],16),"expected_bytes":"".join(match[2].split()),
+                               "form_tag":match[3].upper(),"symbol":"packed_phase"})
+    if len(candidates)!=13: raise SystemExit(f"expected 13 RIP candidates, got {len(candidates)}")
+    spec={"elf_path":str(binary.resolve()),"elf_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
+          "load_bias":0,"output_path":"rip-hits.json","candidates":candidates}
+    (OUT/"rip-hit-spec.json").write_text(json.dumps(spec,indent=2)+"\n")
+print(f"Prepared {'mini counters' if MINI else 'full packed products screen'} under {OUT}")
+print(f"Dynamic selected forms per phase: {12*ITERATIONS+1}")
+if MINI:
+    print(f"Command: python3 -B {bench} --workload PACKED --a RUNNER-Jn --b RUNNER-Jm --guest-root {OUT/'PACKED'} --results RESULTS --sequence 'AS' --rip-hit-spec {OUT/'rip-hit-spec.json'}")
+else:
+    print(f"Command: python3 -B {bench} --workload PACKED --a RUNNER-Jn --b RUNNER-Jm --guest-root {OUT/'PACKED'} --results RESULTS --sequence 'AS BS BS AS'")

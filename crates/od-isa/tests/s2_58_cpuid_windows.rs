@@ -23,8 +23,9 @@
 //!    itself (xAPIC mode, base 0xFEE00000) is not an `od-isa` object (S2-27).
 
 use od_isa::cpuid::CpuidProfile;
+use od_isa::cpuid::CpuidResult;
 use od_isa::execute::{
-    ControlRegisterPolicy, Cpl0ProfileSet, Cpl0ProfileSetExit, Cpl0ProfileSetResult,
+    ControlRegisterPolicy, Cpl0ProfileSet, Cpl0ProfileSetExit, Cpl0ProfileSetResult, GuestFpState,
     MovCr3Long64V1, RunConfig, RunExit, run_with_cpl0_profile_set,
 };
 use od_isa::msr::MsrProfile;
@@ -33,12 +34,14 @@ use od_isa::paging::{
     load_pdptes, translate, translate_pae,
 };
 use od_isa::real_mode_exec::RealModeMemory;
+use od_isa::state::{SseState, X87State};
 use od_isa::{
     AccessContext, AccessKind, AccessOrigin, ArchitecturalFault, CliProfile, CpuActivity,
     GuestMemory, InstructionMode, LongModeState, MemoryError, OperandSize, PrivilegeLevel,
-    StiShadow, TranslationContextChange,
+    Register, StiShadow, TranslationContextChange,
 };
 use std::cell::Cell;
+use std::cell::RefCell;
 
 static WINDOWS: CpuidProfile = CpuidProfile::OdX8664V2Windows;
 static STAGE4A: CpuidProfile = CpuidProfile::X8664V1Stage4A;
@@ -65,8 +68,8 @@ fn pae_apic_and_nx_are_declared_at_their_sdm_positions() {
     assert_eq!(ext1.edx, 0x2010_0800);
     // The rest of both leaves is the S2-57 table.
     assert_eq!(leaf1.eax, 0x0009_06C0);
-    // Turbo AVX A5 completion (ffb24d5) adds XSAVE/OSXSAVE/AVX (ECX bits 26/27/28 = 0x1C00_0000).
-    assert_eq!(leaf1.ecx, 0x3E98_3203);
+    // MOVBE adds ECX[22]; Turbo AVX A5 adds XSAVE/OSXSAVE/AVX (bits 26/27/28).
+    assert_eq!(leaf1.ecx, 0x3ED8_3203);
     assert_eq!((ext1.eax, ext1.ebx, ext1.ecx), (0, 0, 0x0000_0121));
 }
 
@@ -145,6 +148,7 @@ fn apic_id_of_leaf1_ebx_is_the_vcpu_index() {
 // ---- executing guest code on the Windows member ----
 
 const RIP: u64 = 0x1000;
+const MOVBE_DATA: u64 = 0x4000;
 const CR0_BASE: u64 = 0x8001_0033;
 /// CR4 of the Long64 CPL0 profile: PAE (bit 5) only.
 const CR4_BASE: u64 = 0x20;
@@ -154,25 +158,62 @@ const MOV_CR4_RAX: [u8; 3] = [0x0f, 0x22, 0xe0];
 const EFER_MSR: u64 = 0xc000_0080;
 
 #[derive(Clone)]
-struct Code(Vec<u8>);
+struct Code {
+    bytes: Vec<u8>,
+    data: Option<Vec<u8>>,
+}
+
+impl Code {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, data: None }
+    }
+
+    fn with_data(bytes: Vec<u8>, data: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            data: Some(data),
+        }
+    }
+}
 
 impl GuestMemory for Code {
     fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
         let offset = address.checked_sub(RIP).unwrap_or(u64::MAX) as usize;
-        self.0.get(offset).copied().ok_or(MemoryError::Unmapped {
-            address,
-            access: AccessKind::Fetch,
-        })
+        self.bytes
+            .get(offset)
+            .copied()
+            .ok_or(MemoryError::Unmapped {
+                address,
+                access: AccessKind::Fetch,
+            })
     }
-    fn read(&mut self, address: u64, _: AccessContext, _: &mut [u8]) -> Result<(), MemoryError> {
-        Err(MemoryError::Backend(format!(
-            "unexpected read {address:#x}"
-        )))
+    fn read(&mut self, address: u64, _: AccessContext, out: &mut [u8]) -> Result<(), MemoryError> {
+        let Some(data) = &self.data else {
+            return Err(MemoryError::Backend(format!(
+                "unexpected read {address:#x}"
+            )));
+        };
+        let start = address.checked_sub(MOVBE_DATA).unwrap_or(u64::MAX) as usize;
+        let end = start
+            .checked_add(out.len())
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| MemoryError::Backend(format!("unexpected read {address:#x}")))?;
+        out.copy_from_slice(&data[start..end]);
+        Ok(())
     }
-    fn write(&mut self, address: u64, _: AccessContext, _: &[u8]) -> Result<(), MemoryError> {
-        Err(MemoryError::Backend(format!(
-            "unexpected write {address:#x}"
-        )))
+    fn write(&mut self, address: u64, _: AccessContext, bytes: &[u8]) -> Result<(), MemoryError> {
+        let Some(data) = &mut self.data else {
+            return Err(MemoryError::Backend(format!(
+                "unexpected write {address:#x}"
+            )));
+        };
+        let start = address.checked_sub(MOVBE_DATA).unwrap_or(u64::MAX) as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| MemoryError::Backend(format!("unexpected write {address:#x}")))?;
+        data[start..end].copy_from_slice(bytes);
+        Ok(())
     }
     fn atomic_exchange_integer(
         &mut self,
@@ -230,7 +271,15 @@ fn run_set(
     set: &Cpl0ProfileSet<'_>,
     budget: u64,
 ) -> Cpl0ProfileSetResult {
-    let mut memory = Code(code.to_vec());
+    run_set_memory(state, Code::new(code.to_vec()), set, budget)
+}
+
+fn run_set_memory(
+    state: &mut LongModeState,
+    mut memory: Code,
+    set: &Cpl0ProfileSet<'_>,
+    budget: u64,
+) -> Cpl0ProfileSetResult {
     run_with_cpl0_profile_set(
         state,
         &mut memory,
@@ -274,20 +323,219 @@ fn cpuid_in_the_cpl0_set_with_the_windows_member_returns_the_declared_bits() {
     let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
         .with_cli(&CLI)
         .with_cpuid(&WINDOWS);
-    // mov eax, leaf; cpuid
-    for (leaf, edx, ecx) in [
-        (1u32, 0x0789_F3FDu64, 0x3E98_3203u64),
-        (0x8000_0001, 0x2010_0800, 0x121),
+    // mov eax, leaf; cpuid. With OSXSAVE clear, the execution contract clears only ECX[27];
+    // with it set and XCR0 enabling x87/SSE/YMM, the complete profile word is visible.
+    for (cr4, xcr0, ecx1) in [
+        (CR4_BASE, None, 0x36d8_3203u64),
+        (CR4_BASE | (1 << 18), Some(7), 0x3ed8_3203u64),
     ] {
-        let mut code = vec![0xb8];
-        code.extend_from_slice(&leaf.to_le_bytes());
-        code.extend_from_slice(&[0x0f, 0xa2]);
-        let mut state = board_state();
-        let result = run_set(&mut state, &code, &set, 2);
-        assert_eq!(result.instructions_executed, 2, "leaf {leaf:#x}");
-        assert_eq!(state.gpr[2], edx, "leaf {leaf:#x} EDX");
-        assert_eq!(state.gpr[1], ecx, "leaf {leaf:#x} ECX");
+        for (leaf, expected) in [
+            (1u32, [0x0009_06c0u64, 0x0000_0800, ecx1, 0x0789_f3fd]),
+            (0x8000_0001, [0, 0, 0x0000_0121, 0x2010_0800]),
+        ] {
+            let mut code = vec![0xb8];
+            code.extend_from_slice(&leaf.to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0xa2]);
+            let mut state = board_state();
+            state.cr4 = Some(cr4);
+            state.xcr0 = xcr0;
+            let result = run_set(&mut state, &code, &set, 2);
+            assert_eq!(
+                result.instructions_executed, 2,
+                "leaf {leaf:#x}, CR4={cr4:#x}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rax as usize],
+                expected[0],
+                "leaf {leaf:#x} EAX, CR4={cr4:#x}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rbx as usize],
+                expected[1],
+                "leaf {leaf:#x} EBX, CR4={cr4:#x}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rcx as usize],
+                expected[2],
+                "leaf {leaf:#x} ECX, CR4={cr4:#x}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rdx as usize],
+                expected[3],
+                "leaf {leaf:#x} EDX, CR4={cr4:#x}"
+            );
+        }
     }
+}
+
+#[test]
+fn guest_cpuid_leaf7_pair_is_stable_across_osxsave_and_vcpu_queries() {
+    static CLI: CliProfile = CliProfile::NonPviLong64V1;
+    let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+        .with_cli(&CLI)
+        .with_cpuid(&WINDOWS);
+    for (cr4, xcr0) in [(CR4_BASE, None), (CR4_BASE | (1 << 18), Some(7))] {
+        for (subleaf, expected) in [
+            (0u32, [1u64, 0x2000_0128, 0, 0]),
+            (1, [0x10, 0, 0, 0]),
+            (2, [0, 0, 0, 0]),
+        ] {
+            let mut code = vec![0xb8];
+            code.extend_from_slice(&7u32.to_le_bytes());
+            code.push(0xb9);
+            code.extend_from_slice(&subleaf.to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0xa2]);
+            let mut state = board_state();
+            state.cr4 = Some(cr4);
+            state.xcr0 = xcr0;
+            let result = run_set(&mut state, &code, &set, 3);
+            assert_eq!(result.instructions_executed, 3, "subleaf={subleaf}");
+            assert_eq!(
+                [
+                    state.gpr[Register::Rax as usize],
+                    state.gpr[Register::Rbx as usize],
+                    state.gpr[Register::Rcx as usize],
+                    state.gpr[Register::Rdx as usize],
+                ],
+                expected,
+                "subleaf={subleaf}, CR4={cr4:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vex_execution_still_requires_osxsave_and_xcr0_sse() {
+    let code = [0xc5, 0xf8, 0x58, 0xc1]; // VADDPS xmm0,xmm0,xmm1
+    for (cr4, xcr0, should_fault) in [
+        (CR4_BASE, Some(7), true),
+        (CR4_BASE | (1 << 18), Some(1), true),
+        (CR4_BASE | (1 << 18), Some(3), true),
+        (CR4_BASE | (1 << 18), Some(7), false),
+    ] {
+        let mut state = board_state();
+        state.cr4 = Some(cr4);
+        state.xcr0 = xcr0;
+        state.sse = Some(SseState {
+            xmm: [[0x3f; 16]; 16],
+            ymm_hi: [[0x7f; 16]; 16],
+            mxcsr: 0x1f80,
+        });
+        let before = state.clone();
+        let sse = state.sse.take().expect("fixture SSE state");
+        let mut x87 = X87State::fixture_seed();
+        x87.instruction_selector = Some(0);
+        x87.data_selector = Some(0);
+        let fp_state = RefCell::new(GuestFpState { x87, sse });
+        static CLI: CliProfile = CliProfile::NonPviLong64V1;
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+            .with_cli(&CLI)
+            .with_cpuid(&WINDOWS)
+            .with_fp_state(&fp_state);
+        let result = run_set(&mut state, &code, &set, 1);
+        state.sse = Some(fp_state.borrow().sse.clone());
+        if should_fault {
+            assert!(
+                matches!(result.exit, Cpl0ProfileSetExit::Run(RunExit::Fault(ref fault)) if fault.vector == 6),
+                "CR4={cr4:#x}, XCR0={xcr0:?}"
+            );
+            assert_eq!(state, before, "CR4={cr4:#x}, XCR0={xcr0:?}");
+        } else {
+            assert_eq!(result.instructions_executed, 1);
+            assert!(matches!(
+                result.exit,
+                Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted)
+            ));
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+        }
+    }
+}
+
+#[test]
+fn xsave_leaf_reports_enabled_and_maximum_areas_in_the_cpl0_set() {
+    static CLI: CliProfile = CliProfile::NonPviLong64V1;
+    let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+        .with_cli(&CLI)
+        .with_cpuid(&WINDOWS);
+
+    for (xcr0, area) in [(Some(1), 576u64), (Some(3), 576), (Some(7), 832)] {
+        for (subleaf, expected) in [
+            (0u32, [7, area, 832, 0]),
+            (1, [0, 0, 0, 0]),
+            (2, [256, 576, 0, 0]),
+        ] {
+            let mut code = vec![0xb8];
+            code.extend_from_slice(&0x0du32.to_le_bytes());
+            code.push(0xb9);
+            code.extend_from_slice(&subleaf.to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0xa2]);
+            let mut state = board_state();
+            state.xcr0 = xcr0;
+            let result = run_set(&mut state, &code, &set, 3);
+            assert_eq!(result.instructions_executed, 3);
+            assert_eq!(
+                [
+                    state.gpr[Register::Rax as usize],
+                    state.gpr[Register::Rbx as usize],
+                    state.gpr[Register::Rcx as usize],
+                    state.gpr[Register::Rdx as usize],
+                ],
+                expected,
+                "XCR0={xcr0:?}, subleaf={subleaf}"
+            );
+        }
+    }
+
+    for profile in [
+        CpuidProfile::OdX8664V1Neutral,
+        CpuidProfile::X8664V1Stage4AApicSse2,
+    ] {
+        assert_eq!(profile.query(0x0d, 0), CpuidResult::default());
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+            .with_cli(&CLI)
+            .with_cpuid(&profile);
+        let code = [0xb8, 0x0d, 0, 0, 0, 0xb9, 0, 0, 0, 0, 0x0f, 0xa2];
+        let mut state = board_state();
+        state.xcr0 = Some(7);
+        let result = run_set(&mut state, &code, &set, 3);
+        assert_eq!(result.instructions_executed, 3);
+        assert_eq!(
+            [state.gpr[0], state.gpr[3], state.gpr[1], state.gpr[2]],
+            [0; 4],
+            "profile {profile:?}"
+        );
+    }
+}
+
+#[test]
+fn the_windows_cpl0_member_exposes_movbe_and_executes_it_after_cpuid() {
+    static CLI: CliProfile = CliProfile::NonPviLong64V1;
+    let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+        .with_cli(&CLI)
+        .with_cpuid(&WINDOWS);
+
+    let mut code = vec![0xb8, 1, 0, 0, 0, 0x0f, 0xa2]; // mov eax,1; cpuid
+    code.extend_from_slice(&[0x48, 0x89, 0xca]); // mov rdx,rcx: preserve the reported feature word
+    code.extend_from_slice(&[0x48, 0xb8]); // mov rax,MOVBE_DATA
+    code.extend_from_slice(&MOVBE_DATA.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x0f, 0x38, 0xf0, 0x08]); // movbe rcx,[rax]
+
+    let mut state = board_state();
+    state.cr4 = Some(CR4_BASE); // OSXSAVE is clear; MOVBE is independent of it.
+    state.xcr0 = None;
+    let memory = Code::with_data(code, 0x0102_0304_0506_0708u64.to_le_bytes().to_vec());
+    let result = run_set_memory(&mut state, memory, &set, 5);
+    assert_eq!(result.instructions_executed, 5);
+    assert_eq!(
+        state.gpr[Register::Rdx as usize] as u32 & (1 << 22),
+        1 << 22,
+        "the CPUID result advertises MOVBE even with OSXSAVE clear"
+    );
+    assert_eq!(
+        state.gpr[Register::Rcx as usize],
+        0x0807_0605_0403_0201,
+        "the configured Windows CPL0 set executes MOVBE"
+    );
 }
 
 // ---- group 2: PAE ----

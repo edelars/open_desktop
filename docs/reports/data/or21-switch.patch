@@ -1,0 +1,156 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29136,7 +29136,7 @@
+ #[ignore = "OR21 DAZ/FTZ A/B screening; set OD_OR21_EXPECT_NATIVE=0 or 1 and run under nice -5"]
+ fn object_remover_or21_packed_daz_ftz_microbench() {
+     let expected_native = object_remover_or21_expected_native();
+-    object_remover_or21_packed_fixture(1_024, 0x9fc0, Some(expected_native), false, true);
++    object_remover_or21_packed_fixture(1_024, 0x9fc0, Some(expected_native), false, true, false);
+ }
+ 
+ #[test]
+@@ -29146,12 +29146,12 @@
+         object_remover_or21_expected_native(),
+         "normal-MXCSR control must expect native packed arithmetic"
+     );
+-    object_remover_or21_packed_fixture(32_000, 0x1f80, Some(true), false, true);
++    object_remover_or21_packed_fixture(32_000, 0x1f80, Some(true), false, true, true);
+ }
+ 
+ #[test]
+ fn object_remover_or21_packed_smoke_matches_general() {
+-    object_remover_or21_packed_fixture(2, 0x9fc0, None, true, false);
++    object_remover_or21_packed_fixture(2, 0x9fc0, None, true, false, false);
+ }
+ 
+ fn object_remover_or21_expected_native() -> bool {
+@@ -29162,12 +29162,13 @@
+     }
+ }
+ 
+-fn object_remover_or21_program(iters: u64) -> (Vec<u8>, u64) {
++fn object_remover_or21_program(iters: u64) -> (Vec<u8>, u64, u64) {
+     const PACKED_GROUPS: usize = 64;
+     let mut asm = Asm::new(CODE);
+     asm.mov_imm(R9, 0);
+     asm.mov_imm(RDI, iters);
+     let loop_start = asm.bytes.len();
++    let loop_rip = CODE + loop_start as u64;
+     for _ in 0..PACKED_GROUPS {
+         for bytes in [
+             &[0x0f, 0x10, 0x03][..],   // movups xmm0,[rbx]
+@@ -29188,11 +29189,11 @@
+     asm.raw(&disp.to_le_bytes());
+     let hlt_rip = CODE + asm.bytes.len() as u64;
+     asm.hlt();
+-    (asm.bytes, hlt_rip)
++    (asm.bytes, loop_rip, hlt_rip)
+ }
+ 
+ fn object_remover_or21_machine(iters: u64, mxcsr: u32) -> Machine {
+-    let (code, _) = object_remover_or21_program(iters);
++    let (code, _, _) = object_remover_or21_program(iters);
+     let mut machine = Machine::user(0xa91);
+     machine.code(CODE, &code);
+     machine.sse(29);
+@@ -29220,13 +29221,14 @@
+     expected_native: Option<bool>,
+     compare_general: bool,
+     measure: bool,
++    prime_dual: bool,
+ ) {
+     use sha2::Digest;
+     use std::time::Instant;
+ 
+     const PACKED_GROUPS: u64 = 64;
+     const INSTRUCTIONS_PER_ITERATION: u64 = PACKED_GROUPS * 5 + 3;
+-    let (_, hlt_rip) = object_remover_or21_program(iters);
++    let (_, loop_rip, hlt_rip) = object_remover_or21_program(iters);
+     let mut machine = object_remover_or21_machine(iters, mxcsr);
+     assert_eq!(
+         machine.state.cs_selector.map(|selector| selector & 3),
+@@ -29238,6 +29240,51 @@
+     let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+     let initial_code_bytes = engine.get().arena.used;
+     let budget = iters * INSTRUCTIONS_PER_ITERATION + 2;
++    let mut prime_general = 0;
++    let mut prime_compiled = 0;
++
++    if prime_dual {
++        machine.fp.as_mut().unwrap().sse.mxcsr = 0x9fc0;
++        let mut reference = object_remover_or21_machine(iters, 0x9fc0);
++        let prime_budget = 2 + 2 * INSTRUCTIONS_PER_ITERATION;
++        let prime_reference = run_reference(&mut reference, prime_budget);
++        let prime = run_turbo(&mut machine, engine.get(), prime_budget);
++        assert_eq!(
++            prime.exit,
++            PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
++        );
++        assert_eq!(prime.exit, prime_reference.exit);
++        assert_eq!(prime.instructions_executed, prime_budget);
++        assert_eq!(prime_reference.instructions_executed, prime_budget);
++        assert_eq!(
++            machine.state.rip, loop_rip,
++            "prime must stop after JNE returns to loop start"
++        );
++        assert_eq!(machine.state, reference.state);
++        assert_eq!(machine.fp, reference.fp);
++        assert_eq!(machine.defined, reference.defined);
++        assert!(
++            engine.get().stats.general_steps == 0 || engine.get().stats.general_steps == 384,
++            "dual prime must be either fully native or replay all packed arithmetic: {:?}",
++            engine.get().stats
++        );
++        assert_eq!(
++            engine.get().stats.retired + engine.get().stats.general_steps,
++            prime_budget
++        );
++        prime_general = engine.get().stats.general_steps;
++        prime_compiled = engine.get().stats.compiled_blocks;
++        assert!(
++            prime_compiled > 0,
++            "dual prime must compile the shared code"
++        );
++
++        machine.state = initial_state.clone();
++        machine.fp = initial_fp.clone();
++        machine.defined = initial_defined;
++        assert_eq!(machine.fp.as_ref().unwrap().sse.mxcsr, 0x1f80);
++        engine.get().stats = super::TurboStats::default();
++    }
+ 
+     let t = measure.then(Instant::now);
+     let cold = run_turbo(&mut machine, engine.get(), budget);
+@@ -29288,8 +29335,10 @@
+     };
+     assert_eq!(cold_stats.general_steps, expected_general);
+     assert_eq!(warm_stats.general_steps, expected_general);
+-    assert!(compiled_cold > 0);
+-    if expected_native == Some(true) {
++    if !prime_dual {
++        assert!(compiled_cold > 0);
++    }
++    if expected_native == Some(true) && !prime_dual {
+         assert!(
+             compiled_cold > 4,
+             "the native program must span more than four JIT blocks"
+@@ -29340,7 +29389,7 @@
+             .map(|byte| format!("{byte:02x}"))
+             .collect::<String>();
+         println!(
+-            "cold_ns={} warm_ns={} iterations={} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={} state_sha256={}",
++            "cold_ns={} warm_ns={} iterations={} instructions={} retired={} retired_warm={} general_cold={} general_warm={} compiled_cold={} compiled_warm={} code_bytes={} state_sha256={} prime_general={} prime_compiled={}",
+             cold_elapsed.as_nanos(),
+             warm_elapsed.as_nanos(),
+             iters,
+@@ -29352,7 +29401,9 @@
+             compiled_cold,
+             warm_stats.compiled_blocks,
+             code_bytes,
+-            state_sha256
++            state_sha256,
++            prime_general,
++            prime_compiled
+         );
+     }
+ }

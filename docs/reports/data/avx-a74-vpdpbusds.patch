@@ -1,0 +1,25 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -3578,6 +3578,22 @@
+                 src: source,
+             })
+         }
++        // A7.4 prototype: VEX.256 VPDPBUSDS register sources reuse the
++        // saturating two-lane template; keep XMM and memory forms on step().
++        Operation::Vpdpbusds {
++            bits: 256,
++            destination,
++            src1,
++            source: source @ Sse3Source::Register(_),
++        } => Some(SseForm::Evex {
++            kind: od_isa::long_decode::EvexKind::Vpdpbusds,
++            bits: 256,
++            evex_encoding: false,
++            dst: destination,
++            src1: Some(src1),
++            src: source,
++            immediate: 0,
++        }),
+         // The legacy VEX decode used the shared EVEX form for opcode 52;
+         // keep its existing direct template while the interpreter now has a
+         // distinct VEX operation variant. Opcode 53 intentionally falls back.

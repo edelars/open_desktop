@@ -1258,7 +1258,9 @@ pub(crate) fn misc(
         | SseFpMiscKind::Roundpd
         | SseFpMiscKind::Roundss
         | SseFpMiscKind::Roundsd => return round(shape, destination, source, immediate, mxcsr),
-        SseFpMiscKind::Dppd => return dot_product(shape, destination, source, immediate, mxcsr),
+        SseFpMiscKind::Dpps | SseFpMiscKind::Dppd => {
+            return dot_product(shape, destination, source, immediate, mxcsr);
+        }
         SseFpMiscKind::Cvtps2pd
         | SseFpMiscKind::Cvtpd2ps
         | SseFpMiscKind::Cvtss2sd
@@ -1333,6 +1335,7 @@ pub(crate) fn misc(
             | SseFpMiscKind::Roundpd
             | SseFpMiscKind::Roundss
             | SseFpMiscKind::Roundsd
+            | SseFpMiscKind::Dpps
             | SseFpMiscKind::Dppd
             | SseFpMiscKind::Rcp
             | SseFpMiscKind::Rsqrt => unreachable!("handled above"),
@@ -1920,6 +1923,49 @@ pub(crate) fn round(
 /// and the sum is broadcast to the elements selected by imm8[3:0] (DPPD: imm8[1:0]), the others become +0.0.
 /// Every multiply and add is one IEEE operation of the general core under the MXCSR (rounding, DAZ, FTZ,
 /// masks).
+fn fp_dot_stage<const N: usize>(
+    operations: &[Option<(SseFpArithKind, u64, u64)>; N],
+    double: bool,
+    mxcsr: u32,
+    sign: u64,
+    flags: &mut u32,
+    fault: &mut bool,
+) -> [u64; N] {
+    let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
+    let mut out = [0; N];
+    if *fault {
+        return out;
+    }
+    let mut lanes = [None; N];
+    let mut pre = 0;
+    for (slot, operation) in lanes.iter_mut().zip(operations) {
+        if let Some((kind, lhs, rhs)) = *operation {
+            let lane = if double {
+                arith_lane64(kind, lhs, rhs, mxcsr)
+            } else {
+                arith_lane32(kind, lhs as u32, rhs as u32, mxcsr)
+            };
+            pre |= lane.pre;
+            *slot = Some(lane);
+        }
+    }
+    *flags |= pre;
+    if pre & !masks != 0 {
+        *fault = true;
+        return out;
+    }
+    for (index, lane) in lanes.iter().enumerate() {
+        if let Some(lane) = lane {
+            let settled = settle(lane, masks, mxcsr, sign);
+            *flags |= settled.flags;
+            *fault |= settled.fault;
+            out[index] = settled.bits;
+        }
+    }
+    *fault |= *flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
+    out
+}
+
 pub(crate) fn dot_product(
     shape: SseFpShape,
     destination: [u8; 16],
@@ -1932,45 +1978,14 @@ pub(crate) fn dot_product(
     let double = shape.is_double();
     let width = if double { 8 } else { 4 };
     let count = 16 / width;
-    let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
     let sign = if double { 1u64 << 63 } else { 1 << 31 };
     let (mut flags, mut fault) = (0, false);
     // One stage of the datapath: the operations of a stage are independent. The pre-computation exceptions of
     // all of them are gathered first and, unmasked, stop the instruction with only those flags; then the
     // masked or unmasked responses of all of them (an unmasked overflow, underflow or precision exception
     // stops the instruction before the next stage, which then reports nothing). Confirmed against hardware.
-    let mut stage = |operations: &[Option<(SseFpArithKind, u64, u64)>]| -> [u64; 4] {
-        let mut out = [0u64; 4];
-        if fault {
-            return out;
-        }
-        let mut lanes = [None; 4];
-        let mut pre = 0;
-        for (slot, operation) in lanes.iter_mut().zip(operations) {
-            if let Some((kind, lhs, rhs)) = *operation {
-                let lane = if double {
-                    arith_lane64(kind, lhs, rhs, mxcsr)
-                } else {
-                    arith_lane32(kind, lhs as u32, rhs as u32, mxcsr)
-                };
-                pre |= lane.pre;
-                *slot = Some(lane);
-            }
-        }
-        flags |= pre;
-        if pre & !masks != 0 {
-            fault = true;
-            return out;
-        }
-        for (index, lane) in lanes.iter().enumerate() {
-            let Some(lane) = lane else { continue };
-            let settled = settle(lane, masks, mxcsr, sign);
-            flags |= settled.flags;
-            fault |= settled.fault;
-            out[index] = settled.bits;
-        }
-        fault |= flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
-        out
+    let mut stage = |operations: &[Option<(SseFpArithKind, u64, u64)>; 4]| -> [u64; 4] {
+        fp_dot_stage(operations, double, mxcsr, sign, &mut flags, &mut fault)
     };
     let element = |vector: &[u8; 16], index: usize| {
         let mut raw = [0u8; 8];
@@ -1998,16 +2013,22 @@ pub(crate) fn dot_product(
         let sums = stage(&[
             Some((add, products[0], products[1])),
             Some((add, products[1], products[0])),
+            None,
+            None,
         ]);
         (sums[0], sums[1])
     } else {
         let pairs = stage(&[
             Some((add, products[1], products[0])),
             Some((add, products[3], products[2])),
+            None,
+            None,
         ]);
         let sums = stage(&[
             Some((add, pairs[0], pairs[1])),
             Some((add, pairs[1], pairs[0])),
+            None,
+            None,
         ]);
         (sums[0], sums[1])
     };
@@ -2030,10 +2051,96 @@ pub(crate) fn dot_product(
     }
 }
 
+/// VDPPS ymm: both 128-bit dot products share each exception-priority stage.
+/// Products in both halves are settled before either half's pairwise sums run.
+pub(crate) fn dot_product_ymm(
+    destination: [[u8; 16]; 2],
+    source: [[u8; 16]; 2],
+    imm8: u8,
+    mxcsr: u32,
+) -> ([u8; 16], [u8; 16], u32, bool) {
+    debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
+    let sign = 1u64 << 31;
+    let mut flags = 0;
+    let mut fault = false;
+    let element = |vector: &[u8; 16], index: usize| {
+        u32::from_le_bytes(vector[index * 4..index * 4 + 4].try_into().unwrap()) as u64
+    };
+    let mut products = [None; 8];
+    for half in 0..2 {
+        for i in 0..4 {
+            if imm8 >> (4 + i) & 1 != 0 {
+                products[half * 4 + i] = Some((
+                    SseFpArithKind::Mul,
+                    element(&destination[half], i),
+                    element(&source[half], i),
+                ));
+            }
+        }
+    }
+    let products = fp_dot_stage(&products, false, mxcsr, sign, &mut flags, &mut fault);
+    let mut pair_ops = [None; 4];
+    for half in 0..2 {
+        let base = half * 4;
+        pair_ops[half * 2] = Some((SseFpArithKind::Add, products[base + 1], products[base]));
+        pair_ops[half * 2 + 1] =
+            Some((SseFpArithKind::Add, products[base + 3], products[base + 2]));
+    }
+    let pairs = fp_dot_stage(&pair_ops, false, mxcsr, sign, &mut flags, &mut fault);
+    let sums = fp_dot_stage(
+        &[
+            Some((SseFpArithKind::Add, pairs[0], pairs[1])),
+            Some((SseFpArithKind::Add, pairs[1], pairs[0])),
+            Some((SseFpArithKind::Add, pairs[2], pairs[3])),
+            Some((SseFpArithKind::Add, pairs[3], pairs[2])),
+        ],
+        false,
+        mxcsr,
+        sign,
+        &mut flags,
+        &mut fault,
+    );
+    let mut result = [[0u8; 16]; 2];
+    for half in 0..2 {
+        for i in 0..4 {
+            if imm8 >> i & 1 != 0 {
+                result[half][i * 4..i * 4 + 4]
+                    .copy_from_slice(&sums[half * 2 + i / 2].to_le_bytes()[..4]);
+            }
+        }
+    }
+    if fault {
+        result = destination;
+    }
+    (result[0], result[1], flags, fault)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::binary_float::{Binary32, BinaryClass, RationalRoundingMode};
+
+    #[test]
+    fn vdpps_ymm_prioritizes_high_half_pre_exception_over_low_half_product_post_exception() {
+        let pack = |values: [f32; 4]| {
+            let mut bytes = [0; 16];
+            for (i, value) in values.into_iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            }
+            bytes
+        };
+        let destination = [
+            pack([3.0e38, 0.0, 0.0, 0.0]),
+            pack([f32::from_bits(0x7f80_0001), 0.0, 0.0, 0.0]),
+        ];
+        let source = [pack([2.0, 0.0, 0.0, 0.0]), pack([1.0, 0.0, 0.0, 0.0])];
+        let mxcsr = 0x1f80 & !((1 << 7) | (1 << 10));
+        let (low, high, flags, fault) = dot_product_ymm(destination, source, 0x11, mxcsr);
+        assert!(fault);
+        assert_eq!(flags, MXCSR_IE);
+        assert_eq!(low, destination[0]);
+        assert_eq!(high, destination[1]);
+    }
 
     #[test]
     fn f16c_rounding_and_subnormal_inputs() {

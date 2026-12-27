@@ -282,9 +282,9 @@ pub struct LongModeState {
     pub cr0: Option<u64>,
     /// Optional CR4 value carried only by the bounded S2-25b FP-init profile.
     pub cr4: Option<u64>,
-    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=YMM/opmask
-    /// state for AVX). `None` in profiles that do not model it (treated as the reset
-    /// value 1 = x87 only by the VEX/XSAVE gates).
+    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=upper YMM
+    /// state for AVX). `None` in profiles that do not model it; architectural XCR0 reads
+    /// expose the reset value 1 (x87 only), while instruction gates may use profile policy.
     pub xcr0: Option<u64>,
     /// TURBO_EVEX E1: opmask registers k0..k7 (EVEX writemasks). Zero at reset;
     /// lives on the long-mode state (not `SseState`, whose literals are

@@ -46,8 +46,8 @@ use crate::{
 use od_isa::execute::{
     Cpl0ProfileSet, Cpl0ProfileSetExit, Cpl0ProfileSetInputError, Cpl0ProfileSetResult, InvlpgExit,
     InvlpgLong64V1, InvlpgResult, RunConfig, RunExit, RunInputError, RunResult,
-    TranslationContextChange, run_with_cpl0_profile_set_and_pio, run_with_cpl3_profile_set,
-    step_invlpg as cpu_step_invlpg, step_paged_mov as cpu_step_paged_mov,
+    TranslationContextChange, run_with_cpl3_profile_set, step_invlpg as cpu_step_invlpg,
+    step_paged_mov as cpu_step_paged_mov,
 };
 use od_isa::execute::{
     PagedMovCrossPageDwordReadLong64V1, PagedMovCrossPageWordFetchLong64V1,
@@ -2735,6 +2735,7 @@ pub(crate) fn run_cpl0_set_paged_turbo(
         rflags_defined,
         set,
         rdtsc,
+        None,
         stop,
         committed_write,
         false,
@@ -2895,6 +2896,61 @@ pub(crate) fn run_cpl0_set_loop(
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
 ) -> PagedCpl0SetReport {
+    run_cpl0_set_loop_with_rdrand(
+        state,
+        bus,
+        split_gate,
+        vcpu,
+        cr3,
+        efer,
+        context,
+        instruction_budget,
+        rflags_defined,
+        set,
+        rdtsc,
+        None,
+        stop,
+        committed_write,
+        cpuid_boundary,
+        cache,
+        irq,
+        checkpoints,
+        execution_observations,
+        exception_delivery,
+        stop_after_mmio,
+        on_syscall,
+        cr0_journal,
+        parallel_rdtsc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cpl0_set_loop_with_rdrand(
+    state: &mut LongModeState,
+    bus: LoopBus<'_>,
+    split_gate: Option<&dyn crate::bus::SplitLockGate>,
+    vcpu: usize,
+    cr3: u64,
+    efer: u64,
+    context: AccessContext,
+    instruction_budget: u64,
+    rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc: Option<&mut dyn FnMut() -> u64>,
+    rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
+    stop: impl FnMut() -> bool,
+    committed_write: impl FnMut(GuestPhysicalRange),
+    cpuid_boundary: bool,
+    cache: Option<&FetchTranslationCache>,
+    irq: Option<IrqBoundaryHook<'_>>,
+    checkpoints: Option<&mut CheckpointRecorder>,
+    execution_observations: Option<&mut LinuxExecutionObservationCollector>,
+    exception_delivery: ExceptionDeliveryMode<'_>,
+    stop_after_mmio: bool,
+    on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+) -> PagedCpl0SetReport {
     let trace = execution_observations
         .as_deref()
         .is_some_and(LinuxExecutionObservationCollector::wants_instruction_path_trace);
@@ -2926,6 +2982,7 @@ pub(crate) fn run_cpl0_set_loop(
             rflags_defined,
             set,
             rdtsc,
+            rdrand,
             stop,
             committed_write,
             cpuid_boundary,
@@ -2955,6 +3012,7 @@ pub(crate) fn run_cpl0_set_loop(
             rflags_defined,
             set,
             rdtsc,
+            rdrand,
             stop,
             committed_write,
             cpuid_boundary,
@@ -2982,6 +3040,7 @@ pub(crate) fn run_cpl0_set_loop(
             rflags_defined,
             set,
             rdtsc,
+            rdrand,
             stop,
             committed_write,
             cpuid_boundary,
@@ -3009,6 +3068,7 @@ pub(crate) fn run_cpl0_set_loop(
             rflags_defined,
             set,
             rdtsc,
+            rdrand,
             stop,
             committed_write,
             cpuid_boundary,
@@ -3036,6 +3096,7 @@ pub(crate) fn run_cpl0_set_loop(
             rflags_defined,
             set,
             rdtsc,
+            rdrand,
             stop,
             committed_write,
             cpuid_boundary,
@@ -3081,6 +3142,61 @@ pub(crate) fn run_cpl0_set_loop_turbo(
     parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
     page_fault_signature: Option<&[u8]>,
 ) -> PagedCpl0SetReport {
+    run_cpl0_set_loop_turbo_with_rdrand(
+        state,
+        bus,
+        split_gate,
+        vcpu,
+        cr3,
+        efer,
+        context,
+        instruction_budget,
+        rflags_defined,
+        set,
+        rdtsc,
+        None,
+        stop,
+        committed_write,
+        cpuid_boundary,
+        cache,
+        irq,
+        turbo,
+        exception_delivery,
+        stop_after_mmio,
+        on_syscall,
+        cr0_journal,
+        parallel_rdtsc,
+        page_fault_signature,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cpl0_set_loop_turbo_with_rdrand(
+    state: &mut LongModeState,
+    bus: LoopBus<'_>,
+    split_gate: Option<&dyn crate::bus::SplitLockGate>,
+    vcpu: usize,
+    cr3: u64,
+    efer: u64,
+    context: AccessContext,
+    instruction_budget: u64,
+    rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc: Option<&mut dyn FnMut() -> u64>,
+    rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
+    stop: impl FnMut() -> bool,
+    committed_write: impl FnMut(GuestPhysicalRange),
+    cpuid_boundary: bool,
+    cache: Option<&FetchTranslationCache>,
+    irq: Option<IrqBoundaryHook<'_>>,
+    turbo: crate::turbo::TurboHook<'_>,
+    exception_delivery: ExceptionDeliveryMode<'_>,
+    stop_after_mmio: bool,
+    on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+    page_fault_signature: Option<&[u8]>,
+) -> PagedCpl0SetReport {
     run_cpl0_set_loop_impl::<false, false, false>(
         state,
         bus,
@@ -3093,6 +3209,7 @@ pub(crate) fn run_cpl0_set_loop_turbo(
         rflags_defined,
         set,
         rdtsc,
+        rdrand,
         stop,
         committed_write,
         cpuid_boundary,
@@ -3127,6 +3244,7 @@ fn run_cpl0_set_loop_impl<
     rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     mut rdtsc: Option<&mut dyn FnMut() -> u64>,
+    mut rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
     mut stop: impl FnMut() -> bool,
     mut committed_write: impl FnMut(GuestPhysicalRange),
     cpuid_boundary: bool,
@@ -4328,6 +4446,9 @@ fn run_cpl0_set_loop_impl<
         let rdtsc_source = rdtsc
             .as_mut()
             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
+        let rdrand_source = rdrand
+            .as_mut()
+            .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
         let rax_before = state.gpr[od_isa::Register::Rax as usize];
         let result = if let Some(source) = parallel_rdtsc.as_deref_mut() {
             let mut checked = || {
@@ -4336,13 +4457,14 @@ fn run_cpl0_set_loop_impl<
                 Ok(value)
             };
             if cpl3 {
-                od_isa::execute::run_with_cpl3_profile_set_fallible_tsc(
+                od_isa::execute::run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
                     state,
                     &mut memory,
                     run_config,
                     current_rflags_defined,
                     set,
                     &mut checked,
+                    rdrand_source,
                     || false,
                 )
                 .map(|done| Cpl0ProfileSetResult {
@@ -4354,45 +4476,47 @@ fn run_cpl0_set_loop_impl<
                     rflags_defined: done.rflags_defined,
                 })
             } else {
-                od_isa::execute::run_with_cpl0_profile_set_and_pio_fallible_tsc(
+                od_isa::execute::run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand(
                     state,
                     &mut memory,
                     run_config,
                     current_rflags_defined,
                     set,
                     &mut checked,
+                    rdrand_source,
                     &mut port,
                     || false,
                 )
             }
         } else if cpl3 {
-            // The CPL3 entry has no port and only ever returns `Run` (S4-39a).
-            run_with_cpl3_profile_set(
+            // RDRAND reaches this same interpreter entry for Turbo slow steps.
+            od_isa::execute::run_with_cpl3_profile_set_and_rdrand(
                 state,
                 &mut memory,
                 run_config,
                 current_rflags_defined,
                 set,
                 rdtsc_source,
+                rdrand_source,
                 || false,
             )
             .map(|done| Cpl0ProfileSetResult {
                 exit: match done.exit {
                     Cpl0ProfileSetExit::Run(run) => Cpl0ProfileSetExit::Run(run),
-                    // Not reachable (the entry never returns another exit); an honest stop.
                     _ => Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
                 },
                 instructions_executed: done.instructions_executed,
                 rflags_defined: done.rflags_defined,
             })
         } else {
-            run_with_cpl0_profile_set_and_pio(
+            od_isa::execute::run_with_cpl0_profile_set_and_pio_and_rdrand(
                 state,
                 &mut memory,
                 run_config,
                 current_rflags_defined,
                 set,
                 rdtsc_source,
+                rdrand_source,
                 &mut port,
                 || false,
             )
@@ -6643,7 +6767,7 @@ impl<'a> PagedMovMemoryAdapter<'a> {
     }
 
     /// Explicit vector operands of the large-RAM CPL0 set, at any CPL: 16-byte SSE accesses
-    /// since CPL3 glibc TLS vector operations (stage 6), plus aligned 32-byte VEX stores.
+    /// since CPL3 glibc TLS vector operations (stage 6), plus 32-byte VEX stores.
     /// CPL0 support dates from S7-32 (`bootmgfw.efi` loads XMM registers from its data at CPL0).
     fn supports_vector(&self, context: AccessContext) -> bool {
         self.large_ram_profile
@@ -7700,7 +7824,6 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         }
         if let Ok(vector) = <&[u8; 32]>::try_from(source)
             && self.supports_vector(context)
-            && address & 31 == 0
         {
             return self.access_vector(address, context, VectorRamAccess::Write256(vector));
         }
@@ -9627,6 +9750,105 @@ mod tests {
             writes
                 .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7080), 32).unwrap())
         );
+    }
+
+    #[test]
+    fn cpl3_vector_32_byte_store_splits_unaligned_and_cross_page_spans() {
+        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9007)]);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let user = AccessContext {
+            privilege: PrivilegeLevel::Ring3,
+            ..context()
+        };
+        let mut writes = Vec::new();
+        let mut committed = |range| writes.push(range);
+        let mut memory = set_loop_adapter(
+            &physical,
+            None,
+            paging,
+            0x400000,
+            &mut committed,
+            None,
+            None,
+        );
+        let source: [u8; 32] = core::array::from_fn(|index| index as u8 ^ 0x6d);
+
+        // Unaligned within one page remains a single tracked operand.
+        GuestMemory::write(&mut memory, DATA_LINEAR + 0x81, user, &source).unwrap();
+        let mut actual = [0; 32];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x7081), &mut actual)
+            .unwrap();
+        assert_eq!(actual, source);
+
+        // The guest pages map to nonadjacent physical frames; split only after
+        // both translations and permission checks have succeeded.
+        GuestMemory::write(&mut memory, DATA_LINEAR + 0xff0, user, &source).unwrap();
+        let mut first = [0; 16];
+        let mut second = [0; 16];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x7ff0), &mut first)
+            .unwrap();
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x9000), &mut second)
+            .unwrap();
+        assert_eq!(first, source[..16]);
+        assert_eq!(second, source[16..]);
+        drop(memory);
+        assert!(
+            writes
+                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7081), 32).unwrap())
+        );
+        assert!(
+            writes
+                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7ff0), 16).unwrap())
+        );
+        assert!(
+            writes
+                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x9000), 16).unwrap())
+        );
+    }
+
+    #[test]
+    fn cpl3_vector_32_byte_store_second_page_fault_commits_no_operand_bytes() {
+        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9003)]);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let user = AccessContext {
+            privilege: PrivilegeLevel::Ring3,
+            ..context()
+        };
+        let mut committed = |_| {};
+        let mut memory = set_loop_adapter(
+            &physical,
+            None,
+            paging,
+            0x400000,
+            &mut committed,
+            None,
+            None,
+        );
+        physical
+            .store_bytes(GuestPhysicalAddress::new(0x7ff0), &[0xc3; 16], |_| {})
+            .unwrap();
+        let result = GuestMemory::write(&mut memory, DATA_LINEAR + 0xff0, user, &[0x5a; 32]);
+        assert_eq!(
+            result,
+            Err(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                error_code: Some(7),
+                linear_address: Some(DATA_LINEAR + 0x1000),
+            }))
+        );
+        let mut first = [0; 16];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x7ff0), &mut first)
+            .unwrap();
+        assert_eq!(first, [0xc3; 16]);
+        let mut second = [0; 16];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x9000), &mut second)
+            .unwrap();
+        assert_eq!(second, [0; 16]);
     }
 
     #[test]

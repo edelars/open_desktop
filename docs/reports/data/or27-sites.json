@@ -1,0 +1,740 @@
+[
+  {
+    "elf_vaddr": "0x4e982f",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 45,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 107,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867324,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9836",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 44,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 108,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867324,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e984b",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 34,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 118,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867324,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e984f",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 33,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 119,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867324,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9864",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 20,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 132,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867324,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9868",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 18,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 134,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867324,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98d7",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 96,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 194,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867186,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98dd",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 93,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 197,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867186,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98f2",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 78,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 212,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867186,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e98f6",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 75,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 215,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867186,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e990b",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 60,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 230,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867186,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e990f",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 56,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 234,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867186,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9913",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 57,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 233,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867186,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9982",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 4,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 286,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867186,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9988",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 123,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 290,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_entry_0x1f80": 8867063,
+      "h1_entry_0x9fc0": 9172,
+      "h1_entry_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e999d",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 115,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 298,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867063,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99a1",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 113,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 300,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99b6",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 95,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 318,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867063,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99ba",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 93,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 320,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e99be",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 94,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 319,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a2d",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 43,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 370,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867063,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a33",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 39,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 374,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a48",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 31,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 382,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867063,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a4c",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 30,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 383,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a61",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 21,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 392,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8867063,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a65",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 18,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 395,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9a69",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 18,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 395,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8867063,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ad8",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 102,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 448,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866926,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ade",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 102,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 448,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866926,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9af3",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 84,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 466,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866926,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9af7",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 86,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 464,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866926,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b0c",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 75,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 475,
+      "h0_other_0x9fc0": 1,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866926,
+      "h1_other_0x9fc0": 9172,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b10",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 71,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 479,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866926,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b14",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 74,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 476,
+      "h0_inherited_0x9fc0": 1,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866926,
+      "h1_inherited_0x9fc0": 9172,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b83",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 165,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 538,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_entry_0x1f80": 8866761,
+      "h1_entry_0x9fc0": 9172,
+      "h1_entry_other": 0,
+      "h1_other_0x1f80": 11,
+      "h1_other_0x9fc0": 1,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b89",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 177,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 526,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9b9e",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 164,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 539,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9ba2",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 163,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 540,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bb7",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 139,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 564,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bbb",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 137,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 566,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9bbf",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 136,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 567,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c23",
+    "form": "SseFpArith mem 8 f3 [0f 5c]",
+    "native": {
+      "h0_entry_0x1f80": 78,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 625,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c2c",
+    "form": "MulssRegister reg 4 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 65,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 638,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c41",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 45,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 658,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c45",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 45,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 658,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c5a",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 29,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_other_0x1f80": 674,
+      "h0_other_0x9fc0": 0,
+      "h0_other_other": 0,
+      "h1_other_0x1f80": 8866772,
+      "h1_other_0x9fc0": 9173,
+      "h1_other_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c5e",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 22,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 681,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c62",
+    "form": "AddssRegister reg 4 f3 [0f 58]",
+    "native": {
+      "h0_entry_0x1f80": 20,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 683,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  },
+  {
+    "elf_vaddr": "0x4e9c66",
+    "form": "SseFpArith mem 8 f3 [0f 59]",
+    "native": {
+      "h0_entry_0x1f80": 22,
+      "h0_entry_0x9fc0": 0,
+      "h0_entry_other": 0,
+      "h0_inherited_0x1f80": 681,
+      "h0_inherited_0x9fc0": 0,
+      "h0_inherited_other": 0,
+      "h1_inherited_0x1f80": 8866772,
+      "h1_inherited_0x9fc0": 9173,
+      "h1_inherited_other": 0
+    }
+  }
+]

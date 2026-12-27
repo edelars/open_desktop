@@ -1,0 +1,59 @@
+{
+  "run": "or22-chain-20261225-p1",
+  "pid": 87388,
+  "uid": 501,
+  "nice": -5,
+  "runner_sha256": "eacc0efa4d88a65eb6f7b0dcac869a9f9072326d7479bd8d1fb59b0bbd079575",
+  "maxrss": 4923785216,
+  "marker_lf_offset": 31013,
+  "marker_retired": 1264842239298,
+  "final_retired": 1282381768333,
+  "section_retired": 17539529035,
+  "section_elapsed_ns": 34147070166,
+  "transcript_bytes": 31014,
+  "lfs": 459,
+  "lf_sha256": "851092266329de85bd43c581eda1d9f937a7f34269609f20b25919807d63612c",
+  "trace_sha256": "ee848b20e0557a2d34413302bfb89f3b07d9b652a1cbcc9f9a3e8c44adbf0992",
+  "stdout_sha256": "0b7434eba21e0df888d33ea1c47a186e70fc64b289f54783c031bcef7b5a336e",
+  "normalized_sha256": "223f796e91529104336e414e4b8acfc08ba8546295228116d30809dfb1b3f6a2",
+  "transcript_sha256": "d7f8ad40d8ebea20ff47d579bd549908be663fe579641dcc1ac4295e649b4de1",
+  "elf": {
+    "pid": 230,
+    "start": 93824990838784,
+    "end": 93825058070528,
+    "personality": 262144,
+    "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa"
+  },
+  "com1_last_write_utc": "2026-12-26T04:01:48.028+00:00",
+  "trace_last_write_utc": "2026-12-26T04:02:22.180+00:00",
+  "sampled_processes_utc": [
+    [
+      "2026-12-26T04:01:50Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:01:55Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:02:00Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:02:05Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:02:10Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:02:15Z",
+      "runner"
+    ],
+    [
+      "2026-12-26T04:02:20Z",
+      "runner"
+    ]
+  ]
+}

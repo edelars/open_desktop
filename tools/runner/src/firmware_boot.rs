@@ -3272,6 +3272,27 @@ fn boot(
     let loaded = load_firmware_image(image, config);
     let mut board =
         loaded.map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
+    let guest_cpuid_profile = guest_cpuid_profile(unified, board.cpuid_profile());
+    // Install entropy only for a profile that already exposes RDRAND to the guest. The board
+    // owns the callback, which keeps this host file alive across all of its vCPU quanta.
+    if profile_advertises_rdrand(guest_cpuid_profile) {
+        let file = File::open("/dev/urandom").map_err(|error| {
+            (
+                failure(
+                    "loader_error",
+                    "rdrand_source",
+                    format!("failed to open /dev/urandom: {error}"),
+                ),
+                4,
+            )
+        })?;
+        board.set_rdrand_source(Some(Box::new(move || {
+            let mut reader = &file;
+            let mut bytes = [0u8; 8];
+            std::io::Read::read_exact(&mut reader, &mut bytes).ok()?;
+            Some(u64::from_le_bytes(bytes))
+        })));
+    }
     // The LF trace is a host diagnostic for the single-vCPU interleaved unified path only.
     let com1_lf_trace_out = std::env::var_os("OD_COM1_LF_TRACE_OUT");
     if com1_lf_trace_out.is_some()
@@ -3494,7 +3515,7 @@ fn boot(
         }
     }
     let slow_window_path = std::env::var_os("OD_BACKGROUND_SLOW_WINDOW_OUT");
-    let hdr_slow_window = parse_hdr_slow_section(
+    let slow_window_section = parse_slow_window_section(
         std::env::var_os("OD_BACKGROUND_SLOW_SECTION").as_deref(),
         slow_window_path.is_some(),
         com1_lf_trace_out.is_some(),
@@ -3504,11 +3525,34 @@ fn boot(
             failure(
                 "invalid_input",
                 "background_slow_window",
-                "invalid slow window section".to_owned(),
+                "OD_BACKGROUND_SLOW_SECTION must be background, hdr, or object_remover with OD_BACKGROUND_SLOW_WINDOW_OUT; hdr and object_remover exclude OD_COM1_LF_TRACE_OUT".to_owned(),
             ),
             3,
         )
     })?;
+    let slow_window_retired = parse_object_remover_slow_retired(
+        std::env::var_os("OD_OBJECT_REMOVER_SLOW_RETIRED").as_deref(),
+    )
+    .map_err(|()| {
+        (
+            failure(
+                "invalid_input",
+                "background_slow_window",
+                "OD_OBJECT_REMOVER_SLOW_RETIRED must be marker:start:end as ordered ASCII u64 values".to_owned(),
+            ),
+            3,
+        )
+    })?;
+    if slow_window_retired.is_some() && slow_window_section != SlowWindowSection::ObjectRemover {
+        return Err((
+            failure(
+                "invalid_input",
+                "background_slow_window",
+                "OD_OBJECT_REMOVER_SLOW_RETIRED requires OD_BACKGROUND_SLOW_SECTION=object_remover and OD_BACKGROUND_SLOW_WINDOW_OUT".to_owned(),
+            ),
+            3,
+        ));
+    }
     let pc_snapshot_path = std::env::var_os("OD_BACKGROUND_PC_SNAPSHOT_OUT");
     let retired_trigger = match std::env::var_os("OD_BACKGROUND_PC_TRIGGER") {
         None => false,
@@ -3717,13 +3761,21 @@ fn boot(
             }
         }
         if let Some(path) = slow_window_path {
-            let enabled = if hdr_slow_window {
-                board.enable_hdr_slow_window(path.into())
-            } else {
-                board.enable_background_slow_window(path.into())
+            let enabled = match slow_window_section {
+                SlowWindowSection::Background => board.enable_background_slow_window(path.into()),
+                SlowWindowSection::Hdr => board.enable_hdr_slow_window(path.into()),
+                SlowWindowSection::ObjectRemover => match slow_window_retired {
+                    Some((marker, start, end)) => board.enable_object_remover_slow_retired_window(
+                        path.into(),
+                        marker,
+                        start,
+                        end,
+                    ),
+                    None => board.enable_object_remover_slow_window(path.into()),
+                },
             };
             if !enabled {
-                return Err((failure("invalid_input", "background_slow_window", "requires one interleaved vCPU, an unprofiled turbo engine and a new output path".to_owned()), 3));
+                return Err((failure("invalid_input", "background_slow_window", "requires one interleaved vCPU, an unprofiled turbo engine, no conflicting diagnostics and a new output path".to_owned()), 3));
             }
         }
         if let Some(path) = pc_snapshot_path {
@@ -4628,6 +4680,17 @@ fn boot(
         code,
         fw_stop,
     })
+}
+
+fn profile_advertises_rdrand(profile: od_isa::cpuid::CpuidProfile) -> bool {
+    profile.query(1, 0).ecx & (1 << 30) != 0
+}
+
+fn guest_cpuid_profile(
+    unified: Option<od_machine::UnifiedGuest>,
+    board_profile: od_isa::cpuid::CpuidProfile,
+) -> od_isa::cpuid::CpuidProfile {
+    unified.map_or(board_profile, od_machine::UnifiedGuest::cpuid_profile)
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -6036,17 +6099,51 @@ fn emit(value: Value, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn parse_hdr_slow_section(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlowWindowSection {
+    Background,
+    Hdr,
+    ObjectRemover,
+}
+
+fn parse_slow_window_section(
     value: Option<&std::ffi::OsStr>,
     has_output: bool,
     lf_trace: bool,
-) -> Result<bool, ()> {
+) -> Result<SlowWindowSection, ()> {
     match value {
-        None => Ok(false),
-        Some(value) if value == "background" && has_output => Ok(false),
-        Some(value) if value == "hdr" && has_output && !lf_trace => Ok(true),
+        None => Ok(SlowWindowSection::Background),
+        Some(value) if value == "background" && has_output => Ok(SlowWindowSection::Background),
+        Some(value) if value == "hdr" && has_output && !lf_trace => Ok(SlowWindowSection::Hdr),
+        Some(value) if value == "object_remover" && has_output && !lf_trace => {
+            Ok(SlowWindowSection::ObjectRemover)
+        }
         Some(_) => Err(()),
     }
+}
+
+fn parse_object_remover_slow_retired(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<(u64, u64, u64)>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.to_str().ok_or(())?;
+    let mut fields = value.split(':');
+    let parse_field = |field: &str| {
+        if field.is_empty() || field.len() > 20 || !field.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(());
+        }
+        field.parse::<u64>().map_err(|_| ())
+    };
+    let marker = parse_field(fields.next().ok_or(())?)?;
+    let start = parse_field(fields.next().ok_or(())?)?;
+    let end = parse_field(fields.next().ok_or(())?)?;
+    if fields.next().is_some() || marker == 0 || marker >= start || start >= end {
+        return Err(());
+    }
+    Ok(Some((marker, start, end)))
 }
 
 #[cfg(test)]
@@ -6310,17 +6407,61 @@ mod tests {
     }
 
     #[test]
-    fn hdr_slow_section_requires_output_and_excludes_lf_trace() {
+    fn slow_section_requires_output_and_excludes_conflicting_lf_trace() {
+        use super::{SlowWindowSection, parse_slow_window_section as parse};
         use std::ffi::OsStr;
-        let parse = super::parse_hdr_slow_section;
-        assert_eq!(parse(None, false, false), Ok(false));
-        assert_eq!(parse(None, true, true), Ok(false));
-        assert_eq!(parse(Some(OsStr::new("background")), true, true), Ok(false));
-        assert_eq!(parse(Some(OsStr::new("hdr")), true, false), Ok(true));
+        assert_eq!(parse(None, false, false), Ok(SlowWindowSection::Background));
+        assert_eq!(parse(None, true, true), Ok(SlowWindowSection::Background));
+        assert_eq!(
+            parse(Some(OsStr::new("background")), true, true),
+            Ok(SlowWindowSection::Background)
+        );
+        assert_eq!(
+            parse(Some(OsStr::new("hdr")), true, false),
+            Ok(SlowWindowSection::Hdr)
+        );
+        assert_eq!(
+            parse(Some(OsStr::new("object_remover")), true, false),
+            Ok(SlowWindowSection::ObjectRemover)
+        );
         assert!(parse(Some(OsStr::new("hdr")), false, false).is_err());
         assert!(parse(Some(OsStr::new("hdr")), true, true).is_err());
+        assert!(parse(Some(OsStr::new("object_remover")), false, false).is_err());
+        assert!(parse(Some(OsStr::new("object_remover")), true, true).is_err());
         assert!(parse(Some(OsStr::new("background")), false, false).is_err());
         assert!(parse(Some(OsStr::new("unknown")), true, false).is_err());
+    }
+
+    #[test]
+    fn object_remover_slow_retired_parser_requires_three_ordered_ascii_u64s() {
+        use super::parse_object_remover_slow_retired as parse;
+        use std::ffi::OsStr;
+        assert_eq!(parse(None), Ok(None));
+        assert_eq!(
+            parse(Some(OsStr::new("120:500:700"))),
+            Ok(Some((120, 500, 700)))
+        );
+        assert_eq!(
+            parse(Some(OsStr::new("00000000000000000011:20:30"))),
+            Ok(Some((11, 20, 30)))
+        );
+        for invalid in [
+            "",
+            "1:2",
+            "1:2:3:4",
+            "0:1:2",
+            "2:2:3",
+            "2:3:3",
+            "2:4:3",
+            "+1:2:3",
+            "1:-2:3",
+            "1: 2:3",
+            "000000000000000000000:2:3",
+            "1:2:18446744073709551616",
+            "١:2:3",
+        ] {
+            assert!(parse(Some(OsStr::new(invalid))).is_err(), "{invalid:?}");
+        }
     }
 
     use super::*;
@@ -7588,6 +7729,15 @@ mod tests {
                 .unwrap()
                 .contains("invalid --cpu-loop")
         );
+    }
+
+    #[test]
+    fn rdrand_gate_uses_the_unified_guest_cpuid_profile() {
+        let board_profile = od_isa::cpuid::CpuidProfile::DiagnosticV1;
+        let guest_profile =
+            guest_cpuid_profile(Some(od_machine::UnifiedGuest::Windows), board_profile);
+        assert_eq!(guest_profile, od_isa::cpuid::CpuidProfile::OdX8664V2Windows);
+        assert!(!profile_advertises_rdrand(guest_profile));
     }
 
     #[test]

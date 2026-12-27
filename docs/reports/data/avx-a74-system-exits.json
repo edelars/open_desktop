@@ -1,0 +1,214 @@
+{
+  "purpose": "Reanalysis of existing four-vCPU Debian profiles. Exit counts cover the entire boot and test. Host ns per exit are rounded. Time after an exit includes required work. A missing site in the ranked list is not proof of zero executions.",
+  "kernel": {
+    "sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "size_bytes": 12171200,
+    "compressed_range": [
+      "0x52cc",
+      "0xb63e80"
+    ],
+    "end_exclusive": true,
+    "elf_sha256": "631417d33453047e1beeac2a5952ac57b90b482f8f49b995fd91ad13503f60c1",
+    "segment_offset": "0x200000",
+    "segment_va": "0xffffffff81000000",
+    "iret_site": "0xffffffff8104c628",
+    "iret_elf_offset": "0x24c628",
+    "frame_setup_and_iret_hex": "8c d0 50 54 48 83 04 24 08 9c 8c c8 50 68 2a c6 04 81 48 cf",
+    "source": "Static VM3-P kernel. No live stack frame was captured."
+  },
+  "runs": [
+    {
+      "metadata": "vm3-profiles.json",
+      "key": "P",
+      "stderr": "work/tmp/vm3-tlb-20261226/mapP/stderr",
+      "stderr_sha256": "11cf7cf5916513f991af445754b5c415044de14ece1afe062d55cf7ba3624d0e",
+      "pid": 94515,
+      "uid": 501,
+      "nice": -5,
+      "runner_sha256": "e160fb11e11b0ce2f5ffd3321c0d18397433f4c82ca65a55ec84d491f89352ca",
+      "retired": 11962285661,
+      "status": "Shutdown",
+      "totals": {
+        "IretQ": 186162,
+        "VerwMem": 59093
+      },
+      "iret_site_listed_total": 140154,
+      "cpus": [
+        {
+          "vcpu": 0,
+          "IretQ": {
+            "exits": 151710,
+            "ns_per_exit": 1037
+          },
+          "VerwMem": {
+            "exits": 16606,
+            "ns_per_exit": 1144
+          },
+          "iret_site_count_listed": 140154
+        },
+        {
+          "vcpu": 1,
+          "IretQ": {
+            "exits": 11523,
+            "ns_per_exit": 1702
+          },
+          "VerwMem": {
+            "exits": 10796,
+            "ns_per_exit": 1076
+          }
+        },
+        {
+          "vcpu": 2,
+          "IretQ": {
+            "exits": 11488,
+            "ns_per_exit": 1869
+          },
+          "VerwMem": {
+            "exits": 11863,
+            "ns_per_exit": 1145
+          }
+        },
+        {
+          "vcpu": 3,
+          "VerwMem": {
+            "exits": 19828,
+            "ns_per_exit": 995
+          },
+          "IretQ": {
+            "exits": 11441,
+            "ns_per_exit": 1696
+          }
+        }
+      ]
+    },
+    {
+      "metadata": "vm4-profiles.json",
+      "key": "GPRmapP",
+      "stderr": "work/tmp/vm4-tlb-20261226/GPRmapP/stderr",
+      "stderr_sha256": "f8ea87996ff53b08898459383303de08c1a08cc98f81cd9353d531356aa2e789",
+      "pid": 74903,
+      "uid": 501,
+      "nice": -5,
+      "runner_sha256": "6dbd6b6ac159b1d60520724304b9dac214b7404d68b0bf11b1c550e1f218765a",
+      "retired": 8600112585,
+      "status": "Shutdown",
+      "totals": {
+        "IretQ": 182755,
+        "VerwMem": 56650
+      },
+      "iret_site_listed_total": 140154,
+      "cpus": [
+        {
+          "vcpu": 0,
+          "IretQ": {
+            "exits": 150920,
+            "ns_per_exit": 1058
+          },
+          "VerwMem": {
+            "exits": 10097,
+            "ns_per_exit": 1254
+          },
+          "iret_site_count_listed": 140105
+        },
+        {
+          "vcpu": 1,
+          "IretQ": {
+            "exits": 10677,
+            "ns_per_exit": 2072
+          },
+          "VerwMem": {
+            "exits": 16351,
+            "ns_per_exit": 1077
+          },
+          "iret_site_count_listed": 49
+        },
+        {
+          "vcpu": 2,
+          "IretQ": {
+            "exits": 10537,
+            "ns_per_exit": 1852
+          },
+          "VerwMem": {
+            "exits": 14239,
+            "ns_per_exit": 1093
+          }
+        },
+        {
+          "vcpu": 3,
+          "IretQ": {
+            "exits": 10621,
+            "ns_per_exit": 1864
+          },
+          "VerwMem": {
+            "exits": 15963,
+            "ns_per_exit": 1078
+          }
+        }
+      ]
+    },
+    {
+      "metadata": "vm4-profiles.json",
+      "key": "SSEmapP",
+      "stderr": "work/tmp/vm4-tlb-20261226/SSEmapP/stderr",
+      "stderr_sha256": "72dbef148958382d054732a9f95594a6a0613061a05d535ab6d5227457b4c342",
+      "pid": 75131,
+      "uid": 501,
+      "nice": -5,
+      "runner_sha256": "6dbd6b6ac159b1d60520724304b9dac214b7404d68b0bf11b1c550e1f218765a",
+      "retired": 8687758393,
+      "status": "Shutdown",
+      "totals": {
+        "IretQ": 182985,
+        "VerwMem": 55166
+      },
+      "iret_site_listed_total": 140154,
+      "cpus": [
+        {
+          "vcpu": 0,
+          "IretQ": {
+            "exits": 150938,
+            "ns_per_exit": 1066
+          },
+          "VerwMem": {
+            "exits": 16183,
+            "ns_per_exit": 1196
+          },
+          "iret_site_count_listed": 140154
+        },
+        {
+          "vcpu": 1,
+          "IretQ": {
+            "exits": 10600,
+            "ns_per_exit": 1886
+          },
+          "VerwMem": {
+            "exits": 10868,
+            "ns_per_exit": 1163
+          }
+        },
+        {
+          "vcpu": 2,
+          "IretQ": {
+            "exits": 10723,
+            "ns_per_exit": 1873
+          },
+          "VerwMem": {
+            "exits": 11000,
+            "ns_per_exit": 1211
+          }
+        },
+        {
+          "vcpu": 3,
+          "IretQ": {
+            "exits": 10724,
+            "ns_per_exit": 2003
+          },
+          "VerwMem": {
+            "exits": 17115,
+            "ns_per_exit": 1111
+          }
+        }
+      ]
+    }
+  ]
+}

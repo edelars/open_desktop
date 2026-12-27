@@ -1,5 +1,7 @@
 # S7-32 ADR-0023 C1 (review B7): the extra CPL0 baseline (c1_cpl0_baseline_extra.rs), written on G0 = ad625e3
 # (git archive checkout + the test files). FS/GS qword forms and selector inputs; line: group|encodings|digest.
+# 2026-12-26: added only the audited MOVBE groups relative to d6d50b5.
+# A7.3: FS/GS with REX.W now includes the eight XSAVE64/XRSTOR64 forms per segment.
 0F 01 [64 48]|4|dbf2ae0b5cf6858f
 0F 01 [65 48]|4|6508a5c9ae17be49
 0F 0D [64 48]|4|20e08d49abf96db9
@@ -10,6 +12,8 @@
 0F 1F [65 48]|7|4bb8e95c985d212f
 0F 33 [64 48]|1|6430ce37c73fea83
 0F 33 [65 48]|1|6430ce37c73fea83
+0F 38 [64 48]|2|f179a08e49ef6602
+0F 38 [65 48]|2|dba63bd9d912085f
 0F 40 [64 48]|56|8fc2207e1fd37e95
 0F 40 [65 48]|56|8fc2207e1fd37e95
 0F 41 [64 48]|56|b83be63ad85e17fe
@@ -118,8 +122,8 @@
 0F AC [65 48]|56|884abfac8f183a12
 0F AD [64 48]|56|258a6457e6f52735
 0F AD [65 48]|56|937679bb054117c5
-0F AE [64 48]|8|39e333aab401e149
-0F AE [65 48]|8|fe339edd0f54b43e
+0F AE [64 48]|16|3bc3f958299658a9
+0F AE [65 48]|16|02ad3272cde035ce
 0F AF [64 48]|56|dec879eab0ec9db4
 0F AF [65 48]|56|dec879eab0ec9db4
 0F B0 [64 48]|32|7becea17f9776375

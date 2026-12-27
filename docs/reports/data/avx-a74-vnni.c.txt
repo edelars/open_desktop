@@ -1,0 +1,137 @@
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef signed int i32;
+typedef long long i64;
+#define N 1
+#define ITERATIONS 4194304UL
+
+static inline long sc6(long n,long a,long b,long c,long d,long e,long f) {
+ register long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f;
+ long r;
+ __asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory");
+ return r;
+}
+#define SC(n,a,b,c,d,e,f) sc6((n),(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
+static int io_error;
+static void out(const char *s, unsigned n) { if (SC(1,1,s,n,0,0,0)!=(long)n) io_error=1; }
+static unsigned text(char *out, const char *s) { unsigned n=0; while(s[n]) { out[n]=s[n]; n++; } return n; }
+static unsigned hex32(char *out, u32 value) {
+ static const char digits[]="0123456789abcdef";
+ for (int i=7;i>=0;i--) out[7-i]=digits[(value>>(i*4))&15U];
+ return 8;
+}
+#define SAY(s) out((s),sizeof(s)-1)
+static void cpuid(u32 leaf,u32 sub,u32 *a,u32 *b,u32 *c,u32 *d) {
+ __asm__ volatile("cpuid":"=a"(*a),"=b"(*b),"=c"(*c),"=d"(*d):"a"(leaf),"c"(sub));
+}
+static u64 xgetbv0(void) {
+ u32 lo,hi;
+ __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+ return ((u64)hi<<32)|lo;
+}
+static i32 sat(i64 value) {
+ if(value>2147483647LL) return 2147483647;
+ if(value<(-2147483647LL-1LL)) return (-2147483647-1);
+ return (i32)value;
+}
+
+static const i32 initial[8] __attribute__((aligned(32))) = {
+ 0, 1000000, 2147483600, -2147483600, 123, -5000000, 5000000, 2147483600
+};
+static const unsigned char src1[32] __attribute__((aligned(32))) = {
+ 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+ 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1
+};
+static const unsigned char src1b[32] __attribute__((aligned(32))) = {
+ 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+ 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1
+};
+static const signed char src2a[32] __attribute__((aligned(32))) = {
+ 2,2,2,2, 0,0,0,0, 100,100,100,100, -100,-100,-100,-100,
+  3,3,3,3, -4,-4,-4,-4, 8,8,8,8, 100,100,100,100
+};
+static const signed char src2b[32] __attribute__((aligned(32))) = {
+ -2,-2,-2,-2, 1,1,1,1, 100,100,100,100, -100,-100,-100,-100,
+ -3,-3,-3,-3, 5,5,5,5, -10,-10,-10,-10, 100,100,100,100
+};
+
+/* Both phases reuse this noinline loop body; the four instruction slots retain fixed RIPs. */
+__attribute__((noinline,used)) static void run_phase(i32 result[8]) {
+ u64 count=ITERATIONS;
+ __asm__ volatile(
+  "mov %[acc], %%rax\n\t.byte 0xc4,0x61,0x7e,0x6f,0x08\n\t"
+  "mov %[src1], %%rax\n\t.byte 0xc4,0x61,0x7e,0x6f,0x20\n\t"
+  "mov %[src1b], %%rax\n\t.byte 0xc4,0x61,0x7e,0x6f,0x28\n\t"
+  "mov %[a], %%rax\n\t.byte 0xc4,0x61,0x7e,0x6f,0x30\n\t"
+  "mov %[b], %%rax\n\t.byte 0xc4,0x61,0x7e,0x6f,0x38\n\t"
+  "1:\n\t"
+  ".byte 0xc4,0x42,0x1d,0x51,0xce\n\t"
+  ".byte 0xc4,0x42,0x15,0x51,0xcf\n\t"
+  ".byte 0xc4,0x42,0x1d,0x51,0xce\n\t"
+  ".byte 0xc4,0x42,0x15,0x51,0xcf\n\t"
+  "decq %[count]\n\t"
+  "jne 1b\n\t"
+  "mov %[result], %%rax\n\t.byte 0xc4,0x61,0x7e,0x7f,0x08\n\t"
+  : [count] "+&r"(count)
+  : [acc] "r"(initial), [src1] "r"(src1), [src1b] "r"(src1b), [a] "r"(src2a), [b] "r"(src2b), [result] "r"(result)
+  : "rax","xmm9","xmm12","xmm13","xmm14","xmm15","cc","memory");
+}
+
+static int validate(const i32 result[8]) {
+ const i64 delta[8]={0,8,1600,-1600,0,8,-16,1600};
+ for(u32 lane=0;lane<8;lane++) {
+  i32 expected=sat((i64)initial[lane]+delta[lane]*(i64)ITERATIONS);
+  if(result[lane]!=expected) return 1;
+ }
+ return 0;
+}
+
+static void emit_result(const char *phase,const i32 result[8]) {
+ char line[160]; unsigned n=text(line,"AVX-A74 result phase="); n+=text(line+n,phase); n+=text(line+n," lanes=");
+ for(u32 lane=0;lane<8;lane++) { if(lane) line[n++]=','; n+=hex32(line+n,(u32)result[lane]); }
+ line[n++]='\n'; out(line,n);
+}
+
+static void end(int status) { (void)status; SC(162,0,0,0,0,0,0); for(;;) {} }
+static void fail_syscall(const char *name, long error) {
+ char line[96]; unsigned n=text(line,"AVX-A74 FAIL "); n+=text(line+n,name); n+=text(line+n," errno=");
+ char rev[24]; unsigned used=0; unsigned long value=(unsigned long)(-error);
+ do { rev[used++]=(char)('0'+value%10); value/=10; } while(value && used<sizeof(rev));
+ while(used) line[n++]=rev[--used]; line[n++]='\n'; out(line,n); end(1);
+}
+__asm__(".global _start\n_start:\n andq $-16, %rsp\n call init_main\n ud2\n");
+__attribute__((noreturn,used)) void init_main(void) {
+ long fd=SC(2,"/dev/console",2,0,0,0,0);
+ if(fd<0) end(1);
+ long dup1=SC(33,fd,1,0,0,0,0); if(dup1<0) fail_syscall("dup stdout",dup1);
+ long dup2=SC(33,fd,2,0,0,0,0); if(dup2<0) fail_syscall("dup stderr",dup2);
+ u32 a,b,c,d; cpuid(0,0,&a,&b,&c,&d);
+ if(a<7) { SAY("AVX-A74 FAIL cpuid-max\n"); end(1); }
+ cpuid(1,0,&a,&b,&c,&d);
+ u32 osxsave=(c>>27)&1U, avx=(c>>28)&1U;
+ u64 xcr0=osxsave ? xgetbv0() : 0;
+ cpuid(7,0,&a,&b,&c,&d); u32 avx2=(b>>5)&1U; u32 max7=a;
+ if(max7<1) { SAY("AVX-A74 FAIL cpuid-subleaf\n"); end(1); }
+ cpuid(7,1,&a,&b,&c,&d); u32 vnni=(a>>4)&1U;
+ if(!osxsave || !avx || !avx2 || !vnni || (xcr0&6)!=6) {
+  SAY("AVX-A74 FAIL feature-gate\n"); end(1);
+ }
+ char feature[128]; unsigned fn=text(feature,"AVX-A74 CPUID avx2=1 vnni=1 xcr0=0x"); fn+=hex32(feature+fn,(u32)xcr0); feature[fn++]='\n'; out(feature,fn);
+ u64 affinity=1;
+ long affinity_result=SC(203,0,sizeof(affinity),&affinity,0,0,0);
+ if(affinity_result<0) fail_syscall("affinity",affinity_result);
+ i32 first_result[8] __attribute__((aligned(32)));
+ i32 warm_result[8] __attribute__((aligned(32)));
+ SAY("AVX-A74 phase=first begin\n");
+ run_phase(first_result);
+ SAY("AVX-A74 phase=first end\n");
+ SAY("AVX-A74 phase=warm begin\n");
+ run_phase(warm_result);
+ SAY("AVX-A74 phase=warm end\n");
+ int bad=validate(first_result)|validate(warm_result);
+ emit_result("first",first_result);
+ emit_result("warm",warm_result);
+ if(io_error || bad) { SAY("AVX-A74 FAIL result\n"); end(1); }
+ SAY("AVX-A74 PASS\n");
+ SC(162,0,0,0,0,0,0); SC(169,0xfee1dead,672274793,0x4321fedc,0,0,0); for(;;) SC(24,0,0,0,0,0,0);
+}

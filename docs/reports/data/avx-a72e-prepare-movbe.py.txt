@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Prepare the CPUID-selected MOVBE Debian CPL3 S diagnostic inputs."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path.cwd().resolve()
+DATA = ROOT / "docs/reports/data"
+LONG = "--long" in sys.argv[1:]
+if any(arg != "--long" for arg in sys.argv[1:]):
+    raise SystemExit("usage: python3 -B docs/reports/data/avx-a72e-prepare-movbe.py.txt [--long]")
+ITERATIONS = 33_554_432 if LONG else 262_144
+OUT = ROOT / ("work/tmp/avx-a72e-movbe-long-20261226" if LONG
+              else "work/tmp/avx-a72e-movbe-20261226")
+
+if not (ROOT / "AGENTS.md").is_file() or not (DATA / "vm1-bench.py.txt").is_file():
+    raise SystemExit("run this recipe from the project root")
+if OUT.exists():
+    raise SystemExit(f"refusing to overwrite existing preparation directory: {OUT}")
+OUT.mkdir(parents=True)
+
+fragment = (DATA / "avx-a72e-movbe.c.txt").read_text()
+source = (DATA / "geekbench-bg64-longonepage-init.c.txt").read_text()
+assert source.count("#define ITERATIONS 16777216UL") == 1
+source = source.replace("#define ITERATIONS 16777216UL",
+                        f"#define ITERATIONS {ITERATIONS}UL", 1)
+begin = source.index(" /* Independent integer streams;")
+end = source.index(" u64 sum=0;", begin)
+guest_dir = OUT / "MOVBE" / "longonepage"
+guest_dir.mkdir(parents=True)
+(guest_dir / "init.c").write_text(source[:begin] + fragment.rstrip() + "\n" + source[end:])
+shutil.copyfile(DATA / "geekbench-bg64-longpages-prepare.py.txt", guest_dir / "prepare.py")
+
+driver = (DATA / "vm1-bench.py.txt").read_text()
+def replace_once(old: str, new: str) -> None:
+    global driver
+    assert driver.count(old) == 1, f"expected one driver anchor: {old[:80]!r}"
+    driver = driver.replace(old, new, 1)
+
+def remove_region(start: str, end: str) -> None:
+    global driver
+    assert driver.count(start) == 1 and driver.count(end) == 1
+    begin = driver.index(start)
+    finish = driver.index(end, begin)
+    driver = driver[:begin] + driver[finish:]
+
+replace_once('CPL3_MULTIPLIERS = {"INT": (31, 4), "FP": (15, 4), "REG": (5, 8)}',
+             'CPL3_MULTIPLIERS = {"MOVBE": (8, 4)}')
+replace_once('ITERATIONS = 16_777_216', f'ITERATIONS = {ITERATIONS}')
+replace_once('"""Run paired, fresh-boot Debian INT/FP/REG S/P screens with validated JSONL results."""',
+             '"""Run validated S-only MOVBE screens with a BSWAP control."""')
+replace_once('names = ("esp.raw", "working.raw", "seed.nv", "init", "init.c", "initrd.img")',
+             'names = ("esp.raw", "seed.nv", "init", "init.c", "initrd.img")')
+replace_once('''    expected_workers = {"longonepage": 1, "longpages": 4}.get(guest.name)
+    if expected_workers is None or f"#define N {expected_workers}" not in source:''',
+             '''    expected_workers = 1 if guest.name == "longonepage" else None
+    if expected_workers is None or f"#define N {expected_workers}" not in source:''')
+replace_once('if "#define PAGES 8192UL" not in source or "#define ITERATIONS 16777216UL" not in source:',
+             f'if "#define PAGES 8192UL" not in source or "#define ITERATIONS {ITERATIONS}UL" not in source:')
+replace_once('mode: str, run_index: int, common_hashes: dict[str, Any],\n               expected_working_stat: dict[str, int]) -> dict[str, Any]:',
+             'mode: str, run_index: int, common_hashes: dict[str, Any]) -> dict[str, Any]:')
+assert driver.count('    workers = 1 if mode == "S" else 4') == 2
+driver = driver.replace('    workers = 1 if mode == "S" else 4', '    workers = 1')
+replace_once('    working_clone = output / "working-clone.raw"\n', '')
+replace_once('''        working_source = guest / "working.raw"
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw stat changed before clone")
+        copy_clone(guest / "esp.raw", esp_clone)
+        copy_clone(working_source, working_clone)
+        if file_stat(working_source) != expected_working_stat:
+            raise ValidationError("working.raw changed while cloning")
+''',
+             '        copy_clone(guest / "esp.raw", esp_clone)\n')
+replace_once('''            "--disk", str(esp_clone), "--disk", str(working_clone),
+            "--disk-write-cache", str(working_clone), "--nvme-pci",
+''',
+             '            "--disk", str(esp_clone), "--nvme-pci",\n')
+replace_once('        for clone in (esp_clone, working_clone):\n            clone.unlink(missing_ok=True)',
+             '        esp_clone.unlink(missing_ok=True)')
+replace_once('    working_stats = {mode: file_stat(guest / "working.raw") for mode, guest in guest_dirs.items()}\n', '')
+replace_once('''        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes,
+                         working_stats[mode])''',
+             '        row = load_point(runner, guest, point_root, variant, mode, run_index, hashes)')
+replace_once('''        if file_stat(guest / "working.raw") != working_stats[mode]:
+            raise ValidationError(f"{mode} working.raw stat changed during the sequence")
+''', '')
+replace_once('''    console = raw.decode("utf-8", "replace")''',
+             '''    console = raw.decode("utf-8", "replace")
+    cpuid_lines = re.findall(r"^AVX-A72E CPUID\\.1\\.ECX\\[22\\]=([01]) path=(MOVBE|MOV\\+BSWAP)\\r?$", console, re.MULTILINE)
+    if len(cpuid_lines) != 1 or cpuid_lines[0][1] != ("MOVBE" if cpuid_lines[0][0] == "1" else "MOV+BSWAP"):
+        raise ValidationError(f"missing or malformed CPUID-selected MOVBE branch line: {cpuid_lines!r}")''')
+replace_once('''        identity = child_identity(child_pid)
+        record["runner_uid_nice_rss_kib_at_start"] = identity''',
+             '''        time.sleep(0.2)
+        identity = child_identity(child_pid)
+        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(child_pid)], text=True).strip()
+        record["runner_uid_nice_rss_kib_at_start"] = identity
+        record["runner_comm_after_exec"] = comm''')
+replace_once('''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")''',
+             '''        if identity[:3] != (501, 501, -5):
+            raise ValidationError(f"runner must be UID/RUID 501 at nice -5; got {identity[:3]}")
+        if Path(comm).name != runner.name:
+            raise ValidationError(f"runner did not exec expected binary {runner.name!r}; comm={comm!r}")''')
+replace_once('markers: list[list[Any]] = []', 'markers: list[list[Any]] = []\n    serial_markers: list[list[Any]] = []')
+replace_once('''            if b"OD-SMP" in line:
+                now = time.monotonic()
+                marker = line.strip().decode("utf-8", "replace")
+                markers.append([now - started, marker])''',
+             '''            if b"OD-SMP" in line or b"AVX-A72E" in line:
+                now = time.monotonic()
+                marker = line.strip().decode("utf-8", "replace")
+                if "OD-SMP" in marker:
+                    markers.append([now - started, marker])
+                elif marker.startswith("AVX-A72E path="):
+                    serial_markers.append([now - started, marker])''')
+replace_once('''        metrics = validate(raw, markers, report, guest.parent.name, workers)
+        record["metrics"] = metrics''',
+             '''        metrics = validate(raw, markers, report, guest.parent.name, workers)
+        serial_lines = [line.strip() for line in raw.decode("utf-8", "replace").splitlines()
+                        if line.strip().startswith("AVX-A72E path=")]
+        observed_serial = [line for _, line in serial_markers]
+        expected_serial = ["AVX-A72E path=A edge=B worker=0", "AVX-A72E path=A edge=E worker=0",
+                           "AVX-A72E path=B edge=B worker=0", "AVX-A72E path=B edge=E worker=0"]
+        if serial_lines != observed_serial or serial_lines != expected_serial:
+            raise ValidationError(f"COM1 timing markers missing, reordered, or inconsistent: {serial_lines!r} / {observed_serial!r}")
+        events: dict[str, dict[str, float]] = {"A": {}, "B": {}}
+        for elapsed, line in serial_markers:
+            match = re.fullmatch(r"AVX-A72E path=([AB]) edge=([BE]) worker=0", line)
+            if match is None or match[2] in events[match[1]]:
+                raise ValidationError(f"invalid or duplicate MOVBE timing marker: {line!r}")
+            events[match[1]][match[2]] = elapsed
+        for path in ("A", "B"):
+            if set(events[path]) != {"B", "E"} or events[path]["B"] <= 0 or events[path]["E"] <= events[path]["B"]:
+                raise ValidationError(f"incomplete or zero-length MOVBE timing markers for path {path}: {events[path]!r}")
+        metrics["auto_path_seconds"] = events["A"]["E"] - events["A"]["B"]
+        metrics["bswap_control_seconds"] = events["B"]["E"] - events["B"]["B"]
+        record["metrics"] = metrics
+        record["serial_markers"] = serial_markers''')
+replace_once('''        "status": "completed",
+        "stop_reason": "Shutdown",
+        "retired": retired,''',
+             '''        "status": "completed",
+        "stop_reason": "Shutdown",
+        "cpuid_movbe": int(cpuid_lines[0][0]),
+        "retired": retired,''')
+replace_once('if not re.fullmatch(r"[AB][SP]", token):', 'if not re.fullmatch(r"[AB]S", token):')
+replace_once('use AS/AP/BS/BP', 'use AS/BS only')
+replace_once('    parser.add_argument("--validate-mode", choices=("S", "P"), help="mode for --validate-saved")',
+             '    parser.add_argument("--allow-same-cpuid", action="store_true", help="require CPUID MOVBE=1 for both A/B runners (JIT vs fallback comparison)")')
+replace_once('help="absolute path containing longpages/ and longonepage/"',
+             'help="absolute path containing longonepage/"')
+replace_once('help="quoted sequence, e.g. \'AS BP BS AP\'"',
+             'help="quoted S-only sequence, e.g. \'AS BS BS AS\'"')
+replace_once('    parser.add_argument("--validate-saved", type=Path, help="read-only validate a saved scale-* directory")\n', '')
+remove_region('def validate_saved(', 'def parse_sequence(')
+remove_region('    if args.validate_saved:', '    if any(value is None for value in (args.a, args.b, args.guest_root, args.results, args.sequence)):')
+replace_once('    guest_dirs = {mode: guest_root / ("longonepage" if mode == "S" else "longpages") for mode in ("S", "P")}',
+             '    guest_dirs = {"S": guest_root / "longonepage"}')
+replace_once('''    for mode, guest in guest_dirs.items():
+        after_hashes = guest_fingerprints(guest, hash_working=False)''',
+             '''    branches = {variant: {row["metrics"]["cpuid_movbe"] for row in rows if row["variant"] == variant}
+                for variant in ("A", "B")}
+    expected_branches = {"A": {1}, "B": {1}} if args.allow_same_cpuid else {"A": {0}, "B": {1}}
+    if branches != expected_branches:
+        raise ValidationError(f"A/B runner CPUID branches differ from {expected_branches!r}: {branches!r}")
+    for mode, guest in guest_dirs.items():
+        after_hashes = guest_fingerprints(guest, hash_working=False)''')
+(OUT / "bench.py").write_text(driver)
+
+subprocess.run(["python3", "-B", str(guest_dir / "prepare.py")], cwd=ROOT, check=True)
+print(f"Prepared S inputs in {OUT} (ITERATIONS={ITERATIONS})")
+print("Run sequence is S-only: e.g. AS BS BS AS. Add --allow-same-cpuid only when both runners expose MOVBE.")

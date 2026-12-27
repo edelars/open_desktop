@@ -1,0 +1,58 @@
+/* Include before _start in avx-a72e-init.c.txt; call only after feature_ok. */
+static int avx_vector_smoke(void) {
+ static const u64 base128[2] __attribute__((aligned(16)))={0x0123456789abcdefUL,0};
+ const u64 inserted=0xfedcba9876543210UL;
+ u64 extracted_low=0,extracted_high=0;
+ u32 extracted_word_low=0,extracted_word_high=0;
+ __asm__ volatile(
+  "vmovdqa (%[base]), %%xmm0\n\t"
+  "vpinsrq $1, %[inserted], %%xmm0, %%xmm0\n\t"
+  "vpextrq $0, %%xmm0, %[low]\n\t"
+  "vpextrq $1, %%xmm0, %[high]\n\t"
+  "vpextrw $0, %%xmm0, %[word_low]\n\t"
+  "vpextrw $7, %%xmm0, %[word_high]\n\t"
+  : [low] "=r"(extracted_low), [high] "=r"(extracted_high),
+    [word_low] "=r"(extracted_word_low), [word_high] "=r"(extracted_word_high)
+  : [base] "r"(base128), [inserted] "r"(inserted)
+  : "xmm0", "memory");
+ int ok=extracted_low==base128[0] && extracted_high==inserted &&
+        extracted_word_low==0xcdefU && extracted_word_high==0xfedcU;
+
+ static volatile unsigned char crossing[8192] __attribute__((aligned(4096)));
+ static const unsigned char vector_in[32] __attribute__((aligned(32)))={
+  0x13,0x27,0x3b,0x4f,0x51,0x65,0x79,0x8d,0x91,0xa5,0xb9,0xcd,0xd1,0xe5,0xf9,0x0d,
+  0x22,0x36,0x4a,0x5e,0x62,0x76,0x8a,0x9e,0xa2,0xb6,0xca,0xde,0xe2,0xf6,0x0a,0x1e};
+ static unsigned char vector_out[32] __attribute__((aligned(32)));
+ for(u32 i=0;i<8192;i++) crossing[i]=0xa5;
+ __asm__ volatile(
+  "vmovdqu (%[src]), %%ymm0\n\t"
+  "vmovdqu %%ymm0, (%[cross])\n\t"
+  "vmovdqu (%[cross]), %%ymm1\n\t"
+  "vmovdqu %%ymm1, (%[out])\n\t"
+  "vzeroupper\n\t"
+  : : [src] "r"(vector_in), [cross] "r"(&crossing[0xff0]), [out] "r"(vector_out)
+  : "ymm0", "ymm1", "memory");
+ for(u32 i=0;i<32;i++) ok &= crossing[0xff0+i]==vector_in[i] && vector_out[i]==vector_in[i];
+ ok &= crossing[0xfeF]==0xa5 && crossing[0x1010]==0xa5;
+
+ static const unsigned char xor_in[32] __attribute__((aligned(32)))={
+  0x81,0x12,0x43,0xd4,0x25,0xb6,0x57,0xe8,0x39,0xca,0x6b,0xfc,0x4d,0xde,0x7f,0x10,
+  0x91,0x22,0x53,0xe4,0x35,0xc6,0x67,0xf8,0x49,0xda,0x7b,0x0c,0x5d,0xee,0x8f,0x20};
+ static unsigned char xor_out[32] __attribute__((aligned(32)));
+ u64 xor_address=(u64)(unsigned long)xor_in;
+ if(xor_address>>32) ok=0;
+ else {
+  u64 rdx_address=(1UL<<32)|xor_address;
+  __asm__ volatile(
+   "vmovdqu (%[src]), %%ymm0\n\t"
+   "movq %[address], %%rdx\n\t"
+   ".byte 0x67,0xc5,0xfc,0x57,0x02\n\t"
+   "vmovdqu %%ymm0, (%[out])\n\t"
+   "vzeroupper\n\t"
+   : : [src] "r"(vector_in), [address] "r"(rdx_address), [out] "r"(xor_out)
+   : "rdx", "ymm0", "memory");
+  for(u32 i=0;i<32;i++) ok &= xor_out[i]==(unsigned char)(vector_in[i]^xor_in[i]);
+ }
+ text(ok?"OD-AVX VECTOR PASS\n":"OD-AVX VECTOR FAIL\n");
+ return ok;
+}

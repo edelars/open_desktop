@@ -1,0 +1,99 @@
+/* Replacement for the packed.c data/phase/oracle/hash region. Shared syscall,
+   feature gate, timing markers, serial hash output, and shutdown stay in packed.c. */
+typedef struct __attribute__((packed)) { u8 pad; u32 words[8]; } product_factor_row;
+static const u8 widen_bytes[4][8] __attribute__((aligned(32)))={
+ {0x80,0x7f,0xff,0x00,0x01,0xfe,0x55,0xaa},
+ {0x00,0x80,0x7e,0x81,0x7f,0x01,0xfe,0x02},
+ {0xff,0xff,0x80,0x7f,0x40,0xc0,0x10,0xf0},
+ {0x7f,0x80,0x01,0xff,0x12,0xed,0x55,0xab}
+};
+static const u32 reg_initial[4][8] __attribute__((aligned(32)))={
+ {0x80000000U,0x7fffffffU,0xffffffffU,0x12345678U,0xdeadbeefU,0,1,0xfffffffeU},
+ {0x7fffffffU,0x80000000U,0x80000001U,0x13579bdfU,0x2468ace0U,0xffffffffU,17,0x40000001U},
+ {0xffffffffU,0xfffffffeU,0x7fffffffU,0x80000000U,0x01020304U,0xfefdfcfbU,0x80000001U,99},
+ {0x80000000U,0x80000001U,0x7fffffffU,0xffffffffU,0x87654321U,0,0x40000000U,0xfffffffdU}
+};
+static const u32 reg_factors[3][8] __attribute__((aligned(32)))={
+ {0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU},
+ {0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU},
+ {0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU}
+};
+static const product_factor_row mem_factors[4] __attribute__((aligned(32)))={
+ {0,{0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU}},
+ {0,{0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU}},
+ {0,{0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU}},
+ {0,{0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU,0xfffffffdU}}
+};
+static const u32 broadcast_value=0x81234567U;
+
+typedef struct {
+ u32 widen[4][8];
+ u32 regmul[4][8];
+ u32 memmul[4][8];
+ u32 broadcast[8];
+} packed_result;
+
+__attribute__((noinline,used)) static void packed_phase(packed_result *out) {
+ u64 count=ITERATIONS;
+ __asm__ volatile(
+  "vmovdqu 0(%[v]), %%ymm4\n\tvmovdqu 32(%[v]), %%ymm5\n\t"
+  "vmovdqu 64(%[v]), %%ymm6\n\tvmovdqu 96(%[v]), %%ymm7\n\t"
+  "vmovdqu 0(%[f]), %%ymm9\n\tvmovdqu 32(%[f]), %%ymm10\n\tvmovdqu 64(%[f]), %%ymm11\n\t"
+  "vmovdqu 0(%[v]), %%ymm12\n\tvmovdqu 32(%[v]), %%ymm13\n\t"
+  "vmovdqu 64(%[v]), %%ymm14\n\tvmovdqu 96(%[v]), %%ymm15\n\t"
+  "vmovd (%[bcast]), %%xmm8\n\tvpbroadcastd %%xmm8, %%ymm8\n\t"
+  "1:\n\t"
+  "vpmovsxbd 0(%[w]), %%ymm0\n\t"
+  "vpmovsxbd 8(%[w]), %%ymm1\n\t"
+  "vpmovsxbd 16(%[w]), %%ymm2\n\t"
+  "vpmovsxbd 24(%[w]), %%ymm3\n\t"
+  "vpmulld %%ymm8, %%ymm4, %%ymm4\n\t"
+  "vpmulld %%ymm9, %%ymm5, %%ymm5\n\t"
+  "vpmulld %%ymm10, %%ymm6, %%ymm6\n\t"
+  "vpmulld %%ymm11, %%ymm7, %%ymm7\n\t"
+  "vpmulld 0(%[mf]), %%ymm12, %%ymm12\n\t"
+  "vpmulld 33(%[mf]), %%ymm13, %%ymm13\n\t"
+  "vpmulld 66(%[mf]), %%ymm14, %%ymm14\n\t"
+  "vpmulld 99(%[mf]), %%ymm15, %%ymm15\n\t"
+  "decq %[count]\n\tjnz 1b\n\t"
+  "vmovdqu %%ymm0, 0(%[out])\n\tvmovdqu %%ymm1, 32(%[out])\n\t"
+  "vmovdqu %%ymm2, 64(%[out])\n\tvmovdqu %%ymm3, 96(%[out])\n\t"
+  "vmovdqu %%ymm4, 128(%[out])\n\tvmovdqu %%ymm5, 160(%[out])\n\t"
+  "vmovdqu %%ymm6, 192(%[out])\n\tvmovdqu %%ymm7, 224(%[out])\n\t"
+  "vmovdqu %%ymm12, 256(%[out])\n\tvmovdqu %%ymm13, 288(%[out])\n\t"
+  "vmovdqu %%ymm14, 320(%[out])\n\tvmovdqu %%ymm15, 352(%[out])\n\t"
+  "vmovdqu %%ymm8, 384(%[out])"
+  : [count] "+&r"(count)
+  : [v] "r"(reg_initial),[f] "r"(reg_factors),[w] "r"(widen_bytes),
+    [mf] "r"(&mem_factors[0].words[0]),[bcast] "r"(&broadcast_value),[out] "r"(out)
+  : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7",
+    "ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","cc","memory");
+}
+
+static int packed_validate(const packed_result *r) {
+ static const u32 widen_expect[4][8]={
+  {0xffffff80U,127,0xffffffffU,0,1,0xfffffffeU,85,0xffffffaaU},
+  {0,0xffffff80U,126,0xffffff81U,127,1,0xfffffffeU,2},
+  {0xffffffffU,0xffffffffU,0xffffff80U,127,64,0xffffffc0U,16,0xfffffff0U},
+  {127,0xffffff80U,1,0xffffffffU,18,0xffffffedU,85,0xffffffabU}
+ };
+ static const u32 broadcast_expect[8]={0x81234567U,0x81234567U,0x81234567U,0x81234567U,
+                                       0x81234567U,0x81234567U,0x81234567U,0x81234567U};
+ u32 factor_multiplier=1U,broadcast_multiplier=1U;
+ for(u32 i=0;i<ITERATIONS;i++) {
+  factor_multiplier*=0xfffffffdU;
+  broadcast_multiplier*=broadcast_value;
+ }
+ for(u32 group=0;group<4;group++) for(u32 lane=0;lane<8;lane++) {
+  u32 reg_expected=reg_initial[group][lane]*(group==0?broadcast_multiplier:factor_multiplier);
+  u32 mem_expected=reg_initial[group][lane]*factor_multiplier;
+  if(r->regmul[group][lane]!=reg_expected || r->memmul[group][lane]!=mem_expected) return 0;
+ }
+ return equal(r->widen,widen_expect,sizeof(widen_expect)) &&
+        equal(r->broadcast,broadcast_expect,sizeof(broadcast_expect));
+}
+static u64 packed_hash(const packed_result *r) {
+ const u8 *p=(const u8*)r; u64 h=14695981039346656037UL;
+ for(u32 i=0;i<sizeof(*r);i++) { h^=p[i]; h*=1099511628211UL; }
+ return h;
+}

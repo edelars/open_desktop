@@ -1,0 +1,1845 @@
+--- a/crates/od-isa/src/long_decode.rs
++++ b/crates/od-isa/src/long_decode.rs
+@@ -192,6 +192,8 @@
+     Roundsd,
+     /// VEX `66 0F 3A 41 /r ib`: packed binary64 dot product with VEX.vvvv as SRC1.
+     Dppd,
++    /// VEX `66 0F 3A 40 /r ib`: packed binary32 dot product with VEX.vvvv as SRC1.
++    Dpps,
+     /// `0F C2 /r ib`: legacy forms use imm8[2:0]; VEX forms use imm8[4:0] (imm8[7:5] reserved).
+     Cmp,
+     /// `0F 2F`: ordered compare of the low elements into ZF, PF, CF (a quiet NaN is invalid too).
+@@ -874,16 +876,11 @@
+     fn compat32_range(
+         self,
+         state: &LongModeState,
+-        next_rip: u64,
++        offset: u32,
+         length: usize,
+         segment: Segment,
+     ) -> Result<u64, MemoryError> {
+-        crate::compatibility32::operand_range(
+-            state,
+-            segment,
+-            self.effective_address(state, next_rip) as u32,
+-            length,
+-        )
++        crate::compatibility32::operand_range(state, segment, offset, length)
+     }
+ 
+     /// Start linear address in the canonical48, no-LA57 profile: the effective offset (truncated
+@@ -938,9 +935,25 @@
+         next_rip: u64,
+         length: usize,
+     ) -> Result<u64, MemoryError> {
++        self.access_range_address_48_at_offset(
++            state,
++            self.effective_address(state, next_rip),
++            length,
++        )
++    }
++
++    /// Validate a range starting at an effective offset that the instruction has already
++    /// calculated. This lets sparse-lane operations apply the architectural address-size mask
++    /// once, then advance individual active elements without losing the original segment class.
++    pub(crate) fn access_range_address_48_at_offset(
++        self,
++        state: &LongModeState,
++        effective_offset: u64,
++        length: usize,
++    ) -> Result<u64, MemoryError> {
+         if length == 0 {
+             return Err(MemoryError::AddressOverflow {
+-                address: self.effective_address(state, next_rip),
++                address: effective_offset,
+                 length,
+             });
+         }
+@@ -949,28 +962,33 @@
+             MemorySegment::Fs => state.fs_base,
+             MemorySegment::Gs => state.gs_base,
+             MemorySegment::Compat32Default => {
+-                return self.compat32_range(state, next_rip, length, Segment::by_base(self.base));
++                return self.compat32_range(
++                    state,
++                    effective_offset as u32,
++                    length,
++                    Segment::by_base(self.base),
++                );
+             }
+             MemorySegment::Compat32Cs => {
+-                return self.compat32_range(state, next_rip, length, Segment::Cs);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Cs);
+             }
+             MemorySegment::Compat32Ds => {
+-                return self.compat32_range(state, next_rip, length, Segment::Ds);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Ds);
+             }
+             MemorySegment::Compat32Es => {
+-                return self.compat32_range(state, next_rip, length, Segment::Es);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Es);
+             }
+             MemorySegment::Compat32Ss => {
+-                return self.compat32_range(state, next_rip, length, Segment::Ss);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Ss);
+             }
+             MemorySegment::Compat32Fs => {
+-                return self.compat32_range(state, next_rip, length, Segment::Fs);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Fs);
+             }
+             MemorySegment::Compat32Gs => {
+-                return self.compat32_range(state, next_rip, length, Segment::Gs);
++                return self.compat32_range(state, effective_offset as u32, length, Segment::Gs);
+             }
+         };
+-        let start = self.effective_address(state, next_rip).wrapping_add(base);
++        let start = effective_offset.wrapping_add(base);
+         if !canonical(start) {
+             return Err(MemoryError::Architectural(self.canonical_fault()));
+         }
+@@ -5967,6 +5985,21 @@
+                 byte: first,
+             }
+         };
++        // A legacy/REX byte cannot precede a VEX prefix in Long64. `67` is handled above
++        // as the sole address-size prefix, while segment overrides are applied by the
++        // segment fallback; neither is an illegal VEX predecessor. C4/C5 themselves
++        // identify VEX here, so reject after fetching only the introducer byte.
++        if self.context.mode != InstructionMode::Compatibility32
++            && matches!(first, 0xc4 | 0xc5)
++            && prefix_bytes[..prefix_count]
++                .iter()
++                .any(|byte| matches!(*byte, 0xf0 | 0xf2 | 0xf3 | 0x66 | 0x40..=0x4f))
++        {
++            return Err(DecodeError::Invalid {
++                opcode,
++                length: self.length,
++            });
++        }
+         // A lone REX.W has no legacy prefix rules to apply to a primary MOV.
+         // The shared operand decoder preserves the existing byte-fetch order.
+         if prefix_count == 1
+@@ -14862,10 +14895,10 @@
+         })
+     }
+ 
+-    /// Address-size override is enabled only for VEX forms whose current memory implementation
+-    /// calculates one full linear address before splitting a wide read. Other VEX memory readers
+-    /// still resolve the upper half by adding 16 to the displacement, which is incorrect at the
+-    /// 32-bit wrap boundary.
++    /// Address-size override is enabled only for VEX forms whose operand access has an audited
++    /// address path: a whole-range preflight before splitting a wide access, a precise scalar or
++    /// element-width access, or no memory operand. Other VEX forms keep the previous refusal
++    /// because resolving each part from a modified displacement can wrap at the 32-bit boundary.
+     fn decode_vex_with_address_override(
+         &mut self,
+         first: u8,
+@@ -15246,6 +15279,19 @@
+             byte: opcode_byte,
+         };
+         let invalid = |length: u8| DecodeError::Invalid { opcode, length };
++        // These opcode groups have defined forms for the other pp values, but F2 on
++        // 5B and pp=00 on E6 have no VEX encoding and must not fall through as Unsupported.
++        if vex.map == 1 && opcode_byte == 0x5b && vex.pp == 3 {
++            return Err(invalid(self.length));
++        }
++        if vex.map == 1 && opcode_byte == 0xe6 && vex.pp == 0 {
++            return Err(invalid(self.length));
++        }
++        // COMISS/UCOMISS accept pp=00 and COMISD/UCOMISD accept pp=66. F2/F3
++        // do not select another owner for these VEX opcodes.
++        if vex.map == 1 && matches!(opcode_byte, 0x2e | 0x2f) && vex.pp >= 2 {
++            return Err(invalid(self.length));
++        }
+         // The only defined VEX map-0F AE forms are VLDMXCSR/VSTMXCSR, both
+         // with pp=00. Reject a different mandatory prefix before the generic
+         // VEX dispatch can misreport this known opcode group as unsupported.
+@@ -16016,6 +16062,7 @@
+                 0x51 => Some(SseFpArithKind::Sqrt),
+                 0x5d => Some(SseFpArithKind::Min),
+                 0x5f => Some(SseFpArithKind::Max),
++                0xd0 => Some(SseFpArithKind::AddSub),
+                 0x7c => Some(SseFpArithKind::HAdd),
+                 0x7d => Some(SseFpArithKind::HSub),
+                 _ => None,
+@@ -16027,7 +16074,7 @@
+         // requires 66. Reject their other pp encodings as architectural #UD
+         // before decoding a possible memory operand.
+         if vex.map == 1
+-            && matches!(opcode_byte, 0x7c | 0x7d)
++            && matches!(opcode_byte, 0x7c | 0x7d | 0xd0)
+             && !matches!(
+                 (prefixes.group1, prefixes.operand_override),
+                 (Some(0xf2), false) | (None, true)
+@@ -16045,8 +16092,15 @@
+                 0x0a => SseFpMiscKind::Roundss,
+                 _ => SseFpMiscKind::Roundsd,
+             })
+-        } else if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x41 {
+-            Some(SseFpMiscKind::Dppd)
++        } else if vex.map == 3 && matches!(opcode_byte, 0x40 | 0x41) {
++            if vex.pp != 1 {
++                return Err(invalid(self.length));
++            }
++            Some(if opcode_byte == 0x40 {
++                SseFpMiscKind::Dpps
++            } else {
++                SseFpMiscKind::Dppd
++            })
+         } else if vex.map == 1 {
+             match opcode_byte {
+                 0x52 if matches!(vex.pp, 0 | 2) => Some(SseFpMiscKind::Rsqrt),
+@@ -16530,20 +16584,11 @@
+             && prefixes.operand_override
+             && prefixes.group1.is_none()
+             && matches!(opcode_byte, 0x71..=0x73);
+-        // Opcode 72 has only the VEX.66 immediate dword-shift forms. Once
+-        // the opcode is recognized, another pp is an illegal encoding, not
+-        // an unimplemented operation.
+-        if vex.map == 1
+-            && opcode_byte == 0x72
+-            && (!prefixes.operand_override || prefixes.group1.is_some())
+-        {
+-            return Err(DecodeError::Invalid {
+-                opcode,
+-                length: self.length,
+-            });
+-        }
+         let shape = if let Some(kind) = arith {
+-            let shape = if matches!(kind, SseFpArithKind::HAdd | SseFpArithKind::HSub) {
++            let shape = if matches!(
++                kind,
++                SseFpArithKind::AddSub | SseFpArithKind::HAdd | SseFpArithKind::HSub
++            ) {
+                 match (prefixes.group1, prefixes.operand_override) {
+                     (Some(0xf2), false) => SseFpShape::Packed32,
+                     (None, true) => SseFpShape::Packed64,
+@@ -16585,6 +16630,7 @@
+                 SseFpMiscKind::Roundss => SseFpShape::Scalar32,
+                 SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
+                 SseFpMiscKind::Dppd => SseFpShape::Packed64,
++                SseFpMiscKind::Dpps => SseFpShape::Packed32,
+                 SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt => {
+                     if prefixes.group1 == Some(0xf3) {
+                         SseFpShape::Scalar32
+@@ -16687,15 +16733,14 @@
+             let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+             (modrm, source, destination)
+         };
+-        if shift_group && matches!(opcode_byte, 0x72 | 0x73) {
++        if shift_group && matches!(opcode_byte, 0x71..=0x73) {
+             let digit = (modrm >> 3) & 7;
+-            // The immediate dword/qword/byte shifts are register-only NDD
+-            // forms. VPSRLD/VPSRAD share opcode 72 with VPSLLD at /6; the
+-            // opcode-73 qword/byte siblings use /2, /3, /6, and /7.
+-            let valid_digit = if opcode_byte == 0x72 {
+-                matches!(digit, 2 | 4 | 6)
+-            } else {
+-                matches!(digit, 2 | 3 | 6 | 7)
++            // VEX immediate shifts use ModR/M.r/m as a vector register; the
++            // corresponding legacy opcode-extension encodings do not admit memory.
++            let valid_digit = match opcode_byte {
++                0x71 => matches!(digit, 2 | 4 | 6),
++                0x72 => matches!(digit, 2 | 4 | 6),
++                _ => matches!(digit, 2 | 3 | 6 | 7),
+             };
+             if modrm >> 6 != 3 || !valid_digit {
+                 return Err(DecodeError::Invalid {
+@@ -16935,7 +16980,7 @@
+             }
+         } else if let Some(kind) = arith {
+             if kind == SseFpArithKind::Sqrt && shape.is_packed() && src1 != 0 {
+-                return Err(unsupported(self.length));
++                return Err(invalid(self.length));
+             }
+             Operation::VexFpArith {
+                 kind,
+@@ -17379,6 +17424,7 @@
+                     | SseFpMiscKind::Roundpd
+                     | SseFpMiscKind::Roundss
+                     | SseFpMiscKind::Roundsd
++                    | SseFpMiscKind::Dpps
+                     | SseFpMiscKind::Dppd
+             ) {
+                 self.byte()?
+@@ -17404,21 +17450,7 @@
+                     | SseFpMiscKind::Ucomi
+             ) && src1 != 0
+             {
+-                return Err(if kind == SseFpMiscKind::Cvtdq2ps {
+-                    invalid(self.length)
+-                } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps)
+-                    || matches!(kind, SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd)
+-                {
+-                    // These packed unary VEX forms reserve VEX.vvvv=1111b; a
+-                    // matched form with another value is architecturally #UD.
+-                    invalid(self.length)
+-                } else if matches!(kind, SseFpMiscKind::Comi | SseFpMiscKind::Ucomi) {
+-                    // VCOMI/VUCOMI reserve VEX.vvvv=1111b; Intel specifies
+-                    // #UD for any other value instead of a decoder Unsupported.
+-                    invalid(self.length)
+-                } else {
+-                    unsupported(self.length)
+-                });
++                return Err(invalid(self.length));
+             }
+             if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt)
+                 && shape.is_packed()
+@@ -19941,19 +19973,52 @@
+     decode_uncached(&mut *memory, rip, context)
+ }
+ 
+-/// VEX operations whose current memory paths have been checked for a single full-width
+-/// address calculation under a leading `67`. Other accepted VEX forms keep the previous
+-/// refusal for address-size override until their split-reader boundary behavior is covered.
++/// VEX operations whose memory paths have been checked for a single full-width address
++/// calculation under a leading `67`, plus register-only forms that have no address to resolve.
++/// Other accepted VEX forms keep the previous refusal until their split-reader boundary behavior
++/// is covered.
+ fn vex_addr32_form_is_audited(operation: &Operation) -> bool {
+     matches!(
+         operation,
+-        Operation::VexLogicPermute { .. }
++        Operation::VexFpArith { .. }
++            | Operation::VexFpMisc { .. }
++            | Operation::Fma { .. }
++            | Operation::Fma4 { .. }
++            | Operation::VexLogicPermute { .. }
++            | Operation::VexSse3Duplicate { .. }
++            | Operation::VexSsse3Int { .. }
++            | Operation::VexSse41Binary { .. }
++            | Operation::VexAvx2 { .. }
+             | Operation::Vpdpbusd { .. }
+             | Operation::Vpdpbusds { .. }
+             | Operation::Vpdpwssd { .. }
+             | Operation::Vpdpwssds { .. }
+             | Operation::Sse2Maskmov { .. }
+             | Operation::VexGather { .. }
++            | Operation::VexSse2Int { .. }
++            | Operation::VexShiftImm {
++                source: Sse3Source::Register(_),
++                ..
++            }
++            | Operation::VexMove128 { .. }
++            | Operation::VexMoveScalar { .. }
++            | Operation::VexMoveScalarStore { .. }
++            | Operation::VexMovePartial { .. }
++            | Operation::VexMovePartialStore { .. }
++            | Operation::VexMoveReg { .. }
++            | Operation::VexZeroUpper { .. }
++            | Operation::VexCvtFromInt { .. }
++            | Operation::VexCvtToInt { .. }
++            | Operation::VexSse42String { .. }
++            | Operation::VexSse41Reduce { .. }
++            | Operation::VexSse41Widen { .. }
++            | Operation::VexCross { .. }
++            | Operation::VexPinsrd { .. }
++            | Operation::VexPextrd { .. }
++            | Operation::VexInsertElement { .. }
++            | Operation::VexExtractElement { .. }
++            | Operation::VexInsertps { .. }
++            | Operation::VexExtractps { .. }
+     )
+ }
+ 
+@@ -20108,14 +20173,26 @@
+     match decoded {
+         Ok(mut instruction) => {
+             // Only forms with a memory operand (and LEA/NOP, which have an address but no access)
+-            // take the override: a prefix on a register-only form stays the profile decoder's.
++            // take the override. In Long64 an FS/GS prefix on an explicit VEX register-only form
++            // is ignored, as it has no memory operand to affect.
++            let mut has_memory = false;
++            instruction
++                .operation
++                .for_each_modrm_memory_operand(&mut |_| has_memory = true);
++            let register_only_vex = instruction.vex.is_some() && !has_memory;
++            // VEX MASKMOVDQU has an implicit RDI/EDI memory operand. Its operation variant is
++            // shared with legacy MASKMOVDQU, so admit that variant here only when VEX was decoded.
++            let legacy_maskmov = instruction.vex.is_none()
++                && matches!(instruction.operation, Operation::Sse2Maskmov { .. });
++            let segment_applied = !legacy_maskmov && instruction.operation.apply_segment(segment);
+             if instruction.prefixes.segment.is_some()
+-                || !instruction.operation.apply_segment(segment)
++                || (!segment_applied && !register_only_vex)
+                 || (instruction.operation.segment_operand().is_none()
+                     && !matches!(
+                         instruction.operation,
+                         Operation::Lea { .. } | Operation::NopModrm
+-                    ))
++                    )
++                    && !register_only_vex)
+             {
+                 return None;
+             }
+@@ -21525,6 +21602,53 @@
+             | Operation::MovssLoadMemory { source, .. }
+             | Operation::LdmxcsrMemory { source } => visit(source),
+             Operation::Stmxcsr(memory) => visit(memory),
++            // AVX/AVX2 and AVX-VNNI memory forms use the ordinary memory helpers in the
++            // general step, which add the stamped FS/GS base after address-size truncation.
++            // Gather has a separately audited path below; broadcast forms use the ordinary source path.
++            Operation::VexFpArith { source, .. }
++            | Operation::VexFpMisc { source, .. }
++            | Operation::Vpdpbusd { source, .. }
++            | Operation::Vpdpbusds { source, .. }
++            | Operation::Vpdpwssd { source, .. }
++            | Operation::Vpdpwssds { source, .. }
++            | Operation::VexLogicPermute { source, .. }
++            | Operation::VexSse3Duplicate { source, .. }
++            | Operation::VexSse2Int { source, .. }
++            | Operation::VexSsse3Int { source, .. }
++            | Operation::VexSse41Binary { source, .. }
++            | Operation::VexSse42String { source, .. }
++            | Operation::VexSse41Reduce { source, .. }
++            | Operation::VexSse41Widen { source, .. }
++            | Operation::VexAvx2 { source, .. }
++            | Operation::VexShiftImm { source, .. }
++            | Operation::VexMoveScalar { source, .. }
++            | Operation::VexMovePartial { source, .. }
++            | Operation::VexCvtFromInt { source, .. }
++            | Operation::VexCvtToInt { source, .. }
++            | Operation::VexCross { source, .. } => {
++                if let Sse3Source::Memory(memory) = source {
++                    visit(memory);
++                }
++            }
++            // The decoder separately keeps legacy MASKMOVDQU out of segment fallback.
++            Operation::Sse2Maskmov { memory, .. } => visit(memory),
++            Operation::VexPinsrd { source, .. }
++            | Operation::VexInsertElement { source, .. }
++            | Operation::VexInsertps { source, .. } => {
++                if let Sse41Operand::Memory(memory) = source {
++                    visit(memory);
++                }
++            }
++            Operation::VexPextrd { destination, .. }
++            | Operation::VexExtractElement { destination, .. }
++            | Operation::VexExtractps { destination, .. } => {
++                if let Sse41Operand::Memory(memory) = destination {
++                    visit(memory);
++                }
++            }
++            Operation::VexMove128 { mem, .. }
++            | Operation::VexMoveScalarStore { mem, .. }
++            | Operation::VexMovePartialStore { mem, .. } => visit(mem),
+             Operation::VexGather { memory, .. } => visit(memory),
+             // S7-32 W4: the 512-byte area (`size` is not its width; the executor checks the range).
+             // The exact kernel forms too: without the override they are those operations, and the
+@@ -21536,7 +21660,9 @@
+             | Operation::Fxsave64R12(area)
+             | Operation::Fxrstor64RbxDisp8(area)
+             | Operation::Fxrstor64RipRelative(area)
+-            | Operation::Fxrstor64Rdi(area) => visit(area),
++            | Operation::Fxrstor64Rdi(area)
++            | Operation::Xsave { area, .. }
++            | Operation::Xrstor { area, .. } => visit(area),
+             // Phase 2b: the x87 memory forms of the FP member, which adds the segment through
+             // `access_range_address_48`.
+             // A register form takes no segment override (as in 64-bit mode and the profile decoder).
+@@ -43027,6 +43153,51 @@
+     }
+ 
+     #[test]
++    fn compat32_default_precomputed_ranges_keep_ebp_esp_segment_selection() {
++        use crate::state::DataSegmentDescriptorCache;
++
++        let mut state = LongModeState::default();
++        state.ds_selector = 0x23;
++        state.ds_cache = Some(DataSegmentDescriptorCache {
++            base: 0x1000,
++            limit: 0xffff,
++            access: 0xf2,
++            flags: 4,
++        });
++        state.ss_selector = Some(0x2b);
++        state.ss_cache = Some(DataSegmentDescriptorCache {
++            base: 0x2000,
++            limit: 0xffff,
++            access: 0xf2,
++            flags: 4,
++        });
++
++        for (register, expected) in [
++            (Register::Rax, 0x1030),
++            (Register::Rbp, 0x2030),
++            (Register::Rsp, 0x2030),
++        ] {
++            let operand = MemoryOperand {
++                base: AddressBase::Register(register),
++                index: None,
++                scale: 1,
++                displacement: 0x20,
++                address_size: OperandSize::Dword,
++                size: OperandSize::Dword,
++                segment: MemorySegment::Compat32Default,
++            };
++            state.gpr[register as usize] = 0x10;
++            let offset = operand.effective_address(&state, 0);
++            assert_eq!(offset, 0x30);
++            assert_eq!(
++                operand.access_range_address_48_at_offset(&state, offset, 4),
++                Ok(expected),
++                "{register:?}"
++            );
++        }
++    }
++
++    #[test]
+     fn canonical48_checks_select_ss_only_for_rsp_rbp_bases() {
+         let mut state = LongModeState {
+             cr3: None,
+@@ -46671,7 +46842,7 @@
+                 ..
+             }
+         ));
+-        // VEX.vvvv is reserved: any value other than 1111b is Unsupported with opcode 0xE6.
++        // VEX.vvvv is reserved: any value other than 1111b is #UD with opcode 0xE6.
+         for bytes in [
+             &[0xc5, 0xf1, 0xe6, 0xe9][..], // VCVTTPD2DQ with vvvv = 1110b
+             &[0xc5, 0xf2, 0xe6, 0xe9],     // VCVTDQ2PD with vvvv = 1110b
+@@ -46679,7 +46850,7 @@
+         ] {
+             assert_eq!(
+                 Memory::new(bytes).decode(),
+-                Err(DecodeError::Unsupported {
++                Err(DecodeError::Invalid {
+                     opcode: Opcode {
+                         map: OpcodeMap::Escape0f,
+                         byte: 0xe6,
+@@ -46692,7 +46863,7 @@
+         // 0F E6 without a mandatory prefix is still refused at the opcode.
+         assert_eq!(
+             Memory::new(&[0xc5, 0xf8, 0xe6, 0xe9]).decode(),
+-            Err(DecodeError::Unsupported {
++            Err(DecodeError::Invalid {
+                 opcode: Opcode {
+                     map: OpcodeMap::Escape0f,
+                     byte: 0xe6,
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -51336,9 +51336,15 @@
+         | Operation::Fma4 { .. } => state.sse.is_some(),
+         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
+             // The FP member supplies the state from its cell; the bare step
+-            // needs it resident. (XGETBV/XSETBV below need neither: they
+-            // touch only XCR0, which the state always carries.)
+-            (state.sse.is_some() && state.x87.is_some()) || fp_cpl0.is_some()
++            // needs it resident when a profile owns its state. The bare path
++            // defers component-specific admission to `step_xsave_family`.
++            (state.sse.is_some() && state.x87.is_some())
++                || fp_cpl0.is_some()
++                || (control_policy.is_none()
++                    && cr0_profile.is_none()
++                    && cr4_profile.is_none()
++                    && mov_cr3_profile.is_none()
++                    && cpu_owned_cr3.is_none())
+         }
+         Operation::Xgetbv | Operation::Xsetbv => true,
+         Operation::FarJump(_) => {
+@@ -72103,7 +72109,8 @@
+ /// GuestMemory model uses a full-span read as a page-walk probe for masked stores, followed by one merged 16-byte write
+ /// for nonzero masks; for a zero VEX mask it performs the probe but no data write. This keeps the model's chosen
+ /// all-byte fault behavior without claiming architectural fault suppression or physical non-temporal/WC behavior.
+-/// VEX segment overrides remain unsupported by the VEX prefix parser. No flag, MXCSR or XMM register changes.
++/// The VEX form's implicit memory operand carries FS/GS through the segment-override fallback;
++/// legacy MASKMOVDQU keeps its prior prefix behavior. No flag, MXCSR or XMM register changes.
+ fn step_sse2_maskmov(
+     state: &mut LongModeState,
+     memory: &mut impl GuestMemory,
+@@ -73995,11 +74002,6 @@
+             _
+         )
+     ) && wide;
+-    let wide_round = wide
+-        && matches!(
+-            form,
+-            FpForm::Misc(SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd, _)
+-        );
+     let lane_count = if wide && shape.is_packed() && !asym_convert {
+         2
+     } else {
+@@ -74015,23 +74017,7 @@
+             }
+         }
+         Sse3Source::Memory(operand) => {
+-            if wide_round {
+-                match read_sse_fp_memory_wide(
+-                    state,
+-                    memory,
+-                    context,
+-                    operand,
+-                    (32, false),
+-                    next_rip,
+-                ) {
+-                    Ok(bytes) => {
+-                        raw_lanes.push(bytes[..16].try_into().unwrap());
+-                        raw_lanes.push(bytes[16..].try_into().unwrap());
+-                    }
+-                    Err(done) => return done,
+-                }
+-            }
+-            if asym_convert
++            let narrow_asym_source = asym_convert
+                 && matches!(
+                     form,
+                     FpForm::Misc(
+@@ -74040,9 +74026,10 @@
+                             | SseFpMiscKind::Cvtpd2ps,
+                         _
+                     )
+-                )
+-            {
+-                // One 32-byte read (the narrowing source is a full YMM operand).
++                );
++            if lane_count == 2 || narrow_asym_source {
++                // One continuous read/preflight for a full YMM source. Narrowing
++                // conversions read 32 bytes despite their 128-bit result.
+                 match read_sse_fp_memory_wide(
+                     state,
+                     memory,
+@@ -74059,7 +74046,7 @@
+                 }
+             }
+             for lane in 0..lane_count {
+-                if (asym_convert || wide_round) && raw_lanes.len() > lane {
++                if raw_lanes.len() > lane {
+                     continue;
+                 }
+                 let access = if asym_convert {
+@@ -74084,11 +74071,7 @@
+                         FpForm::Arith(_) => (shape.memory_bytes(), false),
+                     }
+                 };
+-                let mut op = operand;
+-                if lane == 1 {
+-                    op.displacement = op.displacement.wrapping_add(16);
+-                }
+-                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
++                match read_sse_fp_memory(state, memory, context, operand, access, next_rip) {
+                     Ok(raw) => raw_lanes.push(raw),
+                     Err(done) => return done,
+                 }
+@@ -74204,6 +74187,32 @@
+         state.rip = next_rip;
+         return Ok(StepOutcome::Advanced);
+     }
++    if wide && matches!(form, FpForm::Misc(SseFpMiscKind::Dpps, _)) {
++        let immediate = match form {
++            FpForm::Misc(_, immediate) => immediate,
++            _ => unreachable!(),
++        };
++        let (low, high, flags, faulted) = crate::sse_fp::dot_product_ymm(
++            [first_low, first_high],
++            [raw_lanes[0], raw_lanes[1]],
++            immediate,
++            mxcsr,
++        );
++        if faulted {
++            let Some(cr4) = state.cr4 else {
++                return Ok(StepOutcome::Unsupported { opcode });
++            };
++            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags;
++            return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
++        }
++        let sse = state.sse.as_mut().expect("checked above");
++        sse.mxcsr = mxcsr | flags;
++        let d = usize::from(destination);
++        sse.xmm[d] = low;
++        sse.ymm_hi[d] = high;
++        state.rip = next_rip;
++        return Ok(StepOutcome::Advanced);
++    }
+     let mut flags_acc = 0u32;
+     let mut fault_acc = false;
+     let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+@@ -74234,7 +74243,10 @@
+         // post-computation flags that lose to an unmasked pre exception; do
+         // not re-aggregate across stages and erase masked OE/UE/PE from an
+         // earlier multiply when a later add raises IE.
+-        let flags = if matches!(form, FpForm::Misc(SseFpMiscKind::Dppd, _)) {
++        let flags = if matches!(
++            form,
++            FpForm::Misc(SseFpMiscKind::Dppd | SseFpMiscKind::Dpps, _)
++        ) {
+             flags_acc
+         } else {
+             vex_exception_flags(flags_acc, mxcsr)
+@@ -74333,13 +74345,30 @@
+             }
+         }
+         Sse3Source::Memory(operand) => {
+-            for lane in 0..lane_count {
+-                let access = (shape.memory_bytes(), false);
+-                let mut op = operand;
+-                if lane == 1 {
+-                    op.displacement = op.displacement.wrapping_add(16);
++            if wide {
++                match read_sse_fp_memory_wide(
++                    state,
++                    memory,
++                    context,
++                    operand,
++                    (32, false),
++                    next_rip,
++                ) {
++                    Ok(bytes) => {
++                        raw_lanes.push(bytes[..16].try_into().unwrap());
++                        raw_lanes.push(bytes[16..].try_into().unwrap());
++                    }
++                    Err(done) => return done,
+                 }
+-                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
++            } else {
++                match read_sse_fp_memory(
++                    state,
++                    memory,
++                    context,
++                    operand,
++                    (shape.memory_bytes(), false),
++                    next_rip,
++                ) {
+                     Ok(raw) => raw_lanes.push(raw),
+                     Err(done) => return done,
+                 }
+@@ -76271,15 +76300,21 @@
+             }
+         }
+         Sse3Source::Memory(operand) => {
++            let bytes = if is_shift { 16 } else { lane_count * 16 };
++            let raw = match read_sse_fp_memory_wide(
++                state,
++                memory,
++                context,
++                operand,
++                (bytes as u64, false),
++                next_rip,
++            ) {
++                Ok(raw) => raw,
++                Err(done) => return done,
++            };
+             for lane in 0..src_lanes {
+-                let mut op = operand;
+-                if lane == 1 {
+-                    op.displacement = op.displacement.wrapping_add(16);
+-                }
+-                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
+-                    Ok(raw) => raw_lanes.push(raw),
+-                    Err(done) => return done,
+-                }
++                let offset = if is_shift { 0 } else { lane * 16 };
++                raw_lanes.push(raw[offset..offset + 16].try_into().unwrap());
+             }
+         }
+     }
+@@ -77574,21 +77609,27 @@
+     }
+     let mut loaded = [0u8; 32];
+ 
++    // Resolve the effective offset once, including address-size truncation.
++    // Each active element then advances that linear start in 64-bit space;
++    // truncating again per lane would incorrectly wrap the upper YMM lanes
++    // from 4 GiB back to zero when the initial addr32 offset is near 4 GiB.
++    let mut first_offset = None;
++
+     for lane in 0..lane_count {
+         let lane_start = lane * element_bytes;
+         if mask[lane_start + element_bytes - 1] & 0x80 == 0 {
+             continue;
+         }
+-        // Add the lane displacement to the decoded addressing expression and
+-        // validate only this active element through the common range checker.
+-        let mut lane_operand = operand;
+-        lane_operand.displacement = lane_operand.displacement.wrapping_add(lane_start as i64);
+-        lane_operand.size = if element_bytes == 4 {
+-            crate::OperandSize::Dword
+-        } else {
+-            crate::OperandSize::Qword
+-        };
+-        let address = match lane_operand.access_range_address_48(state, next_rip, element_bytes) {
++        // Validate only active elements through the common segment and
++        // canonical-range checker. The first offset already carries the one
++        // architectural address-size truncation for the complete operand.
++        let first_offset =
++            *first_offset.get_or_insert_with(|| operand.effective_address(state, next_rip));
++        let address = match operand.access_range_address_48_at_offset(
++            state,
++            first_offset.wrapping_add(lane_start as u64),
++            element_bytes,
++        ) {
+             Ok(address) => address,
+             Err(error) => return report_memory_error(error),
+         };
+@@ -80996,18 +81037,136 @@
+ /// S7-32 W4: the operands of an FXSAVE/FXRSTOR operation of the FP member: the memory operand of
+ /// the 512-byte area, its layout and whether it restores (`None` for any other operation). The
+ /// exact kernel forms of the profile decoder have the layout of their REX.W.
+-/// TURBO_AVX A5: XSAVE/XRSTOR/XGETBV. Image layout (this model): the 512-byte FXSAVE
+-/// image at the area base, then a 64-byte XSAVE header (XSTATE_BV at +512, XCOMP_BV at
+-/// +520 — written on XSAVE, read-but-ignored on XRSTOR except the MXCSR check in the
+-/// FXSAVE part), then 16 YMM-upper areas of 16 bytes at +576 + i*16 when XCR0.YMM (bit 2)
+-/// is set in the *current* XCR0 (state.xcr0, reset value 1 = x87 only). Gates in order:
+-/// CR4.OSXSAVE=0 → #UD; CR0.EM/TS via `sse_fp_gate` (#UD/#NM); address canonical +
+-/// 16-aligned (#GP(0)); XCR0 reserved bits (only bits 0,1,2 modeled) → #UD on XGETBV
+-/// index != 0 or CR4.OSXSAVE=0. XGETBV: ECX must be 0 (XCR0), result EDX:EAX = XCR0.
++/// XSAVE-family subset with the standard (non-compacted) x87, SSE and YMM layout.
++/// XSAVE/XRSTOR use the requested-feature mask in EDX:EAX intersected with XCR0;
++/// their 64-byte area alignment and OSXSAVE/TS gates are independent of legacy SSE.
+ fn xsave_area_bytes(state: &LongModeState) -> u64 {
+     // 512 (fxsave) + 64 (header) + (XCR0.YMM ? 16*16 : 0).
+     let xcr0 = state.xcr0.unwrap_or(1);
+     512 + 64 + if xcr0 & 0b100 != 0 { 256 } else { 0 }
++}
++
++/// Build the defined FXSAVE fields for XSAVE component stores without touching
++/// reserved bytes or making an intermediate guest-memory access.
++fn fxsave_encode_image(
++    x87: Option<&crate::state::X87State>,
++    sse: Option<&crate::state::SseState>,
++    layout: FxsaveLayout,
++) -> [u8; 512] {
++    let mut image = [0u8; 512];
++    if let Some(x87) = x87 {
++        image[0..2].copy_from_slice(&x87.control_word.to_le_bytes());
++        image[2..4].copy_from_slice(&x87.status_word.to_le_bytes());
++        let mut abridged = 0u8;
++        for physical in 0..8 {
++            if (x87.tag_word >> (physical * 2)) & 3 != 3 {
++                abridged |= 1 << physical;
++            }
++        }
++        image[4] = abridged;
++        image[6..8].copy_from_slice(&(x87.last_opcode & 0x07ff).to_le_bytes());
++        match layout {
++            FxsaveLayout::Long64 => {
++                image[8..16].copy_from_slice(&x87.instruction_pointer.to_le_bytes());
++                image[16..24].copy_from_slice(&x87.data_pointer.to_le_bytes());
++            }
++            FxsaveLayout::Plain => {
++                image[8..12].copy_from_slice(&(x87.instruction_pointer as u32).to_le_bytes());
++                image[12..14].copy_from_slice(
++                    &x87.instruction_selector
++                        .expect("plain FXSAVE selector state was prevalidated")
++                        .to_le_bytes(),
++                );
++                image[16..20].copy_from_slice(&(x87.data_pointer as u32).to_le_bytes());
++                image[20..22].copy_from_slice(
++                    &x87.data_selector
++                        .expect("plain FXSAVE selector state was prevalidated")
++                        .to_le_bytes(),
++                );
++            }
++        }
++        let top = usize::from(x87.top());
++        for logical in 0..8 {
++            image[32 + logical * 16..42 + logical * 16]
++                .copy_from_slice(&x87.registers[(top + logical) & 7]);
++        }
++    }
++    if let Some(sse) = sse {
++        image[24..28].copy_from_slice(&sse.mxcsr.to_le_bytes());
++        image[28..32].copy_from_slice(&crate::TARGET_FXSAVE_MXCSR_MASK.to_le_bytes());
++        for i in 0..16 {
++            image[160 + i * 16..176 + i * 16].copy_from_slice(&sse.xmm[i]);
++        }
++    }
++    image
++}
++
++fn fxsave_x87_environment_ranges(layout: FxsaveLayout) -> &'static [(usize, usize)] {
++    match layout {
++        FxsaveLayout::Long64 => &[(0, 5), (6, 16), (16, 24)],
++        FxsaveLayout::Plain => &[(0, 5), (6, 14), (16, 22)],
++    }
++}
++
++fn fxrstor_x87_component(
++    x87: &mut crate::state::X87State,
++    image: &[u8; 512],
++    layout: FxsaveLayout,
++) {
++    let mut stack = [[0u8; 10]; 8];
++    for (logical, slot) in stack.iter_mut().enumerate() {
++        slot.copy_from_slice(&image[32 + logical * 16..42 + logical * 16]);
++    }
++    fxrstor_apply_x87_fields(
++        x87,
++        image[..5].try_into().expect("fixed x87 environment field"),
++        image[6..16].try_into().expect("fixed x87 pointer field"),
++        image[16..24].try_into().expect("fixed x87 pointer field"),
++        &stack,
++    );
++    match layout {
++        FxsaveLayout::Long64 => {
++            x87.instruction_selector = Some(0);
++            x87.data_selector = Some(0);
++        }
++        FxsaveLayout::Plain => {
++            x87.instruction_pointer = u64::from(u32::from_le_bytes(
++                image[8..12].try_into().expect("fixed FIP field"),
++            ));
++            x87.instruction_selector = Some(u16::from_le_bytes([image[12], image[13]]));
++            x87.data_pointer = u64::from(u32::from_le_bytes(
++                image[16..20].try_into().expect("fixed FDP field"),
++            ));
++            x87.data_selector = Some(u16::from_le_bytes([image[20], image[21]]));
++        }
++    }
++}
++
++fn fxrstor_apply_x87_fields(
++    x87: &mut crate::state::X87State,
++    environment_0: &[u8; 5],
++    environment_1: &[u8; 10],
++    environment_2: &[u8; 8],
++    stack: &[[u8; 10]; 8],
++) {
++    x87.control_word = u16::from_le_bytes([environment_0[0], environment_0[1]]);
++    x87.status_word = u16::from_le_bytes([environment_0[2], environment_0[3]]);
++    let top = usize::from((x87.status_word >> 11) & 7);
++    for logical in 0..8 {
++        let physical = (top + logical) & 7;
++        let raw = stack[logical];
++        x87.registers[physical] = raw;
++        let tag = if environment_0[4] & (1 << physical) == 0 {
++            X87Tag::Empty
++        } else {
++            classify_fxsave_x87_value(&raw)
++        };
++        x87.set_tag(physical as u8, tag);
++    }
++    x87.last_opcode = u16::from_le_bytes([environment_1[0], environment_1[1]]) & 0x07ff;
++    x87.instruction_pointer =
++        u64::from_le_bytes(environment_1[2..10].try_into().expect("fixed FIP field"));
++    x87.data_pointer = u64::from_le_bytes(*environment_2);
+ }
+ 
+ fn step_xsave_family(
+@@ -81023,7 +81182,7 @@
+     let fault = |vector| {
+         Ok(StepOutcome::Fault(ArchitecturalFault {
+             vector,
+-            error_code: None,
++            error_code: (vector == 13).then_some(0),
+             linear_address: None,
+         }))
+     };
+@@ -81068,15 +81227,30 @@
+     if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+         return fault(6);
+     }
+-    if let Some(outcome) = sse_fp_gate(state) {
+-        return Ok(outcome);
++    const CR0_TS: u64 = 1 << 3;
++    if state.cr0.is_some_and(|cr0| cr0 & CR0_TS != 0) {
++        return fault(7);
+     }
+     let (area, layout, restore) = match operation {
+         Op::Xsave { area, layout } => (area, layout, false),
+         Op::Xrstor { area, layout } => (area, layout, true),
+         _ => unreachable!("step_xsave_family takes Xsave/Xrstor/Xgetbv/Xsetbv"),
+     };
+-    let _ = opcode;
++    let xcr0 = state.xcr0.unwrap_or(1);
++    let requested = (state.gpr[Register::Rax as usize] & 0xffff_ffff)
++        | ((state.gpr[Register::Rdx as usize] & 0xffff_ffff) << 32);
++    let rfbm = xcr0 & requested;
++    if (rfbm & 1 != 0 && state.x87.is_none())
++        || (rfbm & 6 != 0 && state.sse.is_none())
++        || (!restore
++            && rfbm & 1 != 0
++            && layout == FxsaveLayout::Plain
++            && state.x87.as_ref().is_some_and(|x87| {
++                x87.instruction_selector.is_none() || x87.data_selector.is_none()
++            }))
++    {
++        return Ok(StepOutcome::Unsupported { opcode });
++    }
+     let bytes_total = xsave_area_bytes(state);
+     let address = match area.access_range_address_48(state, next_rip, bytes_total as usize) {
+         Ok(a) => a,
+@@ -81084,79 +81258,188 @@
+         Err(MemoryError::AddressOverflow { .. }) => return fault_general_protection(),
+         Err(e) => return Err(e),
+     };
+-    if address & 0xf != 0 {
++    if address & 0x3f != 0 {
+         return fault_general_protection();
+     }
+-    let xcr0 = state.xcr0.unwrap_or(1);
+     if restore {
+-        // Read the FXSAVE image (512B) + header (64B) + YMM areas, stage everything,
+-        // then restore via the FXSAVE machinery and overlay the YMM halves.
+-        let mut image = vec![0u8; bytes_total as usize];
+-        // Piece-wise: paged adapters cap single-access width below the
+-        // 832-byte image length.
+-        if let Err(e) = read_in_pieces(memory, context, address, &mut image) {
++        // Read the header and only the requested standard-format components. Stage
++        // all bytes before validating or mutating the architectural state.
++        let mut header = [0u8; 64];
++        if let Err(e) = read_in_pieces(memory, context, address + 512, &mut header) {
+             return report_memory_error(e);
+         }
+-        let fx_image: [u8; 512] = image[..512].try_into().unwrap();
+-        let (x87, sse) = (
+-            state
+-                .x87
++        let xstate_bv = u64::from_le_bytes(header[..8].try_into().unwrap());
++        let xcomp_bv = u64::from_le_bytes(header[8..16].try_into().unwrap());
++        if header[16..24].iter().any(|&byte| byte != 0) || xcomp_bv != 0 || xstate_bv & !xcr0 != 0 {
++            return fault_general_protection();
++        }
++        let mut image = [0u8; 512];
++        if rfbm & 1 != 0 && xstate_bv & 1 != 0 {
++            for &(start, end) in fxsave_x87_environment_ranges(layout) {
++                if let Err(e) = read_in_pieces(
++                    memory,
++                    context,
++                    address + start as u64,
++                    &mut image[start..end],
++                ) {
++                    return report_memory_error(e);
++                }
++            }
++            for slot in 0..8 {
++                if let Err(e) = read_in_pieces(
++                    memory,
++                    context,
++                    address + 32 + (slot * 16) as u64,
++                    &mut image[32 + slot * 16..42 + slot * 16],
++                ) {
++                    return report_memory_error(e);
++                }
++            }
++        }
++        if rfbm & 6 != 0 {
++            if let Err(e) = read_in_pieces(memory, context, address + 24, &mut image[24..32]) {
++                return report_memory_error(e);
++            }
++        }
++        if rfbm & 2 != 0 && xstate_bv & 2 != 0 {
++            if let Err(e) = read_in_pieces(memory, context, address + 160, &mut image[160..416]) {
++                return report_memory_error(e);
++            }
++        }
++        let mut ymm = [[0u8; 16]; 16];
++        if rfbm & 4 != 0 && xstate_bv & 4 != 0 {
++            for i in 0..16 {
++                if let Err(e) = read_in_pieces(
++                    memory,
++                    context,
++                    address + 576 + (i * 16) as u64,
++                    &mut ymm[i],
++                ) {
++                    return report_memory_error(e);
++                }
++            }
++        }
++        // Component state is decoded into copies first, so invalid MXCSR and all
++        // memory faults leave the original CPU state untouched.
++        let mut next_x87 = state.x87.clone();
++        let mut next_sse = state.sse.clone();
++        if rfbm & 1 != 0 {
++            let next_x87 = next_x87
+                 .as_mut()
+-                .expect("XSAVE x87 state was prevalidated"),
+-            state
+-                .sse
++                .expect("requested x87 state was prevalidated");
++            if xstate_bv & 1 == 0 {
++                next_x87.fninit();
++                next_x87.registers = [[0; 10]; 8];
++                next_x87.instruction_selector = Some(0);
++                next_x87.data_selector = Some(0);
++            } else {
++                fxrstor_x87_component(next_x87, &image, layout);
++            }
++        }
++        if rfbm & 2 != 0 {
++            let next_sse = next_sse
+                 .as_mut()
+-                .expect("XSAVE SSE state was prevalidated"),
+-        );
+-        restore_fxsave_image(x87, sse, &fx_image, layout)?;
+-        if xcr0 & 0b100 != 0 {
+-            for i in 0..16 {
+-                sse.ymm_hi[i].copy_from_slice(&image[576 + i * 16..576 + i * 16 + 16]);
++                .expect("requested SSE state was prevalidated");
++            if xstate_bv & 2 == 0 {
++                next_sse.xmm = [[0; 16]; 16];
++            } else {
++                for i in 0..16 {
++                    next_sse.xmm[i].copy_from_slice(&image[160 + i * 16..176 + i * 16]);
++                }
+             }
+         }
++        if rfbm & 6 != 0 {
++            let next_sse = next_sse
++                .as_mut()
++                .expect("requested SSE state was prevalidated");
++            let mxcsr = u32::from_le_bytes(image[24..28].try_into().unwrap());
++            if mxcsr & !crate::TARGET_FXSAVE_MXCSR_MASK != 0 {
++                return fault_general_protection();
++            }
++            next_sse.mxcsr = mxcsr;
++        }
++        if rfbm & 4 != 0 {
++            let next_sse = next_sse
++                .as_mut()
++                .expect("requested YMM state was prevalidated");
++            next_sse.ymm_hi = if xstate_bv & 4 != 0 {
++                ymm
++            } else {
++                [[0; 16]; 16]
++            };
++        }
++        if rfbm & 1 != 0 {
++            state.x87 = next_x87;
++        }
++        if rfbm & 6 != 0 {
++            state.sse = next_sse;
++        }
+     } else {
+-        // XSAVE: FXSAVE image via the shared store, then header, then YMM halves.
+-        let (x87, sse_ref) = (
+-            state
+-                .x87
+-                .as_ref()
+-                .expect("XSAVE x87 state was prevalidated"),
+-            state
++        let old_bv = {
++            let mut old = [0u8; 8];
++            if let Err(e) = read_in_pieces(memory, context, address + 512, &mut old) {
++                return report_memory_error(e);
++            }
++            u64::from_le_bytes(old)
++        };
++        let new_bv = (old_bv & !rfbm) | rfbm;
++        let bv = new_bv.to_le_bytes();
++        if let Err(e) = write_in_pieces(memory, context, address + 512, &bv) {
++            return report_memory_error(e);
++        }
++        if rfbm != 0 {
++            let x87 = state.x87.as_ref();
++            let sse = state.sse.as_ref();
++            // Use the common FXSAVE field encoder only when both legacy components
++            // are requested; isolated components are emitted by the same field layout.
++            let full = fxsave_encode_image(
++                if rfbm & 1 != 0 { x87 } else { None },
++                if rfbm & 6 != 0 { sse } else { None },
++                layout,
++            );
++            if rfbm & 1 != 0 {
++                for &(start, end) in fxsave_x87_environment_ranges(layout) {
++                    if let Err(e) =
++                        write_in_pieces(memory, context, address + start as u64, &full[start..end])
++                    {
++                        return report_memory_error(e);
++                    }
++                }
++                for slot in 0..8 {
++                    if let Err(e) = write_in_pieces(
++                        memory,
++                        context,
++                        address + 32 + (slot * 16) as u64,
++                        &full[32 + slot * 16..42 + slot * 16],
++                    ) {
++                        return report_memory_error(e);
++                    }
++                }
++            }
++            if rfbm & 6 != 0 {
++                if let Err(e) = write_in_pieces(memory, context, address + 24, &full[24..32]) {
++                    return report_memory_error(e);
++                }
++            }
++            if rfbm & 2 != 0 {
++                if let Err(e) = write_in_pieces(memory, context, address + 160, &full[160..416]) {
++                    return report_memory_error(e);
++                }
++            }
++        }
++        if rfbm & 4 != 0 {
++            let sse = state
+                 .sse
+                 .as_ref()
+-                .expect("XSAVE SSE state was prevalidated"),
+-        );
+-        // Architectural faults from the image stores are guest #PF outcomes,
+-        // not backend errors (the kernel's XSAVE fixup consumes them).
+-        if let Err(error) = fxsave(x87, sse_ref, memory, context, address, layout, true) {
+-            return report_memory_error(error);
+-        }
+-        let mut header = [0u8; 64];
+-        header[..8].copy_from_slice(&xcr0.to_le_bytes());
+-        // 8-byte pieces: the paged adapters accept at most 16-byte accesses and
+-        // the sweep harness 1/2/4/8/16 (a single 64-byte write would be refused).
+-        for chunk in header.chunks(8) {
+-            if let Err(error) = memory.write(address + 512, context, chunk) {
+-                return report_memory_error(error);
+-            }
+-            // NOTE: address advance handled below via offset tracking.
+-            break;
+-        }
+-        for (i, chunk) in header.chunks(8).enumerate().skip(1) {
+-            if let Err(error) = memory.write(address + 512 + (i * 8) as u64, context, chunk) {
+-                return report_memory_error(error);
+-            }
+-        }
+-        if xcr0 & 0b100 != 0 {
+-            let sse2 = state.sse.as_ref().expect("checked above");
++                .expect("requested YMM state was prevalidated");
+             for i in 0..16u64 {
+-                if let Err(error) = write_in_pieces(
++                if let Err(e) = write_in_pieces(
+                     memory,
+                     context,
+                     address + 576 + i * 16,
+-                    &sse2.ymm_hi[i as usize],
++                    &sse.ymm_hi[i as usize],
+                 ) {
+-                    return report_memory_error(error);
++                    return report_memory_error(e);
+                 }
+             }
+         }
+@@ -81577,56 +81860,7 @@
+         return Err(general_protection().into());
+     }
+ 
+-    let mut environment_0 = [0u8; 5];
+-    environment_0[0..2].copy_from_slice(&x87.control_word.to_le_bytes());
+-    environment_0[2..4].copy_from_slice(&x87.status_word.to_le_bytes());
+-    let mut abridged_tag = 0u8;
+-    for physical in 0..8 {
+-        if (x87.tag_word >> (physical * 2)) & 0b11 != 0b11 {
+-            abridged_tag |= 1 << physical;
+-        }
+-    }
+-    environment_0[4] = abridged_tag;
+-
+-    let mut environment_1 = [0u8; 10];
+-    environment_1[0..2].copy_from_slice(&(x87.last_opcode & 0x07ff).to_le_bytes());
+-    let mut environment_2 = [0u8; 8];
+-    match layout {
+-        FxsaveLayout::Plain => {
+-            environment_1[2..6].copy_from_slice(&(x87.instruction_pointer as u32).to_le_bytes());
+-            environment_1[6..8].copy_from_slice(
+-                &x87.instruction_selector
+-                    .expect("plain FXSAVE selector state was prevalidated")
+-                    .to_le_bytes(),
+-            );
+-            environment_2[0..4].copy_from_slice(&(x87.data_pointer as u32).to_le_bytes());
+-            environment_2[4..6].copy_from_slice(
+-                &x87.data_selector
+-                    .expect("plain FXSAVE selector state was prevalidated")
+-                    .to_le_bytes(),
+-            );
+-        }
+-        FxsaveLayout::Long64 => {
+-            environment_1[2..10].copy_from_slice(&x87.instruction_pointer.to_le_bytes());
+-            environment_2.copy_from_slice(&x87.data_pointer.to_le_bytes());
+-        }
+-    }
+-
+-    let mut mxcsr_fields = [0u8; 8];
+-    mxcsr_fields[0..4].copy_from_slice(&sse.mxcsr.to_le_bytes());
+-    mxcsr_fields[4..8].copy_from_slice(&crate::TARGET_FXSAVE_MXCSR_MASK.to_le_bytes());
+-
+-    // Precompute all source bytes before the first callback. This keeps CPU
+-    // state independent of backend progress and makes the callbacks write-only.
+-    let top = usize::from(x87.top());
+-    let mut x87_stack = [[0u8; 10]; 8];
+-    for (logical, slot) in x87_stack.iter_mut().enumerate() {
+-        *slot = x87.registers[(top + logical) & 7];
+-    }
+-    let mut xmm = [0u8; 16 * 16];
+-    for (register, bytes) in sse.xmm.iter().enumerate() {
+-        xmm[register * 16..(register + 1) * 16].copy_from_slice(bytes);
+-    }
++    let image = fxsave_encode_image(Some(x87), Some(sse), layout);
+ 
+     // These are exactly the 13 ascending field stores required by this local profile (each one
+     // `GuestMemory::write` call, or, with `narrow_stores`, a run of 8/4/2/1-byte calls over the same
+@@ -81638,22 +81872,25 @@
+             memory.write(at, context, bytes)
+         }
+     };
+-    store(address, &environment_0)?;
++    store(address, &image[..5])?;
+     match layout {
+         FxsaveLayout::Plain => {
+-            store(address + 6, &environment_1[..8])?;
+-            store(address + 16, &environment_2[..6])?;
++            store(address + 6, &image[6..14])?;
++            store(address + 16, &image[16..22])?;
+         }
+         FxsaveLayout::Long64 => {
+-            store(address + 6, &environment_1)?;
+-            store(address + 16, &environment_2)?;
+-        }
+-    }
+-    store(address + 24, &mxcsr_fields)?;
+-    for (logical, slot) in x87_stack.iter().enumerate() {
+-        store(address + 32 + (logical as u64) * 16, slot)?;
+-    }
+-    store(address + 160, &xmm)?;
++            store(address + 6, &image[6..16])?;
++            store(address + 16, &image[16..24])?;
++        }
++    }
++    store(address + 24, &image[24..32])?;
++    for logical in 0..8 {
++        store(
++            address + 32 + (logical as u64) * 16,
++            &image[32 + logical * 16..42 + logical * 16],
++        )?;
++    }
++    store(address + 160, &image[160..416])?;
+     Ok(())
+ }
+ 
+@@ -81761,25 +81998,7 @@
+     stack: &[[u8; 10]; 8],
+     xmm_image: &[u8; 256],
+ ) {
+-    x87.control_word = u16::from_le_bytes([environment_0[0], environment_0[1]]);
+-    x87.status_word = u16::from_le_bytes([environment_0[2], environment_0[3]]);
+-    let top = usize::from((x87.status_word >> 11) & 7);
+-    let abridged_tag = environment_0[4];
+-    for logical in 0..8 {
+-        let physical = (top + logical) & 7;
+-        let raw = stack[logical];
+-        x87.registers[physical] = raw;
+-        let tag = if abridged_tag & (1 << physical) == 0 {
+-            X87Tag::Empty
+-        } else {
+-            classify_fxsave_x87_value(&raw)
+-        };
+-        x87.set_tag(physical as u8, tag);
+-    }
+-    x87.last_opcode = u16::from_le_bytes([environment_1[0], environment_1[1]]) & 0x07ff;
+-    x87.instruction_pointer =
+-        u64::from_le_bytes(environment_1[2..10].try_into().expect("fixed FIP field"));
+-    x87.data_pointer = u64::from_le_bytes(*environment_2);
++    fxrstor_apply_x87_fields(x87, environment_0, environment_1, environment_2, stack);
+     sse.mxcsr = loaded_mxcsr;
+     for register in 0..16 {
+         sse.xmm[register].copy_from_slice(&xmm_image[register * 16..(register + 1) * 16]);
+@@ -195516,6 +195735,59 @@
+         }
+     }
+ 
++    #[test]
++    fn xsave_osxsave_and_ts_gates_precede_component_state_access() {
++        let context = AccessContext::default();
++        let mut memory = TraceMemory::new(None);
++        memory.code = vec![0x48, 0x0f, 0xae, 0x23];
++        let decoded = long_decode::decode(&mut memory, RIP, context).unwrap();
++        let mut state = fixture_state(0, 0, 0);
++        state.gpr[Register::Rbx as usize] = AREA;
++        state.gpr[Register::Rax as usize] = 7;
++        state.xcr0 = Some(7);
++        state.cr4 = Some(1 << 9); // OSXSAVE clear
++        let outcome = step_xsave_family(
++            &mut state,
++            &mut memory,
++            context,
++            decoded.operation,
++            0xae,
++            RIP + 4,
++        )
++        .unwrap();
++        assert!(matches!(
++            outcome,
++            StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
++        ));
++        assert_eq!(memory.reads, 0);
++        assert!(memory.writes.is_empty());
++
++        let mut memory = TraceMemory::new(None);
++        memory.code = vec![0x48, 0x0f, 0xae, 0x23];
++        let decoded = long_decode::decode(&mut memory, RIP, context).unwrap();
++        let mut state = fixture_state(0, 0, 0);
++        state.gpr[Register::Rbx as usize] = AREA;
++        state.gpr[Register::Rax as usize] = 7;
++        state.xcr0 = Some(7);
++        state.cr0 = Some(1 << 3); // TS
++        state.cr4 = Some((1 << 9) | (1 << 18));
++        let outcome = step_xsave_family(
++            &mut state,
++            &mut memory,
++            context,
++            decoded.operation,
++            0xae,
++            RIP + 4,
++        )
++        .unwrap();
++        assert!(matches!(
++            outcome,
++            StepOutcome::Fault(ArchitecturalFault { vector: 7, .. })
++        ));
++        assert_eq!(memory.reads, 0);
++        assert!(memory.writes.is_empty());
++    }
++
+     struct RestoreMemory {
+         image: [u8; 512],
+         code: Vec<u8>,
+--- a/crates/od-isa/src/sse_fp.rs
++++ b/crates/od-isa/src/sse_fp.rs
+@@ -1258,7 +1258,9 @@
+         | SseFpMiscKind::Roundpd
+         | SseFpMiscKind::Roundss
+         | SseFpMiscKind::Roundsd => return round(shape, destination, source, immediate, mxcsr),
+-        SseFpMiscKind::Dppd => return dot_product(shape, destination, source, immediate, mxcsr),
++        SseFpMiscKind::Dpps | SseFpMiscKind::Dppd => {
++            return dot_product(shape, destination, source, immediate, mxcsr);
++        }
+         SseFpMiscKind::Cvtps2pd
+         | SseFpMiscKind::Cvtpd2ps
+         | SseFpMiscKind::Cvtss2sd
+@@ -1333,6 +1335,7 @@
+             | SseFpMiscKind::Roundpd
+             | SseFpMiscKind::Roundss
+             | SseFpMiscKind::Roundsd
++            | SseFpMiscKind::Dpps
+             | SseFpMiscKind::Dppd
+             | SseFpMiscKind::Rcp
+             | SseFpMiscKind::Rsqrt => unreachable!("handled above"),
+@@ -1920,6 +1923,49 @@
+ /// and the sum is broadcast to the elements selected by imm8[3:0] (DPPD: imm8[1:0]), the others become +0.0.
+ /// Every multiply and add is one IEEE operation of the general core under the MXCSR (rounding, DAZ, FTZ,
+ /// masks).
++fn fp_dot_stage<const N: usize>(
++    operations: &[Option<(SseFpArithKind, u64, u64)>; N],
++    double: bool,
++    mxcsr: u32,
++    sign: u64,
++    flags: &mut u32,
++    fault: &mut bool,
++) -> [u64; N] {
++    let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
++    let mut out = [0; N];
++    if *fault {
++        return out;
++    }
++    let mut lanes = [None; N];
++    let mut pre = 0;
++    for (slot, operation) in lanes.iter_mut().zip(operations) {
++        if let Some((kind, lhs, rhs)) = *operation {
++            let lane = if double {
++                arith_lane64(kind, lhs, rhs, mxcsr)
++            } else {
++                arith_lane32(kind, lhs as u32, rhs as u32, mxcsr)
++            };
++            pre |= lane.pre;
++            *slot = Some(lane);
++        }
++    }
++    *flags |= pre;
++    if pre & !masks != 0 {
++        *fault = true;
++        return out;
++    }
++    for (index, lane) in lanes.iter().enumerate() {
++        if let Some(lane) = lane {
++            let settled = settle(lane, masks, mxcsr, sign);
++            *flags |= settled.flags;
++            *fault |= settled.fault;
++            out[index] = settled.bits;
++        }
++    }
++    *fault |= *flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
++    out
++}
++
+ pub(crate) fn dot_product(
+     shape: SseFpShape,
+     destination: [u8; 16],
+@@ -1932,45 +1978,14 @@
+     let double = shape.is_double();
+     let width = if double { 8 } else { 4 };
+     let count = 16 / width;
+-    let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
+     let sign = if double { 1u64 << 63 } else { 1 << 31 };
+     let (mut flags, mut fault) = (0, false);
+     // One stage of the datapath: the operations of a stage are independent. The pre-computation exceptions of
+     // all of them are gathered first and, unmasked, stop the instruction with only those flags; then the
+     // masked or unmasked responses of all of them (an unmasked overflow, underflow or precision exception
+     // stops the instruction before the next stage, which then reports nothing). Confirmed against hardware.
+-    let mut stage = |operations: &[Option<(SseFpArithKind, u64, u64)>]| -> [u64; 4] {
+-        let mut out = [0u64; 4];
+-        if fault {
+-            return out;
+-        }
+-        let mut lanes = [None; 4];
+-        let mut pre = 0;
+-        for (slot, operation) in lanes.iter_mut().zip(operations) {
+-            if let Some((kind, lhs, rhs)) = *operation {
+-                let lane = if double {
+-                    arith_lane64(kind, lhs, rhs, mxcsr)
+-                } else {
+-                    arith_lane32(kind, lhs as u32, rhs as u32, mxcsr)
+-                };
+-                pre |= lane.pre;
+-                *slot = Some(lane);
+-            }
+-        }
+-        flags |= pre;
+-        if pre & !masks != 0 {
+-            fault = true;
+-            return out;
+-        }
+-        for (index, lane) in lanes.iter().enumerate() {
+-            let Some(lane) = lane else { continue };
+-            let settled = settle(lane, masks, mxcsr, sign);
+-            flags |= settled.flags;
+-            fault |= settled.fault;
+-            out[index] = settled.bits;
+-        }
+-        fault |= flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
+-        out
++    let mut stage = |operations: &[Option<(SseFpArithKind, u64, u64)>; 4]| -> [u64; 4] {
++        fp_dot_stage(operations, double, mxcsr, sign, &mut flags, &mut fault)
+     };
+     let element = |vector: &[u8; 16], index: usize| {
+         let mut raw = [0u8; 8];
+@@ -1998,16 +2013,22 @@
+         let sums = stage(&[
+             Some((add, products[0], products[1])),
+             Some((add, products[1], products[0])),
++            None,
++            None,
+         ]);
+         (sums[0], sums[1])
+     } else {
+         let pairs = stage(&[
+             Some((add, products[1], products[0])),
+             Some((add, products[3], products[2])),
++            None,
++            None,
+         ]);
+         let sums = stage(&[
+             Some((add, pairs[0], pairs[1])),
+             Some((add, pairs[1], pairs[0])),
++            None,
++            None,
+         ]);
+         (sums[0], sums[1])
+     };
+@@ -2030,10 +2051,96 @@
+     }
+ }
+ 
++/// VDPPS ymm: both 128-bit dot products share each exception-priority stage.
++/// Products in both halves are settled before either half's pairwise sums run.
++pub(crate) fn dot_product_ymm(
++    destination: [[u8; 16]; 2],
++    source: [[u8; 16]; 2],
++    imm8: u8,
++    mxcsr: u32,
++) -> ([u8; 16], [u8; 16], u32, bool) {
++    debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
++    let sign = 1u64 << 31;
++    let mut flags = 0;
++    let mut fault = false;
++    let element = |vector: &[u8; 16], index: usize| {
++        u32::from_le_bytes(vector[index * 4..index * 4 + 4].try_into().unwrap()) as u64
++    };
++    let mut products = [None; 8];
++    for half in 0..2 {
++        for i in 0..4 {
++            if imm8 >> (4 + i) & 1 != 0 {
++                products[half * 4 + i] = Some((
++                    SseFpArithKind::Mul,
++                    element(&destination[half], i),
++                    element(&source[half], i),
++                ));
++            }
++        }
++    }
++    let products = fp_dot_stage(&products, false, mxcsr, sign, &mut flags, &mut fault);
++    let mut pair_ops = [None; 4];
++    for half in 0..2 {
++        let base = half * 4;
++        pair_ops[half * 2] = Some((SseFpArithKind::Add, products[base + 1], products[base]));
++        pair_ops[half * 2 + 1] =
++            Some((SseFpArithKind::Add, products[base + 3], products[base + 2]));
++    }
++    let pairs = fp_dot_stage(&pair_ops, false, mxcsr, sign, &mut flags, &mut fault);
++    let sums = fp_dot_stage(
++        &[
++            Some((SseFpArithKind::Add, pairs[0], pairs[1])),
++            Some((SseFpArithKind::Add, pairs[1], pairs[0])),
++            Some((SseFpArithKind::Add, pairs[2], pairs[3])),
++            Some((SseFpArithKind::Add, pairs[3], pairs[2])),
++        ],
++        false,
++        mxcsr,
++        sign,
++        &mut flags,
++        &mut fault,
++    );
++    let mut result = [[0u8; 16]; 2];
++    for half in 0..2 {
++        for i in 0..4 {
++            if imm8 >> i & 1 != 0 {
++                result[half][i * 4..i * 4 + 4]
++                    .copy_from_slice(&sums[half * 2 + i / 2].to_le_bytes()[..4]);
++            }
++        }
++    }
++    if fault {
++        result = destination;
++    }
++    (result[0], result[1], flags, fault)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::binary_float::{Binary32, BinaryClass, RationalRoundingMode};
++
++    #[test]
++    fn vdpps_ymm_prioritizes_high_half_pre_exception_over_low_half_product_post_exception() {
++        let pack = |values: [f32; 4]| {
++            let mut bytes = [0; 16];
++            for (i, value) in values.into_iter().enumerate() {
++                bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
++            }
++            bytes
++        };
++        let destination = [
++            pack([3.0e38, 0.0, 0.0, 0.0]),
++            pack([f32::from_bits(0x7f80_0001), 0.0, 0.0, 0.0]),
++        ];
++        let source = [pack([2.0, 0.0, 0.0, 0.0]), pack([1.0, 0.0, 0.0, 0.0])];
++        let mxcsr = 0x1f80 & !((1 << 7) | (1 << 10));
++        let (low, high, flags, fault) = dot_product_ymm(destination, source, 0x11, mxcsr);
++        assert!(fault);
++        assert_eq!(flags, MXCSR_IE);
++        assert_eq!(low, destination[0]);
++        assert_eq!(high, destination[1]);
++    }
+ 
+     #[test]
+     fn f16c_rounding_and_subnormal_inputs() {
+--- a/crates/od-isa/src/long_mode_entry.rs
++++ b/crates/od-isa/src/long_mode_entry.rs
+@@ -47,7 +47,7 @@
+     /// `preserved` is the state the processor kept over INIT (an application processor:
+     /// `LongModeState::default()` or what the board carried). Only the values INIT leaves alone are
+     /// taken from it: `syscall` (STAR/LSTAR/FMASK; its `efer` is replaced by [`ProtectedCpu::efer`]),
+-    /// `kernel_gs_base`, `x87` and `sse`. Everything else is built from `self` or is the
++    /// `kernel_gs_base`, `xcr0`, `x87` and `sse`. Everything else is built from `self` or is the
+     /// [`LongModeState::default`] value, so a stale register of `preserved` never leaks.
+     ///
+     /// `EFER` has no field in [`LongModeState`]: the caller keeps `self.efer`.
+@@ -116,7 +116,7 @@
+             cr0: Some(u64::from(self.cr0)),
+             cr2: Some(0),
+             cr3: Some(u64::from(self.cr3)),
+-            xcr0: None,
++            xcr0: preserved.xcr0,
+             cr4: Some(u64::from(self.cr4)),
+             syscall: preserved.syscall.map(|mut s| {
+                 s.efer = self.efer;
+@@ -257,7 +257,7 @@
+             cr0: Some(0xBAD),
+             cr2: Some(0xBAD),
+             cr3: Some(0xBAD),
+-            xcr0: None,
++            xcr0: Some(7),
+             cr4: Some(0xBAD),
+             syscall: Some(SyscallState {
+                 efer: 0xBAD0_0000,
+@@ -323,6 +323,7 @@
+         );
+         assert_eq!(state.rip, 0xFFFF_FFFF_8139_C090);
+         assert_eq!(state.rflags, 0x46);
++        assert_eq!(state.xcr0, Some(7));
+         assert_eq!(
+             (state.cr0, state.cr2, state.cr3, state.cr4),
+             (Some(0x8005_0033), Some(0), Some(0x4000), Some(0xA0))
+@@ -440,10 +441,12 @@
+         // Nothing else of `preserved` leaks.
+         let default = LongModeState::default();
+         let state_default = at_target().into_long_mode(&default).unwrap();
++        assert_eq!(state_default.xcr0, None);
+         assert_eq!(
+             LongModeState {
+                 syscall: None,
+                 kernel_gs_base: None,
++                xcr0: None,
+                 x87: None,
+                 sse: None,
+                 ..state
+@@ -452,6 +455,73 @@
+         );
+         assert_eq!(state_default.syscall, None);
+         assert_eq!(state_default.kernel_gs_base, None);
++    }
++
++    #[test]
++    fn converted_xcr0_controls_xgetbv_xsetbv_and_vex_admission() {
++        use crate::execute::StepOutcome;
++
++        let mut cpu = at_target();
++        cpu.cr4 |= 1 << 18; // CR4.OSXSAVE
++        let converted = cpu
++            .into_long_mode(&LongModeState {
++                xcr0: Some(1),
++                ..preserved()
++            })
++            .unwrap();
++        let mut state = LongModeState {
++            rip: TARGET,
++            xcr0: converted.xcr0,
++            sse: converted.sse,
++            ..LongModeState::default()
++        };
++        state.gpr[1] = 0; // XCR index 0
++        let mut memory = Code {
++            base: TARGET,
++            bytes: [
++                0x0f, 0x01, 0xd0, // XGETBV
++                0xc5, 0xf8, 0x57, 0xc0, // VXORPS xmm0, xmm0, xmm0
++                0x0f, 0x01, 0xd1, // XSETBV
++                0xc5, 0xf8, 0x57, 0xc0, // VXORPS xmm0, xmm0, xmm0
++            ]
++            .into_iter()
++            .chain([0x90; 24])
++            .collect(),
++        };
++        let context = AccessContext::default();
++        let ring0 = AccessContext {
++            privilege: PrivilegeLevel::Ring0,
++            ..AccessContext::default()
++        };
++
++        assert_eq!(
++            crate::execute::step(&mut state, &mut memory, ring0).unwrap(),
++            StepOutcome::Advanced
++        );
++        assert_eq!(state.gpr[0], 1, "XGETBV exposes the reset XCR0 value");
++        assert_eq!(state.gpr[2], 0);
++        let before_ud = state.clone();
++        let StepOutcome::Fault(fault) =
++            crate::execute::step(&mut state, &mut memory, context).unwrap()
++        else {
++            panic!("VEX without XCR0.SSE|YMM must raise #UD");
++        };
++        assert_eq!(fault.vector, 6);
++        assert_eq!(state, before_ud, "#UD must leave the instruction state unchanged");
++        assert_eq!(state.rip, TARGET + 3, "the VEX #UD leaves RIP at the fault");
++
++        state.rip = TARGET + 7;
++        state.gpr[0] = 7;
++        assert_eq!(
++            crate::execute::step(&mut state, &mut memory, ring0).unwrap(),
++            StepOutcome::Advanced
++        );
++        assert_eq!(state.xcr0, Some(7));
++        assert_eq!(
++            crate::execute::step(&mut state, &mut memory, context).unwrap(),
++            StepOutcome::Advanced
++        );
++        assert_eq!(state.rip, TARGET + 14);
+     }
+ 
+     #[test]
+--- a/crates/od-isa/src/state.rs
++++ b/crates/od-isa/src/state.rs
+@@ -282,9 +282,9 @@
+     pub cr0: Option<u64>,
+     /// Optional CR4 value carried only by the bounded S2-25b FP-init profile.
+     pub cr4: Option<u64>,
+-    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=YMM/opmask
+-    /// state for AVX). `None` in profiles that do not model it (treated as the reset
+-    /// value 1 = x87 only by the VEX/XSAVE gates).
++    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=upper YMM
++    /// state for AVX). `None` in profiles that do not model it; architectural XCR0 reads
++    /// expose the reset value 1 (x87 only), while instruction gates may use profile policy.
+     pub xcr0: Option<u64>,
+     /// TURBO_EVEX E1: opmask registers k0..k7 (EVEX writemasks). Zero at reset;
+     /// lives on the long-mode state (not `SseState`, whose literals are
+--- a/crates/od-machine/src/vcpu.rs
++++ b/crates/od-machine/src/vcpu.rs
+@@ -288,6 +288,11 @@
+     /// power-on leaves (its `CPUID` source and EDX from the old configuration, nothing run) takes
+     /// the new configuration; a model that has run or started keeps what it has.
+     pub(crate) fn set_cpuid(&mut self, cpuid: VcpuCpuid) {
++        // The Windows x86-64 v2 profile advertises AVX and XSAVE. Model the architectural
++        // reset value (x87 enabled) unless the caller already supplied explicit XCR0 state.
++        if cpuid.profile == CpuidProfile::OdX8664V2Windows && self.state.xcr0.is_none() {
++            self.state.xcr0 = Some(1);
++        }
+         if let Some(LegacyCpu::Real(cpu)) = self.legacy
+             && cpu == init_cpu_for(cpu.mode.cr0, self.cpuid)
+         {
+@@ -1000,6 +1005,34 @@
+     }
+ 
+     #[test]
++    fn windows_v2_profile_initializes_xcr0_for_bsp_and_ap_and_keeps_explicit_value() {
++        let profile = CpuidProfile::OdX8664V2Windows;
++        let mut bsp = Vcpu::new(BOOT_VCPU_INDEX, LongModeState::default());
++        let config = VcpuCpuid::new(profile, 0, 2);
++        bsp.set_cpuid(config);
++        assert_eq!(bsp.state.xcr0, Some(1));
++        bsp.state.xcr0 = Some(7);
++        bsp.set_cpuid(config);
++        assert_eq!(bsp.state.xcr0, Some(7));
++
++        let mut ap = Vcpu::new_ap(1);
++        let ap_config = VcpuCpuid::new(profile, 1, 2);
++        ap.set_cpuid(ap_config);
++        assert_eq!(ap.state.xcr0, Some(1));
++        let Some(LegacyCpu::Real(cpu)) = ap.legacy else {
++            panic!("AP stays in the real-mode model after INIT");
++        };
++        assert_eq!(cpu.cpuid, ap_config.source());
++        ap.apply_startup(INIT_ONLY);
++        assert_eq!(ap.state.xcr0, Some(1));
++        ap.apply_startup(sipi_only(0x10));
++        assert_eq!(ap.state.xcr0, Some(1));
++        ap.state.xcr0 = Some(7);
++        ap.set_cpuid(ap_config);
++        assert_eq!(ap.state.xcr0, Some(7));
++    }
++
++    #[test]
+     fn init_resets_efer_and_cr2_of_an_ap_and_keeps_the_other_guest_cells() {
+         let mut ap = Vcpu::new_ap(1);
+         ap.state.activity = Some(CpuActivity::Running);
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -9671,15 +9671,18 @@
+         assert_eq!(first, source[..16]);
+         assert_eq!(second, source[16..]);
+         drop(memory);
+-        assert!(writes.contains(
+-            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7081), 32).unwrap()
+-        ));
+-        assert!(writes.contains(
+-            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7ff0), 16).unwrap()
+-        ));
+-        assert!(writes.contains(
+-            &GuestPhysicalRange::new(GuestPhysicalAddress::new(0x9000), 16).unwrap()
+-        ));
++        assert!(
++            writes
++                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7081), 32).unwrap())
++        );
++        assert!(
++            writes
++                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7ff0), 16).unwrap())
++        );
++        assert!(
++            writes
++                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x9000), 16).unwrap())
++        );
+     }
+ 
+     #[test]

@@ -1,0 +1,290 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -10837,7 +10837,7 @@
+             prefix, 0x0f, 0x58, 0xc1, // inexact 1 + half ULP
+             prefix, 0x0f, 0x58, 0xc0, // alias, double the rounded value
+             prefix, 0x0f, 0x58, 0x03, // add [rbx], cold fill or fault
+-            prefix, 0x0f, 0x5c, 0x43, 8, // subtract [rbx+8], zero replays under FTZ
++            prefix, 0x0f, 0x5c, 0x43, 8, // exact zero: native for SS, replay remains for SD
+             0xf4,
+         ];
+         for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+@@ -10886,7 +10886,13 @@
+                         None,
+                         "{bytes} {order:?} {mxcsr:#x} {address:#x} {fpsr:#x}"
+                     );
+-                    assert_eq!(engine.get().stats.retired, native);
++                    let expected_native =
++                        if bytes == 4 && address == DATA_PTR + 1 && mxcsr == 0x9fc0 {
++                            4
++                        } else {
++                            native
++                        };
++                    assert_eq!(engine.get().stats.retired, expected_native);
+                     assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, mxcsr | 0x20);
+                     if address == UNMAPPED {
+                         assert_eq!(right.delivered_page_faults, 1);
+@@ -11178,9 +11184,9 @@
+             (0x5c, lo + 1, lo, 0x9fc0, 3),
+             (0x5c, min + 1, min, 0x9fc0, 3),
+             (0x58, min, sign | (min + 1), 0x9fc0, 3),
++            (0x58, sign | min, min, 0x9fc0, 2), // exact ADD cancellation
+             (0x5c, min, min - 1, 0x9fc0, 3),
+             (0x5c, close + 1, close, 0x9fc0, 2),
+-            (0x58, sign | min, min, 0x9fc0, 2),
+             (0x58, max, max, 0x9fc0, 3),
+             (0x5c, sign | max, max, 0x9fc0, 3),
+             (0x58, max + 1, max + 1, 0x1f80, 2),
+@@ -11189,8 +11195,8 @@
+             (0x58, max, inf | 1, 0x9fc0, 2),
+             (0x58, min, 0, 0x9fc0, 3),
+             (0x5c, sign | max, sign, 0x9fc0, 3),
+-            (0x5c, lo, lo, 0x9fc0, 2),
+-            (0x58, one, sign | one, 0x9fc0, 2),
++            (0x5c, lo, lo, 0x9fc0, 2),          // exact SUB cancellation
++            (0x58, one, sign | one, 0x9fc0, 2), // exact ADD cancellation
+             (0x58, one, 0, 0x9fc0, 3),
+             (0x5c, one, sign, 0x1f80, 3),
+             (0x58, 1, 1, 0x1f82, 3),
+@@ -11218,8 +11224,14 @@
+                     .calls(1)
+                     .fresh()
+                     .check();
++                let exact_scalar32_zero = bytes == 4
++                    && mxcsr == 0x9fc0
++                    && ((opcode == 0x58
++                        && ((a == (sign | min) && b == min) || (a == one && b == (sign | one))))
++                        || (opcode == 0x5c && a == lo && b == lo));
++                let expected_native = if exact_scalar32_zero { 3 } else { native };
+                 assert_eq!(
+-                    out.stats.retired, native,
++                    out.stats.retired, expected_native,
+                     "{prefix:#x} {a:#x} {b:#x} {rounding:#x}"
+                 );
+             }
+@@ -30220,7 +30232,23 @@
+                                 "normal must use native op={opcode:x} bytes={bytes}"
+                             );
+                         }
+-                        if matches!(index, 1 | 2 | 3 | 4 | 9 | 12 | 13)
++                        let exact_scalar32_zero =
++                            bytes == 4
++                                && (index == 9
++                                    || (index == 6 && opcode == 0x5c)
++                                    || (index == 11 && opcode == 0x5c));
++                        if exact_scalar32_zero {
++                            assert_eq!(
++                                out.stats.retired, 1,
++                                "exact scalar32 zero must be native op={opcode:x} case={index}"
++                            );
++                            let result = u32::from_le_bytes(
++                                out.turbo.fp.as_ref().unwrap().sse.xmm[0][..4]
++                                    .try_into()
++                                    .unwrap(),
++                            );
++                            assert_eq!(result & 0x7fff_ffff, 0);
++                        } else if matches!(index, 1 | 2 | 3 | 4 | 9 | 12 | 13)
+                             || (index == 5 && opcode == 0x59)
+                             || index == 6
+                             || (index == 10 && opcode == 0x59)
+@@ -30238,6 +30266,200 @@
+     }
+ }
+ 
++fn or24_scalar32_register_case(
++    name: &str,
++    opcode: u8,
++    lhs: u32,
++    rhs: u32,
++    mxcsr: u32,
++    alias: bool,
++) -> Outcome {
++    let code = [0xf3, 0x0f, opcode, if alias { 0xc0 } else { 0xc1 }];
++    let prepare = |machine: &mut Machine| {
++        machine.code(CODE, &code);
++        machine.sse(29);
++        machine.fp_sse_declared = true;
++        machine.state.rflags = 0x8d7;
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = mxcsr;
++        fp.sse.xmm[0] = [0xa5; 16];
++        fp.sse.xmm[1] = [0x5a; 16];
++        fp.sse.ymm_hi[0] = [0x96; 16];
++        fp.sse.xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
++        fp.sse.xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
++    };
++    Case::new(name, 0xa24, &prepare)
++        .program(&code)
++        .budget(1)
++        .calls(1)
++        .fresh()
++        .user()
++        .check()
++}
++
++#[test]
++fn or24_scalar32_exact_zero_and_cancellation_are_native_in_every_rounding_mode() {
++    for rounding in 0..4u32 {
++        for sticky in [0, 0x3f] {
++            let mxcsr = 0x9fc0 | (rounding << 13) | sticky;
++            let cases: &[(u8, u32, u32, bool)] = &[
++                (0x58, 0x0000_0000, 0x0000_0000, false),
++                (0x58, 0x0000_0000, 0x8000_0000, false),
++                (0x58, 0x8000_0000, 0x8000_0000, false),
++                (0x58, 0x3f80_0000, 0xbf80_0000, false), // exact cancellation
++                (0x5c, 0x0000_0000, 0x0000_0000, false),
++                (0x5c, 0x0000_0000, 0x8000_0000, false),
++                (0x5c, 0x8000_0000, 0x0000_0000, false),
++                (0x5c, 0x3f80_0000, 0x3f80_0000, false), // exact cancellation
++                (0x5c, 0x8000_0000, 0x0000_0000, true),  // alias, signed zero
++                (0x59, 0x0000_0000, 0x3f80_0000, false),
++                (0x59, 0x8000_0000, 0x3f80_0000, false),
++                (0x59, 0x0000_0000, 0xbf80_0000, false),
++                (0x59, 0x8000_0000, 0xbf80_0000, false),
++                (0x59, 0x8000_0000, 0x8000_0000, true), // alias, exact +0
++            ];
++            for &(opcode, lhs, rhs, alias) in cases {
++                let out = or24_scalar32_register_case(
++                    "OR24 exact scalar32 zero",
++                    opcode,
++                    lhs,
++                    rhs,
++                    mxcsr,
++                    alias,
++                );
++                let fp = &out.turbo.fp.as_ref().unwrap().sse;
++                let result = u32::from_le_bytes(fp.xmm[0][..4].try_into().unwrap());
++                assert_eq!(out.stats.retired, 1, "op={opcode:#x} rounding={rounding}");
++                assert_eq!(
++                    result & 0x7fff_ffff,
++                    0,
++                    "op={opcode:#x} rounding={rounding} sticky={sticky:#x}"
++                );
++                assert_eq!(fp.mxcsr & 0x3f, mxcsr & 0x3f);
++                assert_eq!(&fp.xmm[0][4..], &[0xa5; 12]);
++                assert_eq!(fp.ymm_hi[0], [0x96; 16]);
++            }
++        }
++    }
++}
++
++#[test]
++fn or24_scalar32_denormal_and_underflow_results_still_replay() {
++    let cases = [
++        (0x58, 0x0000_0001, 0x3f80_0000, "positive denormal"),
++        (0x58, 0x8000_0001, 0x3f80_0000, "negative denormal"),
++        (0x5c, 0x3f80_0000, 0x0000_0001, "denormal subtract"),
++        (0x59, 0x0000_0001, 0x3f80_0000, "denormal multiply"),
++        (0x59, 0x0080_0000, 0x3f80_0000, "nonzero exponent one"),
++        (0x59, 0x0080_0000, 0x0080_0000, "underflow to zero"),
++        (0x59, 0x0080_0000, 0x3f00_0000, "underflow to subnormal"),
++    ];
++    for &(opcode, lhs, rhs, label) in &cases {
++        let out = or24_scalar32_register_case(label, opcode, lhs, rhs, 0x9fc0, false);
++        assert_eq!(out.stats.retired, 0, "{label}");
++        assert_eq!(out.stats.general_steps, 1, "{label}");
++        if label == "underflow to zero" {
++            assert_ne!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x30, 0);
++        }
++    }
++}
++
++#[test]
++fn or24_scalar32_memory_zero_and_pending_carry_match_general() {
++    let code = [
++        0xf3, 0x0f, 0x58, 0x03, // ADDSS xmm0,[rbx]: +0 + -0 = +0
++        0xeb, 0x00, // direct branch bounds the block
++    ];
++    let prepare = |machine: &mut Machine| {
++        machine.code(CODE, &code);
++        machine.sse(29);
++        machine.fp_sse_declared = true;
++        machine.state.gpr[RBX as usize] = DATA_PTR;
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = [0xa5; 16];
++        fp.sse.xmm[0][..4].copy_from_slice(&0u32.to_le_bytes());
++        fp.sse.ymm_hi[0] = [0x96; 16];
++        put(&machine.bus, DATA_PTR, &0x8000_0000u32.to_le_bytes());
++    };
++    let out = Case::new("OR24 scalar32 memory zero", 0xa24, &prepare)
++        .program(&code)
++        .budget(2)
++        .calls(1)
++        .fresh()
++        .user()
++        .check();
++    assert_eq!(out.stats.retired, 2);
++    assert_eq!(out.stats.general_steps, 0);
++    assert_eq!(
++        u32::from_le_bytes(
++            out.turbo.fp.as_ref().unwrap().sse.xmm[0][..4]
++                .try_into()
++                .unwrap(),
++        ),
++        0
++    );
++
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    {
++        let _restore = PackedHostFpRestore::capture();
++        let chain = [
++            0xf3, 0x0f, 0x58, 0xc1, // ADDSS xmm0,xmm1: 1 + half ULP, pending IXC
++            0xf3, 0x0f, 0x5c, 0xc0, // SUBSS xmm0,xmm0: exact +0 with prior carry
++            0xf3, 0x0f, 0x59, 0xd3, // MULSS xmm2,xmm3: underflow replay after exact zero
++            0xeb, 0x00,
++        ];
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &chain);
++            machine.sse(29);
++            machine.fp_sse_declared = true;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            fp.sse.xmm[0] = [0xa5; 16];
++            fp.sse.xmm[1] = [0x5a; 16];
++            fp.sse.ymm_hi[0] = [0x96; 16];
++            fp.sse.xmm[0][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
++            fp.sse.xmm[1][..4].copy_from_slice(&0x3380_0000u32.to_le_bytes());
++            fp.sse.xmm[2][..4].copy_from_slice(&0x0080_0000u32.to_le_bytes());
++            fp.sse.xmm[3][..4].copy_from_slice(&0x0080_0000u32.to_le_bytes());
++        };
++        let mut reference = Machine::user(0xa24);
++        let mut turbo = Machine::user(0xa24);
++        prepare(&mut reference);
++        prepare(&mut turbo);
++        let left = run_reference(&mut reference, 4);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        packed_pair_host_state(1 << 27, true);
++        let right = run_turbo(&mut turbo, engine.get(), 4);
++        packed_pair_host_state(1 << 27, false);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None
++        );
++        assert_eq!(engine.get().stats.retired, 3);
++        assert_eq!(engine.get().stats.general_steps, 1);
++        assert_eq!(
++            u32::from_le_bytes(
++                turbo.fp.as_ref().unwrap().sse.xmm[0][..4]
++                    .try_into()
++                    .unwrap(),
++            ),
++            0
++        );
++        assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0);
++        assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x30, 0x30);
++        assert_eq!(
++            u32::from_le_bytes(
++                turbo.fp.as_ref().unwrap().sse.xmm[2][..4]
++                    .try_into()
++                    .unwrap(),
++            ),
++            0
++        );
++        assert_eq!(turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0x96; 16]);
++    }
++}
++
+ #[test]
+ fn hdr_dual_mode_does_not_extend_other_fp_forms() {
+     for (name, code) in [

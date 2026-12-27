@@ -1,0 +1,172 @@
+{
+  "purpose": "Bounded isolated Geekbench --cpu startup checks only. No kernel hit, workload completion or timing claim.",
+  "guest_script_sha256": "56db076cc7c7e9451424777b053b25d7fb565c10e38c4c780ffb375a6ba10e48",
+  "base_manifest_sha256": "c69e5a6af64722624aac75347880b45f574a2376c7a5c6d78435b1e8678cddaf",
+  "firmware_sha256": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "runs": [
+    {
+      "build": "I",
+      "runner_sha256": "2eb67dfa4f147bac23ca4f5342384b62c6fe39163403e2f1c68d2670b464193e",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "spec": "avx-a73-rip-hit.json",
+      "spec_sha256": "a823e6b2ae0fedfb5810e8e3c8491960fe78f390c39476d3ceb3d16de1b8201b",
+      "sidecar_sha256": "2ef9f5e60f92e4fddf48caa3a07e6ca1561dc1891c2271ecd0edbc8a334ac4de",
+      "console_sha256": "9e97baa77cce0e57ebd8e2abc5738d0c960bc539f1b1a67ccf0397b52539fc29",
+      "elf_map": "ELF_MAP status=captured pid=258 start=555555400000 end=55555941e000 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64",
+      "elf_map_status": "captured",
+      "rip_hit_bias": "verified",
+      "capture": {
+        "candidate_count": 16,
+        "capture_status": "not_observed",
+        "diagnostic_only": true,
+        "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa",
+        "load_bias": "0x555555400000",
+        "load_bias_status": "explicit_bias_no_candidate_match",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "pair_count": 64,
+      "nonzero_pairs": [],
+      "overflowed": false,
+      "retired": 12600000000,
+      "budget": 12600000000,
+      "exit": "budget_exhausted",
+      "marker_reached": false,
+      "diagnostic_complete": false,
+      "benchmark_completed": false
+    },
+    {
+      "build": "J",
+      "runner_sha256": "dbbce7f1b68d9a9416c508ddb584824a1455bd19a2c300a458cadb250bfc2121",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "spec": "avx-a73-entry-avx2.json",
+      "spec_sha256": "dffdb6724ac9e8603666f2bd8c6fb302a25fa808b0ef858db9fa6447e693a4a0",
+      "sidecar_sha256": "308037360acb12ec80a421b5930484683e0ae68fd809df89038cf74bb7325cf8",
+      "console_sha256": "9597eb6133234db071d9eacd24318308daf6fcf30b6b0f4b56cd1c3a62367969",
+      "elf_map": "ELF_MAP status=captured pid=260 start=555555400000 end=555559a82000 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_avx2",
+      "elf_map_status": "captured",
+      "rip_hit_bias": "verified",
+      "capture": {
+        "candidate_count": 13,
+        "capture_status": "captured",
+        "diagnostic_only": true,
+        "elf_sha256": "237d0a6de07971dbed166f8173070fefa14aefb19c02d1890c10673b594e4c0d",
+        "load_bias": "0x555555400000",
+        "load_bias_status": "runtime_bytes_verified",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "pair_count": 52,
+      "nonzero_pairs": [
+        {
+          "vcpu": 2,
+          "form_tag": "elf-entry",
+          "elf_vaddr": "0x3a91d0",
+          "guest_rip": "0x5555557a91d0",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "feature-init",
+          "elf_vaddr": "0x5ed580",
+          "guest_rip": "0x5555559ed580",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "save-avx2-flag",
+          "elf_vaddr": "0x5ed743",
+          "guest_rip": "0x5555559ed743",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "check-xcr0",
+          "elf_vaddr": "0x5ed74c",
+          "guest_rip": "0x5555559ed74c",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "cpuid-leaf-7-1",
+          "elf_vaddr": "0x5ed76e",
+          "guest_rip": "0x5555559ed76e",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        },
+        {
+          "vcpu": 2,
+          "form_tag": "save-avxvnni-flag",
+          "elf_vaddr": "0x5ed77e",
+          "guest_rip": "0x5555559ed77e",
+          "native_retired": 1,
+          "slow_step_retired": 0
+        }
+      ],
+      "overflowed": false,
+      "retired": 12600000000,
+      "budget": 12600000000,
+      "exit": "budget_exhausted",
+      "marker_reached": false,
+      "diagnostic_complete": false,
+      "benchmark_completed": false
+    },
+    {
+      "build": "J",
+      "runner_sha256": "dbbce7f1b68d9a9416c508ddb584824a1455bd19a2c300a458cadb250bfc2121",
+      "uid": 501,
+      "real_uid": 501,
+      "nice": -5,
+      "spec": "avx-a73-rip-hit-avx2.json",
+      "spec_sha256": "a0b544226eccc9e851166b8aefc05500db8d6a2a03554799d6a2e033c923d02c",
+      "sidecar_sha256": "b395a1d20df5cbb6d966a37589cdb420ef07c84b4232765f7e072314071afea5",
+      "console_sha256": "a135b6445d248b6e766a660057d31044b25dab4872315466ea195b2bdd9a6ccf",
+      "elf_map": "ELF_MAP status=captured pid=260 start=555555400000 end=555559a82000 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_avx2",
+      "elf_map_status": "captured",
+      "rip_hit_bias": "verified",
+      "capture": {
+        "candidate_count": 16,
+        "capture_status": "not_observed",
+        "diagnostic_only": true,
+        "elf_sha256": "237d0a6de07971dbed166f8173070fefa14aefb19c02d1890c10673b594e4c0d",
+        "load_bias": "0x555555400000",
+        "load_bias_status": "explicit_bias_no_candidate_match",
+        "schema_version": 1,
+        "vcpus": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "pair_count": 64,
+      "nonzero_pairs": [],
+      "overflowed": false,
+      "retired": 28000000000,
+      "budget": 28000000000,
+      "exit": "budget_exhausted",
+      "marker_reached": false,
+      "diagnostic_complete": false,
+      "benchmark_completed": false
+    }
+  ]
+}

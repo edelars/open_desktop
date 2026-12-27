@@ -1,0 +1,342 @@
+{
+  "purpose": "Incomplete diagnostic run. Each retirement array is indexed by vCPU over the whole run, including startup. No timing or per-section attribution.",
+  "build": "J",
+  "runner_sha256": "dbbce7f1b68d9a9416c508ddb584824a1455bd19a2c300a458cadb250bfc2121",
+  "uid": 501,
+  "real_uid": 501,
+  "nice": -5,
+  "quantum": 65536,
+  "guest_script_sha256": "bbb6406efcaa2fe045f2668c23f6ac7ac5e5acab5e1a0828ee31f3a2e68f1e6d",
+  "base_manifest_sha256": "c69e5a6af64722624aac75347880b45f574a2376c7a5c6d78435b1e8678cddaf",
+  "firmware_sha256": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "spec": "avx-a73-rip-hit-avx2.json",
+  "spec_sha256": "a0b544226eccc9e851166b8aefc05500db8d6a2a03554799d6a2e033c923d02c",
+  "sidecar_sha256": "bbecce2f3fe22b27ed12be6408e176ea44d0ee85b489094514009e81984c1352",
+  "console_sha256": "6445443968105538c251c59697dfd13f162c5de926831a7c208a2b572ca344d8",
+  "elf_map": "ELF_MAP status=captured pid=252 start=555555400000 end=555559a82000 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_avx2",
+  "elf_map_status": "captured",
+  "rip_hit_bias": "verified",
+  "capture": {
+    "candidate_count": 16,
+    "capture_status": "captured",
+    "diagnostic_only": true,
+    "elf_sha256": "237d0a6de07971dbed166f8173070fefa14aefb19c02d1890c10673b594e4c0d",
+    "load_bias": "0x555555400000",
+    "load_bias_status": "runtime_bytes_verified",
+    "schema_version": 1,
+    "vcpus": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "pair_count": 64,
+  "nonzero_pairs": 30,
+  "overflowed": false,
+  "totals": {
+    "native_retired": 8424,
+    "slow_step_retired": 926458320
+  },
+  "sites": [
+    {
+      "elf_vaddr": "0x503680",
+      "form_tag": "call-avxvnni-predicate",
+      "expected_bytes": "e80b9b0e00",
+      "native_retired": [
+        15,
+        37,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x5036c4",
+      "form_tag": "avxvnni-handler-vtable",
+      "expected_bytes": "488d05256b3804",
+      "native_retired": [
+        15,
+        37,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x503708",
+      "form_tag": "avx2-handler-vtable",
+      "expected_bytes": "488d05716b3804",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x508878",
+      "form_tag": "call-gemm-avxvnni",
+      "expected_bytes": "e883d00300",
+      "native_retired": [
+        1200,
+        2960,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x545900",
+      "form_tag": "gemm-entry",
+      "expected_bytes": "55",
+      "native_retired": [
+        1200,
+        2960,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x545aa0",
+      "form_tag": "vpmovsxbd-m64",
+      "expected_bytes": "c4827d21641ae8",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        4832000,
+        11321920,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x545c57",
+      "form_tag": "vpbroadcastd-reg",
+      "expected_bytes": "c4627d58e0",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        1200,
+        2960,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x545d7b",
+      "form_tag": "vpmulld-reg",
+      "expected_bytes": "c4e27540db",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        7779760,
+        15083840,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x545d8f",
+      "form_tag": "vpmulld-m256",
+      "expected_bytes": "c4e21d403c8b",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        7779760,
+        15083840,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546773",
+      "form_tag": "vpdpbusds-first-loop",
+      "expected_bytes": "c4421d51ce",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        117983040,
+        287783040,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546a85",
+      "form_tag": "vpdpbusds-second-loop",
+      "expected_bytes": "c4421551cf",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        334560,
+        600000,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546c10",
+      "form_tag": "vpmovsxdq-m128",
+      "expected_bytes": "c4e27d251c8a",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        31119120,
+        60455360,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546c28",
+      "form_tag": "vpmuldq-reg",
+      "expected_bytes": "c4e25528db",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        31119120,
+        60455360,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546c41",
+      "form_tag": "vperm2i128-reg",
+      "expected_bytes": "c4e36546ec31",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        31119120,
+        60455360,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546c4c",
+      "form_tag": "vinserti128-reg",
+      "expected_bytes": "c4e36538dc01",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        31119120,
+        60455360,
+        0,
+        0
+      ]
+    },
+    {
+      "elf_vaddr": "0x546c5c",
+      "form_tag": "vpsllvd-reg",
+      "expected_bytes": "c4e26d47e6",
+      "native_retired": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "slow_step_retired": [
+        31119120,
+        60455360,
+        0,
+        0
+      ]
+    }
+  ],
+  "retired": 749594206541,
+  "budget": 6000000000000,
+  "runner_exit": "stopped",
+  "runner_stop_reason": "Shutdown",
+  "single_core_starts": [
+    "Running File Compression",
+    "Running Navigation",
+    "Running HTML5 Browser",
+    "Running PDF Renderer",
+    "Running Photo Library",
+    "Running Clang",
+    "Running Text Processing",
+    "Running Asset Compression",
+    "Running Object Detection",
+    "Running Background Blur",
+    "Running Horizon Detection",
+    "Running Object Remover",
+    "Running HDR",
+    "Running Photo Filter",
+    "Running Ray Tracer"
+  ],
+  "guest_fault": "geekbench_avx2[252]: segfault at 0 ip 000055555583e90a sp 00007fffffffa040 error 6 in geekbench_avx2[43e90a,555555400000+4682000] likely on CPU 1 (core 1, socket 0)",
+  "guest_end": "ODBENCH-END mode=geekbench-rip-hit seconds=824 status=2",
+  "marker_reached": false,
+  "diagnostic_complete": false,
+  "benchmark_completed": false
+}

@@ -1,0 +1,394 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29357,6 +29357,391 @@
+     }
+ }
+ 
++fn object_remover_or21_register_case(
++    name: &str,
++    code: &[u8],
++    mxcsr: u32,
++    lhs: [u32; 4],
++    rhs: [u32; 4],
++    order: super::MemoryOrder,
++    expected_retired: Option<u64>,
++) -> Outcome {
++    let mut program = code.to_vec();
++    if program.last() != Some(&0xf4) {
++        program.push(0xf4);
++    }
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &program);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = mxcsr;
++        for lane in 0..4 {
++            fp.sse.xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&lhs[lane].to_le_bytes());
++            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&rhs[lane].to_le_bytes());
++        }
++        fp.sse.ymm_hi[0] = [0xa5; 16];
++        fp.sse.ymm_hi[1] = [0x5a; 16];
++    };
++    let outcome = Case::new(name, 0xa21, &prepare)
++        .program(&program)
++        .budget(1)
++        .calls(1)
++        .fresh()
++        .user()
++        .memory_order(order)
++        .check();
++    assert_eq!(
++        outcome.turbo.state.cs_selector.map(|selector| selector & 3),
++        Some(3)
++    );
++    assert_eq!(
++        outcome.stats.retired + outcome.stats.general_steps,
++        1,
++        "{name}"
++    );
++    if let Some(retired) = expected_retired {
++        assert_eq!(outcome.stats.retired, retired, "{name}");
++        assert_eq!(outcome.stats.general_steps, 1 - retired, "{name}");
++    }
++    outcome
++}
++
++#[test]
++fn object_remover_or21_register_daz_ftz_edges_match_general() {
++    for opcode in [0x58, 0x5c, 0x59] {
++        let code = [0x0f, opcode, 0xc1];
++        let safe = object_remover_or21_register_case(
++            "OR21 safe normal register operation",
++            &code,
++            0x9fc0,
++            [0x3f80_0000; 4],
++            [0x4000_0000; 4],
++            super::MemoryOrder::Relaxed,
++            Some(1),
++        );
++        assert_eq!(safe.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0xa5; 16]);
++        assert_eq!(safe.turbo.fp.as_ref().unwrap().sse.ymm_hi[1], [0x5a; 16]);
++
++        // Adjacent normal values around the exponent boundary, signed zero, subnormals,
++        // infinities and NaNs all compare against the architectural interpreter.
++        for (label, lhs, rhs) in [
++            ("lower bound", 0x0c00_0001, 0x0c00_0000),
++            ("upper bound", 0x7400_0000, 0x0c00_0000),
++            ("above upper bound", 0x7400_0001, 0x0c00_0000),
++            ("half boundary below", 0x3eff_ffff, 0x3f80_0000),
++            ("half boundary", 0x3f00_0000, 0x3f80_0000),
++            ("half boundary above", 0x3f00_0001, 0x3f80_0000),
++            ("negative half boundary", 0xbf00_0000, 0x3f80_0000),
++            ("negative half boundary adjacent", 0xbf00_0001, 0x3f80_0000),
++            ("positive zero", 0x0000_0000, 0x3f80_0000),
++            ("negative zero", 0x8000_0000, 0x3f80_0000),
++            ("positive subnormal", 1, 0x3f80_0000),
++            ("negative subnormal", 0x8000_0001, 0x3f80_0000),
++            ("quiet NaN", 0x7fc0_1234, 0x3f80_0000),
++            ("signaling NaN", 0x7f80_0001, 0x3f80_0000),
++            ("infinity", 0x7f80_0000, 0xff80_0000),
++        ] {
++            object_remover_or21_register_case(
++                &format!("OR21 {label} opcode={opcode:#x}"),
++                &code,
++                0x9fc0,
++                [lhs; 4],
++                [rhs; 4],
++                super::MemoryOrder::Relaxed,
++                None,
++            );
++        }
++    }
++}
++
++#[test]
++fn object_remover_or21_register_mxcsr_controls_are_independent() {
++    let code = [0x0f, 0x58, 0xc1]; // ADDPS xmm0,xmm1
++    for (name, mxcsr, lhs, rhs) in [
++        ("DAZ and FTZ", 0x9fc0, 0x3f80_0000, 0x4000_0000),
++        ("DAZ clear", 0x1f80, 0x0000_0001, 0x3f80_0000),
++        ("DAZ without FTZ", 0x1fc0, 0x0000_0001, 0x3f80_0000),
++        ("FTZ without DAZ", 0x9f80, 0x3f80_0000, 0x3380_0000),
++        ("precision unmasked exact", 0x8fc0, 0x3f80_0000, 0x4000_0000),
++        ("round nearest", 0x9fc0, 0x3f80_0000, 0x3380_0000),
++        ("round down", 0xbfc0, 0x3f80_0000, 0x3380_0000),
++        ("round up", 0xdfc0, 0x3f80_0000, 0x3380_0000),
++        ("round toward zero", 0xffc0, 0x3f80_0000, 0x3380_0000),
++    ] {
++        let out = object_remover_or21_register_case(
++            &format!("OR21 MXCSR {name}"),
++            &code,
++            mxcsr,
++            [lhs; 4],
++            [rhs; 4],
++            super::MemoryOrder::Relaxed,
++            if mxcsr == 0x9fc0 && lhs == 0x3f80_0000 && rhs == 0x4000_0000 {
++                Some(1)
++            } else if mxcsr == 0x8fc0 && lhs == 0x3f80_0000 && rhs == 0x4000_0000 {
++                Some(0)
++            } else {
++                None
++            },
++        );
++        assert!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & !0x3f == mxcsr & !0x3f);
++    }
++
++    let code = [0x0f, 0x58, 0xc1, 0xf4];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x8fc0; // Precision exception unmasked.
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x3380_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++    };
++    let fault = Case::new("OR21 unmasked precision exception", 0xa21, &prepare)
++        .program(&code)
++        .budget(1)
++        .calls(1)
++        .fresh()
++        .user()
++        .memory_order(super::MemoryOrder::Relaxed)
++        .check();
++    assert_eq!(fault.stats.retired, 0);
++    assert!(fault.stats.general_steps >= 1);
++    assert_ne!(fault.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0);
++
++    let alias = object_remover_or21_register_case(
++        "OR21 register alias",
++        &[0x0f, 0x58, 0xc0], // ADDPS xmm0,xmm0
++        0x9fc0,
++        [0x3f80_0000; 4],
++        [0; 4],
++        super::MemoryOrder::Relaxed,
++        Some(1),
++    );
++    assert_eq!(alias.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0xa5; 16]);
++}
++
++#[test]
++fn object_remover_or21_tso_and_ymm_do_not_use_relaxed_hint() {
++    object_remover_or21_register_case(
++        "OR21 TSO packed register fallback",
++        &[0x0f, 0x58, 0xc1],
++        0x9fc0,
++        [0x3f80_0000; 4],
++        [0x4000_0000; 4],
++        super::MemoryOrder::Tso,
++        Some(0),
++    );
++
++    let code = [0xc5, 0xfc, 0x58, 0xc1, 0xf4]; // VADDPS ymm0,ymm0,ymm1; HLT
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.ymm_hi[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.ymm_hi[1] = 0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++    };
++    let out = Case::new("OR21 YMM VEX remains general", 0xa21, &prepare)
++        .program(&code)
++        .budget(1)
++        .calls(1)
++        .fresh()
++        .user()
++        .check();
++    assert_eq!(out.stats.retired, 0);
++    assert_eq!(out.stats.general_steps, 1);
++}
++
++#[test]
++fn object_remover_or21_strict_operand_interval_has_exact_native_counts() {
++    const LOWER: u32 = 0x2080_0000;
++    const UPPER: u32 = 0x5f80_0000;
++    for opcode in [0x58, 0x5c, 0x59] {
++        let code = [0x0f, opcode, 0xc1];
++        for magnitude in [LOWER - 1, LOWER, LOWER + 1, UPPER - 1, UPPER, UPPER + 1] {
++            for sign in [0, 0x8000_0000] {
++                let lhs = magnitude | sign;
++                let expected_native = u64::from(magnitude > LOWER && magnitude < UPPER);
++                object_remover_or21_register_case(
++                    &format!("OR21 strict interval op={opcode:#x} lhs={lhs:#010x}"),
++                    &code,
++                    0x9fc0,
++                    [lhs; 4],
++                    [0x3f80_0000; 4],
++                    super::MemoryOrder::Relaxed,
++                    Some(expected_native),
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn object_remover_or21_mixed_movups_scalar_and_replay_match_general() {
++    let code = [
++        0x0f, 0x10, 0x03, // MOVUPS xmm0,[rbx]
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1
++        0xf3, 0x0f, 0x59, 0xd2, // MULSS xmm2,xmm2
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        m.state.gpr[RBX as usize] = DATA;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[1] = 0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[2] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        put(&m.bus, DATA, &0x3f80_0000u32.to_le_bytes().repeat(4));
++    };
++    let out = Case::new("OR21 mixed packed and scalar", 0xa21, &prepare)
++        .program(&code)
++        .budget(3)
++        .calls(1)
++        .fresh()
++        .user()
++        .memory_order(super::MemoryOrder::Relaxed)
++        .check();
++    assert_eq!(out.stats.retired + out.stats.general_steps, 3);
++    assert_eq!(
++        out.turbo.fp.as_ref().unwrap().sse.xmm[0],
++        <[u8; 16]>::try_from(0x4040_0000u32.to_le_bytes().repeat(4)).unwrap()
++    );
++}
++
++#[test]
++fn object_remover_or21_replay_after_prior_packed_commit_matches_general() {
++    let code = [
++        0x0f, 0x58, 0xc1, // ADDPS xmm0,xmm1: bounded native commit
++        0x0f, 0x5c, 0xd3, // SUBPS xmm2,xmm3: denormal operand replays
++        0xf4,
++    ];
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x9fc0;
++        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[1] = 0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[2] = 1u32.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[3] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++    };
++    let out = Case::new("OR21 replay after packed commit", 0xa21, &prepare)
++        .program(&code)
++        .budget(2)
++        .calls(1)
++        .fresh()
++        .user()
++        .memory_order(super::MemoryOrder::Relaxed)
++        .check();
++    assert_eq!(out.stats.retired, 1);
++    assert_eq!(out.stats.general_steps, 1);
++}
++
++#[test]
++fn object_remover_or21_resident_rip_rechecks_changed_mxcsr() {
++    let code = [0x0f, 0x58, 0xc1, 0xf4];
++    for (lhs, mxcsrs, expected_retired) in [
++        (
++            0x3f80_0000u32,
++            vec![0x9fc0, 0x8fc0, 0x9f80, 0xbfc0, 0x1fc0, 0x1f80, 0x9fc0],
++            vec![1u64, 0, 0, 0, 0, 1, 1],
++        ),
++        (0x3f80_0000, vec![0x1f80, 0x9fc0, 0x1f80], vec![1u64, 0, 1]),
++        (0x5f80_0001, vec![0x9fc0, 0x1f80, 0x9fc0], vec![0u64, 0, 0]),
++    ] {
++        let prepare = |m: &mut Machine| {
++            m.code(CODE, &code);
++            m.sse(29);
++            m.fp_sse_declared = true;
++            m.fp.as_mut().unwrap().sse.xmm[0] = lhs.to_le_bytes().repeat(4).try_into().unwrap();
++            m.fp.as_mut().unwrap().sse.xmm[1] =
++                0x4000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        };
++        let mut reference = Machine::user(0xa21);
++        let mut turbo = Machine::user(0xa21);
++        prepare(&mut reference);
++        prepare(&mut turbo);
++        let initial_state = reference.state.clone();
++        let initial_fp = reference.fp.clone();
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        for (mxcsr, expected_native) in mxcsrs.into_iter().zip(expected_retired) {
++            reference.state = initial_state.clone();
++            turbo.state = initial_state.clone();
++            reference.fp = initial_fp.clone();
++            turbo.fp = initial_fp.clone();
++            reference.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++            turbo.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
++            let left = run_reference(&mut reference, 1);
++            let before_retired = engine.get().stats.retired;
++            let before_general = engine.get().stats.general_steps;
++            let right = run_turbo(&mut turbo, engine.get(), 1);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None
++            );
++            assert_eq!(right.instructions_executed, 1);
++            assert_eq!(engine.get().stats.retired - before_retired, expected_native);
++            assert_eq!(
++                engine.get().stats.general_steps - before_general,
++                1 - expected_native
++            );
++            assert_eq!(
++                turbo.state.cs_selector.map(|selector| selector & 3),
++                Some(3)
++            );
++        }
++        assert_eq!(engine.get().stats.compiled_blocks, 1);
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn object_remover_or21_packed_fast_and_replay_restore_host_fp_state() {
++    let _restore = PackedHostFpRestore::capture();
++    for (lhs, host_fpcr, host_fpsr, expected_native) in [
++        (
++            0x3f80_0000u32,
++            (1 << 22) | (1 << 24),
++            (1 << 27) | 0x90,
++            1u64,
++        ),
++        (1u32, (1 << 22) | (1 << 24), (1 << 27) | 0x90, 0u64),
++    ] {
++        let code = [0x0f, 0x58, 0xc1, 0xf4];
++        let prepare = |m: &mut Machine| {
++            m.code(CODE, &code);
++            m.sse(29);
++            m.fp_sse_declared = true;
++            let fp = m.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            fp.sse.xmm[0] = lhs.to_le_bytes().repeat(4).try_into().unwrap();
++            fp.sse.xmm[1] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
++        };
++        let mut reference = Machine::user(0xa21);
++        let mut turbo = Machine::user(0xa21);
++        prepare(&mut reference);
++        prepare(&mut turbo);
++        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
++        let left = run_reference(&mut reference, 1);
++        check_host_fp_state(host_fpcr, host_fpsr, true);
++        let right = run_turbo(&mut turbo, engine.get(), 1);
++        check_host_fp_state(host_fpcr, host_fpsr, false);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None
++        );
++        assert_eq!(engine.get().stats.retired, expected_native);
++        assert_eq!(engine.get().stats.general_steps, 1 - expected_native);
++    }
++}
++
+ #[test]
+ fn object_remover_single32_gates_user_tso_and_faults_match_general() {
+     for (prefix, opcode) in [

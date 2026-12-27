@@ -15,9 +15,20 @@ runner = Path(os.environ['OD_SECTION_RUNNER'])
 report = out / 'background-slow-window.txt'
 digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 section = os.environ.get('OD_BACKGROUND_SLOW_SECTION', 'background')
-if section not in ('background', 'hdr'):
+if section not in ('background', 'hdr', 'object_remover'):
     sys.exit('invalid slow section')
-if section == 'hdr':
+retired_window = os.environ.get('OD_OBJECT_REMOVER_SLOW_RETIRED')
+retired_counts = None
+if retired_window is not None:
+    match = re.fullmatch(r'([0-9]+):([0-9]+):([0-9]+)', retired_window)
+    if (section != 'object_remover' or match is None
+            or any(len(value) > 20 for value in match.groups())):
+        sys.exit('invalid object remover retired window')
+    retired_counts = tuple(map(int, match.groups()))
+    if (any(value > 0xffffffffffffffff for value in retired_counts)
+            or not (0 < retired_counts[0] < retired_counts[1] < retired_counts[2])):
+        sys.exit('invalid object remover retired window')
+if section in ('hdr', 'object_remover'):
     # Fail closed instead of silently combining two diagnostic instruments.
     forbidden = ('OD_COM1_LF_TRACE', 'OD_TURBO_PC_', 'OD_BACKGROUND_PC_',
                  'OD_FETCH_CACHE_', 'OD_BACKGROUND_SLOW_WINDOW_OUT')
@@ -32,8 +43,13 @@ if section == 'hdr':
     if uid == 0 or euid != uid or report.exists() or (com.exists() and com.stat().st_size):
         sys.exit('ordinary user and new report and COM1 paths are required')
 
-    stages = ('Object Detection', 'Background Blur', 'Horizon Detection', 'Object Remover', 'HDR')
-    caps = (600, 3600, 4500, 5400, 180)
+    all_stages = ('Object Detection', 'Background Blur', 'Horizon Detection', 'Object Remover', 'HDR')
+    stages = all_stages if section == 'hdr' else all_stages[:-1]
+    caps = (600, 3600, 4500, 5400, 180) if section == 'hdr' else (600, 3600, 4500, 180)
+    target = stages[-1]
+    expected_header = ('hdr-slow-window-v1' if section == 'hdr' else
+                       ('object-remover-slow-retired-v1' if retired_counts is not None else
+                        'object-remover-slow-window-v1'))
     earlier = {'File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer',
                'Photo Library', 'Clang', 'Text Processing', 'Asset Compression'}
 
@@ -62,21 +78,33 @@ if section == 'hdr':
             lines = text.splitlines()
             fields = dict(item.split('=', 1) for item in lines[1].split())
             start, end, duration = (int(fields[k]) for k in ('start_ns', 'end_ns', 'duration_ns'))
-            return (len(markers) >= 5 and valid_order(markers) and markers[-1][0] == 'HDR'
-                    and lines[0] == 'hdr-slow-window-v1' and fields['run_id'] == out.name
+            marker_retired, start_retired, end_retired = (
+                int(fields[k]) for k in ('marker_retired', 'start_retired', 'end_retired'))
+            completed = sum(name in stages for name, _ in markers)
+            if retired_counts is None:
+                valid_times = (55_000_000_000 <= start <= 58_000_000_000
+                               and 65_000_000_000 <= end <= 68_000_000_000)
+                valid_retired = 0 <= marker_retired <= start_retired < end_retired
+            else:
+                valid_times = 0 <= start < end
+                valid_retired = (marker_retired, start_retired, end_retired) == retired_counts
+            return (completed >= len(stages) and valid_order(markers) and markers[-1][0] == target
+                    and lines[0] == expected_header and fields['run_id'] == out.name
                     and int(fields['pid']) == pid and int(fields['marker_offset']) == markers[-1][1]
                     and data[markers[-1][1]:markers[-1][1] + 1] == b'\n'
-                    and 55_000_000_000 <= start <= 58_000_000_000
-                    and 65_000_000_000 <= end <= 68_000_000_000 and duration == end - start
+                    and valid_times and duration == end - start
                     and abs(elapsed - end / 1_000_000_000) <= 3
-                    and 0 <= int(fields['marker_retired']) <= int(fields['start_retired']) < int(fields['end_retired'])
+                    and valid_retired
                     and 'turbo profile:' in text)
         except (KeyError, IndexError, ValueError):
             return False
 
     before = digest(runner)
     env = os.environ.copy()
+    env['OD_BACKGROUND_SLOW_SECTION'] = section
     env['OD_BACKGROUND_SLOW_WINDOW_OUT'] = str(report)
+    if retired_window is not None:
+        env['OD_OBJECT_REMOVER_SLOW_RETIRED'] = retired_window
     launch = time.monotonic()
     log = (out / 'section-observation.txt').open('w', buffering=1)
     try:

@@ -1,0 +1,923 @@
+--- a/crates/od-isa/src/cpl3_class.rs
++++ b/crates/od-isa/src/cpl3_class.rs
+@@ -177,6 +177,7 @@
+         // which the CR4 policy keeps; `const _` with `CR4_CET` in `execute.rs` breaks the build when CET is admitted, and then
+         // `CetNop`, `Endbr64Nop`, `RdsspqRax` move to `Cr4Gated`).
+         Operation::Cpuid
++        | Operation::Rdrand { .. }
+         | Operation::ClearDirectionFlag
+         | Operation::SetDirectionFlag
+         | Operation::MovImmediate { .. }
+--- a/crates/od-isa/src/cpuid.rs
++++ b/crates/od-isa/src/cpuid.rs
+@@ -159,7 +159,8 @@
+     | (1 << 26)
+     | (1 << 27)
+     | (1 << 28)
+-    | (1 << 29);
++    | (1 << 29)
++    | (1 << 30);
+ /// CPUID.01H:EDX of the Windows profile: the bits of the full target table `0x0781A379` (FPU [0],
+ /// PSE [3], TSC [4], MSR [5], PAE [6], CX8 [8], APIC [9], PGE [13], CMOV [15], PAT [16], MMX [23],
+ /// FXSR [24], SSE [25], SSE2 [26]; bit numbers from the Intel SDM rev. 093, Vol. 1, Table 21-10).
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -2240,6 +2240,7 @@
+         self.cpuid = Some(CpuidSelection::single_vcpu(profile));
+         self
+     }
++
+     /// Apply the topology of the running vCPU to an already selected CPUID member.
+     pub const fn with_cpuid_topology(mut self, apic_id: u8, cpu_count: u8) -> Self {
+         if let Some(cpuid) = &mut self.cpuid {
+@@ -3402,8 +3403,9 @@
+     };
+ }
+ 
+-struct StepRuntime<'source, 'sti, 'stop, 'decoded> {
++struct StepRuntime<'source, 'random, 'sti, 'stop, 'decoded> {
+     rdtsc_source: Option<&'source mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&'random mut dyn FnMut() -> Option<u64>>,
+     sti_sequence: Option<&'sti mut StiSequenceProgress>,
+     exact_hlt_only: bool,
+     stop_after_tsc_read: bool,
+@@ -3415,7 +3417,7 @@
+     predecoded: Option<&'decoded long_decode::Instruction>,
+ }
+ 
+-impl<'source, 'sti, 'stop, 'decoded> StepRuntime<'source, 'sti, 'stop, 'decoded> {
++impl<'source, 'random, 'sti, 'stop, 'decoded> StepRuntime<'source, 'random, 'sti, 'stop, 'decoded> {
+     /// The runtime of a step without a predecoded instruction.
+     fn new(
+         rdtsc_source: Option<&'source mut dyn FnMut() -> u64>,
+@@ -3425,6 +3427,7 @@
+     ) -> Self {
+         Self {
+             rdtsc_source,
++            rdrand_source: None,
+             sti_sequence,
+             exact_hlt_only,
+             stop_after_tsc_read: false,
+@@ -30671,6 +30674,7 @@
+         set,
+         rdtsc_source,
+         None,
++        None,
+         stop_requested,
+         PrivilegeLevel::Ring0,
+         None,
+@@ -30695,6 +30699,47 @@
+     })
+ }
+ 
++/// [`run_with_cpl0_profile_set`] with an injected RDRAND source. RDRAND is admitted only when
++/// the selected CPUID profile declares CPUID.01H:ECX[30]; if the callback returns `None`, the
++/// instruction retires with CF clear and a zero destination.
++pub fn run_with_cpl0_profile_set_and_rdrand(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    config: RunConfig,
++    initial_rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: &mut dyn FnMut() -> Option<u64>,
++    stop_requested: impl FnMut() -> bool,
++) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
++    let (result, cr3_effect, user_entry) = run_cpl0_profile_set_inner(
++        state,
++        memory,
++        config,
++        initial_rflags_defined,
++        set,
++        rdtsc_source,
++        Some(rdrand_source),
++        None,
++        stop_requested,
++        PrivilegeLevel::Ring0,
++        None,
++        None,
++        false,
++    )?;
++    let exit = match (user_entry, cr3_effect) {
++        (Some(UserEntryOutcome::Boundary(entry)), _) => Cpl0ProfileSetExit::UserEntry(entry),
++        (Some(UserEntryOutcome::Committed(entry)), _) => Cpl0ProfileSetExit::UserModeEntered(entry),
++        (None, Some(effect)) => Cpl0ProfileSetExit::TranslationContextChange(effect),
++        (None, None) => Cpl0ProfileSetExit::Run(result.exit),
++    };
++    Ok(Cpl0ProfileSetResult {
++        exit,
++        instructions_executed: result.instructions_executed,
++        rflags_defined: result.rflags_defined,
++    })
++}
++
+ /// [`run_with_cpl0_profile_set`] with a byte port for the exact `IN AL, DX`
+ /// and `OUT DX, AL` forms. Admission is identical. The port is called only for
+ /// a set built with `with_pio_u8`; otherwise `IN`/`OUT` stay `Unsupported` and
+@@ -30712,6 +30757,33 @@
+     pio: &mut P,
+     stop_requested: impl FnMut() -> bool,
+ ) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
++    run_with_cpl0_profile_set_and_pio_and_rdrand(
++        state,
++        memory,
++        config,
++        initial_rflags_defined,
++        set,
++        rdtsc_source,
++        None,
++        pio,
++        stop_requested,
++    )
++}
++
++/// [`run_with_cpl0_profile_set_and_pio`] with an optional injected RDRAND source. The source is
++/// consulted only when CPUID.01H:ECX[30] is set by the selected profile.
++#[allow(clippy::too_many_arguments)]
++pub fn run_with_cpl0_profile_set_and_pio_and_rdrand<P: crate::PortIo>(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    config: RunConfig,
++    initial_rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
++    pio: &mut P,
++    stop_requested: impl FnMut() -> bool,
++) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
+     run_cpl0_profile_set_with_pio(
+         state,
+         memory,
+@@ -30719,6 +30791,7 @@
+         initial_rflags_defined,
+         set,
+         rdtsc_source,
++        rdrand_source,
+         pio,
+         stop_requested,
+         None,
+@@ -30782,6 +30855,7 @@
+         initial_rflags_defined,
+         set,
+         rdtsc_source,
++        None,
+         pio,
+         stop_requested,
+         Some(boundary),
+@@ -30797,6 +30871,7 @@
+     initial_rflags_defined: u64,
+     set: &Cpl0ProfileSet<'_>,
+     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+     pio: &mut P,
+     stop_requested: impl FnMut() -> bool,
+     boundary: Option<BatchCheck<'_, M>>,
+@@ -30813,6 +30888,7 @@
+         initial_rflags_defined,
+         set,
+         rdtsc_source,
++        rdrand_source,
+         Some(&mut capture),
+         stop_requested,
+         PrivilegeLevel::Ring0,
+@@ -30849,6 +30925,31 @@
+     set: &Cpl0ProfileSet<'_>,
+     source: &mut dyn FnMut() -> Result<u64, ()>,
+     pio: &mut P,
++    stop_requested: impl FnMut() -> bool,
++) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
++    run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand(
++        state,
++        memory,
++        config,
++        initial_rflags_defined,
++        set,
++        source,
++        None,
++        pio,
++        stop_requested,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand<P: crate::PortIo>(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    config: RunConfig,
++    initial_rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    source: &mut dyn FnMut() -> Result<u64, ()>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
++    pio: &mut P,
+     mut stop_requested: impl FnMut() -> bool,
+ ) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
+     let failed = Cell::new(false);
+@@ -30870,6 +30971,7 @@
+         initial_rflags_defined,
+         set,
+         Some(&mut adapted),
++        rdrand_source,
+         pio,
+         || {
+             if just_read.replace(false) {
+@@ -30893,6 +30995,29 @@
+     initial_rflags_defined: u64,
+     set: &Cpl0ProfileSet<'_>,
+     source: &mut dyn FnMut() -> Result<u64, ()>,
++    stop_requested: impl FnMut() -> bool,
++) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
++    run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
++        state,
++        memory,
++        config,
++        initial_rflags_defined,
++        set,
++        source,
++        None,
++        stop_requested,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    config: RunConfig,
++    initial_rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    source: &mut dyn FnMut() -> Result<u64, ()>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+     mut stop_requested: impl FnMut() -> bool,
+ ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+     let failed = Cell::new(false);
+@@ -30914,6 +31039,7 @@
+         initial_rflags_defined,
+         set,
+         Some(&mut adapted),
++        rdrand_source,
+         || {
+             if just_read.replace(false) {
+                 failed.get()
+@@ -30981,6 +31107,34 @@
+         initial_rflags_defined,
+         set,
+         rdtsc_source,
++        None,
++        stop_requested,
++        false,
++    )
++}
++
++/// [`run_with_cpl3_profile_set`] with an optional injected RDRAND source. RDRAND is admitted only
++/// when the selected CPUID profile declares CPUID.01H:ECX[30] and the callback is present. A
++/// callback result of `None` retires with CF clear and a zero destination; no callback preserves
++/// the existing `Unsupported` result.
++pub fn run_with_cpl3_profile_set_and_rdrand(
++    state: &mut LongModeState,
++    memory: &mut impl GuestMemory,
++    config: RunConfig,
++    initial_rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
++    stop_requested: impl FnMut() -> bool,
++) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
++    run_with_cpl3_profile_set_inner(
++        state,
++        memory,
++        config,
++        initial_rflags_defined,
++        set,
++        rdtsc_source,
++        rdrand_source,
+         stop_requested,
+         false,
+     )
+@@ -30993,9 +31147,11 @@
+     initial_rflags_defined: u64,
+     set: &Cpl0ProfileSet<'_>,
+     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+     mut stop_requested: impl FnMut() -> bool,
+     stop_after_tsc_read: bool,
+ ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
++    let mut rdrand_source = rdrand_source;
+     if config.context.privilege != PrivilegeLevel::Ring3
+         || !ring3_state_admitted(state)
+         // The instruction mode is the one of the code segment: L = 1 is 64-bit mode, L = 0 with
+@@ -31061,6 +31217,7 @@
+                     set,
+                     None,
+                     None,
++                    None,
+                     || false,
+                     PrivilegeLevel::Ring3,
+                     None,
+@@ -31102,6 +31259,9 @@
+         let source = rdtsc_source
+             .as_mut()
+             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
++        let random_source = rdrand_source
++            .as_mut()
++            .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
+         let inner = run_cpl0_profile_set_inner(
+             state,
+             memory,
+@@ -31109,6 +31269,7 @@
+             rflags_defined,
+             set,
+             source,
++            random_source,
+             None,
+             &mut stop_requested,
+             PrivilegeLevel::Ring3,
+@@ -31694,6 +31855,7 @@
+     initial_rflags_defined: u64,
+     set: &Cpl0ProfileSet<'_>,
+     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
++    rdrand_source: Option<&mut dyn FnMut() -> Option<u64>>,
+     pio: Option<&mut dyn crate::PortIo<Error = ()>>,
+     mut stop_requested: impl FnMut() -> bool,
+     required_privilege: PrivilegeLevel,
+@@ -32053,6 +32215,7 @@
+         StepRuntime {
+             predecoded,
+             stop_after_tsc_read,
++            rdrand_source,
+             ..StepRuntime::new(rdtsc_source, None, false, &mut stop_requested)
+         },
+         batch,
+@@ -32079,7 +32242,7 @@
+     config: RunConfig,
+     rflags_defined: u64,
+     profiles: ExecutionProfiles<'_>,
+-    runtime: StepRuntime<'_, '_, '_, '_>,
++    runtime: StepRuntime<'_, '_, '_, '_, '_>,
+ ) -> RunResult {
+     run_configured_with_profile_mode::<false, _>(
+         state,
+@@ -32472,7 +32635,7 @@
+     config: RunConfig,
+     mut rflags_defined: u64,
+     profiles: ExecutionProfiles<'_>,
+-    mut runtime: StepRuntime<'_, '_, '_, '_>,
++    mut runtime: StepRuntime<'_, '_, '_, '_, '_>,
+     mut batch: Option<BatchBoundary<'_, M>>,
+ ) -> RunResult {
+     let profiles = if NO_PROFILES {
+@@ -32483,6 +32646,7 @@
+     let sti_profile = profiles.sti;
+     let halt_profile = profiles.halt;
+     let rdtsc_source = &mut runtime.rdtsc_source;
++    let rdrand_source = &mut runtime.rdrand_source;
+     let stop_requested = &mut runtime.stop_requested;
+     // ADR-0023 slice C2a: a predecoded instruction belongs to the first step of this call only.
+     let mut predecoded = runtime.predecoded.take();
+@@ -32715,6 +32879,9 @@
+             // (`#DB`) follows the instruction (SDM Vol. 3 §17.3.1.4). The instruction that sets
+             // the MOV SS shadow (below) delays it by one instruction.
+             let single_step = trap_enabled && state.rflags & (1 << 8) != 0;
++            let rdrand_source = rdrand_source
++                .as_mut()
++                .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
+             let outcome = if let Some(source) = rdtsc_source.take() {
+                 let outcome = step_configured_with_profile_mode::<NO_PROFILES>(
+                     state,
+@@ -32725,6 +32892,7 @@
+                     StepRuntime {
+                         predecoded: predecoded.take(),
+                         stop_after_tsc_read: runtime.stop_after_tsc_read,
++                        rdrand_source,
+                         ..StepRuntime::new(
+                             Some(&mut *source),
+                             sti_sequence.as_mut(),
+@@ -32744,6 +32912,7 @@
+                     profiles,
+                     StepRuntime {
+                         predecoded: predecoded.take(),
++                        rdrand_source,
+                         ..StepRuntime::new(
+                             None,
+                             sti_sequence.as_mut(),
+@@ -39464,7 +39633,7 @@
+     context: AccessContext,
+     rflags_defined: &mut u64,
+     profiles: ExecutionProfiles<'_>,
+-    runtime: StepRuntime<'_, '_, '_, '_>,
++    runtime: StepRuntime<'_, '_, '_, '_, '_>,
+ ) -> Result<StepOutcome, MemoryError> {
+     step_configured_with_profile_mode::<false>(
+         state,
+@@ -39530,7 +39699,7 @@
+     context: AccessContext,
+     rflags_defined: &mut u64,
+     profiles: ExecutionProfiles<'_>,
+-    runtime: StepRuntime<'_, '_, '_, '_>,
++    runtime: StepRuntime<'_, '_, '_, '_, '_>,
+ ) -> Result<StepOutcome, MemoryError> {
+     let profiles = if NO_PROFILES {
+         ExecutionProfiles::EMPTY
+@@ -39705,6 +39874,7 @@
+         configured_minps_memory_profile.and_then(|(_, controls)| controls);
+     let StepRuntime {
+         rdtsc_source,
++        mut rdrand_source,
+         sti_sequence,
+         exact_hlt_only,
+         stop_after_tsc_read,
+@@ -46652,6 +46822,29 @@
+         state.rip = next_rip;
+         return Ok(StepOutcome::Advanced);
+     }
++    if let Operation::Rdrand { destination } = instruction.operation {
++        if !set_cpl
++            || !cpuid_profile.is_some_and(|cpuid| cpuid.query(1, 0).ecx & (1 << 30) != 0)
++        {
++            return Ok(StepOutcome::Unsupported {
++                opcode: instruction.opcode.byte,
++            });
++        }
++        let Some(source) = rdrand_source.as_mut() else {
++            return Ok(StepOutcome::Unsupported {
++                opcode: instruction.opcode.byte,
++            });
++        };
++        let value = source();
++        state.write(destination, value.unwrap_or(0));
++        state.rflags &= !crate::ARITHMETIC_FLAGS;
++        if value.is_some() {
++            state.rflags |= crate::CF;
++        }
++        *rflags_defined |= crate::ARITHMETIC_FLAGS;
++        state.rip = next_rip;
++        return Ok(StepOutcome::Advanced);
++    }
+     if instruction.operation == Operation::Wbinvd {
+         if context.privilege != PrivilegeLevel::Ring0 {
+             return Ok(StepOutcome::Fault(ArchitecturalFault {
+@@ -49082,6 +49275,7 @@
+         | Operation::Int3
+         // ISSUE-578: FWAIT is owned only by the CPL0 FP-state member.
+         | Operation::Fwait => false,
++        Operation::Rdrand { .. } => set_cpl,
+         Operation::Swapgs => true,
+         // S7-32 W2: `F0 [REX] 83 /5 ib` on a dword is also a CPL0 form of the set (the Windows
+         // kernel's interlocked decrements); outside the set it stays refused.
+@@ -53239,6 +53433,7 @@
+         Operation::Cpuid => unreachable!("CPUID is executed before transfer dispatch"),
+         Operation::Wbinvd => unreachable!("WBINVD is executed before transfer dispatch"),
+         Operation::Rdtsc => unreachable!("RDTSC is handled by its explicit source profile"),
++        Operation::Rdrand { .. } => unreachable!("RDRAND is handled by its explicit source profile"),
+         Operation::Cli => unreachable!("CLI commits in its profile-gated state path"),
+         Operation::Sti => unreachable!("STI commits in its profile-gated state path"),
+         Operation::Swapgs => unreachable!("SWAPGS commits in its profile-gated state path"),
+@@ -72897,7 +73092,7 @@
+     context: AccessContext,
+     rflags_defined: &mut u64,
+     profiles: ExecutionProfiles<'_>,
+-    runtime: StepRuntime<'_, '_, '_, '_>,
++    runtime: StepRuntime<'_, '_, '_, '_, '_>,
+     cell: &RefCell<GuestFpState>,
+     instruction: &long_decode::Instruction,
+ ) -> Result<StepOutcome, MemoryError> {
+--- a/crates/od-isa/src/long_decode.rs
++++ b/crates/od-isa/src/long_decode.rs
+@@ -1701,6 +1701,9 @@
+     Wbinvd,
+     /// Bare long-mode `0F 31` RDTSC. A caller-selected source and controls are required.
+     Rdtsc,
++    /// Long64 `0F C7 /6` RDRAND to a 16/32/64-bit register. A caller-selected CPUID profile and
++    /// entropy source are required.
++    Rdrand { destination: RegisterView },
+     /// Bare long-mode `0F 32` RDMSR. A caller-selected MSR profile is required.
+     ReadMsr,
+     /// Bare long-mode `0F 30` WRMSR. A caller-selected MSR profile is required.
+@@ -12430,7 +12433,6 @@
+             // `Unsupported`. The register form (mod = 3) is #UD ("If the destination operand is not
+             // a memory location") for both, reported as `DecodeError::Invalid`.
+             (OpcodeMap::Escape0f, 0xc7) => {
+-                let rex_w = prefixes.rex.is_some_and(|rex| rex & 8 != 0);
+                 let stale_rex = prefix_bytes[..prefix_count]
+                     .iter()
+                     .enumerate()
+@@ -12438,29 +12440,59 @@
+                 if stale_rex
+                     || prefixes.group1.is_some_and(|prefix| prefix != 0xf0)
+                     || prefixes.segment.is_some()
+-                    || prefixes.operand_override
+                     || prefixes.address_override
+                 {
+                     return Err(self.unsupported(opcode));
+                 }
+                 let modrm = self.byte()?;
+-                if (modrm >> 3) & 7 != 1 {
+-                    return Err(self.unsupported(opcode));
+-                }
+-                if modrm >> 6 == 3 {
+-                    return Err(DecodeError::Invalid {
+-                        opcode,
+-                        length: self.length,
+-                    });
+-                }
+-                size = OperandSize::Qword;
+-                let Operand::Memory(destination) = self.rm_operand(modrm, prefixes, size)? else {
+-                    return Err(self.unsupported(opcode));
+-                };
+-                if rex_w {
+-                    Operation::Cmpxchg16b { destination }
++                let extension = (modrm >> 3) & 7;
++                if extension == 6 {
++                    // `0F C7 /6 m64` includes the VMX pointer-load instruction. Keep that memory
++                    // form outside this slice so the existing refusal is unchanged.
++                    if modrm >> 6 != 3 {
++                        return Err(self.unsupported(opcode));
++                    }
++                    if prefixes.group1 == Some(0xf0) {
++                        return Err(DecodeError::Invalid {
++                            opcode,
++                            length: self.length,
++                        });
++                    }
++                    let rex = prefixes.rex.unwrap_or(0);
++                    size = if rex & 8 != 0 {
++                        OperandSize::Qword
++                    } else if prefixes.operand_override {
++                        OperandSize::Word
++                    } else {
++                        OperandSize::Dword
++                    };
++                    let encoding = (modrm & 7) | ((rex & 1) << 3);
++                    Operation::Rdrand {
++                        destination: view(encoding, size, prefixes.rex.is_some()),
++                    }
+                 } else {
+-                    Operation::Cmpxchg8b { destination }
++                    if prefixes.operand_override {
++                        return Err(self.unsupported(opcode));
++                    }
++                    let rex_w = prefixes.rex.is_some_and(|rex| rex & 8 != 0);
++                    if extension != 1 {
++                        return Err(self.unsupported(opcode));
++                    }
++                    if modrm >> 6 == 3 {
++                        return Err(DecodeError::Invalid {
++                            opcode,
++                            length: self.length,
++                        });
++                    }
++                    size = OperandSize::Qword;
++                    let Operand::Memory(destination) = self.rm_operand(modrm, prefixes, size)? else {
++                        return Err(self.unsupported(opcode));
++                    };
++                    if rex_w {
++                        Operation::Cmpxchg16b { destination }
++                    } else {
++                        Operation::Cmpxchg8b { destination }
++                    }
+                 }
+             }
+             (OpcodeMap::Escape0f, 0xb1) if matches!(prefixes.segment, Some(0x64 | 0x65)) => {
+@@ -21354,6 +21386,7 @@
+             | Self::IretQ
+             | Self::Endbr64Nop
+             | Self::RdsspqRax
++            | Self::Rdrand { .. }
+             | Self::Pause
+             | Self::Int3
+             | Self::NopModrm
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -312,6 +312,21 @@
+             clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
+         }
+     });
++    // The reader is opened on the first executed RDRAND only. It is owned by this quantum and
++    // shared by the interpreter path, including Turbo slow-step fallback; no host I/O occurs for
++    // guest profiles that do not execute RDRAND.
++    let mut random_file: Option<std::fs::File> = None;
++    let mut random_open_attempted = false;
++    let mut rdrand = || {
++        if !random_open_attempted {
++            random_file = std::fs::File::open("/dev/urandom").ok();
++            random_open_attempted = true;
++        }
++        let file = random_file.as_mut()?;
++        let mut bytes = [0u8; 8];
++        std::io::Read::read_exact(file, &mut bytes).ok()?;
++        Some(u64::from_le_bytes(bytes))
++    };
+     let mut time_run = parallel_time.map(crate::clock_owner::ParallelTimeRun::new);
+     let mut time_error = None;
+     let mut parallel_read = |prefix| match time_run
+@@ -386,7 +401,7 @@
+     let report = if let Some(hook) = turbo.as_mut() {
+         let stop_with_turbo =
+             || stop_without_turbo() || turbo_rdtsc_tick.load(std::sync::atomic::Ordering::Relaxed);
+-        crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
++        crate::paged_memory_adapter::run_cpl0_set_loop_turbo_with_rdrand(
+             &mut vcpu.state,
+             bus,
+             gate,
+@@ -402,6 +417,7 @@
+             INTEGER_FLAGS,
+             &set,
+             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
++            Some(&mut rdrand),
+             stop_with_turbo,
+             |_| {},
+             false,
+@@ -425,7 +441,7 @@
+             page_fault_signature,
+         )
+     } else {
+-        run_cpl0_set_loop(
++        crate::paged_memory_adapter::run_cpl0_set_loop_with_rdrand(
+             &mut vcpu.state,
+             bus,
+             gate,
+@@ -441,6 +457,7 @@
+             INTEGER_FLAGS,
+             &set,
+             rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
++            Some(&mut rdrand),
+             stop_without_turbo,
+             |_| {},
+             false,
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -46,7 +46,7 @@
+ use od_isa::execute::{
+     Cpl0ProfileSet, Cpl0ProfileSetExit, Cpl0ProfileSetInputError, Cpl0ProfileSetResult, InvlpgExit,
+     InvlpgLong64V1, InvlpgResult, RunConfig, RunExit, RunInputError, RunResult,
+-    TranslationContextChange, run_with_cpl0_profile_set_and_pio, run_with_cpl3_profile_set,
++    TranslationContextChange, run_with_cpl3_profile_set,
+     step_invlpg as cpu_step_invlpg, step_paged_mov as cpu_step_paged_mov,
+ };
+ use od_isa::execute::{
+@@ -2735,6 +2735,7 @@
+         rflags_defined,
+         set,
+         rdtsc,
++        None,
+         stop,
+         committed_write,
+         false,
+@@ -2895,6 +2896,61 @@
+     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+     parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+ ) -> PagedCpl0SetReport {
++    run_cpl0_set_loop_with_rdrand(
++        state,
++        bus,
++        split_gate,
++        vcpu,
++        cr3,
++        efer,
++        context,
++        instruction_budget,
++        rflags_defined,
++        set,
++        rdtsc,
++        None,
++        stop,
++        committed_write,
++        cpuid_boundary,
++        cache,
++        irq,
++        checkpoints,
++        execution_observations,
++        exception_delivery,
++        stop_after_mmio,
++        on_syscall,
++        cr0_journal,
++        parallel_rdtsc,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn run_cpl0_set_loop_with_rdrand(
++    state: &mut LongModeState,
++    bus: LoopBus<'_>,
++    split_gate: Option<&dyn crate::bus::SplitLockGate>,
++    vcpu: usize,
++    cr3: u64,
++    efer: u64,
++    context: AccessContext,
++    instruction_budget: u64,
++    rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    rdtsc: Option<&mut dyn FnMut() -> u64>,
++    rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
++    stop: impl FnMut() -> bool,
++    committed_write: impl FnMut(GuestPhysicalRange),
++    cpuid_boundary: bool,
++    cache: Option<&FetchTranslationCache>,
++    irq: Option<IrqBoundaryHook<'_>>,
++    checkpoints: Option<&mut CheckpointRecorder>,
++    execution_observations: Option<&mut LinuxExecutionObservationCollector>,
++    exception_delivery: ExceptionDeliveryMode<'_>,
++    stop_after_mmio: bool,
++    on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
++    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
++    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
++) -> PagedCpl0SetReport {
+     let trace = execution_observations
+         .as_deref()
+         .is_some_and(LinuxExecutionObservationCollector::wants_instruction_path_trace);
+@@ -2926,6 +2982,7 @@
+             rflags_defined,
+             set,
+             rdtsc,
++            rdrand,
+             stop,
+             committed_write,
+             cpuid_boundary,
+@@ -2955,6 +3012,7 @@
+             rflags_defined,
+             set,
+             rdtsc,
++            rdrand,
+             stop,
+             committed_write,
+             cpuid_boundary,
+@@ -2982,6 +3040,7 @@
+             rflags_defined,
+             set,
+             rdtsc,
++            rdrand,
+             stop,
+             committed_write,
+             cpuid_boundary,
+@@ -3009,6 +3068,7 @@
+             rflags_defined,
+             set,
+             rdtsc,
++            rdrand,
+             stop,
+             committed_write,
+             cpuid_boundary,
+@@ -3036,6 +3096,7 @@
+             rflags_defined,
+             set,
+             rdtsc,
++            rdrand,
+             stop,
+             committed_write,
+             cpuid_boundary,
+@@ -3081,6 +3142,61 @@
+     parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+     page_fault_signature: Option<&[u8]>,
+ ) -> PagedCpl0SetReport {
++    run_cpl0_set_loop_turbo_with_rdrand(
++        state,
++        bus,
++        split_gate,
++        vcpu,
++        cr3,
++        efer,
++        context,
++        instruction_budget,
++        rflags_defined,
++        set,
++        rdtsc,
++        None,
++        stop,
++        committed_write,
++        cpuid_boundary,
++        cache,
++        irq,
++        turbo,
++        exception_delivery,
++        stop_after_mmio,
++        on_syscall,
++        cr0_journal,
++        parallel_rdtsc,
++        page_fault_signature,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn run_cpl0_set_loop_turbo_with_rdrand(
++    state: &mut LongModeState,
++    bus: LoopBus<'_>,
++    split_gate: Option<&dyn crate::bus::SplitLockGate>,
++    vcpu: usize,
++    cr3: u64,
++    efer: u64,
++    context: AccessContext,
++    instruction_budget: u64,
++    rflags_defined: u64,
++    set: &Cpl0ProfileSet<'_>,
++    rdtsc: Option<&mut dyn FnMut() -> u64>,
++    rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
++    stop: impl FnMut() -> bool,
++    committed_write: impl FnMut(GuestPhysicalRange),
++    cpuid_boundary: bool,
++    cache: Option<&FetchTranslationCache>,
++    irq: Option<IrqBoundaryHook<'_>>,
++    turbo: crate::turbo::TurboHook<'_>,
++    exception_delivery: ExceptionDeliveryMode<'_>,
++    stop_after_mmio: bool,
++    on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
++    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
++    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
++    page_fault_signature: Option<&[u8]>,
++) -> PagedCpl0SetReport {
+     run_cpl0_set_loop_impl::<false, false, false>(
+         state,
+         bus,
+@@ -3093,6 +3209,7 @@
+         rflags_defined,
+         set,
+         rdtsc,
++        rdrand,
+         stop,
+         committed_write,
+         cpuid_boundary,
+@@ -3127,6 +3244,7 @@
+     rflags_defined: u64,
+     set: &Cpl0ProfileSet<'_>,
+     mut rdtsc: Option<&mut dyn FnMut() -> u64>,
++    mut rdrand: Option<&mut dyn FnMut() -> Option<u64>>,
+     mut stop: impl FnMut() -> bool,
+     mut committed_write: impl FnMut(GuestPhysicalRange),
+     cpuid_boundary: bool,
+@@ -4328,6 +4446,9 @@
+         let rdtsc_source = rdtsc
+             .as_mut()
+             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
++        let rdrand_source = rdrand
++            .as_mut()
++            .map(|source| &mut **source as &mut dyn FnMut() -> Option<u64>);
+         let rax_before = state.gpr[od_isa::Register::Rax as usize];
+         let result = if let Some(source) = parallel_rdtsc.as_deref_mut() {
+             let mut checked = || {
+@@ -4336,13 +4457,14 @@
+                 Ok(value)
+             };
+             if cpl3 {
+-                od_isa::execute::run_with_cpl3_profile_set_fallible_tsc(
++                od_isa::execute::run_with_cpl3_profile_set_fallible_tsc_and_rdrand(
+                     state,
+                     &mut memory,
+                     run_config,
+                     current_rflags_defined,
+                     set,
+                     &mut checked,
++                    rdrand_source,
+                     || false,
+                 )
+                 .map(|done| Cpl0ProfileSetResult {
+@@ -4354,45 +4476,47 @@
+                     rflags_defined: done.rflags_defined,
+                 })
+             } else {
+-                od_isa::execute::run_with_cpl0_profile_set_and_pio_fallible_tsc(
++                od_isa::execute::run_with_cpl0_profile_set_and_pio_fallible_tsc_and_rdrand(
+                     state,
+                     &mut memory,
+                     run_config,
+                     current_rflags_defined,
+                     set,
+                     &mut checked,
++                    rdrand_source,
+                     &mut port,
+                     || false,
+                 )
+             }
+         } else if cpl3 {
+-            // The CPL3 entry has no port and only ever returns `Run` (S4-39a).
+-            run_with_cpl3_profile_set(
++            // RDRAND reaches this same interpreter entry for Turbo slow steps.
++            od_isa::execute::run_with_cpl3_profile_set_and_rdrand(
+                 state,
+                 &mut memory,
+                 run_config,
+                 current_rflags_defined,
+                 set,
+                 rdtsc_source,
++                rdrand_source,
+                 || false,
+             )
+             .map(|done| Cpl0ProfileSetResult {
+                 exit: match done.exit {
+                     Cpl0ProfileSetExit::Run(run) => Cpl0ProfileSetExit::Run(run),
+-                    // Not reachable (the entry never returns another exit); an honest stop.
+                     _ => Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                 },
+                 instructions_executed: done.instructions_executed,
+                 rflags_defined: done.rflags_defined,
+             })
+         } else {
+-            run_with_cpl0_profile_set_and_pio(
++            od_isa::execute::run_with_cpl0_profile_set_and_pio_and_rdrand(
+                 state,
+                 &mut memory,
+                 run_config,
+                 current_rflags_defined,
+                 set,
+                 rdtsc_source,
++                rdrand_source,
+                 &mut port,
+                 || false,
+             )

@@ -235,6 +235,7 @@ fn quantum(board: &mut LoadedFirmwareBoard, cpu: usize, budget: u64) -> u64 {
         uart_irq_source: parts.uart_irq_source,
         uart_ioapic_source: parts.uart_ioapic_source,
         rdtsc_clock: parts.rdtsc_clock,
+        rdrand_source: parts.rdrand_source,
         parallel_time: None,
         com1: &com1,
         uart_pump_active: std::sync::atomic::AtomicBool::new(false),

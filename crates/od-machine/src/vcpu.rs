@@ -288,6 +288,11 @@ impl Vcpu {
     /// power-on leaves (its `CPUID` source and EDX from the old configuration, nothing run) takes
     /// the new configuration; a model that has run or started keeps what it has.
     pub(crate) fn set_cpuid(&mut self, cpuid: VcpuCpuid) {
+        // The Windows x86-64 v2 profile advertises AVX and XSAVE. Model the architectural
+        // reset value (x87 enabled) unless the caller already supplied explicit XCR0 state.
+        if cpuid.profile == CpuidProfile::OdX8664V2Windows && self.state.xcr0.is_none() {
+            self.state.xcr0 = Some(1);
+        }
         if let Some(LegacyCpu::Real(cpu)) = self.legacy
             && cpu == init_cpu_for(cpu.mode.cr0, self.cpuid)
         {
@@ -997,6 +1002,34 @@ mod tests {
         other.skip_first_boundary = true;
         other.apply_startup(sipi_only(0x10));
         assert!(other.skip_first_boundary);
+    }
+
+    #[test]
+    fn windows_v2_profile_initializes_xcr0_for_bsp_and_ap_and_keeps_explicit_value() {
+        let profile = CpuidProfile::OdX8664V2Windows;
+        let mut bsp = Vcpu::new(BOOT_VCPU_INDEX, LongModeState::default());
+        let config = VcpuCpuid::new(profile, 0, 2);
+        bsp.set_cpuid(config);
+        assert_eq!(bsp.state.xcr0, Some(1));
+        bsp.state.xcr0 = Some(7);
+        bsp.set_cpuid(config);
+        assert_eq!(bsp.state.xcr0, Some(7));
+
+        let mut ap = Vcpu::new_ap(1);
+        let ap_config = VcpuCpuid::new(profile, 1, 2);
+        ap.set_cpuid(ap_config);
+        assert_eq!(ap.state.xcr0, Some(1));
+        let Some(LegacyCpu::Real(cpu)) = ap.legacy else {
+            panic!("AP stays in the real-mode model after INIT");
+        };
+        assert_eq!(cpu.cpuid, ap_config.source());
+        ap.apply_startup(INIT_ONLY);
+        assert_eq!(ap.state.xcr0, Some(1));
+        ap.apply_startup(sipi_only(0x10));
+        assert_eq!(ap.state.xcr0, Some(1));
+        ap.state.xcr0 = Some(7);
+        ap.set_cpuid(ap_config);
+        assert_eq!(ap.state.xcr0, Some(7));
     }
 
     #[test]

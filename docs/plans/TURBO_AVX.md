@@ -5,8 +5,16 @@
   `od-machine` (turbo), `od-jit` (NEON 256-битные формы при необходимости)
 - **База:** SSE4.1/SSE4.2 + Turbo SSE S1–S5, S2b, S3 (регистровый файл XMM на блок),
   S4 (MMX/SSE2-int остаток) — см. [TURBO_SSE](TURBO_SSE.md).
-- **Статус:** A0–A5 выполнены полностью, включая остаток A5 (CPUID/XCR0/XSAVE/XSETBV,
-  гейты XCR0.SSE/YMM) и A6 Turbo (VEX.128 + 256-битные FP arith/cmp/sqrt, а также moves,
+- [Текущая проверка AVX2 и MOVBE](#a72e-20261226) дополняет исторические сведения A0–A6.
+- **Статус на 27 декабря.** Исправлены ошибки [маски XSAVE](../KNOWN_ISSUES.md#issue-908)
+  и [старта vCPU](../KNOWN_ISSUES.md#issue-910). Гостевой Geekbench на
+  экспериментальной сборке J выбрал AVX-VNNI. В [проверке Jv](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#vex-vpdpbusds-register-prototype)
+  команда VPDPBUSDS с источниками YMM прошла по прямому пути на всех
+  четырёх vCPU. В профиле Windows AVX2 и AVX-VNNI [включены вместе
+  для ручной проверки](#a74-windows). [Сбой Ray Tracer](../KNOWN_ISSUES.md#issue-914)
+  и проверка на физическом x86 остаются открытыми.
+- **Ранее реализовано.** A0–A5 (CPUID/XCR0/XSAVE/XSETBV,
+  проверки XCR0.SSE/YMM) и A6 Turbo (VEX.128 + 256-битные FP arith/cmp/sqrt, а также moves,
   SSE2-int lane-local, VEX-сдвиги по imm8 и VPABS); в интерпретаторе также
   декодируются VMOVDQU и VEX-сдвиги по imm8. ISSUE-842 закрыта. Замеры A6: синтетический плотный VEX.256-цикл
   (Turbo против общего шага) — медиана ~401×, preliminary (без `nice −5`, нет sudo);
@@ -411,7 +419,8 @@ Proposed gates:
    The first bounded A7.2a sub-slice now classifies the audited reserved-field
    and VEX map/W/L/ModRM violations as architectural #UD and checks OSXSAVE/
    XCR0 rejection before operand memory access across eight routed step
-   families. The legal unimplemented VPINSRQ sibling remains `Unsupported`.
+   families. VPINSRQ was still unsupported at this checkpoint and was
+   added in [the 26 December update](#a72e-20261226).
    The targeted suite, fmt and `od-isa` all-target check pass. This sub-slice
    passed independent Sol review; remaining A7.2a matrix rows stay open, and
    CPUID bits are unchanged.
@@ -823,8 +832,10 @@ Proposed gates:
    range. No result counts until the guest selects the candidate and the workload
    completes the needed measurement window.
 
-The current evidence does not yet prove dynamic execution of the AVX-VNNI handler:
-the Windows profile keeps its dispatch bit clear. The full workload replay reached
+The original profile kept the AVX-VNNI dispatch bit clear until the
+[Windows development change on 27 December](#a74-windows).
+[Candidate J](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#single-core-dispatch-and-ray-tracer)
+selected this handler in Single-Core. The earlier full workload replay reached
 all 32 workload markers but ended with a failed Geekbench Browser upload and no
 score lines; it is neither dynamic evidence for the handler nor a performance
 sample. The two prior Asset Compression windows are section-level observations
@@ -943,9 +954,11 @@ The captured `VEX.128.66.0F3A.W0 16 /r ib` form now decodes and executes as
 `VexPextrd` / `step_vex_pextrd`. The direct test covers lane selectors 0–3,
 zero-extension to a GPR, extended XMM/GPR encodings, exact unaligned m32
 stores, write-fault no-commit, invalid pp/L/vvvv, and the XCR0-before-write
-gate. W=1 remains the separate unsupported VPEXTRQ sibling. This closes only
-the observed VPEXTRD opcode failure; it is not a Windows boot verification or
-full AVX-base certification. See the [A7 ownership row](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-7-extr-scalar)
+gate. The W=1 VPEXTRQ sibling was added in the [26 December element-transfer
+work](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx-element-transfers).
+The original verification covered only the observed VPEXTRD opcode failure.
+Windows boot and full AVX-base certification remain separate checks.
+See the [A7 ownership row](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-7-extr-scalar)
 and [ISSUE-898](../KNOWN_ISSUES.md#issue-898). CPUID/Turbo dispatch is unchanged.
 
 ### A7.2e fallback reachability diagnostic
@@ -953,7 +966,7 @@ and [ISSUE-898](../KNOWN_ISSUES.md#issue-898). CPUID/Turbo dispatch is unchanged
 The full VNNI-gated GEMM static path is unreachable while AVX2 and AVX-VNNI
 remain clear. A diagnostic-only Geekbench wrapper now forwards the runner's
 bounded `--rip-hit-spec`, uses the previously verified no-ASLR load bias, and
-launches `--multi-core` inside an isolated network namespace and stops only at the exact
+launches the supported `--cpu` mode inside an isolated network namespace and stops only at the exact
 `Multi-Core` → `Running Object Detection` → `Running Background Blur` sequence;
 Single-Core section markers are ignored. Network isolation prevents upload even
 if the stop sequence is missed; namespace setup failure is fail-closed. The
@@ -962,7 +975,7 @@ command explicitly overrides it to 6e12 to allow the Multi-Core boundary more
 time. That larger budget may extend beyond the end of the suite, but network
 isolation still prevents upload. This mode is not a score run; it makes no claim that any static
 candidate retired until the sidecar reports a runtime hit. Exact target ELF,
-hash, 15 candidate RVAs/bytes, commands, and current no-run status are in the
+hash, 15 fallback candidate RVAs/bytes and commands are in the
 [A7 report](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md) and
 [Debian bench instructions](../testing/DEBIAN_BENCH.md). No CPUID or AVX-VNNI
 feature bits were changed.
@@ -1101,9 +1114,10 @@ forms are `VEX.128/256.66.0F38.W0 47 /r`: ModRM.reg is the destination,
 vector. Counts of 32 or greater zero the corresponding dword result. The
 directed test checks both widths, unaligned exact 16/32-byte reads, lane-local
 counts through 31/32/33, destination/source aliasing, extended registers, and
-a fault in the second m256 read with no destination or RIP commit. W=1 names
-the valid AVX2 `VPSLLVQ` sibling and is refused as Unsupported before memory
-access; wrong pp is #UD before access. Missing XCR0 also produces #UD before
+a fault in the second m256 read with no destination or RIP commit. W=1 selects
+the AVX2 `VPSLLVQ` sibling. Its previous refusal was removed in
+[A7.2e on 26 December](#a72e-20261226). Wrong pp is #UD before access.
+Missing XCR0 also produces #UD before
 the count read. Encoding and semantics follow the Intel SDM rev. 090 Vol. 2C
 `VPSLLVW/VPSLLVD/VPSLLVQ` entry in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
@@ -1171,3 +1185,260 @@ shapes, two prefix lengths and register or `[rax]` sources. It also checks
 12 invalid C5 encodings for bad pp and reserved packed vvvv. The full
 `od-isa --lib` run passed 2,851 tests with one ignored. Decoder and
 execution code are unchanged by this test fix.
+
+<a id="a72e-20261226"></a>
+## A7.2e. Проверка AVX2 и MOVBE с 26 декабря 2026
+
+Рабочая база — `d6d50b5`. Наличие варианта в перечислении декодера,
+его исполнение в общем шаге, прямой шаблон Turbo и выбор реализации
+приложением проверяются отдельно. Ранее записанные отказы относятся
+к состоянию кода на дату соответствующего среза.
+
+1. Завершить формы AVX2 из таблиц 14-18–14-20 [инвентаризации A7](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx2-promoted-integer-vex256-forms).
+   Отдельно проверить обе стороны MOVBE для 16, 32 и 64 бит и выбор
+   между MOVBE и CRC32. MOVBE принадлежит отдельному биту CPUID.
+2. Для расширения знака и нулевого расширения проверить фактический
+   размер чтения. Для VMPSADBW проверить независимые части imm8
+   в двух 128-битных половинах. Для VPMASKMOVD/Q проверить обращения
+   только к активным элементам. Для gather проверить VSIB, состояние
+   назначения и маски при исключении и повторное исполнение с того же RIP.
+3. Сверить базовый AVX, доступ к состоянию SSE/YMM и полный состав AVX2
+   по A7.3 перед изменением профиля. Проверить выбранные гостем ветви
+   с помощью [диагностики гостевых адресов](#opt-in-guest-rip-hit-diagnostic-2026-12-21).
+   Для выбранных горячих форм сравнить прямой путь Turbo с общим шагом
+   в Relaxed и TSO. Оценивать скорость в отдельных запусках без диагностики.
+4. Для AVX-VNNI проверить все четыре VEX-операции и фактический выбор
+   ядра свёртки. Системные переходы требуют отдельных замеров.
+   [VM4](../reports/TURBO_DEBIAN_SCALAR_LOADS_VM4_2026-12-26.md) уже
+   содержит объединение проверок TLB для соседних MOV и скалярных загрузок SSE.
+   [AVX-512](TURBO_EVEX.md#e3-за-пределами-среза) остаётся последним этапом.
+
+В общем шаге реализованы VPERMQ, VPBLENDD, VPBROADCASTB/W, VPSLLVQ,
+VPSRLVD/Q, VPMASKMOVD/Q, восемь операций gather, оставшиеся восемь
+форм расширения VPMOVSX/ZX в YMM, VPMULHRSW и VMPSADBW в YMM.
+При повторе gather после ошибки читаются только ещё не загруженные
+активные элементы. Для MOVBE добавлен ECX[22] в существующем профиле
+Windows. В отдельной [проверке загрузок](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#movbe-dispatch-in-a-debian-guest)
+гость перешёл с MOV и BSWAP на MOVBE при изменении ECX[22]. В общей
+ветви интерпретатора проявилось замедление [ISSUE-906](../KNOWN_ISSUES.md#issue-906).
+После перехода на прямой шаблон Turbo медиана цикла из 536 870 912
+загрузок [снизилась с 414,50 до 389,66 мс](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#longer-comparison-against-the-original-guest-path).
+Объединение проверок TLB для соседних загрузок MOVBE дало ещё 11,35%
+в сравнении при одинаковом CPUID. При [прямом сравнении с исходной версией](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#sharing-the-tlb-check-between-adjacent-loads)
+цикл занял 348,70 мс вместо 418,46 мс, на 16,67% меньше. Выигрыш в приложениях не установлен.
+В [контрольных циклах VM4](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#regression-checks-on-ordinary-scalar-loads)
+без MOVBE медианы выросли на 1,18% для MOV и на 0,91% для SSE.
+При восьмикратном увеличении числа итераций разница составила
++0,10% для MOV и +1,17% для SSE.
+Причина расхождения проверяется в [ISSUE-907](../KNOWN_ISSUES.md#issue-907).
+
+Прогон [гостевого init](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#firmware-guest-probe-and-xsave-size)
+обнаружил расхождение размеров XSAVE в CPUID.0D:0. После исправления
+Debian с четырьмя vCPU получил при XCR0=7 оба размера по 832 байта.
+В том же запуске прошли шесть операций MOVBE. См. [ISSUE-903](../KNOWN_ISSUES.md#issue-903).
+Условие A7.3 остаётся открытым. Изменения листа 1 и листа D не разрешают
+объявить весь AVX2 или AVX-VNNI в листе 7.
+Для [VexLogicPermute](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#address-size-override-for-vector-logic)
+проверено чтение с префиксом 67 через границу 4 ГиБ и прямое
+исполнение VXORPS в Turbo. В [гостевой проверке](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#guest-vector-check)
+Debian подтвердил результат VXORPS и переноса YMM через границу страниц.
+В [проверках адресации 67](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#address-size-override-for-transfers-and-masked-accesses)
+добавлены переносы данных и выборочные загрузки и записи VMASKMOVPS/PD
+и VPMASKMOVD/Q. Проверены обе длины вектора и адрес ошибки за границей 4 ГиБ.
+Закрыта [ISSUE-865](../KNOWN_ISSUES.md#issue-865) по сегментам FS/GS для
+VBROADCASTSS, VBROADCASTSD и VBROADCASTF128. По остальным группам
+адресации продолжается проверка [ISSUE-904](../KNOWN_ISSUES.md#issue-904).
+
+Дополнительно проверены [целочисленные операции SSE2 в VEX.256](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#promoted-integer-forms).
+В базовом AVX добавлены [вставка и извлечение элементов](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx-element-transfers)
+и [запись VMOVQ через 66 0F D6](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx-scalar-moves-between-xmm-gpr-and-memory).
+В общем шаге доступны [VADDSUBPS/PD и VDPPS](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#packed-alternating-arithmetic-and-floating-point-dot-products)
+для XMM и YMM. Проверен приоритет исключений VDPPS в обеих половинах YMM.
+В [тестах AVX-VNNI](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#four-vex-dot-products)
+использованы все четыре VEX-кодировки 50–53 и обе длины вектора.
+Обнаружение этих инструкций в коде приложения и их исполнение
+в тестовой машине ещё не доказывают выбор ядра свёртки гостем.
+
+### A7.3. Проверка состояния и префиксов
+
+Проверка стандартного XSAVE охватывает маски EDX:EAX, инициализацию
+выбранных компонентов по XSTATE_BV, MXCSR, 64-байтовое выравнивание
+и недопустимый заголовок XRSTOR. На старте профиля Windows задаётся
+XCR0=1, при INIT и передаче состояния в Long64 сохраняется XCR0.
+В [отчёте A7.3](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#a73-state-and-addressing)
+собраны условия проверок, контрольные кодировки и изменения C1/C2a.
+При загрузке Debian с тем же профилем [проверка масок XSAVE и XRSTOR](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#four-vcpu-guest-check-of-the-standard-xsave-area)
+воспроизвела шесть ошибок на каждом из четырёх vCPU. С исправлением
+все четыре проверки прошли. В обеих сборках XCR0=7 и размер области
+сохранения равен 832 байтам.
+
+Для префикса 67 добавлены преобразования, вставка и извлечение
+элементов, межполосные операции и доступ к MXCSR. Проверены FS и GS
+с ненулевой базой, недопустимые сочетания префиксов и
+[приоритет #UD и #NM](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#vex-and-legacy-sse-exception-conditions).
+Для десяти [форм сдвигов с непосредственным операндом](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#immediate-shifts-and-narrow-widening)
+проверены все 256 значений, обе длины вектора и оба значения W.
+Для [семи операций AVX](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#basic-avx-arithmetic)
+проверены PS, PD, SS и SD, высокие регистры и перекрытие операндов.
+MIN и MAX проверены также на NaN и знаковых нулях. Для VCVTDQ2PD
+проверены узкие источники m64 и m128, включая ошибку последнего байта.
+Изменения листа 7 по-прежнему зависят от сверки остальных строк
+инвентаризации. В [отдельной конфигурации для AVX-VNNI](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx-vnni-dispatch-diagnostic)
+сверены 16 адресов и байты команд. В контрольной загрузке без
+Geekbench все 64 пары адреса и vCPU дали нулевые счётчики.
+
+[Проверка пары AVX2 и AVX-VNNI](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#paired-avx2-and-avx-vnni-probe)
+в госте Debian с четырьмя vCPU дала 4 SKIP на контрольной сборке I
+и 4 PASS на изолированной сборке J. Из 52 исполнений 8 прошли
+напрямую, 44 через общий шаг. В этой проверке источник команд —
+собственная программа PID 1. На сборке J штатный загрузчик Geekbench
+выбирает `geekbench_avx2`. Для него подготовлен
+[отдельный набор адресов](../reports/data/avx-a73-rip-hit-avx2.json).
+
+В [трёх ограниченных запусках](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#bounded-guest-observations)
+проверены путь и адрес загрузки для обоих ELF. На сборке J
+зафиксированы вход в программу, проверка XCR0 и запрос CPUID 7.1.
+За 28 млрд инструкций в отдельном прогоне попаданий по 16 адресам
+из списка для свёртки не было. До маркера Multi-Core тест не дошёл.
+
+В [более длинной диагностике J](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#single-core-dispatch-and-ray-tracer)
+гость выбрал обработчик AVX-VNNI 52 раза. На двух адресах VPDPBUSDS
+всего 406 700 640 исполнений через общий шаг. Это первый кандидат
+для проверки прямого пути Turbo. Далее по числу исполнений на выбранных
+адресах идут VPMOVSXDQ, VPMULDQ, VPERM2I128, VINSERTI128 и VPSLLVD
+по 91 574 480. До Multi-Core запуск прервался в Ray Tracer
+([ISSUE-914](../KNOWN_ISSUES.md#issue-914)). Время разделов и выигрыш
+от смены профиля остаются непроверенными. На этом этапе CPUID не менялся.
+
+В [контрольной проверке RDRAND](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#rdrand-experiment-for-the-isa-check)
+на четырёх vCPU маска возможностей составила `0x06007dff` для J и
+`0x06007fff` для K. Все 12 исполнений RDRAND на K прошли через общий
+шаг. Этот тест проверяет доступность инструкции. Выбор ветви внутри
+Ray Tracer проверяется отдельно.
+
+
+### A7.4. Подготовка измерений Multi Asset Compression
+
+В [стенде измерений](../testing/DEBIAN_BENCH.md#чистое-окно-object-detection--background-blur)
+сохраняются две длительности. Для проверки A7.4 нужна
+`markers.multi_asset_elapsed_ns`, от Asset Compression до начала Object
+Detection в группе Multi-Core. Следующее окно сохраняет прежнее имя
+`markers.elapsed_ns`.
+
+Для I и J выбирается ожидаемый ELF при запуске через один и тот же
+`geekbench6 --cpu`. В каждой записи нужно проверить SHA-256 выбранного
+файла, его путь и адрес загрузки. Исключать `legacy-unverified`,
+неполную последовательность и запуски с диагностикой попаданий RIP.
+Для сравнения времени по-прежнему нужны полные прогоны с проверкой
+разброса A/A/A, затем ABBA и BAAB. Различие исполняемых файлов входит
+в эффект смены профиля. Для оценки конкретного шаблона Turbo обе
+стороны сравнения должны использовать один профиль и один ELF.
+
+В [проверке регистровой VPDPBUSDS](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#measuring-the-vpdpbusds-loop)
+сопоставлены J и Jv. Одинаковая программа в Debian исполняла
+16 777 216 команд за проход. После трёх контрольных загрузок выполнены
+восемь пар. Во всех парах результаты совпали, медиана времени прогретого
+цикла снизилась с 6 976,27 до 63,90 мс. Замер относится к циклу
+с зависимостью от предыдущего результата. Проверка приложения остаётся
+открытой. Для следующего прототипа выбраны пять форм в диапазоне
+`0x546c10`–`0x546c5c` по [счётчикам J](../reports/data/avx-a73-dispatch.json).
+
+На [пяти формах AVX2](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#five-packed-avx2-forms-in-turbo)
+подтверждены 36 прямых исполнений вместо 36 общих шагов. Это VPMOVSXDQ
+с операндом m128 и регистровые VPMULDQ, VPERM2I128, VINSERTI128 и VPSLLVD
+в кодировке VEX.256. Для чтения на границе страниц сохранён общий шаг.
+За [19 загрузок Debian](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#measuring-the-packed-avx2-loop)
+медиана прогретого цикла из 11,7 млн таких команд в восьми парах
+снизилась с 5 239,01 до 17,87 мс. Все 288 байт результата совпали.
+Окно Multi Asset Compression этим замером не проверялось.
+
+Для трёх из пяти форм [сравнили два прямых варианта](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#neon-comparison-on-the-same-five-forms).
+В прогретом цикле из 117 млн команд медиана снизилась со 170,60 до
+97,10 мс. Во всех восьми парах выиграл вариант NEON с векторным
+расширением знака, умножением и ограничением счётчиков сдвига.
+Оба варианта прошли по одному и тому же прямому пути на девяти
+контрольных адресах.
+
+Оставшиеся четыре формы из выборки получили [прямой путь Turbo](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#avx2-products-and-byte-widening).
+Это VPMULLD с регистром и m256, VPMOVSXBD с m64 и VPBROADCASTD
+из регистра. Короткая проверка на 13 адресах показала переход
+всех 50 исполнений с общего шага на прямой путь. В 19 отдельных
+загрузках проверены по два вызова и все 416 байт результата.
+На прогретом цикле из 12 млн команд и одной начальной рассылки
+медиана в восьми парах снизилась с 5 780,69 до 12,41 мс.
+Точность короткого интервала ограничена опросом COM1 через 0,5 мс.
+Вклад отдельных команд и изменение времени приложения не измерены.
+
+В [проверке точных кодировок](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#coverage-of-the-sampled-instruction-sites)
+на двух моделях памяти воспроизведены байты всех 11 векторных
+инструкций из выборки J. В [сборке Km](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#integrated-candidate-checks)
+на четырёх vCPU проверены вместе экспериментальные биты RDRAND, AVX2
+и AVX-VNNI и изменения Turbo. В собственной программе число прямых
+исполнений на 13 адресах выросло с 8 до 36 из 52. [Проверка VSIB](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#vsib-loads-and-restart)
+теперь различает знаковые индексы 32 и 64 бит с масштабами 2, 4 и 8.
+[Условия допуска](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#admission-evidence-on-27-december)
+в штатный профиль остаются открытыми.
+
+<a id="a74-windows"></a>
+### A7.4. Ручная проверка Windows
+
+В соответствии с [дополнением к ADR-0013](../decisions/ADR-0013-windows-cpu-profile.md#a74-windows)
+AVX2 и AVX-VNNI включены вместе в существующем профиле Windows.
+Проверки CPUID и условий исполнения VEX отделены от проверки
+стабильности Windows, которую проводит владелец проекта. Долгая
+диагностика Kh остановлена по его просьбе в Single-Core Asset
+Compression. Сведений о прохождении Ray Tracer на Kh нет. Полный
+интервал Multi Asset не измерялся. Порог приёмки A7.4 не проверен.
+
+[Подписанная сборка](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#windows-development-build)
+прошла короткий тест Long64 на четырёх vCPU под Linux с этим профилем.
+Совпали 19 записей консоли и все 52 пары «адрес, vCPU».
+Проверка [32-битного кода WOW64](../KNOWN_ISSUES.md#issue-916) остаётся открытой.
+
+### Что показывает профиль для оставшихся кандидатов
+
+В [профиле P от VM3](../reports/data/vm3-profiles.json) четыре работника
+выполняли [целочисленный цикл Debian](../reports/TURBO_DEBIAN_TLB_VM3_2026-12-26.md).
+За загрузку и выполнение теста завершено 11 962 285 661 гостевых инструкций.
+Измерения сделаны от UID 501 с nice −5. Таблица ниже извлечена из разделов
+`forms by host time after the exit` журнала того же запуска с PID 94515.
+Время указано на один выход. SHA-256 исходного stderr —
+`11cf7cf5916513f991af445754b5c415044de14ece1afe062d55cf7ba3624d0e`.
+
+| vCPU | IRETQ, выходов | нс/выход | VERW из памяти, выходов | нс/выход |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 151 710 | 1 037 | 16 606 | 1 144 |
+| 1 | 11 523 | 1 702 | 10 796 | 1 076 |
+| 2 | 11 488 | 1 869 | 11 863 | 1 145 |
+| 3 | 11 441 | 1 696 | 19 828 | 995 |
+
+У vCPU 0 на адрес `0xffffffff8104c628` пришлось 140 154 выхода IRETQ.
+[Профилировщик](../../crates/od-machine/src/turbo/profile.rs) выводит
+байт CF без REX. В ядре из EFI/BOOT/BOOTX64.EFI образа VM3-P по этому
+адресу стоят `48 CF`. Файл совпал с `work/debian-bench/out/vmlinuz`
+по всем 12 171 200 байтам. SHA-256 ядра —
+`14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed`.
+Для проверки распаковать Zstandard с файлового смещения `0x52cc`
+до `0xb63e80` исключительно. В ELF сегмент с адресом
+`0xffffffff81000000` начинается с `0x200000`. По смещению `0x24c616`
+последовательность `8c d0 50 54 48 83 04 24 08 9c 8c c8 50 68 2a c6 04 81`
+сохраняет текущие SS, исходный RSP, RFLAGS и CS и задаёт адрес возврата
+`0xffffffff8104c62a`. Это соответствует возврату на том же уровне CPL0.
+Значения полей кадра во время выполнения отдельно не записывались.
+
+В [двух профилях VM4-P](../reports/data/vm4-profiles.json)
+[счётчики по vCPU](../reports/data/avx-a74-system-exits.json) дают
+по 140 154 выхода на этом адресе в опубликованных строках. Список
+адресов ограничен, отсутствие строки не означает ноль. Всего в GPR
+зафиксировано 182 755 выходов IRETQ и 56 650 VERW с чтением из памяти,
+в SSE — 182 985 и 55 166 соответственно. В [прошлом опыте](../reports/S7-32-IRETQ-CPL0.md)
+помощник для `48 CF` не дал воспроизводимого выигрыша. Для нового
+прототипа выделить загрузку Debian и отдельно проверить прогретый
+цикл. Время после выхода включает чтение кадра и проверку дескрипторов.
+Перенос в шаблон сам по себе не устраняет эту работу.
+
+PDEP, PEXT и BZHI с операндом в памяти исполняются общим шагом.
+В списках 40 наиболее затратных форм этого прогона они не встречаются.
+Регистровая BZHI уже имеет [прямой путь и проверки флагов](../../crates/od-machine/src/turbo/tests_stage4.rs).
+Следующий повод для реализации остальных шаблонов BMI2 — профиль
+нагрузки, которая регулярно исполняет соответствующие формы.

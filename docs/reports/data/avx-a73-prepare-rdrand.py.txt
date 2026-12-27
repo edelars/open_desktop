@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Build a single-ESP four-vCPU RDRAND feature probe guest."""
+from pathlib import Path
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+
+ROOT = Path.cwd().resolve()
+DATA = ROOT / "docs/reports/data"
+ART = ROOT / "work/debian-bench/out"
+if len(sys.argv) != 2:
+    raise SystemExit("usage: python3 -B docs/reports/data/avx-a73-prepare-rdrand.py.txt OUTPUT_DIR")
+OUT = Path(sys.argv[1]).resolve()
+if OUT.exists():
+    raise SystemExit(f"refusing to overwrite output directory: {OUT}")
+for required in (ART / "vmlinuz", ROOT / "tools/build/make_test_disk.py"):
+    if not required.is_file():
+        raise SystemExit(f"missing {required}; run from project root")
+OUT.mkdir(parents=True)
+
+base = (DATA / "avx-a72e-init.c.txt").read_text()
+xsave = (DATA / "avx-a73-xsave.c.txt").read_text()
+candidate = (DATA / "avx-a73-candidate.c.txt").read_text()
+rdrand = (DATA / "avx-a73-rdrand.c.txt").read_text()
+
+def between(source: str, start: str, end: str) -> str:
+    assert source.count(start) == 1 and source.count(end) == 1
+    return source[source.index(start):source.index(end, source.index(start))]
+
+types = base[:base.index("static inline long syscall6")]
+syscalls = between(base, "static inline long syscall6", "static void write_all")
+output_helpers = between(base, "static void write_all", "static void hex32")
+cpuid_helper = between(base, "static void cpuid", "static int movbe_check")
+drain_helper = between(xsave, "static void a73_drain_console", "static u32 a73_append(char")
+append_helpers = between(xsave, "static u32 a73_append(char", "/* Error bits:")
+pin_helper = between(candidate, "static long a73_candidate_pin", "static void a73_candidate_vnni")
+rdrand_function = between(rdrand, "static int a73_rdrand_all", "/* Serial records:")
+
+init_main = r'''__attribute__((noreturn,used)) static void init_main(void) {
+ long fd=SC(2,"/dev/console",2,0,0,0,0);
+ if(fd>=0) { SC(33,fd,1,0,0,0,0); SC(33,fd,2,0,0,0,0); }
+ int status=fd<0?0:a73_rdrand_all();
+ if(fd>=0) {
+  if(status==0) text("OD-AVX RDRAND RESULT FAIL\n");
+  else if(status==2) text("OD-AVX RDRAND RESULT SKIP\n");
+  else text("OD-AVX RDRAND RESULT PASS\n");
+ }
+ unsigned long cpu0[16]={1};
+ SC(203,0,sizeof(cpu0),cpu0,0,0,0);
+ a73_drain_console();
+ SC(162,0,0,0,0,0,0);
+ SC(169,0xfee1dead,672274793,0x4321fedc,0,0,0);
+ for(;;) SC(24,0,0,0,0,0,0);
+}
+__asm__(".global _start\n_start:\n andq $-16,%rsp\n call init_main\n ud2\n");
+'''
+source = "\n".join((types, syscalls, output_helpers, cpuid_helper, drain_helper,
+                     append_helpers, pin_helper, rdrand_function, init_main))
+(OUT / "init.c").write_text(source)
+
+sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+version = subprocess.check_output(["rustc", "-vV"], text=True)
+host = next(line.split(": ", 1)[1] for line in version.splitlines() if line.startswith("host: "))
+lld = sysroot / "lib/rustlib" / host / "bin/rust-lld"
+subprocess.run(["clang", "-target", "x86_64-unknown-linux-gnu", "-O2", "-ffreestanding",
+                "-mno-red-zone", "-fno-unroll-loops", "-mavx", "-mno-avx2", "-mmovbe",
+                "-mgeneral-regs-only", "-fno-stack-protector", "-fno-pic", "-fno-builtin",
+                "-c", str(OUT / "init.c"), "-o", str(OUT / "init.o")], check=True)
+subprocess.run([str(lld), "-flavor", "gnu", "-static", "--image-base=0x38000000",
+                "-e", "_start", "-o", str(OUT / "init"), str(OUT / "init.o")], check=True)
+
+def pad(data: bytes) -> bytes:
+    return data + b"\0" * (-len(data) % 4)
+
+def entry(name: str, mode: int, data: bytes = b"", major: int = 0, minor: int = 0,
+          ino: int = 1, nlink: int = 1) -> bytes:
+    encoded = name.encode() + b"\0"
+    fields = (ino, mode, 0, 0, nlink, 0, len(data), 0, 0, major, minor, len(encoded), 0)
+    return pad(b"070701" + b"".join(f"{value:08x}".encode() for value in fields) + encoded) + pad(data)
+
+initrd = (entry(".", stat.S_IFDIR | 0o755, nlink=2) +
+          entry("dev", stat.S_IFDIR | 0o755, nlink=2, ino=2) +
+          entry("dev/console", stat.S_IFCHR | 0o600, major=5, minor=1, ino=3) +
+          entry("init", stat.S_IFREG | 0o755, (OUT / "init").read_bytes(), ino=4) +
+          entry("TRAILER!!!", 0, ino=5))
+(OUT / "initrd.img").write_bytes(initrd)
+esp = OUT / "esp.raw"
+subprocess.run([sys.executable, str(ROOT / "tools/build/make_test_disk.py"), "--esp-fat32",
+                "--bootx64", str(ART / "vmlinuz"), "--boot-file",
+                f"INITRD.IMG={OUT / 'initrd.img'}", "--out", str(esp)], check=True)
+sys.path.insert(0, str(ROOT / "tests/system"))
+import firmware_linux_uefi_efivars_acpi as efi
+cmdline = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 initrd=\\EFI\\BOOT\\INITRD.IMG rdinit=/init nokaslr loglevel=7"
+option = efi.esp_smoke.load_option(efi.esp_smoke.hard_drive_node(esp) +
+                                   efi.esp_smoke.file_node("BOOTX64.EFI"),
+                                   (cmdline + "\0").encode("utf-16le"))
+(OUT / "seed.nv").write_bytes(efi.snapshot([
+    ("Boot0001", efi.esp_smoke.GLOBAL, option),
+    ("BootOrder", efi.esp_smoke.GLOBAL, struct.pack("<H", 1)),
+    ("ODBootCount", efi.OD_VENDOR, struct.pack("<I", efi.ODBOOTCOUNT)),
+]))
+
+objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+if not objdump:
+    raise SystemExit("guest built, but llvm-objdump/objdump is unavailable")
+disassembly = subprocess.check_output([objdump, "-d", str(OUT / "init")], text=True, errors="replace")
+for operand in ("%r10w", "%r11d", "%r12"):
+    if not re.search(rf"rdrand(?:w|l|q)?\s+{re.escape(operand)}\b", disassembly):
+        raise SystemExit(f"missing RDRAND high-register instruction for {operand}")
+for operand in ("%r10w", "%r11d", "%r12"):
+    if len(re.findall(rf"rdrand(?:w|l|q)?\s+{re.escape(operand)}\b", disassembly)) != 1:
+        raise SystemExit(f"expected one RDRAND instruction for {operand}")
+(OUT / "init.disassembly.txt").write_text(disassembly)
+print(f"Prepared single-ESP RDRAND guest in {OUT}")
+print(f"Disassembly: {OUT / 'init.disassembly.txt'}")
