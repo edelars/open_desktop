@@ -40,6 +40,10 @@ final class MachineTabWorkspace: ObservableObject {
                     return
                 }
                 guard let group = self.group(containing: window) else { return }
+                if name == NSWindow.didBecomeKeyNotification,
+                   let machine = self.windowCenter?.controller(for: window)?.machine {
+                    self.library?.selection = machine.id
+                }
                 if name == NSWindow.didBecomeKeyNotification, group.selected !== window {
                     self.selectWindow(window)
                 } else {
@@ -106,6 +110,10 @@ final class MachineTabWorkspace: ObservableObject {
         guard group(containing: window) != nil, window.attachedSheet == nil,
               let closeButton = window.standardWindowButton(.closeButton),
               closeButton.isEnabled, !closeButton.isHidden else { return }
+        if let controller = windowCenter?.controller(for: window) {
+            closeMachineTab(window, controller: controller)
+            return
+        }
         if window === welcomeWindow || placeholders.values.contains(where: { $0.window === window }) {
             window.close()
         } else {
@@ -134,7 +142,7 @@ final class MachineTabWorkspace: ObservableObject {
     func open(_ machine: MachineController) {
         library?.selection = machine.id
         if let display = windowCenter?.window(for: machine) {
-            selectWindow(display.display.window)
+            activateMachineWindow(display.display.window)
             return
         }
         if let existing = placeholders[machine.id] {
@@ -148,16 +156,7 @@ final class MachineTabWorkspace: ObservableObject {
             backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.center()
-        window.contentView = NSHostingView(rootView: MachineOverviewView(machine: machine, library: library, showSnapshots: { [weak self, weak library] in
-            self?.activateWelcome()
-            DispatchQueue.main.async { library?.pendingSnapshots = machine }
-        }, showNetwork: { [weak self, weak library] in
-            self?.activateWelcome()
-            DispatchQueue.main.async { library?.pendingNetworkEdit = machine }
-        }, showAdditionalDisks: { [weak self, weak library] in
-            self?.activateWelcome()
-            DispatchQueue.main.async { library?.pendingAdditionalDisks = machine }
-        })
+        window.contentView = NSHostingView(rootView: MachineOverview(machine: machine, library: library, tabs: self)
             .environment(\.locale, AppLocalization.locale))
         configure(window, title: machine.displayName)
         let holder = MachinePlaceholderWindow(window: window, machineID: machine.id) { [weak self] id in
@@ -166,6 +165,48 @@ final class MachineTabWorkspace: ObservableObject {
         window.delegate = holder
         placeholders[machine.id] = holder
         attach(window, to: tabAnchor(excluding: window))
+    }
+
+    func machineForWindow(_ window: NSWindow) -> MachineController? {
+        if let machine = windowCenter?.controller(for: window)?.machine { return machine }
+        guard let id = placeholders.values.first(where: { $0.window === window })?.machineID else { return nil }
+        return library?.machines.first { $0.id == id }
+    }
+
+    /// A closed running tab keeps its window/controller and frame session alive. Reopening the
+    /// machine reattaches that same window and selects it, so the one-shot display channel is reused.
+    func activateMachineWindow(_ window: NSWindow) {
+        if group(containing: window) != nil {
+            selectWindow(window)
+        } else {
+            attach(window, to: tabAnchor(excluding: window))
+        }
+    }
+
+    private func closeMachineTab(_ window: NSWindow, controller: MachineWindowController) {
+        guard let group = group(containing: window),
+              let index = group.windows.firstIndex(where: { $0 === window }) else { return }
+        controller.releaseInputForTabClose()
+        group.windows.remove(at: index)
+        tabTokens[ObjectIdentifier(window)] = nil
+        window.orderOut(nil)
+        if group.windows.isEmpty {
+            groups.removeAll { $0 === group }
+        } else if group.selected === window {
+            let next = group.windows[min(index, group.windows.count - 1)]
+            group.selected = next
+            next.setFrame(window.frame, display: false)
+            next.makeKeyAndOrderFront(nil)
+        }
+        refreshChrome()
+    }
+
+    /// Called by the machine window delegate when AppKit performs a close action such as Cmd+W.
+    /// Keyboard input in captured mode stays routed to the guest before this action can fire.
+    func closeMachineWindowFromAppKit(_ window: NSWindow) -> Bool {
+        guard let controller = windowCenter?.controller(for: window), group(containing: window) != nil else { return false }
+        closeMachineTab(window, controller: controller)
+        return true
     }
 
     func activateWelcome(nextTo anchor: NSWindow? = NSApp.keyWindow) {
@@ -446,10 +487,9 @@ private final class ChromeWindowGroup {
 }
 
 private enum ChromePalette {
-    static let header = NSColor(srgbRed: 38/255, green: 48/255, blue: 106/255, alpha: 1)
-    static let active = Color(red: 53/255, green: 67/255, blue: 132/255)
-    static let text = Color(red: 232/255, green: 236/255, blue: 247/255)
-    static let muted = Color(red: 181/255, green: 193/255, blue: 230/255)
+    static let header = NSColor(DesktopStyle.toolbar)
+    static let active = DesktopStyle.selection
+    static let text = DesktopStyle.text
 }
 
 private struct ChromeTab: Identifiable {
@@ -467,6 +507,12 @@ private final class ChromeTabModel: ObservableObject {
     @Published var detail: String?
     @Published var shortcut: String?
 
+    var machine: MachineController? {
+        guard let window else { return nil }
+        return workspace?.machineForWindow(window)
+    }
+    var library: LibraryModel? { workspace?.library }
+
     init(window: NSWindow, workspace: MachineTabWorkspace) {
         self.window = window
         self.workspace = workspace
@@ -477,6 +523,13 @@ private final class ChromeTabModel: ObservableObject {
     func detach(_ id: ObjectIdentifier) { if let window { workspace?.detachTab(id, from: window) } }
     func mergeDragged(_ token: String) { if let window { workspace?.mergeDraggedTab(token, onto: window) } }
     func newTab() { if let window { workspace?.activateWelcome(nextTo: window) } }
+    func createMachine() {
+        if let library {
+            if let window { workspace?.activateWelcome(nextTo: window) }
+            DispatchQueue.main.async { library.presentingCreate = true }
+        }
+        else { newTab() }
+    }
     func merge() { workspace?.mergeAll() }
 }
 
@@ -542,9 +595,24 @@ private final class ChromeSafeContentView: NSView {
 
 private struct ChromeTitlebar: View {
     @ObservedObject var model: ChromeTabModel
+    @AppStorage("library.sidebarVisible") private var sidebarVisible = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
+            if model.machine == nil {
+                Button { sidebarVisible.toggle() } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 28, height: 28)
+                        .background(DesktopStyle.button, in: RoundedRectangle(cornerRadius: DesktopStyle.buttonRadius))
+                }
+                .buttonStyle(.plain)
+                .help(AppLocalization.string(sidebarVisible ? "home.sidebar.hide" : "home.sidebar.show",
+                                             defaultValue: sidebarVisible ? "Hide sidebar" : "Show sidebar"))
+                .accessibilityLabel(AppLocalization.string(sidebarVisible ? "home.sidebar.hide" : "home.sidebar.show",
+                                                           defaultValue: sidebarVisible ? "Hide sidebar" : "Show sidebar"))
+            }
             Menu {
                 Button(AppLocalization.string("Новая вкладка", defaultValue: "New Tab")) { model.newTab() }
                 if model.tabs.count > 1, let selected = model.selectedID {
@@ -563,39 +631,34 @@ private struct ChromeTitlebar: View {
             .fixedSize()
             .accessibilityLabel(AppLocalization.string("Действия с вкладками", defaultValue: "Tab Actions"))
 
-            if model.tabs.count > 1 {
+            ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .center, spacing: 4) {
                         ForEach(model.tabs) { tab in
                             ChromeTabButton(tab: tab, selected: model.selectedID == tab.id, model: model)
+                                .id(tab.id)
                         }
                         newTabButton
                     }
                 }
                 .frame(height: 38)
-            } else {
-                HStack(spacing: 8) {
-                    SmallBrandMark(monochrome: true).frame(width: 16, height: 16)
-                    Text("OPEN DESKTOP")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
+                .layoutPriority(1)
+                .onAppear {
+                    if let selected = model.selectedID { proxy.scrollTo(selected, anchor: .center) }
                 }
-                newTabButton
+                .onChange(of: model.selectedID) { _, selected in
+                    guard let selected else { return }
+                    if reduceMotion { proxy.scrollTo(selected, anchor: .center) }
+                    else { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(selected, anchor: .center) } }
+                }
             }
-            Spacer(minLength: 0)
-            if let detail = model.detail {
-                HStack(spacing: 7) {
-                    Text(detail)
-                    if let shortcut = model.shortcut {
-                        Text(shortcut).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    }
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(ChromePalette.muted)
-                .lineLimit(1)
+            Spacer(minLength: 6)
+            if let library = model.library, let tabs = model.workspace {
+                MachineToolbar(machine: model.machine, library: library, tabs: tabs)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .foregroundStyle(ChromePalette.text)
+        .foregroundStyle(DesktopStyle.text)
         .padding(.leading, 8)
         .padding(.trailing, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -612,13 +675,18 @@ private struct ChromeTitlebar: View {
     }
 
     private var newTabButton: some View {
-        Button { model.newTab() } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 28, height: 28)
+        Group {
+            if model.machine != nil {
+                Button { model.createMachine() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+                .help(AppLocalization.string("home.create", defaultValue: "Create machine"))
+                .accessibilityLabel(AppLocalization.string("home.create", defaultValue: "Create machine"))
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(AppLocalization.string("Новая вкладка", defaultValue: "New Tab"))
     }
 }
 
@@ -632,7 +700,7 @@ private struct ChromeTabButton: View {
         HStack(spacing: 3) {
             Button { model.select(tab.id) } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: tab.isWelcome ? "square.grid.2x2" : "desktopcomputer")
+                    Image(systemName: tab.isWelcome ? "house.fill" : "desktopcomputer")
                         .font(.system(size: 12, weight: .medium))
                     Text(tab.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
                     Spacer(minLength: 0)
@@ -641,6 +709,8 @@ private struct ChromeTabButton: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(AppLocalization.format("tabs.accessibility.tab", defaultValue: "Tab %@", arguments: [tab.title]))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(tab.title)
             Button { model.close(tab.id) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
@@ -650,10 +720,11 @@ private struct ChromeTabButton: View {
             .buttonStyle(.plain)
             .opacity(selected || hovered ? 1 : 0)
             .accessibilityLabel(AppLocalization.format("tabs.accessibility.close", defaultValue: "Close tab %@", arguments: [tab.title]))
+            .help(AppLocalization.format("tabs.accessibility.close", defaultValue: "Close tab %@", arguments: [tab.title]))
         }
         .padding(.horizontal, 12)
-        .frame(width: 210, height: 38)
-        .background(selected ? ChromePalette.active : (hovered ? .white.opacity(0.08) : .clear),
+        .frame(width: tab.isWelcome ? 142 : 176, height: 32)
+        .background(selected ? DesktopStyle.selection : (hovered ? DesktopStyle.surface : .clear),
                     in: RoundedRectangle(cornerRadius: 10))
         .onHover { hovered = $0 }
         .simultaneousGesture(DragGesture(minimumDistance: 15).onEnded { value in
@@ -700,79 +771,6 @@ final class WindowReportingView: NSView {
         if let window { DispatchQueue.main.async { [weak self, weak window] in
             if let self, let window { self.onWindow(window) }
         } }
-    }
-}
-
-private struct MachineOverviewView: View {
-    @ObservedObject var machine: MachineController
-    @ObservedObject var library: LibraryModel
-    let showSnapshots: () -> Void
-    let showNetwork: () -> Void
-    let showAdditionalDisks: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                Text("VM")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .tracking(1.2)
-                    .foregroundColor(BrandPalette.trace(colorScheme))
-                VStack(alignment: .leading, spacing: 20) {
-                    MachineRowView(machine: machine, hasIdentityConflict: library.conflictingIDs.contains(machine.id))
-                    Divider()
-                    HStack(spacing: 10) {
-                        if machine.allows(.start) {
-                            Button { machine.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        if machine.allows(.pause) {
-                            Button { machine.pause() } label: { Label(AppLocalization.string("Приостановить", defaultValue: "Pause"), systemImage: "pause.fill") }
-                        }
-                        if machine.allows(.resume) {
-                            Button { machine.resume() } label: { Label(AppLocalization.string("Продолжить", defaultValue: "Resume"), systemImage: "play.fill") }
-                        }
-                        if machine.allows(.stop) {
-                            Button { machine.stop() } label: { Label(AppLocalization.string("Остановить", defaultValue: "Stop"), systemImage: "stop.fill") }
-                        }
-                        if machine.allows(.abort) {
-                            Button(AppLocalization.string("Прервать запуск", defaultValue: "Abort launch")) { machine.abort() }
-                        }
-                    }
-                    if machine.config?.machineProfile == .windowsX64 {
-                        Button(action: showSnapshots) {
-                            Label(AppLocalization.string("snapshot.title", defaultValue: "Snapshots…"), systemImage: "camera")
-                        }
-                        .disabled(!machine.allowsSnapshots)
-                        .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
-                    }
-                    if machine.config?.machineProfile == .windowsX64 {
-                        Button(action: showNetwork) {
-                            Label(AppLocalization.string("network.title", defaultValue: "Network…"), systemImage: "network")
-                        }
-                        .disabled(!machine.allowsVcpuCountEdit)
-                        .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
-                    }
-                    if machine.config?.machineProfile == .windowsX64 {
-                        Button(action: showAdditionalDisks) {
-                            Label(AppLocalization.string("disks.menu", defaultValue: "NVMe disks…"), systemImage: "internaldrive")
-                        }
-                        .disabled(!machine.allowsVcpuCountEdit)
-                        .help(AppLocalization.string("disks.stopped", defaultValue: "Stop the Windows machine before changing disks."))
-                    }
-                    Text(AppLocalization.string("Дисплей появится в этой вкладке после запуска VM.", defaultValue: "The display will appear in this tab when the VM starts."))
-                        .font(.caption).foregroundColor(.secondary)
-                }
-                .padding(24)
-                .background(BrandPalette.surfaceRaised(colorScheme), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(BrandPalette.line(colorScheme), lineWidth: 1))
-            }
-            .frame(maxWidth: 760, alignment: .leading)
-            .padding(36)
-            .frame(maxWidth: .infinity, alignment: .top)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(BrandPalette.grid(colorScheme))
     }
 }
 

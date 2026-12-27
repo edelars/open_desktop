@@ -49,9 +49,8 @@ final class MachineWindowOverlayXCTests: XCTestCase {
         XCTAssertEqual(text(.running, .noSignal), localized("display.no-signal", "No signal"))
     }
 
-    func testPauseIsTextEvenWhileTheReaderStillShowsTheLastFrame() {
-        // The reader says `showing` (VMHost stopped writing, nothing disconnected): the window must not show the frozen frame.
-        XCTAssertEqual(text(.paused, .showing), localized("display.paused", "Paused"))
+    func testPauseKeepsTheLastFrameWithoutAnOverlay() {
+        XCTAssertNil(MachineWindowModel.overlay(run: .paused, frame: .showing))
         XCTAssertEqual(text(.paused, .noSignal), localized("display.paused", "Paused"))
     }
 
@@ -87,8 +86,8 @@ final class MachineWindowOverlayXCTests: XCTestCase {
         XCTAssertEqual(text(.starting, .connecting), localized("display.starting", "Starting…"))
     }
 
-    /// Every combination of machine state and reader state is either a frame or a text; a frame only for `running` + `showing`.
-    func testOnlyRunningAndShowingDrawsTheFrame() {
+    /// Running and paused preserve an accepted frame. Every other combination draws an informative overlay.
+    func testRunningAndPausedShowingDrawTheLastFrame() {
         let runs: [MachineRunState] = [.stopped, .starting, .running, .paused, .shuttingDown, .failed]
         let frames: [FrameReaderState] = [
             .connecting, .noSignal, .modeChanging, .showing, .disabled, .disconnected("x"), .incompatible("y"),
@@ -96,7 +95,7 @@ final class MachineWindowOverlayXCTests: XCTestCase {
         for run in runs {
             for frame in frames {
                 let overlay = MachineWindowModel.overlay(run: run, frame: frame)
-                if run == .running && frame == .showing {
+                if (run == .running || run == .paused) && frame == .showing {
                     XCTAssertNil(overlay)
                 } else {
                     XCTAssertNotNil(overlay, "\(run) \(frame.name) must not draw a (possibly frozen) frame")
@@ -104,6 +103,30 @@ final class MachineWindowOverlayXCTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testPreviewShowsOnlyRunningAndPausedFrames() {
+        for state: MachineRunState in [.stopped, .starting, .shuttingDown, .failed] {
+            XCTAssertFalse(MachineWindowModel.previewAllowsFrame(run: state))
+        }
+        XCTAssertTrue(MachineWindowModel.previewAllowsFrame(run: .running))
+        XCTAssertTrue(MachineWindowModel.previewAllowsFrame(run: .paused))
+    }
+
+    func testOnlyUserTransitionsSelectTheRunningVMTab() {
+        XCTAssertTrue(MachineWindowModel.shouldSelectTabAfterTransition(to: .running, reason: .user))
+        XCTAssertTrue(MachineWindowModel.shouldSelectTabAfterTransition(to: .running, reason: nil))
+        XCTAssertFalse(MachineWindowModel.shouldSelectTabAfterTransition(to: .running, reason: .systemWake))
+        XCTAssertFalse(MachineWindowModel.shouldSelectTabAfterTransition(to: .paused, reason: .user))
+    }
+
+    func testPixelPerfectFallsBackToFitInsteadOfCroppingAnOversizedGuestFrame() {
+        XCTAssertEqual(DisplayPresentation.safeMode(
+            requested: .pixelExact, frameWidth: 1920, frameHeight: 1080, targetWidth: 1600, targetHeight: 900), .fit)
+        XCTAssertEqual(DisplayPresentation.safeMode(
+            requested: .pixelExact, frameWidth: 800, frameHeight: 600, targetWidth: 1600, targetHeight: 1200), .pixelExact)
+        XCTAssertEqual(DisplayPresentation.safeMode(
+            requested: .fit, frameWidth: 1920, frameHeight: 1080, targetWidth: 1600, targetHeight: 900), .fit)
     }
 }
 
@@ -408,8 +431,7 @@ final class MachineWindowRealHostXCTests: XCTestCase {
 
         // The model decides the text from these real states.
         XCTAssertNil(MachineWindowModel.overlay(run: .running, frame: states.last ?? .connecting))
-        XCTAssertEqual(MachineWindowModel.overlay(run: .paused, frame: states.last ?? .connecting)?.text,
-                       localized("display.paused", "Paused"))
+        XCTAssertNil(MachineWindowModel.overlay(run: .paused, frame: states.last ?? .connecting))
 
         guard case .success? = reply({ client.stop(completion: $0) }) else { return XCTFail("STOP failed") }
         XCTAssertTrue(spin { states.last?.isTerminal == true }, "the reader did not end with the machine: \(states)")
@@ -662,7 +684,9 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
     }
 
     private func auxiliaryWindow(name: String) -> NSWindow? {
-        NSApp.windows.first { $0.title == "\(name) — Экран 1" && $0.isVisible }
+        NSApp.windows.first {
+            $0.title == AppLocalization.format("display.screen-title", defaultValue: "%@ — Display 1", arguments: [name]) && $0.isVisible
+        }
     }
 
     func testProductWindowsFollowRealVMHostLifecycle() throws {
@@ -720,7 +744,9 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         defer {
             if machine.hasSession { machine.stop(); _ = spin { !machine.hasSession } }
             center.window(for: machine)?.display.window.close()
-            for window in NSApp.windows where window.title == "Product lifecycle — Экран 1" { window.close() }
+            let auxiliaryTitle = AppLocalization.format(
+                "display.screen-title", defaultValue: "%@ — Display 1", arguments: ["Product lifecycle"])
+            for window in NSApp.windows where window.title == auxiliaryTitle { window.close() }
         }
         machine.windowHost = center
         var frames: [SeenFrame] = []
@@ -737,7 +763,8 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         var alertMessages: [String] = []
         center.closeAlertResponderForTesting = { alert in
             alertMessages.append(alert.messageText)
-            if alert.messageText == "Машина занята другой операцией" { return .alertFirstButtonReturn }
+            if alert.messageText == AppLocalization.string(
+                "display.machine-busy-alert", defaultValue: "Machine is busy with another operation") { return .alertFirstButtonReturn }
             return alertResponse
         }
 
@@ -753,7 +780,8 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         let firstAuxiliaryFrame = frames.first { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0x9c1b4fa5897f2025 }
         XCTAssertEqual(firstPrimaryFrame?.acceptedCount, 1)
         XCTAssertEqual(firstPrimaryFrame?.frame, AcceptedFrame(generation: 1, modeChangeCount: 1, width: 64, height: 48, stride: 256))
-        XCTAssertEqual(firstAuxiliaryFrame?.acceptedCount, 1)
+        XCTAssertGreaterThanOrEqual(firstAuxiliaryFrame?.acceptedCount ?? 0, 1,
+                                     "the accepted-frame count is cumulative and can include an identical republish")
         XCTAssertEqual(firstAuxiliaryFrame?.frame, AcceptedFrame(generation: 1, modeChangeCount: 1, width: 80, height: 60, stride: 320))
         XCTAssertTrue(firstWindow.display.window.isVisible)
         guard let firstAuxiliary = auxiliaryWindow(name: "Product lifecycle") else { return XCTFail("ANNOUNCE did not open screen 1") }
@@ -781,7 +809,8 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         XCTAssertTrue(firstWindow.display.window.isVisible)
         XCTAssertTrue(machine.hasSession)
         XCTAssertEqual(machine.processID, firstPID)
-        XCTAssertTrue(alertMessages.contains("Машина занята другой операцией"))
+        XCTAssertTrue(alertMessages.contains(AppLocalization.string(
+            "display.machine-busy-alert", defaultValue: "Machine is busy with another operation")))
         XCTAssertTrue(spin { machine.runState == .paused && !machine.requestInFlight })
         machine.resume()
         XCTAssertTrue(spin { machine.runState == .running && !machine.requestInFlight })
@@ -837,5 +866,119 @@ final class MachineWindowProductLifecycleXCTests: XCTestCase {
         XCTAssertNil(center.window(for: machine), "closed primary controller is removed from the product center")
         XCTAssertNil(auxiliaryWindow(name: "Product lifecycle"))
         XCTAssertTrue(alertMessages.filter { $0.contains("Product lifecycle") }.count >= 2, "cancel and confirm used the production alert decision point")
+    }
+
+    func testTwoRunningMachinesCloseAndReopenTabsWithoutReplacingTheirDisplays() throws {
+        guard ProcessInfo.processInfo.environment["OD_RUN_PRODUCT_WINDOW_LIFECYCLE"] == "1" else {
+            throw XCTSkip("opt-in native product lifecycle smoke")
+        }
+        guard let vmhost = vmhostPath() else { throw XCTSkip("od-vmhost is not built next to the tests") }
+        do { _ = try MetalPresenter() } catch { throw XCTSkip("no Metal device: \(error)") }
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "od-two-tab-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let center = MachineWindowCenter()
+        let tabs = MachineTabWorkspace()
+        center.tabWorkspace = tabs
+        tabs.windowCenter = center
+        let home = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 820, height: 560),
+                            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        home.isReleasedWhenClosed = false
+        home.contentView = NSView()
+        tabs.registerWelcome(home, reopen: {})
+
+        let first = try makeMachine(profile: .displayTestPattern, vmhost: vmhost, root: root, name: "First tab")
+        let second = try makeMachine(profile: .displayTestPattern, vmhost: vmhost, root: root, name: "Second tab")
+        first.windowHost = center
+        second.windowHost = center
+        defer {
+            if first.hasSession { first.stop(); _ = spin { !first.hasSession } }
+            if second.hasSession { second.stop(); _ = spin { !second.hasSession } }
+            center.window(for: first)?.display.window.close()
+            center.window(for: second)?.display.window.close()
+            home.close()
+        }
+
+        first.start()
+        XCTAssertTrue(spin { first.runState == .running && center.window(for: first) != nil })
+        second.start()
+        XCTAssertTrue(spin { second.runState == .running && center.window(for: second) != nil })
+        guard let firstController = center.window(for: first), let secondController = center.window(for: second) else {
+            return XCTFail("both machines should open a display controller")
+        }
+        let firstWindow = firstController.display.window
+        let secondWindow = secondController.display.window
+        let firstPID = first.processID
+        let secondPID = second.processID
+        XCTAssertNotEqual(firstPID, secondPID, "each machine owns one VMHost process")
+        XCTAssertTrue(processIsAlive(firstPID))
+        XCTAssertTrue(processIsAlive(secondPID))
+        XCTAssertFalse(firstWindow.isVisible)
+        XCTAssertTrue(secondWindow.isVisible)
+
+        // AppKit's ordinary close action (Cmd+W) and the titlebar close affordance both hide a tab.
+        secondWindow.performClose(nil)
+        XCTAssertFalse(secondWindow.isVisible)
+        XCTAssertTrue(firstWindow.isVisible, "closing the selected VM tab reveals the preceding tab")
+        XCTAssertTrue(second.hasSession)
+        XCTAssertTrue(processIsAlive(secondPID))
+        XCTAssertTrue(center.window(for: second) === secondController)
+
+        // Reopening reuses the same NSWindow, controller, frame reader and VMHost process.
+        tabs.open(second)
+        XCTAssertTrue(secondWindow.isVisible)
+        XCTAssertTrue(center.window(for: second) === secondController)
+        XCTAssertEqual(second.processID, secondPID)
+        XCTAssertTrue(processIsAlive(secondPID))
+
+        // The Home and detached VM can be visible together; the Home preview is non-interactive.
+        tabs.activateWelcome(nextTo: secondWindow)
+        tabs.detachTab(ObjectIdentifier(secondWindow), from: home)
+        XCTAssertTrue(home.isVisible)
+        XCTAssertTrue(secondWindow.isVisible)
+        XCTAssertTrue(first.hasSession)
+        XCTAssertTrue(second.hasSession)
+
+        // An explicit resume selects its VM tab. A system-wake resume does not steal focus from Home.
+        second.pause()
+        XCTAssertTrue(spin { second.runState == .paused && !second.requestInFlight })
+        tabs.activateWelcome(nextTo: secondWindow)
+        XCTAssertTrue(home.isVisible)
+        second.resume()
+        XCTAssertTrue(spin { second.runState == .running && !second.requestInFlight && secondWindow.isVisible && !home.isVisible })
+        second.pause()
+        XCTAssertTrue(spin { second.runState == .paused && !second.requestInFlight })
+        tabs.activateWelcome(nextTo: secondWindow)
+        XCTAssertTrue(home.isVisible)
+        second.resume(reason: .systemWake)
+        XCTAssertTrue(spin { second.runState == .running && !second.requestInFlight })
+        XCTAssertTrue(home.isVisible && !secondWindow.isVisible, "system wake must not select the VM tab")
+    }
+}
+
+
+final class MachineWindowDisplayModeGateXCTests: XCTestCase {
+    func testDynamicDisplayModeRequestGateTracksUnattendedInstallPhase() {
+        func enabled(_ profile: MachineProfile?, mode: InstallMode = .unattended, status: InstallMachineStatus? = nil, phase: InstallPhase? = nil) -> Bool {
+            MachineWindowModel.usesDynamicDisplayModeRequests(
+                profile: profile, installMode: mode, installStatus: status, liveInstallPhase: phase)
+        }
+
+        XCTAssertFalse(enabled(.displayTestPattern))
+        XCTAssertFalse(enabled(.windowsX64, status: .installing(restarts: 0)))
+        XCTAssertFalse(enabled(.windowsX64, phase: .installing))
+        XCTAssertTrue(enabled(.windowsX64, mode: .manual, status: .manualInstalling, phase: .installing))
+        XCTAssertTrue(enabled(.windowsX64, status: .installed))
+        XCTAssertTrue(enabled(.windowsX64))
+        XCTAssertTrue(enabled(.windowsX64, mode: .manual, status: .manualInstalling))
+
+        XCTAssertEqual(MachineWindowModel.displayModeRequest(drawableWidth: 1600, drawableHeight: 900),
+                       DisplayModeRequest(width: 1600, height: 900))
+        XCTAssertEqual(MachineWindowModel.displayModeRequest(drawableWidth: 6000, drawableHeight: 3000),
+                       DisplayModeRequest(width: 4096, height: 2048))
+        XCTAssertNil(MachineWindowModel.displayModeRequest(drawableWidth: 0, drawableHeight: 900))
     }
 }

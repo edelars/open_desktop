@@ -57,27 +57,60 @@ def header(kind: int, payload_length: int = 0, version: int = VERSION) -> bytes:
 class Host:
     """VMHost child with the control socket on fd 3 (posix_spawn, like the launcher)."""
 
-    def __init__(self, binary: Path, extra: list[str]) -> None:
+    def __init__(self, binary: Path, extra: list[str], profile: str = "pattern", *, gate: bool = False) -> None:
         self.stderr_path = tempfile.NamedTemporaryFile(prefix="vmhost_stderr_", delete=False).name
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        # A high duplicate: dup2 onto 3 in the child must not be a no-op on a CLOEXEC fd.
-        child_fd = fcntl.fcntl(child.fileno(), fcntl.F_DUPFD, 10)
+        gate_parent: socket.socket | None = None
+        gate_child: socket.socket | None = None
+        child_fd = -1
+        gate_child_fd = -1
+        if gate:
+            gate_parent, gate_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.gate_sock = gate_parent
+        self.status: int | None = None
         try:
-            self.pid = os.posix_spawn(
-                str(binary),
-                [str(binary), "--socket-fd", "3", "--display-smoke", "pattern", *extra],
-                os.environ,
-                file_actions=[
+            child_fd = fcntl.fcntl(child.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
+            file_actions = []
+            arguments = [str(binary), "--socket-fd", "3", "--display-smoke", profile]
+            if gate_child is not None and gate_parent is not None:
+                gate_child_fd = fcntl.fcntl(gate_child.fileno(), fcntl.F_DUPFD_CLOEXEC, max(10, child_fd + 1))
+                arguments.extend(["--graphics-lab-gate-fd", "4"])
+                # Close all inherited socket endpoints first so source descriptors 3/4 cannot be closed after dup2.
+                file_actions.extend((os.POSIX_SPAWN_CLOSE, endpoint.fileno()) for endpoint in
+                                    (parent, child, gate_parent, gate_child))
+                file_actions.extend([
                     (os.POSIX_SPAWN_DUP2, child_fd, 3),
-                    (os.POSIX_SPAWN_OPEN, 2, self.stderr_path, os.O_WRONLY | os.O_TRUNC, 0o600),
-                ],
-            )
-        finally:
-            os.close(child_fd)
+                    (os.POSIX_SPAWN_DUP2, gate_child_fd, 4),
+                    (os.POSIX_SPAWN_CLOSE, child_fd),
+                    (os.POSIX_SPAWN_CLOSE, gate_child_fd),
+                ])
+            else:
+                file_actions.append((os.POSIX_SPAWN_DUP2, child_fd, 3))
+                file_actions.append((os.POSIX_SPAWN_CLOSE, child_fd))
+            file_actions.append((os.POSIX_SPAWN_OPEN, 2, self.stderr_path, os.O_WRONLY | os.O_TRUNC, 0o600))
+            self.pid = os.posix_spawn(str(binary), [*arguments, *extra], os.environ, file_actions=file_actions)
+        except Exception:
+            parent.close()
             child.close()
+            if gate_parent is not None:
+                gate_parent.close()
+            if gate_child is not None:
+                gate_child.close()
+            try:
+                os.unlink(self.stderr_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            if child_fd >= 0:
+                os.close(child_fd)
+            if gate_child_fd >= 0:
+                os.close(gate_child_fd)
+            child.close()
+            if gate_child is not None:
+                gate_child.close()
         self.sock = parent
         self.sock.settimeout(TIMEOUT)
-        self.status: int | None = None
 
     def wait(self, timeout: float = TIMEOUT) -> int:
         deadline = time.monotonic() + timeout
@@ -89,6 +122,7 @@ class Host:
             if time.monotonic() > deadline:
                 os.kill(self.pid, 9)
                 os.waitpid(self.pid, 0)
+                self.status = -9
                 raise Failure("VMHost did not exit after the socket was closed")
             time.sleep(0.01)
 
@@ -102,6 +136,13 @@ class Host:
                 os.waitpid(self.pid, 0)
             except OSError:
                 pass
+            self.status = -9
+        for endpoint in (self.sock, self.gate_sock):
+            if endpoint is not None:
+                try:
+                    endpoint.close()
+                except OSError:
+                    pass
         try:
             os.unlink(self.stderr_path)
         except OSError:

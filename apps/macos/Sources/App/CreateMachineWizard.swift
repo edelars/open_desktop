@@ -13,11 +13,18 @@ struct CreateMachineWizard: View {
     @State private var executor: CreateMachineExecutor?
     let onClose: () -> Void
 
-    init(library: LibraryModel, onClose: @escaping () -> Void) {
+    init(library: LibraryModel, duplicating: MachineController? = nil, onClose: @escaping () -> Void) {
         self.library = library
         self.onClose = onClose
+        let source = duplicating.flatMap { $0.canDuplicate ? $0 : nil }
+        let copyName = source.map {
+            AppLocalization.format("wizard.copy_name", defaultValue: "Copy of %@", arguments: [$0.displayName])
+        } ?? ""
         _model = StateObject(wrappedValue: CreateMachineModel(
-            environment: .standard(defaultDirectory: library.catalog.defaultDirectory, pickISO: Self.pickISOWithPanel)))
+            environment: .standard(defaultDirectory: library.catalog.defaultDirectory, pickISO: Self.pickISOWithPanel),
+            name: copyName,
+            profile: source?.config?.machineProfile ?? .displayTestPattern,
+            memoryMiB: source?.config?.memoryMiB ?? BundleConfigLimits.defaultMemoryMiB))
     }
 
     /// The one place that shows `NSOpenPanel` for the ISO; the tests and the smoke inject another closure into the environment.

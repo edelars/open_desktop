@@ -129,6 +129,7 @@ pub struct FrameChannel {
     slot_stride: usize,
     _fd: OwnedFd,
     epoch: SharedEpoch,
+    advance_inactive_epoch: bool,
     interval: Duration,
     last_look: Option<Instant>,
     skip_every: u32,
@@ -143,6 +144,7 @@ pub struct FrameChannel {
     oversize: u64,
     aborted: u64,
     unsupported_format: u64,
+    second_source: Option<(u64, bool, u64, u64)>,
 }
 
 // SAFETY: the mapping is owned by the channel and written only through `&mut self`.
@@ -240,6 +242,7 @@ impl FrameChannel {
             slot_stride: slot_stride as usize,
             _fd: fd,
             epoch,
+            advance_inactive_epoch: false,
             interval,
             last_look: None,
             skip_every: 0,
@@ -254,10 +257,17 @@ impl FrameChannel {
             oversize: 0,
             aborted: 0,
             unsupported_format: 0,
+            second_source: None,
         };
         channel
             .object_u32(OFF_WRITER_STATE)
             .store(1, Ordering::Release);
+        Ok(channel)
+    }
+
+    pub fn open_second(fd: i32, epoch: SharedEpoch, interval: Duration) -> Result<Self, String> {
+        let mut channel = Self::open(fd, epoch, interval)?;
+        channel.advance_inactive_epoch = true;
         Ok(channel)
     }
 
@@ -326,6 +336,119 @@ impl FrameChannel {
         self.look(bus, display);
     }
 
+    pub fn step_second(&mut self, bus: &MachineBus, display: &DisplayHandle) {
+        if self.due() {
+            self.look_second(bus, display);
+        }
+    }
+
+    pub fn finish_board_second(&mut self, bus: &MachineBus, display: &DisplayHandle) {
+        self.look_second(bus, display);
+    }
+
+    pub fn look_now_second(&mut self, bus: &MachineBus, display: &DisplayHandle) {
+        self.look_second(bus, display);
+    }
+
+    fn look_second(&mut self, bus: &MachineBus, display: &DisplayHandle) {
+        let Some(state) = display.second_screen_state() else {
+            return;
+        };
+        let active = !state.disabled && state.mode.is_active();
+        let has_frame =
+            active && state.generation > 0 && state.frame_mode_epoch == state.mode_change_count;
+        if active && has_frame && bus.take_framebuffer_dirty(1).unwrap_or(false) {
+            self.framebuffer_generation = self.framebuffer_generation.saturating_add(1);
+        }
+        let mode_epoch = self.map_second_mode_epoch(active, state.mode_change_count);
+        let input = LookInput {
+            active,
+            has_frame,
+            format: state.mode.format,
+            frame_bytes: if active { state.mode.frame_bytes() } else { 0 },
+            board_epoch: mode_epoch,
+            generation: state.generation,
+            framebuffer_generation: self.framebuffer_generation,
+        };
+        self.look_with(input, state.generation, mode_epoch, |buffer| {
+            display
+                .read_second_frame_into(bus, buffer)
+                .map(|info| Meta {
+                    width: info.mode.width,
+                    height: info.mode.height,
+                    board_generation: info.generation,
+                    mode_change_count: mode_epoch,
+                })
+                .map_err(|_| ())
+        });
+    }
+
+    fn map_second_mode_epoch(&mut self, active: bool, source_epoch: u64) -> u64 {
+        let mapped = match self.second_source {
+            None => source_epoch,
+            Some((board, previous_active, previous_source, previous_mapped)) => {
+                if board == self.board
+                    && previous_active == active
+                    && previous_source == source_epoch
+                {
+                    previous_mapped
+                } else {
+                    previous_mapped.saturating_add(1).max(source_epoch)
+                }
+            }
+        };
+        self.second_source = Some((self.board, active, source_epoch, mapped));
+        mapped
+    }
+
+    fn look_with(
+        &mut self,
+        input: LookInput,
+        inactive_generation: u64,
+        inactive_mode_epoch: u64,
+        read_frame: impl FnOnce(&mut [u8]) -> Result<Meta, ()>,
+    ) {
+        match self.classify(&input) {
+            Look::Nothing => {}
+            Look::Unchanged => self.skipped_unchanged += 1,
+            Look::UnsupportedFormat(key) => {
+                self.unsupported_format += 1;
+                self.last_key = Some(key);
+            }
+            Look::Oversize(key) => {
+                self.note_oversize();
+                self.last_key = Some(key);
+            }
+            Look::PublishFrame { bytes } => {
+                let published = self.publish(true, bytes, read_frame);
+                if let Some(meta) = published {
+                    self.last_key = Some(Key {
+                        board: self.board,
+                        active: true,
+                        epoch: meta.mode_change_count,
+                        generation: meta.board_generation,
+                        framebuffer_generation: input.framebuffer_generation,
+                    });
+                }
+            }
+            Look::PublishNoMode(key) => {
+                if self
+                    .publish(false, 0, |_| {
+                        Ok(Meta {
+                            width: 0,
+                            height: 0,
+                            board_generation: inactive_generation,
+                            mode_change_count: inactive_mode_epoch,
+                        })
+                    })
+                    .is_some()
+                {
+                    self.last_key = Some(key);
+                }
+            }
+        }
+    }
+
     fn look(&mut self, bus: &MachineBus, display: &DisplayHandle) {
         let mode = display.current_mode();
         let board_epoch = display.mode_change_count();
@@ -347,53 +470,17 @@ impl FrameChannel {
             generation,
             framebuffer_generation: self.framebuffer_generation,
         };
-        match self.classify(&input) {
-            Look::Nothing => {}
-            Look::Unchanged => self.skipped_unchanged += 1,
-            Look::UnsupportedFormat(key) => {
-                self.unsupported_format += 1;
-                self.last_key = Some(key);
-            }
-            Look::Oversize(key) => {
-                self.note_oversize();
-                self.last_key = Some(key);
-            }
-            Look::PublishFrame { bytes } => {
-                let published = self.publish(true, bytes, |buffer| {
-                    display
-                        .read_frame_into(bus, buffer)
-                        .map(|info| Meta {
-                            width: info.mode.width,
-                            height: info.mode.height,
-                            board_generation: info.generation,
-                            mode_change_count: info.mode_change_count,
-                        })
-                        .map_err(|_| ())
-                });
-                if let Some(meta) = published {
-                    self.last_key = Some(Key {
-                        board: self.board,
-                        active: true,
-                        epoch: meta.mode_change_count,
-                        generation: meta.board_generation,
-                        framebuffer_generation: self.framebuffer_generation,
-                    });
-                }
-            }
-            Look::PublishNoMode(key) => {
-                let published = self.publish(false, 0, |_| {
-                    Ok(Meta {
-                        width: 0,
-                        height: 0,
-                        board_generation: generation,
-                        mode_change_count: 0,
-                    })
-                });
-                if published.is_some() {
-                    self.last_key = Some(key);
-                }
-            }
-        }
+        self.look_with(input, generation, 0, |buffer| {
+            display
+                .read_frame_into(bus, buffer)
+                .map(|info| Meta {
+                    width: info.mode.width,
+                    height: info.mode.height,
+                    board_generation: info.generation,
+                    mode_change_count: info.mode_change_count,
+                })
+                .map_err(|_| ())
+        });
     }
 
     /// What a look at the display asks for, from what the display shows and what was published
@@ -475,7 +562,7 @@ impl FrameChannel {
             return None;
         };
         let epoch = {
-            if active {
+            if active || self.advance_inactive_epoch {
                 self.epoch.observe(meta.mode_change_count, true)
             } else {
                 self.epoch.max()
@@ -564,6 +651,14 @@ mod tests {
 
     /// An object in an unlinked temporary file; the second value is the reader's view of it.
     fn object(capacity: u64) -> (FrameChannel, Reader) {
+        object_with(capacity, false)
+    }
+
+    fn second_object(capacity: u64) -> (FrameChannel, Reader) {
+        object_with(capacity, true)
+    }
+
+    fn object_with(capacity: u64, second: bool) -> (FrameChannel, Reader) {
         let path = std::env::temp_dir().join(format!(
             "od-frame-test-{}-{:?}",
             std::process::id(),
@@ -592,11 +687,13 @@ mod tests {
             )
         };
         assert_ne!(view, libc::MAP_FAILED);
-        let channel = FrameChannel::open(
-            file.into_raw_fd(),
-            crate::published_epoch::shared(),
-            Duration::ZERO,
-        )
+        let fd = file.into_raw_fd();
+        let epoch = crate::published_epoch::shared();
+        let channel = if second {
+            FrameChannel::open_second(fd, epoch, Duration::ZERO)
+        } else {
+            FrameChannel::open(fd, epoch, Duration::ZERO)
+        }
         .expect("open");
         (
             channel,
@@ -930,6 +1027,206 @@ mod tests {
         assert!(object_of(4).is_ok());
         let error = object_of(5).err().expect("odd seq");
         assert!(error.contains("odd sequence"), "{error}");
+    }
+
+    #[test]
+    fn second_channel_rejects_a_duplicate_of_the_first_odef_object() {
+        let (first, reader) = object(PAGE as u64);
+        let alias = reader._file.try_clone().expect("duplicate").into_raw_fd();
+        let error = match FrameChannel::open_second(
+            alias,
+            crate::published_epoch::shared(),
+            Duration::ZERO,
+        ) {
+            Ok(_) => panic!("same ODEF mapping accepted twice"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("executor's fields must start at 0"),
+            "{error}"
+        );
+        assert_eq!(reader.writer_state(), 1);
+        drop(first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_channel_rejects_a_duplicate_posix_shm_object() {
+        use std::ffi::CString;
+        let name = CString::new(format!("/odf-{}", std::process::id())).unwrap();
+        // SAFETY: a unique POSIX shm name and valid flags/mode are provided.
+        let raw = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(raw >= 0, "shm_open: {}", std::io::Error::last_os_error());
+        // SAFETY: unlink now so every later assertion leaves no named object behind.
+        assert_eq!(unsafe { libc::shm_unlink(name.as_ptr()) }, 0);
+        let capacity = PAGE as u64;
+        let total = PAGE as u64 + 2 * (PAGE as u64 + capacity);
+        // SAFETY: raw is open and total fits in off_t on supported hosts.
+        assert_eq!(unsafe { libc::ftruncate(raw, total as libc::off_t) }, 0);
+        let bytes = header(capacity);
+        // SAFETY: maps the newly sized object for the header initialization.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                raw,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: the mapping contains at least HEADER_BYTES and is then unmapped.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.cast::<u8>(), HEADER_BYTES);
+            libc::munmap(base, total as usize);
+        }
+        // SAFETY: raw remains open; dup returns another descriptor for the same shm object.
+        let alias = unsafe { libc::dup(raw) };
+        assert!(alias >= 0);
+        let first = FrameChannel::open(raw, crate::published_epoch::shared(), Duration::ZERO)
+            .expect("first ODEF writer");
+        // SAFETY: alias is the open duplicate just created above and is transferred to open_second.
+        let error = match FrameChannel::open_second(
+            alias,
+            crate::published_epoch::shared(),
+            Duration::ZERO,
+        ) {
+            Ok(_) => panic!("same POSIX shm ODEF accepted twice"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("executor's fields must start at 0"),
+            "{error}"
+        );
+        drop(first);
+    }
+
+    #[test]
+    fn second_mode_epoch_stays_zero_until_active_then_advances_on_reset_and_disable() {
+        let (mut channel, _reader) = second_object(PAGE as u64);
+        assert_eq!(channel.map_second_mode_epoch(false, 0), 0);
+        assert_eq!(channel.map_second_mode_epoch(false, 0), 0);
+        assert_eq!(channel.map_second_mode_epoch(true, 1), 1);
+        assert_eq!(channel.map_second_mode_epoch(true, 1), 1);
+        assert_eq!(channel.map_second_mode_epoch(false, 0), 2);
+        assert_eq!(channel.map_second_mode_epoch(true, 1), 3);
+        channel.new_board();
+        assert_eq!(channel.map_second_mode_epoch(false, 0), 4);
+        assert_eq!(channel.map_second_mode_epoch(true, 1), 5);
+    }
+
+    #[test]
+    fn screen_one_channel_observes_direct_writes_without_doorbell_and_ignores_screen_zero() {
+        use od_machine::{
+            AccessWidth, DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES,
+            DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES, DISPLAY_SECOND_FRAMEBUFFER_BASE,
+            DisplayDevice, GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap,
+            MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
+        };
+
+        const RAM: u64 = 0x0010_0000;
+        fn range(start: u64, len: u64) -> GuestPhysicalRange {
+            GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+        }
+        fn write(bus: &mut MachineBus, address: u64, value: u64) {
+            bus.write_physical(
+                GuestPhysicalAddress::new(address),
+                AccessWidth::Dword,
+                value,
+                |_| {},
+            )
+            .unwrap();
+        }
+
+        let (device, display) = DisplayDevice::new_two_screens_with_handle();
+        let regions = vec![
+            MemoryRegionSpec::new(range(0, RAM), MemoryRegionKind::Ram),
+            MemoryRegionSpec::new(
+                range(DISPLAY_SECOND_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+                MemoryRegionKind::Framebuffer,
+            ),
+            MemoryRegionSpec::new(
+                range(DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+                MemoryRegionKind::Framebuffer,
+            ),
+            MemoryRegionSpec::new(
+                range(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+                MemoryRegionKind::Mmio,
+            ),
+        ];
+        let mut bus = MachineBus::new(
+            MachineMemoryMap::new(36, regions).unwrap(),
+            RamLimits::new(RAM),
+            vec![Box::new(device)],
+            vec![MmioBinding {
+                region_start: GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE),
+                device_index: 0,
+            }],
+            vec![],
+        )
+        .unwrap();
+        let (mut primary, primary_reader) = object(PAGE as u64);
+        let (mut second, second_reader) = second_object(PAGE as u64);
+        let reg = |offset: u64| DISPLAY_REGISTERS_BASE + offset;
+
+        for (offset, value) in [(0x340, 2), (0x344, 1), (0x348, 1), (0x34c, 1)] {
+            write(&mut bus, reg(offset), value);
+        }
+        write(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE, 0x0403_0201);
+        second.look_now_second(&bus, &display);
+        assert!(
+            second_reader.read().is_none(),
+            "frame published without its doorbell"
+        );
+        write(&mut bus, reg(0x380), 0);
+        second.look_now_second(&bus, &display);
+        let screen_one = second_reader.read().expect("screen 1 frame");
+        assert_eq!(&screen_one.pixels[..4], &0x0403_0201u32.to_le_bytes());
+        assert_eq!(&screen_one.pixels[4..], &[0, 0, 0, 0]);
+        assert!(
+            primary_reader.read().is_none(),
+            "screen 1 changed screen 0's channel"
+        );
+        write(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE + 4, 0x0807_0605);
+        second.look_now_second(&bus, &display);
+        let screen_one_direct_write = second_reader.read().expect("direct screen 1 write");
+        assert!(screen_one_direct_write.generation > screen_one.generation);
+        assert_eq!(
+            &screen_one_direct_write.pixels[4..8],
+            &0x0807_0605u32.to_le_bytes()
+        );
+
+        for (offset, value) in [(0x40, 2), (0x44, 1), (0x48, 1), (0x4c, 1)] {
+            write(&mut bus, reg(offset), value);
+        }
+        write(&mut bus, DISPLAY_FRAMEBUFFER_BASE, 0x0807_0605);
+        write(&mut bus, reg(0x80), 0);
+        primary.look_now(&bus, &display);
+        second.look_now_second(&bus, &display);
+        assert_eq!(
+            &primary_reader.read().unwrap().pixels[..4],
+            &0x0807_0605u32.to_le_bytes()
+        );
+        assert_eq!(second_reader.read().unwrap(), screen_one_direct_write);
+
+        write(&mut bus, reg(0x34c), 2);
+        second.look_now_second(&bus, &display);
+        let inactive = second_reader.read().unwrap();
+        assert!(!inactive.active);
+        assert!(inactive.epoch > screen_one_direct_write.epoch);
+        write(&mut bus, reg(0x34c), 1);
+        write(&mut bus, reg(0x380), 0);
+        second.look_now_second(&bus, &display);
+        let restored = second_reader.read().unwrap();
+        assert!(restored.active);
+        assert!(restored.epoch > inactive.epoch);
     }
 
     #[test]

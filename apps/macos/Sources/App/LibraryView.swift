@@ -10,124 +10,9 @@ struct LibraryView: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var tabs: MachineTabWorkspace
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                HStack(spacing: 14) {
-                    BrandMark()
-                        .frame(width: 44, height: 44)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("OPEN DESKTOP")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .tracking(1.2)
-                            .foregroundColor(BrandPalette.trace(colorScheme))
-                        Text(AppLocalization.string("Ваши VM", defaultValue: "Your VMs"))
-                            .font(.system(size: 34, weight: .semibold, design: .serif))
-                    }
-                    Spacer()
-                }
-                .padding(.top, 12)
-
-                HStack(alignment: .top, spacing: 16) {
-                    welcomeAction(
-                        "Открыть VM", subtitle: "Выбрать пакет .odvm", symbol: "folder",
-                        prominent: true) {
-                            if model.presentOpenPanel(), let machine = model.selected { tabs.open(machine) }
-                        }
-                    welcomeAction(
-                        "Создать VM", subtitle: "Настроить новую VM", symbol: "plus",
-                        prominent: false) { model.presentingCreate = true }
-                }
-
-            if let banner = model.banner {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(banner).font(.callout).textSelection(.enabled)
-                        if let details = model.bannerDetails {
-                            DisclosureGroup(AppLocalization.string("Подробности", defaultValue: "Details")) {
-                                Text(details).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
-                            }
-                            .font(.caption)
-                        }
-                    }
-                    Spacer()
-                    Button(AppLocalization.string("Скрыть", defaultValue: "Dismiss")) { model.dismissBanner() }.buttonStyle(.link)
-                }
-                .padding(14)
-                .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-            }
-            if let memory = model.memoryBanner {
-                // S11-12: the system is short of memory. The words offer to stop machines; nothing is stopped by the application.
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(memory.title).font(.callout.bold())
-                        Text(memory.message).font(.callout).textSelection(.enabled)
-                    }
-                    Spacer()
-                    Button(AppLocalization.string("Скрыть", defaultValue: "Dismiss")) { model.dismissMemoryBanner() }.buttonStyle(.link)
-                }
-                .padding(14)
-                .background(Color.yellow.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityIdentifier("memory-pressure-banner")
-            }
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text(AppLocalization.string("Недавние VM", defaultValue: "Recent VMs"))
-                            .font(.system(size: 18, weight: .semibold))
-                        Spacer()
-                        Button(AppLocalization.string("Обновить", defaultValue: "Refresh")) { model.refresh() }
-                            .buttonStyle(.link)
-                    }
-                    if model.machines.isEmpty {
-                        EmptyLibraryView(model: model)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(model.machines) { machine in
-                                Button { tabs.open(machine) } label: {
-                                    HStack(spacing: 12) {
-                                        MachineRowView(
-                                            machine: machine,
-                                            hasIdentityConflict: model.conflictingIDs.contains(machine.id),
-                                            onRetryInstall: { model.pendingInstallRetry = $0 },
-                                            onFinishInstall: { model.pendingInstallFinish = $0 })
-                                        Image(systemName: "arrow.up.right")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 10)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu { MachineActionButtons(machine: machine, model: model) }
-                                if machine.id != model.machines.last?.id { Divider().padding(.leading, 16) }
-                            }
-                        }
-                        .modifier(WelcomeGlass())
-                    }
-                }
-                DisclosureGroup(AppLocalization.string("О приложении и диагностике", defaultValue: "About the app and diagnostics")) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(AppLocalization.string("Open Desktop · собственный движок x86-64 для Apple Silicon", defaultValue: "Open Desktop · a native x86-64 engine for Apple silicon"))
-                        Text(vmhostDescription).textSelection(.enabled)
-                        Text(AppLocalization.string("Состояние VM поступает от VMHost; окно показывает полученные кадры.", defaultValue: "VM status comes from VMHost; the window displays received frames."))
-                    }
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 8)
-                }
-                .font(.caption)
-                .padding(.bottom, 20)
-            }
-            .frame(maxWidth: 900, alignment: .leading)
-            .padding(.horizontal, 36)
-            .frame(maxWidth: .infinity)
-        }
-        .frame(minWidth: 640, minHeight: 460)
-        .background(BrandPalette.grid(colorScheme))
+        HomeLibraryView(model: model, tabs: tabs)
         .background(WelcomeWindowReader { window in
             tabs.registerWelcome(window) { openWindow(id: "library") }
         })
@@ -140,8 +25,22 @@ struct LibraryView: View {
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
+        .sheet(item: $model.pendingDuplicate) { machine in
+            CreateMachineWizard(library: model, duplicating: machine) { model.pendingDuplicate = nil }
+        }
         .sheet(item: $model.pendingUSBStorage) { machine in
-            if let channel = machine.usbStorage { USBStorageSheet(machine: machine, channel: channel) }
+            if let channel = machine.usbStorage {
+                USBStorageSheet(machine: machine, channel: channel)
+            } else {
+                VStack(spacing: 12) {
+                    Label(AppLocalization.string("sheet.usb.not_running", defaultValue: "Start Windows to connect storage."), systemImage: "externaldrive")
+                        .multilineTextAlignment(.center)
+                    Button(AppLocalization.string("usb.close", defaultValue: "Close")) { model.pendingUSBStorage = nil }
+                        .keyboardShortcut(.cancelAction)
+                }
+                .padding(24)
+                .frame(minWidth: 320, minHeight: 200)
+            }
         }
         .sheet(item: $model.pendingAdditionalDisks) { machine in
             AdditionalDisksSheet(machine: machine, model: model)
@@ -158,42 +57,16 @@ struct LibraryView: View {
         .sheet(isPresented: $model.presentingCreate) {
             CreateMachineWizard(library: model) { model.presentingCreate = false }
         }
-        .onChange(of: model.selection) { _, id in
-            if let id, let machine = model.machines.first(where: { $0.id == id }) { tabs.open(machine) }
+        .sheet(item: $model.infoMachine) { machine in
+            MachineInfoSheet(machine: machine, hasIdentityConflict: model.conflictingIDs.contains(machine.id))
+        }
+        .alert(AppLocalization.string("home.banner_details", defaultValue: "Library details"), isPresented: $model.showBannerDetails) {
+            Button(AppLocalization.string("Закрыть", defaultValue: "Close"), role: .cancel) { model.showBannerDetails = false }
+        } message: {
+            Text(model.bannerDetails ?? "")
         }
     }
 
-    private func welcomeAction(
-        _ title: String, subtitle: String, symbol: String, prominent: Bool, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: symbol)
-                    .font(.system(size: 19, weight: .medium))
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(AppLocalization.string(title, defaultValue: title)).font(.system(size: 15, weight: .semibold))
-                    Text(AppLocalization.string(subtitle, defaultValue: subtitle)).font(.caption).foregroundColor(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-        .modifier(WelcomeGlass())
-        .overlay(alignment: .bottom) {
-            if prominent { Rectangle().fill(BrandPalette.trace(colorScheme)).frame(height: 2).padding(.horizontal, 16) }
-        }
-    }
-
-    private var vmhostDescription: String {
-        let origin = model.vmhost.source == .argument ? "--vmhost" : "bundle"
-        let state = AppLocalization.string(model.vmhost.isExecutable ? "vmhost.state.found" : "vmhost.state.missing",
-                                           defaultValue: model.vmhost.isExecutable ? "found" : "not found")
-        return AppLocalization.format("library.vmhost_description", defaultValue: "VMHost (%@, %@): %@",
-                                      arguments: [origin, state, model.vmhost.url.path])
-    }
 }
 
 enum BrandPalette {
@@ -247,26 +120,6 @@ struct SmallBrandMark: View {
     }
 }
 
-/// The three bars of docs/brand/assets/od-mark.svg, drawn at its original 48-unit proportions.
-private struct BrandMark: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width, size.height) / 48
-            func bar(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ color: Color) {
-                let rect = CGRect(x: x * scale, y: y * scale, width: width * scale, height: 5.5 * scale)
-                context.fill(Path(roundedRect: rect, cornerRadius: scale), with: .color(color))
-            }
-            for (x, width) in [(8.0, 3.0), (13, 9), (24, 5), (31, 9)] {
-                bar(x, 11, width, BrandPalette.ink(colorScheme))
-            }
-            bar(8, 21.25, 32, BrandPalette.trace(colorScheme))
-            for x in [8.0, 16.5, 25, 33.5] { bar(x, 31.5, 6.5, BrandPalette.ink(colorScheme)) }
-        }
-    }
-}
-
 struct WelcomeGlass: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
@@ -284,60 +137,115 @@ struct MachineActionButtons: View {
     let machine: MachineController?
     @ObservedObject var model: LibraryModel
     var includeDelete = true
+    var onlyApplicable = false
     var showSnapshots: ((MachineController) -> Void)?
     var showNetwork: ((MachineController) -> Void)?
     var showAdditionalDisks: ((MachineController) -> Void)?
     var showUSB: ((MachineController) -> Void)?
+    var openMachine: ((MachineController) -> Void)?
+    var showInfo: ((MachineController) -> Void)?
+    var showDelete: ((MachineController) -> Void)?
+    var showDuplicate: ((MachineController) -> Void)?
+    var showVcpuEdit: ((MachineController) -> Void)?
 
     var body: some View {
-        Button { machine?.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
-            .disabled(!(machine?.allows(.start) ?? false))
-        Button { machine?.pause() } label: { Label(AppLocalization.string("Приостановить", defaultValue: "Pause"), systemImage: "pause.fill") }
-            .disabled(!(machine?.allows(.pause) ?? false))
-        Button { machine?.resume() } label: { Label(AppLocalization.string("Продолжить", defaultValue: "Resume"), systemImage: "playpause.fill") }
-            .disabled(!(machine?.allows(.resume) ?? false))
-        Button { machine?.stop() } label: { Label(AppLocalization.string("Остановить", defaultValue: "Stop"), systemImage: "stop.fill") }
-            .disabled(!(machine?.allows(.stop) ?? false))
-        Button { machine?.abort() } label: { Label(AppLocalization.string("Прервать запуск", defaultValue: "Abort launch"), systemImage: "xmark.circle") }
-            .help(AppLocalization.string("Завершить процесс VMHost, который не дошёл до состояния «Запущена»",
-                                         defaultValue: "Terminate the VMHost process if it never reaches the Running state"))
-            .disabled(!(machine?.allows(.abort) ?? false))
-        if let machine, machine.config?.machineProfile == .windowsX64 {
-            Divider()
+        if !onlyApplicable || (machine?.allows(.start) ?? false) {
             Button {
-                if let showUSB { showUSB(machine) } else { model.pendingUSBStorage = machine }
-            } label: { Label(AppLocalization.string("usb.menu", defaultValue: "USB storage…"), systemImage: "externaldrive") }
-            .disabled(machine.runState != .running || machine.usbStorage == nil)
-            .help(AppLocalization.string("usb.running", defaultValue: "Available while interactive Windows is running."))
-            Button {
-                if let showSnapshots { showSnapshots(machine) } else { model.pendingSnapshots = machine }
-            } label: {
-                Label(AppLocalization.string("snapshot.title", defaultValue: "Snapshots…"), systemImage: "camera")
-            }
-            .disabled(!machine.allowsSnapshots)
-            .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
-            Button {
-                if let showNetwork { showNetwork(machine) } else { model.pendingNetworkEdit = machine }
-            } label: {
-                Label(AppLocalization.string("network.title", defaultValue: "Network…"), systemImage: "network")
-            }
-            .disabled(!machine.allowsVcpuCountEdit)
-            .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
-            Button {
-                if let showAdditionalDisks { showAdditionalDisks(machine) } else { model.pendingAdditionalDisks = machine }
-            } label: {
-                Label(AppLocalization.string("disks.menu", defaultValue: "NVMe disks…"), systemImage: "internaldrive")
-            }
-            .disabled(!machine.allowsVcpuCountEdit)
-            .help(AppLocalization.string("disks.stopped", defaultValue: "Stop the Windows machine before changing disks."))
-            Button { model.pendingVcpuEdit = machine } label: {
-                Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
-            }
-            .disabled(!machine.allowsVcpuCountEdit)
+                guard let machine else { return }
+                openMachine?(machine)
+                machine.start()
+            } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
+                .disabled(!(machine?.allows(.start) ?? false))
         }
-        if includeDelete {
+        if !onlyApplicable || (machine?.allows(.pause) ?? false) {
+            Button { machine?.pause() } label: { Label(AppLocalization.string("Приостановить", defaultValue: "Pause"), systemImage: "pause.fill") }
+                .disabled(!(machine?.allows(.pause) ?? false))
+        }
+        if !onlyApplicable || (machine?.allows(.resume) ?? false) {
+            Button {
+                guard let machine else { return }
+                openMachine?(machine)
+                machine.resume()
+            } label: { Label(AppLocalization.string("Продолжить", defaultValue: "Resume"), systemImage: "playpause.fill") }
+                .disabled(!(machine?.allows(.resume) ?? false))
+        }
+        if !onlyApplicable || (machine?.allows(.stop) ?? false) {
+            Button { if let machine { model.confirmStop(machine) } } label: { Label(AppLocalization.string("Остановить", defaultValue: "Stop"), systemImage: "stop.fill") }
+                .disabled(!(machine?.allows(.stop) ?? false))
+        }
+        if !onlyApplicable || (machine?.allows(.abort) ?? false) {
+            Button { machine?.abort() } label: { Label(AppLocalization.string("Прервать запуск", defaultValue: "Abort launch"), systemImage: "xmark.circle") }
+                .help(AppLocalization.string("Завершить процесс VMHost, который не дошёл до состояния «Запущена»",
+                                             defaultValue: "Terminate the VMHost process if it never reaches the Running state"))
+                .disabled(!(machine?.allows(.abort) ?? false))
+        }
+        if let machine, machine.config?.machineProfile == .windowsX64 {
+            if !onlyApplicable || ((machine.runState == .running || machine.runState == .paused) && machine.usbStorage != nil) {
+                Divider()
+                Button {
+                    if let showUSB { showUSB(machine) } else { model.pendingUSBStorage = machine }
+                } label: { Label(AppLocalization.string("usb.menu", defaultValue: "USB storage…"), systemImage: "externaldrive") }
+                    .disabled((machine.runState != .running && machine.runState != .paused) || machine.usbStorage == nil)
+                    .help(AppLocalization.string("usb.running", defaultValue: "Available while interactive Windows is running."))
+            }
+            if !onlyApplicable || machine.allowsSnapshots {
+                Button {
+                    if let showSnapshots { showSnapshots(machine) } else { model.pendingSnapshots = machine }
+                } label: {
+                    Label(AppLocalization.string("snapshot.title", defaultValue: "Snapshots…"), systemImage: "camera")
+                }
+                .disabled(!machine.allowsSnapshots)
+                .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
+            }
+            if onlyApplicable && machine.allowsVcpuCountEdit {
+                Button {
+                    if let showVcpuEdit { showVcpuEdit(machine) } else { model.pendingVcpuEdit = machine }
+                } label: {
+                    Label(AppLocalization.string("home.settings", defaultValue: "Settings"), systemImage: "gearshape")
+                }
+            }
+            if !onlyApplicable || machine.allowsVcpuCountEdit {
+                Button {
+                    if let showNetwork { showNetwork(machine) } else { model.pendingNetworkEdit = machine }
+                } label: {
+                    Label(AppLocalization.string("network.title", defaultValue: "Network…"), systemImage: "network")
+                }
+                .disabled(!machine.allowsVcpuCountEdit)
+                .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
+            }
+            if !onlyApplicable || machine.allowsVcpuCountEdit {
+                Button {
+                    if let showAdditionalDisks { showAdditionalDisks(machine) } else { model.pendingAdditionalDisks = machine }
+                } label: {
+                    Label(AppLocalization.string("disks.menu", defaultValue: "NVMe disks…"), systemImage: "internaldrive")
+                }
+                .disabled(!machine.allowsVcpuCountEdit)
+                .help(AppLocalization.string("disks.stopped", defaultValue: "Stop the Windows machine before changing disks."))
+            }
+            if !onlyApplicable {
+                Button { if let showVcpuEdit { showVcpuEdit(machine) } else { model.pendingVcpuEdit = machine } } label: {
+                    Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
+                }
+                .disabled(!machine.allowsVcpuCountEdit)
+            }
+        }
+        if let machine {
             Divider()
-            Button(role: .destructive) { model.pendingDelete = machine } label: {
+            Button { if let showInfo { showInfo(machine) } else { model.infoMachine = machine } } label: {
+                Label(AppLocalization.string("home.machine_info", defaultValue: "Machine information"), systemImage: "info.circle")
+            }
+        }
+        if includeDelete && (!onlyApplicable || (machine?.allows(.delete) ?? false)) {
+            Divider()
+            if let machine, machine.canDuplicate {
+                Button {
+                    if let showDuplicate { showDuplicate(machine) } else { model.pendingDuplicate = machine }
+                } label: {
+                    Label(AppLocalization.string("home.duplicate", defaultValue: "Duplicate…"), systemImage: "plus.square.on.square")
+                }
+                Divider()
+            }
+            Button(role: .destructive) { if let machine { if let showDelete { showDelete(machine) } else { model.pendingDelete = machine } } } label: {
                 Label(AppLocalization.string("Удалить VM…", defaultValue: "Remove VM…"), systemImage: "trash")
             }
                 .disabled(!(machine?.allows(.delete) ?? false))
@@ -394,7 +302,8 @@ private struct VcpuCountEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(AppLocalization.string("machine.cpu-count-title", defaultValue: "CPU cores")).font(.title3).bold()
+            Text("\(AppLocalization.string("home.settings", defaultValue: "Settings")) — \(machine.displayName)").font(.title3).bold()
+            Text(AppLocalization.string("machine.cpu-count-title", defaultValue: "CPU cores")).font(.headline)
             Text(AppLocalization.string("machine.cpu-count-stopped-note", defaultValue: "Stop the machine before changing its CPU cores. The new value is saved to its configuration and used the next time it starts."))
                 .font(.callout).foregroundColor(.secondary)
             Picker(AppLocalization.string("wizard.cpu-count", defaultValue: "CPU cores"), selection: $selectedCount) {
@@ -423,7 +332,7 @@ private struct VcpuCountEditSheet: View {
             try model.updateVcpuCount(for: machine, to: selectedCount)
             dismiss()
         } catch {
-            failure = (error as? CustomStringConvertible)?.description ?? String(describing: error)
+            failure = String(describing: error)
         }
     }
 }
@@ -455,6 +364,20 @@ struct MachineCommands: Commands {
             }, showUSB: { machine in
                 tabs.activateWelcome()
                 DispatchQueue.main.async { model.pendingUSBStorage = machine }
+            }, openMachine: { machine in
+                tabs.open(machine)
+            }, showInfo: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.infoMachine = machine }
+            }, showDelete: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingDelete = machine }
+            }, showDuplicate: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingDuplicate = machine }
+            }, showVcpuEdit: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingVcpuEdit = machine }
             })
             Divider()
             // Control + Option + Command + G: the same chord captures here and releases inside the captured window (INPUT_TRANSPORT_V1.md 11).
@@ -494,6 +417,47 @@ struct DisplayViewCommands: Commands {
 }
 
 extension LibraryModel {
+    /// One native confirmation path for Home, machine titlebars, context menus, and the VM menu.
+    /// Recheck the same observed lifecycle state at confirmation and repeat the prompt if a new writable USB device appeared.
+    func confirmStop(_ machine: MachineController) {
+        guard machine.allows(.stop) else { return }
+        let expectedProcessID = machine.processID
+        let expectedState = machine.runState
+        let warnedChannel = machine.usbStorage
+        let warnedWritableName = warnedChannel?.writable == true ? warnedChannel?.deviceName : nil
+        let warnedAttachmentIdentity = warnedChannel?.writable == true ? warnedChannel?.attachmentIdentity : nil
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = AppLocalization.format("home.stop_title", defaultValue: "Stop %@?", arguments: [machine.displayName])
+        let base = AppLocalization.string(
+            "home.stop_warning",
+            defaultValue: "The machine will stop immediately. Guest state is not saved, so unsaved work can be lost. Shut down from inside the guest when possible.")
+        let writable = warnedWritableName.map { name in
+            AppLocalization.format("home.usb_stop_warning", defaultValue: "%@ is connected with write access. Stopping the machine can lose pending writes.", arguments: [name])
+        }
+        alert.informativeText = ([base, writable].compactMap { $0 }).joined(separator: "\n\n")
+        alert.addButton(withTitle: AppLocalization.string("home.confirm_stop", defaultValue: "Stop machine"))
+        alert.addButton(withTitle: AppLocalization.string("Отмена", defaultValue: "Cancel"))
+        let answer: (NSApplication.ModalResponse) -> Void = { [weak machine] response in
+            guard response == .alertFirstButtonReturn, let machine,
+                  machine.runState == expectedState, machine.processID == expectedProcessID,
+                  machine.allows(.stop) else { return }
+            let channel = machine.usbStorage
+            let currentWritableName = channel?.writable == true ? channel?.deviceName : nil
+            let currentAttachmentIdentity = channel?.writable == true ? channel?.attachmentIdentity : nil
+            if currentWritableName != nil && (currentWritableName != warnedWritableName || channel !== warnedChannel || currentAttachmentIdentity != warnedAttachmentIdentity) {
+                self.confirmStop(machine)
+                return
+            }
+            machine.stop()
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: window, completionHandler: answer)
+        } else {
+            answer(alert.runModal())
+        }
+    }
+
     /// The one panel of "Открыть…" (the menu and the empty library): a machine directory `.odvm`.
     @discardableResult func presentOpenPanel() -> Bool {
         let panel = NSOpenPanel()

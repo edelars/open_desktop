@@ -56,13 +56,13 @@ final class MachineFrameSession {
 
     /// Takes ownership of `fd`.
     init(
-        fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(),
+        fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(), protocolVersion: UInt16 = 3,
         acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
         acceptedSHAObserver: ((UUID, Int, AcceptedFrame, String) -> Void)? = nil,
         readerStoppedObserver: ((UUID) -> Void)? = nil,
         readerDescriptorClosedObserver: (() -> Void)? = nil
     ) {
-        reader = FrameReader(fd: fd)
+        reader = FrameReader(fd: fd, protocolVersion: protocolVersion)
         reader.descriptorClosedObserverForTesting = readerDescriptorClosedObserver
         presenters = [0: presenter]
         self.runID = runID
@@ -116,9 +116,13 @@ final class MachineFrameSession {
         return result
     }
 
+    func requestDisplayMode(_ request: DisplayModeRequest) {
+        _ = reader.requestDisplayMode(request)
+    }
+
     func start() {
-        reader.start(announceTimeoutMs: MachineFrameSession.announceTimeoutMs)
         let thread = Thread { [self] in
+            reader.start(announceTimeoutMs: MachineFrameSession.announceTimeoutMs)
             loop()
             guard let readerStoppedObserver else { return }
             DispatchQueue.main.async { [weak self] in
@@ -292,6 +296,8 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     private var screenCoordinator: MachineScreenCoordinator!
     private var auxiliaryWindow: MachineAuxiliaryWindowController?
     private var closed = false
+    private var displayModeUpdateScheduled = false
+    private var lastRequestedDisplayMode: DisplayModeRequest?
 
     private(set) var runState: MachineRunState
     private(set) var frameState: FrameReaderState = .connecting
@@ -337,8 +343,11 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         display = DisplayWindow(
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel,
             localize: { AppLocalization.string($0, defaultValue: $1) })
+        display.avoidsHiddenRendering = true
         frames = MachineFrameSession(
-            fd: displayFD, presenter: presenter, runID: runID, acceptedFrameObserver: acceptedFrameObserver,
+            fd: displayFD, presenter: presenter, runID: runID,
+            protocolVersion: Self.usesDynamicDisplayModeRequests(for: machine) ? 4 : 3,
+            acceptedFrameObserver: acceptedFrameObserver,
             acceptedSHAObserver: acceptedSHAObserver, readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
                 { callbackRunID in
                     observer(callbackRunID, .frameReaderThreadFinished)
@@ -368,8 +377,6 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             if !accepted { self.machine.showFileDropRejected() }
             return accepted
         }
-        display.onCancelFileTransfer = { [weak machine] in machine?.cancelFileTransfer() }
-        machine.onFileTransferChange = { [weak self] text, cancel in self?.display.showFileTransfer(text, canCancel: cancel) }
         let window = display.window
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -403,6 +410,10 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         }
         apply()
         display.show()
+        if Self.usesDynamicDisplayModeRequests(for: machine) {
+            lastRequestedDisplayMode = MachineWindowModel.displayModeRequest(
+                drawableWidth: display.benchmarkGeometry.physicalWidth, drawableHeight: display.benchmarkGeometry.physicalHeight)
+        }
         channel?.start()
         frames.start()
     }
@@ -512,6 +523,13 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         applyCapture()
     }
 
+    /// Closing a tab removes only its window from the visible workspace. The frame reader and
+    /// VMHost remain alive so the same display can be reopened without replacing its channel.
+    func releaseInputForTabClose() {
+        capture.release()
+        applyCapture()
+    }
+
     func setScaling(_ scaling: WindowScaling) {
         display.mode = scaling.presentMode
         center?.changed()
@@ -551,6 +569,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     // MARK: NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if center?.tabWorkspace?.closeMachineWindowFromAppKit(sender) == true { return false }
         switch MachineWindowModel.closePolicy(run: runState, hasSession: machine.hasSession, canStop: machine.allows(.stop)) {
         case .closeNow:
             return true
@@ -593,6 +612,41 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         center?.windowClosed(self)
     }
 
+    func windowDidResize(_ notification: Notification) {
+        guard display.window.inLiveResize == false else { return }
+        scheduleDisplayModeUpdate()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        scheduleDisplayModeUpdate()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        scheduleDisplayModeUpdate()
+    }
+
+    private func scheduleDisplayModeUpdate() {
+        guard Self.usesDynamicDisplayModeRequests(for: machine), !closed, !isEnded, !displayModeUpdateScheduled else { return }
+        displayModeUpdateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.displayModeUpdateScheduled = false
+            guard !self.closed, !self.isEnded else { return }
+            let geometry = self.display.benchmarkGeometry
+            guard let request = MachineWindowModel.displayModeRequest(drawableWidth: geometry.physicalWidth, drawableHeight: geometry.physicalHeight),
+                  request != self.lastRequestedDisplayMode else { return }
+            self.lastRequestedDisplayMode = request
+            self.frames.requestDisplayMode(request)
+        }
+    }
+
+    private static func usesDynamicDisplayModeRequests(for machine: MachineController) -> Bool {
+        MachineWindowModel.usesDynamicDisplayModeRequests(
+            profile: machine.config?.machineProfile, installMode: machine.installMode, installStatus: machine.installStatus,
+            liveInstallPhase: machine.installPhase.flatMap { InstallPhase(rawValue: $0.phase) })
+    }
+
+
     func windowDidBecomeKey(_ notification: Notification) {
         center?.windowBecameKey(self)
         apply()
@@ -631,6 +685,7 @@ private final class MachineAuxiliaryWindowController: NSObject, NSWindowDelegate
             title: AppLocalization.format("display.screen-title", defaultValue: "%@ — Display 1", arguments: [machine.displayName]),
             contentSize: NSSize(width: 800, height: 600), mode: .fit,
             localize: { AppLocalization.string($0, defaultValue: $1) })
+        display.avoidsHiddenRendering = true
         super.init()
         display.window.delegate = self
         display.window.tabbingMode = .disallowed
@@ -705,11 +760,17 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
 
     /// A machine window is a window that exists and has not ended its run.
     func window(for machine: MachineController) -> MachineWindowController? { windows[machine.id] }
+    func controller(for window: NSWindow) -> MachineWindowController? {
+        windows.values.first { $0.display.window === window }
+    }
 
     func machine(_ machine: MachineController, didChange state: MachineRunState) {
         let existing = windows[machine.id]
         if let existing, !existing.isEnded {
             existing.machineStateChanged(state)
+            if MachineWindowModel.shouldSelectTabAfterTransition(to: state, reason: machine.stateChangeReason) {
+                tabWorkspace?.activateMachineWindow(existing.display.window)
+            }
             return
         }
         guard state == .running else {
@@ -762,6 +823,9 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
             tabWorkspace?.attachDisplay(created, replacing: old)
             old?.closeWithoutQuestion()
             created.machineStateChanged(machine.runState)
+            if MachineWindowModel.shouldSelectTabAfterTransition(to: machine.runState, reason: machine.stateChangeReason) {
+                tabWorkspace?.activateMachineWindow(created.display.window)
+            }
         } catch {
             FileHandle.standardError.write(Data("OpenDesktop: окно машины не открыто: \(error)\n".utf8))
         }

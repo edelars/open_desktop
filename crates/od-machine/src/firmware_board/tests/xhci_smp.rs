@@ -270,6 +270,7 @@ fn quantum(board: &mut LoadedFirmwareBoard, cpu: usize, budget: u64) -> u64 {
         &mut 0,
         None,
         &mut WindowsSmpObservations::default(),
+        None,
     )
     .unwrap()
     .retired

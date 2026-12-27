@@ -40,6 +40,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Что добавляется | Единственное основное место |
 |---|---|
 | SwiftUI/AppKit, окна и библиотека VM | `apps/macos/Sources/` |
+| Главное окно и вкладки | [Библиотека и команды](../apps/macos/Sources/App/LibraryView.swift), [боковая панель](../apps/macos/Sources/App/LibrarySidebar.swift), [стили и обзор](../apps/macos/Sources/App/HomeDesign.swift), [группы окон](../apps/macos/Sources/App/MachineTabWorkspace.swift), [превью Metal](../apps/macos/Sources/App/MachineDisplayPreview.swift), [владение сеансом дисплея](../apps/macos/Sources/App/MachineWindowController.swift). [Методика проверки](testing/DESKTOP_APP.md#desktop-window-checks) |
 | Ресурсы и настройки подписи приложения | `apps/macos/Resources/`, `apps/macos/Configuration/` |
 | Выбор языка и чтение строк интерфейса (цель `ODLocalization`) | `apps/macos/Sources/Localization/`, каталоги переводов в `apps/macos/Resources/` |
 | Общая Swift-библиотека приложения и CLI (цель `ODShared`, без `libod_host.a`; решение [ADR-0006](decisions/ADR-0006-desktop-app-shell.md)) | `apps/macos/Sources/Shared/` |
@@ -66,7 +67,16 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Собственные машинные схемы, если необходимы | `protocols/schemas/` |
 | Собственная UEFI и предоставляемые firmware-таблицы | `firmware/uefi/src/` |
 | Userspace agent Windows/Linux | `guest/<os>/agent/src/` |
-| Windows display/WDDM | `guest/windows/drivers/display/src/` |
+| Первый запуск драйвера в тестовой Windows | [инструкция](testing/DISPLAY_FIRST_BOOT.md), [USB-образ для разработки](../tools/build/make_display_test_kit.py), [подготовка в госте](../tools/build/prepare_display_test.ps1), [сборка пакета](../tools/build/build_display_package_wdk.ps1) и [установка](../guest/windows/drivers/display/install-display.ps1) |
+| Доставка пакета дисплея без запуска ОС | [приложение UEFI](../firmware/uefi/tests/apps/display-delivery/main.rs), [клиент C-ядра дисплея](../guest/windows/tests/odfb_efi.c), [приём двух каналов VMHost](../apps/vmhost/Tests/WindowsRunnerTests.swift), [проверка с двумя NVMe напрямую и через временный пакет VM](../tests/system/display_delivery_smoke.py), [тесты состава пакета и записей COM1](../tests/system/test_display_delivery_smoke.py) |
+| Лабораторная часть Direct3D 11 | [DDI](../guest/windows/drivers/display/src/od3d11_ddi.c), [UMD](../guest/windows/drivers/display/src/od3d11.c), [пакеты UMD и KMD](../protocols/guest/GRAPHICS_PROTOCOL_V1.md#umd-kmd) и [кодирование](../guest/windows/drivers/display/src/odgx_packet.h), [KMD и MMIO](../guest/windows/drivers/display/src/odgx.c), [прямой клиент DDI](../guest/windows/tests/od3d11_ddi_test.c), [тест UMD](../guest/windows/tests/od3d11_test.c), [тест KMD](../guest/windows/tests/odgx_test.c) |
+| Проверка от гостевого C-кода до Metal и framebuffer на macOS | [мост](../tests/system/odgx_bus.c), [сквозной тест](../crates/od-host/src/graphics_lab/display/tests/d3d11.rs) |
+| PCI-функция ускорителя в стенде DDI | [карта лабораторной машины](specs/VIRTUAL_BOARD.md#s10b-pci), [PCI и BAR0](../crates/od-machine/src/graphics_lab/pci.rs), [подключение к шине](../crates/od-host/src/graphics_lab/display.rs) |
+| Исполнение DDI в госте x86-64 без ОС | [программа](../guest/windows/tests/od3d11_guest.c), [сборка AMD64](../tools/build/build_windows_d3d11_guest.py), [исполнитель](../crates/od-host/src/graphics_lab/display/d3d11_guest.rs), [проверка через интерпретатор и Metal](../crates/od-host/src/graphics_lab/display/tests/d3d11_guest.rs), [замена входов DRAW](testing/DISPLAY.md#s10b-ddi-inputs), [проверка окна](../tests/system/graphics_lab_smoke.py) |
+| Windows display-only KMDOD, его установочный INF и тесты протокола | [guest/windows/drivers/display/src/miniport.c](../guest/windows/drivers/display/src/miniport.c), [oddisplay.inf](../guest/windows/drivers/display/oddisplay.inf), [odfb_test.c](../guest/windows/tests/odfb_test.c) |
+| Тестовая подпись KMDOD и доставка на дополнительном диске | [PE](../tools/build/build_display_package.py), [WDK](../tools/build/build_display_package_wdk.ps1), [проверка CAT](../tools/build/verify_display_package_wdk.ps1), [носитель](../tools/build/make_display_delivery_disk.py), [подключение](../tools/runner/src/firmware_boot.rs), [параметры запуска](../tools/runner/src/windows_install/run_cmd.rs), [установка](../guest/windows/drivers/display/install-display.ps1), [проверка Hardware ID](../guest/windows/tests/install_display_presence_test.ps1) |
+| Кросс-сборка KMDOD и проверка C-ядра на реальном `MachineBus` | [build_windows_display.py](../tools/build/build_windows_display.py), [odfb_bus.rs](../tests/system/odfb_bus.rs), [odfb_bus.c](../tests/system/odfb_bus.c) |
+| Динамическая смена разрешения в пользовательском сеансе Windows | [приложение](../guest/windows/agent/src/display_resize_main.cpp), [согласование режима](../guest/windows/agent/src/display_resize.hpp), [внутренний интерфейс минипорта](../guest/windows/drivers/display/src/resize.h), [тесты](../guest/windows/tests/display_resize_test.cpp) |
 | Прочие Windows drivers | `guest/windows/drivers/devices/src/` |
 | Необходимые Linux kernel drivers | `guest/linux/drivers/src/` |
 | Host headless runner | `tools/runner/src/` |
@@ -74,7 +84,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Host-side KVM-раннер (S4-34a, Linux, C) | `tools/kvm-runner/` |
 | Работа с дисковыми образами как инструмент | `tools/image-tool/src/`; offline-команда доставки гостевых инструментов — [`tools/image-tool/README.md`](../tools/image-tool/README.md) |
 | Сборочная orchestration и генерация | `tools/build/` |
-| Запуск и обработка benchmarks | `tools/bench/` |
+| Запуск и обработка benchmarks | `tools/bench/`, включая [сравнение двух VMHost в сцене DDI](../tools/bench/graphics_ddi_present.py) |
 | Межкомпонентные CPU/system/compat сценарии | `tests/cpu/`, `tests/system/`, `tests/compat/` |
 | Небольшие собственные тестовые данные | `tests/fixtures/x86/`, `tests/fixtures/guest/` (в том числе `tests/fixtures/guest/stage10/` для дисплея этапа 10), `tests/fixtures/firmware/` (fixtures прошивки этапа 7; каталог создаёт S7-08) |
 | Планы реализации | `docs/plans/` |
@@ -110,6 +120,61 @@ Harness не меняет native fixture admission. Linux native A/B/A/B про�
 raw `execution_kind=unknown`, отдельная physical acceptance остаётся открытой.
 
 Документы этапа 10 ([план](plans/STAGE_10.md)): контракт дисплейного устройства `specs/DISPLAY_DEVICE.md`, host ABI `specs/DISPLAY_HOST_ABI_V1.md`, транспорт кадров `../protocols/control/FRAME_TRANSPORT_V1.md`, протокол display-only драйвера `../protocols/guest/DISPLAY_DRIVER_V1.md`, host C ABI `../include/open_desktop/display_abi_v1.h`, транспорт ввода `../protocols/control/INPUT_TRANSPORT_V1.md`, методика `testing/DISPLAY.md`, отчёт `reports/STAGE_10_REPORT.md`. Файлы, которых ещё нет, создаёт соответствующая задача S10-NN; пока файла нет, его описание в плане не означает реализацию.
+
+[План этапа 10B](plans/STAGE_10B.md) описывает будущие ступени 3–5. [Сценарии](specs/GRAPHICS_ACCELERATION_SCOPE.md), [перевод шейдеров](specs/SHADER_TRANSLATION.md) и [восстановление](specs/GRAPHICS_SYNC_AND_RECOVERY.md) находятся в спецификациях. Байты определяет [графический протокол v1](../protocols/guest/GRAPHICS_PROTOCOL_V1.md). По [предложению §8 архитектуры](ARCHITECTURE.md#8-гостевые-компоненты-и-графика) гостевые UMD и KMD принадлежат `guest/windows/drivers/display/src/`, регистры и снимок входа — `crates/od-machine/src/`, собственный транслятор и системный backend одной VM — `crates/od-host/src/` под управлением VMHost. Показ остаётся в UI. Новых зависимостей нижнего слоя от host нет.
+
+[Лабораторная проверка S10B](testing/DISPLAY.md#s10b-lab) использует
+`crates/od-machine/src/graphics_lab.rs` для отдельного устройства
+с однокомандной очередью. Флаг `graphics-lab` не включает устройство
+в штатную карту. Контроль адресов и жизненный цикл очереди остаются
+в модели машины. `crates/od-machine/src/bus.rs` даёт программируемому
+профилю доступ к копированию входа при эксклюзивной записи MMIO. Для
+SUBMIT используется тот же контроль диапазона в одном регионе RAM,
+что и для отдельной проверки `snapshot_input`. Задания для GPU не
+содержат ссылок на регистры и RAM.
+
+В лабораторной сборке `crates/od-host/src/graphics_lab.rs` связывает
+инициатор на шине с Metal через локальный мост `graphics_lab_metal.h` и
+`graphics_lab_metal.m` в том же каталоге. Мост собирает `crates/od-host/build.rs`
+только для macOS при включённом флаге. Точка входа CLI —
+`apps/vmhost/Sources/GraphicsLabCLI.swift`, закрытые объявления —
+`apps/vmhost/Sources/ODHostABI/include/VMHostABI.h`. Управление сборкой
+остаётся в `apps/Package.swift`. Подпись и проверку результатов выполняет
+[системный сценарий](../tests/system/graphics_lab_smoke.py). Для сцен DDI
+[отдельные проверки](../tests/system/test_graphics_lab_smoke.py) сверяют
+эталоны кадров и правила разбора трасс. Перенос IMAGE через x86 на обычный дисплей
+реализован в `crates/od-host/src/graphics_lab/display.rs`.
+В том же каталоге `shader.rs` проверяет токены, строит IR и MSL,
+а `triangle.rs` сопоставляет вывод с независимым эталоном. Выделенная для
+этой проверки сессия Metal реализована в `crates/od-host/src/graphics_lab_triangle.m`
+с локальным заголовком `graphics_lab_triangle.h`. Общие объявления
+компилятора и кеша обеих проверок находятся в закрытом заголовке
+`crates/od-host/src/graphics_lab_metal_internal.h`. Владение при RESET
+и изоляция двух экземпляров проверяются в тестовом модуле
+`crates/od-host/src/graphics_lab/display/tests/recovery.rs`.
+
+В `crates/od-host/src/graphics_lab/owner.rs` находится закрытый интерфейс
+для владения стендом в одном процессе VMHost. `apps/vmhost/Sources/FrameTransport.swift`
+передаёт поколение дисплея через [ODFT](../protocols/control/FRAME_TRANSPORT_V1.md).
+Получатель в `apps/macos/Sources/display_viewer_main.swift` запускает
+внеэкранный показ 1:1 для лабораторных профилей. Для проверки окна
+используются `DisplayWindow.swift` и `MetalPresenter.swift` в том же
+каталоге. Проверка двух процессов
+в `tests/system/graphics_lab_isolation_smoke.py` использует существующие
+средства чтения ODFT из `display_failure_smoke.py` и `display_transport_smoke.py`.
+Для согласования двух программ x86 класс `Host` из `display_transport_smoke.py`
+передаёт каждому VMHost отдельный управляющий сокет. По нему проходит
+только разрешение продолжить исполнение после TARGET.
+
+Для S10B `tools/build/build_stage10_graphics_probe.py` собирает
+[две программы x86 без ОС](../tests/fixtures/guest/stage10/README.md).
+Они исполняются на стенде с отдельной картой памяти. Контроллер
+`crates/od-host/src/graphics_lab/display/client.rs` запускает
+`graphics_probe.bin` для сцен A и B. В тестах восстановления
+`crates/od-host/src/graphics_lab/display/tests/recovery.rs` между двумя
+запусками сцены исполняется `graphics_recovery.bin` для проверки ACK
+и RESET. В обоих случаях инструкции исполняет интерпретатор `od-isa`,
+владелец обращается к Metal после выхода из MMIO.
 
 Документы и fixture этапа 5 ([план](plans/STAGE_5.md)): отчёт `reports/STAGE_5_REPORT.md`, Linux stand `testing/LINUX_STAND.md` (S5-01), детерминированная сборка rootfs/kernel/initramfs `tools/build/build_stage5_rootfs.py` и `tools/build/build_stage5_initramfs.py`, отдельные парные tests `tools/build/test_build_stage5_rootfs.py` и `tools/build/test_build_stage5_initramfs.py`, guest fixture provenance `../tests/fixtures/guest/stage5/README.md`, pinned package locks `tools/build/stage5_*_packages.json` и saved diagnostics/evidence в `reports/data/stage5/`. Артефакты сборки остаются в ignored `work/stage5/`; наличие fixture не означает загрузку Linux-гостя или принятие сценариев.
 

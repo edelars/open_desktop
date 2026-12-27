@@ -7,8 +7,8 @@ import ODLocalization
 // (MachineWindowTests.swift) run without a screen. `MachineWindowController.swift` applies these decisions to a real window.
 //
 // The rules (STAGE_11.md S11-10, INPUT_TRANSPORT_V1.md section 11, open decisions 2 and 3):
-// - "no signal", "pause", "stopped", "incompatible version" are text over a plain colour; the window never shows a frozen last frame
-//   under them (the presenter keeps its texture, the window does not draw it).
+// - "no signal", "stopped", "incompatible version" are text over a plain colour. A pause with a valid last frame keeps that frame
+//   visible without an overlay; a pause before the first frame still reports the lack of signal.
 // - Input is collected only in the explicit mode "captured". Outside it every key (Cmd-Q, Cmd-W, ...) belongs to the application,
 //   and the host cursor is visible. In "captured" every key belongs to the guest, except the release chord.
 // - Pause, stop, loss of the key window, loss of the input channel and closing the window release the capture.
@@ -134,7 +134,10 @@ enum MachineWindowModel {
             return overlay(AppLocalization.format(
                 "display.incompatible", defaultValue: "Incompatible version\n%@", arguments: [detail ?? reason]), amber)
         }
-        if run == .paused { return overlay(AppLocalization.string("display.paused", defaultValue: "Paused"), blue) }
+        if run == .paused {
+            if case .showing = frame { return nil }
+            return overlay(AppLocalization.string("display.paused", defaultValue: "Paused"), blue)
+        }
         if run == .shuttingDown { return overlay(AppLocalization.string("display.stopping", defaultValue: "Stopping…"), dark) }
         switch frame {
         case .showing: return nil
@@ -165,6 +168,16 @@ enum MachineWindowModel {
             : AppLocalization.format("display.title-released", defaultValue: "%@ — Input not captured (%@ to capture)", arguments: [name, CaptureChord.symbols])
     }
 
+    /// A preview may show the retained frame while running or paused. Terminal and pre-start states
+    /// clear its layer so a previous machine's image cannot linger in Home.
+    static func previewAllowsFrame(run: MachineRunState) -> Bool { run == .running || run == .paused }
+
+    /// Start and user resume select the VM tab. Wake resumes preserve the user's current Home/tab choice.
+    static func shouldSelectTabAfterTransition(to state: MachineRunState, reason: ControlV2Reason?) -> Bool {
+        state == .running && reason != .systemWake
+    }
+
+
     /// Subtitle of the window: what the input channel does. While `GUEST_DELIVERY = 0` (the board has no input device yet) it says so.
     /// `profile` is the profile line of the machine ("... (test-only, без гостя)") and is appended.
     static func subtitle(input: InputPhase?, profile: String?, install: String? = nil) -> String {
@@ -188,6 +201,28 @@ enum MachineWindowModel {
     static func canSendCtrlAltDelete(profile: MachineProfile?, captured: Bool, run: MachineRunState, input: InputPhase?) -> Bool {
         guard profile == .windowsX64, captured, run == .running, case .ready(guestDelivery: true)? = input else { return false }
         return true
+    }
+
+    /// Dynamic host resize requests are for the interactive Windows window. The unattended install boot has no interactive resize
+    /// contract, including the short interval before its install status file is visible.
+    static func usesDynamicDisplayModeRequests(
+        profile: MachineProfile?, installMode: InstallMode, installStatus: InstallMachineStatus?, liveInstallPhase: InstallPhase?
+    ) -> Bool {
+        guard profile == .windowsX64 else { return false }
+        if installMode == .unattended {
+            if case .installing? = installStatus { return false }
+            if liveInstallPhase == .installing { return false }
+        }
+        return true
+    }
+
+    /// Chooses a guest mode from the current drawable in backing pixels, proportionally fitting the device limits.
+    static func displayModeRequest(drawableWidth: Int, drawableHeight: Int) -> DisplayModeRequest? {
+        guard drawableWidth > 0, drawableHeight > 0 else { return nil }
+        let factor = min(1, min(4096.0 / Double(drawableWidth), 2304.0 / Double(drawableHeight)))
+        let width = max(1, Int((Double(drawableWidth) * factor).rounded(.down)))
+        let height = max(1, Int((Double(drawableHeight) * factor).rounded(.down)))
+        return DisplayModeRequest(width: UInt32(width), height: UInt32(height))
     }
 
     /// A click on the picture captures the input only for profile 128 (the other profiles keep the menu item and the chord).

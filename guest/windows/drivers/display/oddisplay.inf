@@ -1,0 +1,46 @@
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=12/26/2026,10.22.0.2
+CatalogFile=oddisplay.cat
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTamd64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceName%=OD_Display_Install,PCI\VEN_4F44&DEV_0001&CC_038000
+
+[OD_Display_Install]
+CopyFiles=OD_Display_DriverCopy
+FeatureScore=F6
+
+[OD_Display_Install.Services]
+AddService=oddisplay,0x00000002,OD_Display_Service
+
+[OD_Display_Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\oddisplay.sys
+
+[OD_Display_DriverCopy]
+oddisplay.sys
+
+[DestinationDirs]
+OD_Display_DriverCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+oddisplay.sys=1
+
+[Strings]
+ProviderName="Open Desktop"
+DeviceName="Open Desktop Display Adapter (test)"
+ServiceName="Open Desktop Display Miniport"
+DiskName="Open Desktop Display Driver Installation Media"

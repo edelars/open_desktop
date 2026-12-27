@@ -10,7 +10,8 @@ import ODAtomics
 import ODHostABI
 #endif
 
-// Writer side of frame transport v3 (protocols/control/FRAME_TRANSPORT_V1.md; section 10 is the cursor, S10-14;
+// Writer side of frame transport v3/v4 (protocols/control/FRAME_TRANSPORT_V1.md; v4 enables ODMR only for interactive Windows runs;
+// section 10 is the cursor, S10-14;
 // section 11 is up to two screens, S10-15: one shared-memory object and one notification stream per screen).
 //
 // TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest. `--display-smoke probe --display-screens 2`
@@ -58,6 +59,32 @@ enum DisplaySmokeProfile {
     case pattern
     /// OD_DISPLAY_PROFILE_STAGE10_PROBE (2): the guest probe of S10-08, advanced by `ProbeGuestRun`.
     case probe
+#if OD_GRAPHICS_LAB
+    case graphicsA
+    case graphicsB
+    case graphicsX86A
+    case graphicsX86B
+    case graphicsX86AAlt
+    case graphicsX86BRed
+    case graphicsX86BReversed
+    case graphicsX86DDI
+    case graphicsX86DDIRecovery
+
+    var graphicsScene: UInt32? {
+        switch self {
+        case .graphicsA: 1
+        case .graphicsB: 2
+        case .graphicsX86A: 3
+        case .graphicsX86B: 4
+        case .graphicsX86AAlt: 5
+        case .graphicsX86BRed: 6
+        case .graphicsX86BReversed: 7
+        case .graphicsX86DDI: 8
+        case .graphicsX86DDIRecovery: 9
+        default: nil
+        }
+    }
+#endif
 }
 
 /// Command-line options of the test-only display smoke mode.
@@ -67,6 +94,9 @@ struct DisplaySmokeOptions {
 
     let socketFD: Int32
     let profile: DisplaySmokeProfile
+#if OD_GRAPHICS_LAB
+    var graphicsLabGateFD: Int32? = nil
+#endif
     /// Instructions the probe guest may execute in total before the run fails; used only with the probe profile.
     let probeBudget: UInt64
     /// How often the publish loop checks the session; 60 Hz by default (S10-06).
@@ -90,6 +120,9 @@ struct DisplaySmokeOptions {
     static func parse(_ args: [String]) throws -> DisplaySmokeOptions? {
         guard args.contains("--display-smoke") else { return nil }
         var socketFD: Int32 = -1
+#if OD_GRAPHICS_LAB
+        var graphicsLabGateFD: Int32?
+#endif
         var pollHz = 60
         var hold = false
         var inputFD: Int32?
@@ -113,8 +146,26 @@ struct DisplaySmokeOptions {
                 switch value {
                 case "pattern": profile = .pattern
                 case "probe": profile = .probe
+#if OD_GRAPHICS_LAB
+                case "graphics-a": profile = .graphicsA
+                case "graphics-b": profile = .graphicsB
+                case "graphics-x86-a": profile = .graphicsX86A
+                case "graphics-x86-b": profile = .graphicsX86B
+                case "graphics-x86-a-alt": profile = .graphicsX86AAlt
+                case "graphics-x86-b-red": profile = .graphicsX86BRed
+                case "graphics-x86-b-reversed": profile = .graphicsX86BReversed
+                case "graphics-x86-ddi": profile = .graphicsX86DDI
+                case "graphics-x86-ddi-recovery": profile = .graphicsX86DDIRecovery
+#endif
                 default: throw FrameTransportError.usage
                 }
+#if OD_GRAPHICS_LAB
+            case "--graphics-lab-gate-fd":
+                guard graphicsLabGateFD == nil, let fd = Int32(value), fd >= 4 else {
+                    throw FrameTransportError.usage
+                }
+                graphicsLabGateFD = fd
+#endif
             case "--display-probe-budget":
                 guard let budget = UInt64(value), budget > 0 else { throw FrameTransportError.usage }
                 probeBudget = budget
@@ -149,6 +200,26 @@ struct DisplaySmokeOptions {
             index += 2
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
+#if OD_GRAPHICS_LAB
+        if let scene = profile.graphicsScene {
+            if let gateFD = graphicsLabGateFD {
+                guard scene == 3 || scene == 4, args.count == 6,
+                      args[0] == "--socket-fd", args[2] == "--display-smoke",
+                      args[4] == "--graphics-lab-gate-fd", Int32(args[1]) == socketFD,
+                      Int32(args[5]) == gateFD, gateFD != socketFD,
+                      Darwin.fcntl(gateFD, F_GETFD) >= 0 else {
+                    throw FrameTransportError.usage
+                }
+            } else {
+                guard args.count == 4, args[0] == "--socket-fd", args[2] == "--display-smoke",
+                      Int32(args[1]) == socketFD else {
+                    throw FrameTransportError.usage
+                }
+            }
+        } else {
+            guard graphicsLabGateFD == nil else { throw FrameTransportError.usage }
+        }
+#endif
         // The probe is the only profile with a guest to run; its bounded budget has no meaning without it.
         guard profile == .probe || probeBudget == nil, screens == 1 || screens == 2 else {
             throw FrameTransportError.usage
@@ -166,9 +237,13 @@ struct DisplaySmokeOptions {
               && (screens == 1 || (screens == 2 && testFault == .windowLifecycle))) else {
             throw FrameTransportError.usage
         }
-        return DisplaySmokeOptions(
+        var options = DisplaySmokeOptions(
             socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputVersion: inputVersion, inputTrace: inputTrace,
             screens: screens, testFault: testFault, windowLifecycleTriggerFD: windowLifecycleTriggerFD)
+#if OD_GRAPHICS_LAB
+        options.graphicsLabGateFD = graphicsLabGateFD
+#endif
+        return options
     }
 }
 
@@ -234,8 +309,8 @@ private enum Message {
 
     /// Section 11.4: `flags` bit 0 ACTIVE, bit 1 DISABLED (screen 1 only); `screen` at offset 28.
     static func mode(count: UInt64, active: Bool, disabled: Bool = false, width: UInt32, height: UInt32, stride: UInt32,
-                     format: UInt32, screen: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindMode, payloadLength: 32)
+                     format: UInt32, screen: UInt32, version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindMode, payloadLength: 32, version: version)
         bytes.appendLE(count)
         bytes.appendLE(UInt32((active ? 1 : 0) | (disabled ? 2 : 0)))
         // ACTIVE = 0 means "no signal": the remaining fields are zero (section 4.2).
@@ -248,8 +323,9 @@ private enum Message {
     }
 
     /// Section 11.4: `screen` at offset 20.
-    static func frame(generation: UInt64, modeChangeCount: UInt64, slot: UInt32, screen: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindFrame, payloadLength: 24)
+    static func frame(generation: UInt64, modeChangeCount: UInt64, slot: UInt32, screen: UInt32,
+                      version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindFrame, payloadLength: 24, version: version)
         bytes.appendLE(generation)
         bytes.appendLE(modeChangeCount)
         bytes.appendLE(slot)
@@ -258,8 +334,8 @@ private enum Message {
     }
 
     /// Section 11.4: `screen` at offset 12; CURSOR exists for screen 0 only.
-    static func cursor(seq: UInt64, slot: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindCursor, payloadLength: 16)
+    static func cursor(seq: UInt64, slot: UInt32, version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindCursor, payloadLength: 16, version: version)
         bytes.appendLE(seq)
         bytes.appendLE(slot)
         bytes.appendLE(UInt32(0))
@@ -267,8 +343,9 @@ private enum Message {
     }
 
     /// Section 11.4: ANNOUNCE of one screen object, 24 bytes of payload.
-    static func announce(totalSize: UInt64, slotCount: UInt32, screen: UInt32, screenCount: UInt32) -> [UInt8] {
-        var bytes = header(kind: kindAnnounce, payloadLength: 24)
+    static func announce(totalSize: UInt64, slotCount: UInt32, screen: UInt32, screenCount: UInt32,
+                         version: UInt16 = Message.version) -> [UInt8] {
+        var bytes = header(kind: kindAnnounce, payloadLength: 24, version: version)
         bytes.appendLE(totalSize)
         bytes.appendLE(slotCount)
         bytes.appendLE(screen)
@@ -429,6 +506,7 @@ final class FrameTransportWriter {
     private let slotSize: Int
     private let maxWidth: UInt32
     private let maxHeight: UInt32
+    private(set) var protocolVersion: UInt16
     private var shmFD: Int32
     // Private writer state; the writer never reads descriptors or the header back (section 5.1).
     private var slotGeneration: [UInt64]
@@ -449,9 +527,14 @@ final class FrameTransportWriter {
     private var cursorSlotShape = [UInt64](repeating: 0, count: Layout.cursorSlotCount)
 
     /// Steps 1-7 of section 2.2 for a fixed maximum mode (test-only writer).
-    init(maxWidth: UInt32, maxHeight: UInt32, screen: Int = 0, queue: NotificationQueue = NotificationQueue()) throws {
+    init(maxWidth: UInt32, maxHeight: UInt32, screen: Int = 0, queue: NotificationQueue = NotificationQueue(),
+         protocolVersion: UInt16 = Message.version) throws {
         self.screen = screen
         self.queue = queue
+        guard protocolVersion == 3 || protocolVersion == 4 else {
+            throw FrameTransportError.hostRefusal("unsupported ODFT version \(protocolVersion)")
+        }
+        self.protocolVersion = protocolVersion
         guard Self.pageSizeSupported() else { throw FrameTransportError.unsupportedHostPage }
         guard (1...Layout.deviceMaxWidth).contains(maxWidth), (1...Layout.deviceMaxHeight).contains(maxHeight) else {
             throw FrameTransportError.hostRefusal("mode \(maxWidth)x\(maxHeight) outside device limits")
@@ -510,7 +593,7 @@ final class FrameTransportWriter {
         base.storeBytes(of: Layout.magic[1], toByteOffset: 1, as: UInt8.self)
         base.storeBytes(of: Layout.magic[2], toByteOffset: 2, as: UInt8.self)
         base.storeBytes(of: Layout.magic[3], toByteOffset: 3, as: UInt8.self)
-        base.storeBytes(of: Message.version.littleEndian, toByteOffset: 4, as: UInt16.self)
+        base.storeBytes(of: protocolVersion.littleEndian, toByteOffset: 4, as: UInt16.self)
         base.storeBytes(of: UInt16(Layout.headerSize).littleEndian, toByteOffset: 6, as: UInt16.self)
         base.storeBytes(of: UInt32(screen).littleEndian, toByteOffset: 60, as: UInt32.self)
         base.storeBytes(of: UInt32(Layout.readerBlockOffset).littleEndian, toByteOffset: 8, as: UInt32.self)
@@ -540,6 +623,16 @@ final class FrameTransportWriter {
     deinit {
         munmap(base, totalSize)
         if shmFD >= 0 { Darwin.close(shmFD) }
+    }
+
+    /// The shared-memory object has not been announced yet, so a peer's v3/v4 HELLO may select its header version.
+    func selectProtocolVersion(_ version: UInt16) throws {
+        guard version == 3 || version == 4, shmFD >= 0 else {
+            throw FrameTransportError.protocolViolation("cannot select ODFT version \(version) after ANNOUNCE")
+        }
+        protocolVersion = version
+        base.storeBytes(of: version.littleEndian, toByteOffset: 4, as: UInt16.self)
+        odft_fence_release()
     }
 
     private static func pageSizeSupported() -> Bool {
@@ -574,7 +667,7 @@ final class FrameTransportWriter {
     /// One `sendmsg` with the descriptor. On EAGAIN/EINTR the same `sendmsg` is repeated.
     func sendAnnounce(on fd: Int32, screenCount: Int) throws {
         var message = Message.announce(totalSize: UInt64(totalSize), slotCount: UInt32(slotCount),
-                                       screen: UInt32(screen), screenCount: UInt32(screenCount))
+                                       screen: UInt32(screen), screenCount: UInt32(screenCount), version: protocolVersion)
         // cmsghdr on Darwin: len u32, level i32, type i32, data at offset 12; CMSG_LEN(4) = CMSG_SPACE(4) = 16.
         var control = [UInt8](repeating: 0, count: 16)
         control.withUnsafeMutableBytes { raw in
@@ -649,7 +742,7 @@ final class FrameTransportWriter {
         }
         queue.queueMode(screen: screen, Message.mode(count: count, active: active, disabled: disabled, width: width,
                                                      height: height, stride: stride, format: format,
-                                                     screen: UInt32(screen)))
+                                                     screen: UInt32(screen), version: protocolVersion))
         queuedModeCount = count
         queuedModeActive = active
     }
@@ -761,7 +854,8 @@ final class FrameTransportWriter {
         lastPublished = generation
         benchmarkSample?(generation, copyWallTime, copyCPUTime, publishMachTime)
         // Step 8: the socket write happens after the publication.
-        queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount, slot: UInt32(slot), screen: UInt32(screen)))
+        queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount,
+                                                       slot: UInt32(slot), screen: UInt32(screen), version: protocolVersion))
         return true
     }
 
@@ -837,7 +931,7 @@ final class FrameTransportWriter {
         odft_store_release_u64(word64(descriptor), state.cursorSeq)
         // Step 7.
         cursorSlotSeq[slot] = state.cursorSeq
-        queue.queueCursor(Message.cursor(seq: state.cursorSeq, slot: UInt32(slot)))
+        queue.queueCursor(Message.cursor(seq: state.cursorSeq, slot: UInt32(slot), version: protocolVersion))
         cursorFront = slot
         lastCursorSeq = state.cursorSeq
         return true
@@ -991,6 +1085,7 @@ enum DisplaySmoke {
     static func openOwnerFrameStream(
         on fd: Int32,
         mode: od_display_mode,
+        helloTimeoutMs: Int32? = nil,
         read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
         benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> OwnerFrameStream {
@@ -1002,7 +1097,13 @@ enum DisplaySmoke {
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
         }
-        guard let hello = try readHello(from: fd) else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
+        let hello: [UInt8]?
+        if let helloTimeoutMs {
+            hello = try readHello(from: fd, timeoutMs: helloTimeoutMs)
+        } else {
+            hello = try readHello(from: fd)
+        }
+        guard let hello else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
         guard Array(hello[0..<4]) == Message.magic else { throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic") }
         let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
         guard peerVersion == Message.version else {
@@ -1140,8 +1241,46 @@ enum DisplaySmoke {
         return buffer
     }
 
+    private static func readHello(from fd: Int32, timeoutMs: Int32) throws -> [UInt8]? {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var buffer = [UInt8](repeating: 0, count: Message.headerLength)
+        var got = 0
+        while got < buffer.count {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("owner frame HELLO timed out") }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remaining = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let ready = Darwin.poll(&descriptor, 1, remaining)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw FrameTransportError.channel("owner frame HELLO poll errno \(errno)")
+            }
+            if ready == 0 { continue }
+            if descriptor.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                throw FrameTransportError.channel("owner frame peer failed during HELLO")
+            }
+            let count = buffer.withUnsafeMutableBytes {
+                Darwin.recv(fd, $0.baseAddress!.advanced(by: got), $0.count - got, 0)
+            }
+            if count > 0 { got += count }
+            else if count == 0 {
+                if got == 0 { return nil }
+                throw FrameTransportError.protocolViolation("truncated owner frame HELLO")
+            } else if errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK {
+                throw FrameTransportError.channel("owner frame HELLO recv errno \(errno)")
+            }
+        }
+        return buffer
+    }
+
     static func run(_ options: DisplaySmokeOptions) throws {
         let fd = options.socketFD
+#if OD_GRAPHICS_LAB
+        if let scene = options.profile.graphicsScene {
+            try runGraphicsLab(scene: scene, fd: fd, gateFD: options.graphicsLabGateFD)
+            return
+        }
+#endif
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         // S10-16: the input channel exists only with --input-fd (CLOEXEC and non-blocking are set here).
@@ -1158,6 +1297,12 @@ enum DisplaySmoke {
         case .pattern:
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
+#if OD_GRAPHICS_LAB
+        case .graphicsA, .graphicsB, .graphicsX86A, .graphicsX86B,
+             .graphicsX86AAlt, .graphicsX86BRed, .graphicsX86BReversed,
+             .graphicsX86DDI, .graphicsX86DDIRecovery:
+            throw FrameTransportError.usage
+#endif
         }
         var created: OpaquePointer?
         let createStatus = od_display_session_create(&config, &created)
@@ -1316,6 +1461,77 @@ enum DisplaySmoke {
             }
         }
     }
+
+#if OD_GRAPHICS_LAB
+    private static func runGraphicsLab(scene: UInt32, fd: Int32, gateFD: Int32?) throws {
+        var owner: OpaquePointer?
+        var mode = od_display_mode()
+        var trace = od_graphics_lab_trace_v1()
+        let status: Int32
+        if let gateFD {
+            guard scene == 3 || scene == 4 else {
+                _ = Darwin.close(gateFD)
+                throw FrameTransportError.usage
+            }
+            status = od_graphics_lab_display_begin_gated_v1(scene, gateFD, &owner, &mode, &trace)
+            _ = Darwin.close(gateFD)
+        } else {
+            status = od_graphics_lab_display_begin_v1(scene, &owner, &mode, &trace)
+        }
+        guard status == 0, let owner else {
+            throw FrameTransportError.hostRefusal("graphics-lab begin status \(status)")
+        }
+        defer { od_graphics_lab_display_destroy_v1(owner) }
+        let sceneUsesA = scene == 1 || scene == 3 || scene == 5
+        let isDDIProfile = scene == 8 || scene == 9
+        let isDDIRecovery = scene == 9
+        let expectedDrawFence: UInt32 = isDDIProfile ? 7 : (sceneUsesA ? 0 : 6)
+        let expectedPresentFence: UInt32 = isDDIProfile ? 8 : (sceneUsesA ? 3 : 7)
+        let expectedEvent: UInt64 = isDDIProfile ? 8 : (sceneUsesA ? 3 : 7)
+        let expectedGeneration: UInt64 = isDDIProfile ? 2 : 1
+        let isX86 = scene == 3 || scene == 4 || scene == 5 || scene == 6 || scene == 7 || isDDIProfile
+        guard trace.scene == scene, mode.width == 800, mode.height == 600, mode.stride == 3200,
+              mode.format == Layout.pixelFormatBGRX8888,
+              (isX86 ? mode.mode_change_count == 1 : mode.mode_change_count > 0),
+              mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.flags & vmhost_display_mode_flag_has_frame() != 0,
+              trace.epoch == (isDDIRecovery ? 2 : 1), trace.draw_fence == expectedDrawFence,
+              trace.present_fence == expectedPresentFence, trace.event_value == expectedEvent else {
+            throw FrameTransportError.hostRefusal("graphics-lab mode or trace mismatch")
+        }
+        var readStatus: UInt32 = UInt32.max
+        let stream = try openOwnerFrameStream(on: fd, mode: mode, helloTimeoutMs: 5_000) { pixels, length, info in
+            readStatus = od_graphics_lab_display_read_v1(owner, pixels, length, &info)
+            return readStatus
+        }
+        defer { stream.close() }
+        guard readStatus == OD_DISPLAY_STATUS_OK.rawValue,
+              stream.writer.lastPublishedGeneration == expectedGeneration else {
+            throw FrameTransportError.hostRefusal("graphics-lab frame was not published")
+        }
+        fputs("OD_GRAPHICS_LAB scene=\(scene) epoch=\(trace.epoch) draw_fence=\(trace.draw_fence) present_fence=\(trace.present_fence) event_value=\(trace.event_value) generation=\(stream.writer.lastPublishedGeneration) mode_change_count=\(mode.mode_change_count) publish_status=0 read_status=\(readStatus)\n", stderr)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("graphics-lab viewer did not close before deadline") }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remainingMs = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let result = Darwin.poll(&descriptor, 1, remainingMs)
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw FrameTransportError.channel("graphics-lab poll errno \(errno)")
+            }
+            if result == 0 { continue }
+            if descriptor.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return }
+            if descriptor.revents & Int16(POLLIN) != 0 {
+                var byte: UInt8 = 0
+                let count = Darwin.recv(fd, &byte, 1, 0)
+                if count == 0 { return }
+                throw FrameTransportError.protocolViolation("unexpected graphics-lab viewer data")
+            }
+        }
+    }
+#endif
 }
 
 /// Owns one ODFT socket, writer, and shared-memory mapping across multiple publications.

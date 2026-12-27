@@ -137,6 +137,24 @@ final class CreateMachineModelTests: XCTestCase {
         XCTAssertEqual(model.currentStep, .memory)
     }
 
+    func testDuplicatePrefillKeepsProfileAndMemoryButCreatesFreshIdentity() throws {
+        let sourceIdentity = "11111111-2222-4333-8444-555555555555"
+        let model = CreateMachineModel(
+            environment: CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { _ in 1 << 40 }),
+            name: "Copy of Source", profile: .displayTwoScreensTest, memoryMiB: 8192)
+        XCTAssertEqual(model.name, "Copy of Source")
+        XCTAssertEqual(model.profile, .displayTwoScreensTest)
+        XCTAssertEqual(model.memoryMiB, 8192)
+        XCTAssertFalse(model.diskEnabled)
+        for _ in 0..<4 { XCTAssertTrue(model.advance()) }
+        let plan = try XCTUnwrap(model.confirm())
+        XCTAssertEqual(plan.config.machineProfile, .displayTwoScreensTest)
+        XCTAssertEqual(plan.config.memoryMiB, 8192)
+        XCTAssertTrue(plan.config.disks.isEmpty)
+        XCTAssertNotEqual(plan.config.identity, sourceIdentity)
+        XCTAssertEqual(BundleText.isCanonicalUUID(plan.config.identity), true)
+    }
+
     // MARK: step 3, memory
 
     func testMemoryDefaultAndRange() {

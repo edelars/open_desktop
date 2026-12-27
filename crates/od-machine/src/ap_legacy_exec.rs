@@ -1284,7 +1284,7 @@ mod tests {
             let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
                 let mut local = observed[call.cpu].lock().unwrap();
                 let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-                run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+                run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
             };
             let (report, inside) = run_threads_rooted(
                 &mut board,
@@ -1442,7 +1442,7 @@ mod tests {
         let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
             let mut local = observed[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let (report, ()) = run_threads_rooted(
             &mut board,
@@ -1588,7 +1588,7 @@ mod tests {
         let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
             let mut local = observed[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let (report, finished) = run_threads_rooted(
             &mut board,

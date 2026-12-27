@@ -471,7 +471,7 @@ fn budget_json(budget: u64) -> Value {
 }
 
 const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps>|unlimited [--stop-on-sigterm [--stop-on-parent-exit]] [--com1-live <new file>] [--idle-pacing instant|realtime] \
-                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
+                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--second-frame-shm-fd <n>] [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path> ...] [--nvme-mdts <1..8>]] \
@@ -480,7 +480,14 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
-                    [--framebuffer-max-files <n>] [--framebuffer-max-bytes <n>]]\n\
+                    [--framebuffer-max-files <n>] [--framebuffer-max-bytes <n>]] \
+                    [--display-test-disk <raw> --display-test-sha256 <hex> [--display-test-pci]] [--display-pci]\n\
+\x20\x20--display-test-disk with --display-test-sha256: laboratory-only, installed S8-20 unified \
+Windows with one writable system.raw and --nvme-pci; captures and verifies one bounded raw image \
+then attaches it as the final read-only NVMe namespace. --display-test-pci selects the two-screen \
+PCI candidate board for direct ROM/firmware experiments; the supplied disk still determines guest behavior. \
+It requires the unified interleaved profile and --no-turbo. --display-pci is the one-screen installed \
+Windows PCI route and requires --parallel (Turbo/TSO), --xhci, and --nvme-pci.\n\
 \x20\x20--disk <path>,ro: the file is opened read-only under a shared lock and the namespace is \
 write protected: the guest sees NSATTR bit 0 and every Write is refused with Namespace is Write \
 Protected (docs/specs/NVME_DEVICE.md 14.6); the file is never modified.\n\
@@ -658,8 +665,17 @@ struct Options {
     /// durable flush after each write), or read-only with `disk_read_only`.
     /// Mutually exclusive with `nvme_image`.
     disk: Option<String>,
+    /// Explicit laboratory-only display driver disk source and pinned digest.
+    display_test_disk: Option<String>,
+    display_test_sha256: Option<String>,
+    /// Direct laboratory PCI display path, requiring the verified payload disk profile.
+    display_test_pci: bool,
+    /// Internal installed Windows PCI display path with one screen.
+    display_pci: bool,
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
+    /// One owned snapshot captured before the first guest fetch; consumed by the first boot.
+    display_test_snapshot: Option<Vec<u8>>,
     extra_disks: Vec<(String, bool)>,
     data_disks: Vec<String>,
     disk_write_cache: Vec<usize>,
@@ -679,6 +695,8 @@ struct Options {
     /// `--frame-shm-fd N` (unified Windows, 2..=4 vCPUs): the shared-memory frame channel
     /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
     frame_shm_fd: Option<i32>,
+    /// `--second-frame-shm-fd N` (display-test PCI): an independent ODEF channel for screen 1.
+    second_frame_shm_fd: Option<i32>,
     usb_storage_fd: Option<i32>,
     frame_interval: std::time::Duration,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
@@ -913,6 +931,13 @@ fn apply_unified(config: &mut FirmwareBoardConfig) {
         .get_or_insert(RTC_BASE_UNIX_SECONDS);
 }
 
+fn display_test_nvme_identity(snapshot: &[u8]) -> od_machine::NvmeConfig {
+    debug_assert!(!snapshot.is_empty() && snapshot.len().is_multiple_of(512));
+    let mut identity = data_disk_identity("display-test.raw");
+    identity.namespace_sectors = (snapshot.len() / 512) as u64;
+    identity
+}
+
 fn data_disk_identity(name: &str) -> od_machine::NvmeConfig {
     let hash = sha256_hex(name.as_bytes());
     let mut config = od_machine::NvmeConfig::default();
@@ -1017,7 +1042,7 @@ pub fn dump_handoff(args: &[String]) -> ExitCode {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let options = match parse(args) {
+    let mut options = match parse(args) {
         Ok(options) => options,
         Err(detail) => return emit(failure("invalid_input", "arguments", detail), 3),
     };
@@ -1069,6 +1094,24 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if let Err(error) = validate_diagnostic_paths(&options) {
         return emit(failure("invalid_input", "paths", error), 3);
+    }
+    if options.display_test_disk.is_some()
+        && let Err(error) = validate_display_test_output_aliases(&options)
+    {
+        return emit(failure("invalid_input", "display_test_disk", error), 3);
+    }
+    if let (Some(path), Some(digest)) = (
+        options.display_test_disk.as_deref(),
+        options.display_test_sha256.as_deref(),
+    ) {
+        let system = options
+            .disk
+            .as_deref()
+            .expect("display profile requires system disk");
+        options.display_test_snapshot = match capture_display_test_snapshot(path, digest, system) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => return emit(failure("invalid_input", "display_test_disk", error), 3),
+        };
     }
     let rip_hit_capture = match options
         .rip_hit_spec
@@ -1133,6 +1176,10 @@ pub fn run(args: &[String]) -> ExitCode {
     if options.unified {
         apply_unified(&mut config);
     }
+    if options.display_test_pci || options.display_pci {
+        config.display_enabled = true;
+        config.second_screen = options.display_test_pci;
+    }
     if let Some(mib) = options.ram_mib {
         // The board validates the range and the 2 MiB multiple (`validate_config`); only the
         // conversion is checked here.
@@ -1149,11 +1196,21 @@ pub fn run(args: &[String]) -> ExitCode {
         config.ram_bytes = bytes;
     }
     if options.nvme_path().is_some() {
-        config.nvme = (0..1 + options.extra_disks.len())
+        config.nvme = (0..1
+            + options.extra_disks.len()
+            + usize::from(options.display_test_disk.is_some()))
             .map(|index| {
                 let mut identity = od_machine::NvmeConfig::default();
                 if index > 0 {
-                    if let Some(path) = options.data_disks.get(index - 1) {
+                    if options.display_test_disk.is_some() && index == 1 + options.extra_disks.len()
+                    {
+                        identity = display_test_nvme_identity(
+                            options
+                                .display_test_snapshot
+                                .as_deref()
+                                .expect("display snapshot captured before board setup"),
+                        );
+                    } else if let Some(path) = options.data_disks.get(index - 1) {
                         let name = Path::new(path)
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -1215,6 +1272,8 @@ pub fn run(args: &[String]) -> ExitCode {
             .as_ref()
             .map(|capture| capture.output_path.clone()),
         no_turbo: options.no_turbo,
+        #[cfg(feature = "s8-20-nvme-fixture")]
+        display_test_pci: options.display_test_pci || options.display_pci,
         turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
         msr_windows_unknown_gp: options.msr_windows_unknown_gp,
@@ -1231,6 +1290,7 @@ pub fn run(args: &[String]) -> ExitCode {
         reset_mode: options.reset_restarts.is_some(),
         restart: 0,
         retained_backends: Vec::new(),
+        display_test_snapshot: options.display_test_snapshot.take(),
         extra_disks: options.extra_disks.clone(),
         data_disks: options.data_disks.clone(),
         disk_write_cache: options.disk_write_cache.clone(),
@@ -1240,11 +1300,15 @@ pub fn run(args: &[String]) -> ExitCode {
         idle_pacing: options.idle_pacing,
         input: None,
         frame: None,
+        second_frame: None,
         epoch: None,
         usb_storage_fd: options.usb_storage_fd,
     };
     // The headers are checked before the guest starts: a bad channel is a refusal (code 3).
-    if options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+    if options.input_fd.is_some()
+        || options.frame_shm_fd.is_some()
+        || options.second_frame_shm_fd.is_some()
+    {
         diagnostics.epoch = Some(crate::published_epoch::shared());
     }
     if let (Some(fd), Some(epoch)) = (options.input_fd, &diagnostics.epoch) {
@@ -1261,6 +1325,19 @@ pub fn run(args: &[String]) -> ExitCode {
                 diagnostics.frame = Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
             }
             Err(detail) => return emit(failure("invalid_input", "frame_shm_fd", detail), 3),
+        }
+    }
+    if let Some(fd) = options.second_frame_shm_fd {
+        match crate::frame_channel::FrameChannel::open_second(
+            fd,
+            crate::published_epoch::shared(),
+            options.frame_interval,
+        ) {
+            Ok(channel) => {
+                diagnostics.second_frame =
+                    Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
+            }
+            Err(detail) => return emit(failure("invalid_input", "second_frame_shm_fd", detail), 3),
         }
     }
     // The live COM1 file is created last of the refusals, so a run that is refused for its arguments
@@ -2558,6 +2635,9 @@ struct Diagnostics {
     rip_hit_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
+    /// Selects the single- or dual-screen PCI candidate loader for this boot and its ACPI-reset successors.
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    display_test_pci: bool,
     turbo_compat32: bool,
     parallel: bool,
     page_fault_signature: Option<Vec<u8>>,
@@ -2586,6 +2666,7 @@ struct Diagnostics {
     reset_mode: bool,
     restart: u32,
     retained_backends: Vec<(Box<dyn od_machine::NvmeBackend + Send>, bool)>,
+    display_test_snapshot: Option<Vec<u8>>,
     extra_disks: Vec<(String, bool)>,
     data_disks: Vec<String>,
     disk_write_cache: Vec<usize>,
@@ -2599,7 +2680,8 @@ struct Diagnostics {
     input: Option<std::sync::Arc<std::sync::Mutex<crate::input_channel::InputChannel>>>,
     /// The frame channel of `--frame-shm-fd`: one for the whole run.
     frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
-    /// The published epoch both channels share; told about every new board by `boot`.
+    second_frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
+    /// The published epoch shared by input and primary-frame channels; advanced by `boot`.
     epoch: Option<crate::published_epoch::SharedEpoch>,
     usb_storage_fd: Option<i32>,
 }
@@ -2735,6 +2817,38 @@ fn attach_lapic_timer(snapshot: &mut Value, board: &LoadedFirmwareBoard, vcpu: u
             "next_deadline_ns": state.next_deadline_ns,
         });
     }
+}
+
+fn attach_display_test_backend(
+    board: &LoadedFirmwareBoard,
+    ordinal: usize,
+    bytes: Vec<u8>,
+) -> Result<(), (Value, u8)> {
+    let backend = InMemoryBackend::from_bytes(bytes).map_err(|error| {
+        (
+            failure("invalid_input", "display_test_disk", format!("{error:?}")),
+            3,
+        )
+    })?;
+    board
+        .nvme_at(ordinal)
+        .ok_or_else(|| {
+            (
+                failure(
+                    "loader_error",
+                    "nvme_attach",
+                    "display test NVMe controller is missing".to_owned(),
+                ),
+                4,
+            )
+        })?
+        .attach_backend_read_only(Box::new(backend))
+        .map_err(|error| {
+            (
+                failure("loader_error", "nvme_attach", format!("{error:?}")),
+                4,
+            )
+        })
 }
 
 /// Read-only LAPIC timer state sampled while assembling the stopped run's vCPU report.
@@ -3263,7 +3377,9 @@ fn boot(
     xhci_keys: &[(u8, bool)],
 ) -> Result<BootRun, (Value, u8)> {
     #[cfg(feature = "s8-20-nvme-fixture")]
-    let loaded = if diagnostics.extra_disks.is_empty() {
+    let loaded = if diagnostics.display_test_pci {
+        od_machine::load_firmware_image_display_pci_candidate(image, config)
+    } else if config.nvme.len() <= 1 {
         load_firmware_image(image, config)
     } else {
         od_machine::load_firmware_image_multi_candidate(image, config)
@@ -3364,8 +3480,7 @@ fn boot(
     }
 
     if !diagnostics.retained_backends.is_empty() {
-        let expected = usize::from(matches!(nvme, Some(NvmeSource::Disk { .. })))
-            + diagnostics.extra_disks.len();
+        let expected = config.nvme.len();
         if diagnostics.retained_backends.len() != expected {
             return Err((
                 failure(
@@ -3423,6 +3538,9 @@ fn boot(
                 )?;
             }
         }
+        if let Some(bytes) = diagnostics.display_test_snapshot.take() {
+            attach_display_test_backend(&board, 1 + diagnostics.extra_disks.len(), bytes)?;
+        }
     }
     // Hashes of the inputs the stop snapshot records (only computed when it is requested).
     let snapshot_wanted = diagnostics.stop_snapshot.is_some();
@@ -3475,7 +3593,7 @@ fn boot(
         let parallel_candidate = is_parallel_candidate(
             diagnostics.parallel,
             config.vcpu_count,
-            diagnostics.extra_disks.len(),
+            config.nvme.len().saturating_sub(1),
         );
         if parallel_candidate {
             journal.observe_com1_only_at_stop();
@@ -3503,6 +3621,7 @@ fn boot(
     let host_stop_issued = std::sync::atomic::AtomicBool::new(false);
     let input = diagnostics.input.clone();
     let frame = diagnostics.frame.clone();
+    let second_frame = diagnostics.second_frame.clone();
     let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let mut rip_hit_result: Option<Result<Value, String>> = None;
@@ -3906,6 +4025,13 @@ fn boot(
             frame.new_board();
             frame.set_quantum_skip(quantum_skip);
         }
+        if let Some(frame) = &second_frame {
+            let mut frame = frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            frame.new_board();
+            frame.set_quantum_skip(quantum_skip);
+        }
         let step_input = || {
             if let Some(input) = &input {
                 input
@@ -3921,6 +4047,12 @@ fn boot(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .step(bus, display);
             }
+            if let Some(frame) = &second_frame {
+                frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .step_second(bus, display);
+            }
         };
         let frame_journal = diagnostics.parallel
             && diagnostics
@@ -3929,13 +4061,17 @@ fn boot(
                 .is_some_and(|journal| journal.frame_interval().is_some());
         let frame_observer_path = diagnostics.parallel
             && !frame_journal
-            && (stop_flag.is_some() || input.is_some() || frame.is_some());
+            && (stop_flag.is_some()
+                || input.is_some()
+                || frame.is_some()
+                || second_frame.is_some());
         let quantum_hook_path = !diagnostics.parallel
             && (diagnostics.journal.is_some()
                 || !diagnostics.scheduled_xhci.is_empty()
                 || stop_flag.is_some()
                 || input.is_some()
-                || frame.is_some());
+                || frame.is_some()
+                || second_frame.is_some());
         let run = if let Some(signature) = diagnostics.page_fault_signature.as_deref() {
             od_machine::run_firmware_unified_guest_with_page_fault_signature(
                 &mut board,
@@ -4018,6 +4154,14 @@ fn boot(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if frame.due() {
                             frame.look_now(board.bus(), &board.display());
+                        }
+                    }
+                    if let Some(frame) = &second_frame {
+                        let mut frame = frame
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if frame.due() {
+                            frame.look_now_second(board.bus(), &board.display());
                         }
                     }
                     if last_quanta.replace(progress.quanta) == Some(progress.quanta) {
@@ -4267,6 +4411,13 @@ fn boot(
         if !diagnostics.extra_disks.is_empty() {
             inputs["nvme_extra"] = json!(diagnostics.extra_disks.iter().enumerate().map(|(index, (path, read_only))| json!({"ordinal": index + 1, "path": path, "read_only": read_only, "bytes": fs::metadata(path).ok().map(|metadata| metadata.len())})).collect::<Vec<_>>());
         }
+        if config.nvme.len() > 1 + diagnostics.extra_disks.len() {
+            inputs["nvme_display_test"] = json!({
+                "ordinal": 1 + diagnostics.extra_disks.len(),
+                "read_only": true,
+                "bytes": config.nvme[1 + diagnostics.extra_disks.len()].namespace_sectors * 512,
+            });
+        }
         // Only a diagnostic `--device-errors log` run names the mode: every other snapshot keeps
         // its fields.
         if let Some(limit) = device_error_limit {
@@ -4428,12 +4579,15 @@ fn boot(
         "memory_error": report.memory_error.map(|error| format!("{error:?}")),
     });
     mark_cache_flush(&mut result, &flush_results);
-    if !diagnostics.extra_disks.is_empty() {
+    if config.nvme.len() > 1 {
         let mut disks = Vec::new();
         if let Some(NvmeSource::Disk { path, read_only }) = nvme {
             disks.push(json!({"ordinal": 0, "path": path, "read_only": read_only}));
         }
         disks.extend(diagnostics.extra_disks.iter().enumerate().map(|(i, (path, read_only))| json!({"ordinal": i + 1, "path": path, "read_only": read_only})));
+        if config.nvme.len() > 1 + diagnostics.extra_disks.len() {
+            disks.push(json!({"ordinal": 1 + diagnostics.extra_disks.len(), "kind": "display_test_disk", "read_only": true}));
+        }
         result["nvme_candidate"] = json!({"mode": "s8-20-nvme-fixture", "disks": disks});
     }
     if let Some(counters) = smp_counters {
@@ -4493,6 +4647,13 @@ fn boot(
         // The last frame of this board is published before the board goes (section 3.2).
         frame.finish_board(board.bus(), &board.display());
         result["frame"] = frame.report();
+    }
+    if let Some(frame) = &second_frame {
+        let mut frame = frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        frame.finish_board_second(board.bus(), &board.display());
+        result["second_frame"] = frame.report();
     }
     if diagnostics.stop_on_sigterm {
         let stopped = host_stop_issued.load(std::sync::atomic::Ordering::Acquire)
@@ -4554,12 +4715,16 @@ fn boot(
     if let Some(nvme) = board.nvme() {
         result["nvme_io"] = io_json(&nvme);
     }
-    if !diagnostics.extra_disks.is_empty() {
+    if config.nvme.len() > 1 {
         result["nvme_io_extra"] = json!(
-            (1..=diagnostics.extra_disks.len())
+            (1..config.nvme.len())
                 .filter_map(|ordinal| board.nvme_at(ordinal).map(|nvme| {
                     let mut entry = io_json(&nvme);
                     entry["ordinal"] = json!(ordinal);
+                    if ordinal == 1 + diagnostics.extra_disks.len() && config.nvme.len() > ordinal {
+                        entry["kind"] = json!("display_test_disk");
+                        entry["read_only"] = json!(true);
+                    }
                     entry
                 }))
                 .collect::<Vec<_>>()
@@ -4693,6 +4858,127 @@ fn guest_cpuid_profile(
     unified.map_or(board_profile, od_machine::UnifiedGuest::cpuid_profile)
 }
 
+const DISPLAY_TEST_DISK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_display_test_output_aliases(options: &Options) -> Result<(), String> {
+    let source = RebootPath::resolve(Path::new(
+        options
+            .display_test_disk
+            .as_deref()
+            .ok_or("missing display test disk")?,
+    ))
+    .map_err(|error| format!("--display-test-disk: {error}"))?;
+    let mut paths = vec![
+        ("--image", options.image.as_str()),
+        ("--com1-out", options.com1_out.as_str()),
+    ];
+    for (name, path) in [
+        ("--nvram-reboot-out", options.nvram_reboot_out.as_deref()),
+        ("--nvram-in", options.nvram_in.as_deref()),
+        ("--nvram-out", options.nvram_out.as_deref()),
+        ("--tpm-state-in", options.tpm_state_in.as_deref()),
+        ("--tpm-state-out", options.tpm_state_out.as_deref()),
+        ("--acpi-out", options.acpi_out.as_deref()),
+        ("--framebuffer-out", options.framebuffer_out.as_deref()),
+        ("--com1-live", options.com1_live.as_deref()),
+        ("--stop-snapshot", options.stop_snapshot.as_deref()),
+        ("--phase-log", options.phase_log.as_deref()),
+    ] {
+        if let Some(path) = path {
+            paths.push((name, path));
+        }
+    }
+    for (name, path) in paths {
+        let other =
+            RebootPath::resolve(Path::new(path)).map_err(|error| format!("{name}: {error}"))?;
+        if source.aliases(&other) {
+            return Err(format!("--display-test-disk must not alias {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Captures the exact caller-pinned display test image once. The returned vector is the only
+/// source used for attach; the input descriptor is dropped before this function returns.
+fn capture_display_test_snapshot(
+    path: &str,
+    expected_sha256: &str,
+    system_path: &str,
+) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let source_path = Path::new(path);
+    let source_meta = fs::symlink_metadata(source_path)
+        .map_err(|error| format!("--display-test-disk: {error}"))?;
+    if !source_meta.is_file() {
+        return Err("--display-test-disk must be a direct regular non-symlink file".to_owned());
+    }
+    let source_identity = RebootPath::resolve(source_path)
+        .map_err(|error| format!("--display-test-disk: {error}"))?;
+    let system_identity = RebootPath::resolve(Path::new(system_path))
+        .map_err(|error| format!("system disk: {error}"))?;
+    if source_identity.aliases(&system_identity) {
+        return Err("--display-test-disk aliases the system disk".to_owned());
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(source_path)
+        .map_err(|error| format!("--display-test-disk: {error}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| format!("--display-test-disk: {error}"))?;
+    if !opened_meta.is_file() {
+        return Err("--display-test-disk must be a regular file".to_owned());
+    }
+    use std::os::unix::fs::MetadataExt;
+    if opened_meta.dev() != source_meta.dev() || opened_meta.ino() != source_meta.ino() {
+        return Err("--display-test-disk changed while it was being opened".to_owned());
+    }
+    let system_meta = fs::metadata(system_path).map_err(|error| format!("system disk: {error}"))?;
+    if opened_meta.dev() == system_meta.dev() && opened_meta.ino() == system_meta.ino() {
+        return Err("--display-test-disk aliases the system disk".to_owned());
+    }
+    if opened_meta.len() == 0
+        || opened_meta.len() > DISPLAY_TEST_DISK_MAX_BYTES
+        || !opened_meta.len().is_multiple_of(512)
+    {
+        return Err(
+            "--display-test-disk size must be 512-byte aligned and between 512 bytes and 64 MiB"
+                .to_owned(),
+        );
+    }
+    let expected_len = usize::try_from(opened_meta.len())
+        .map_err(|_| "--display-test-disk size does not fit in host memory".to_owned())?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected_len)
+        .map_err(|_| "could not allocate display test disk snapshot".to_owned())?;
+    file.take(DISPLAY_TEST_DISK_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("--display-test-disk: {error}"))?;
+    if bytes.len() != expected_len || bytes.len() as u64 > DISPLAY_TEST_DISK_MAX_BYTES {
+        return Err("--display-test-disk changed size while being captured".to_owned());
+    }
+    let actual_sha256 = sha256_hex(&bytes);
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "--display-test-sha256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn display_test_disk_args_valid(args: &[String]) -> bool {
+    parse(args).is_ok()
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let (mut image, mut com1_out, mut budget) = (None, None, None);
     let mut vcpus = None;
@@ -4707,6 +4993,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut acpi_out = None;
     let mut framebuffer_out = None;
     let mut nvme_image = None;
+    let mut display_test_disk = None;
+    let mut display_test_sha256 = None;
+    let mut display_test_pci = false;
+    let mut display_pci = false;
     let mut disks: Vec<&String> = Vec::new();
     let mut data_disks: Vec<String> = Vec::new();
     let mut disk_write_cache = Vec::new();
@@ -4717,6 +5007,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut idle_pacing: Option<IdlePacing> = None;
     let mut input_fd: Option<i32> = None;
     let mut frame_shm_fd: Option<i32> = None;
+    let mut second_frame_shm_fd: Option<i32> = None;
     let mut usb_storage_fd: Option<i32> = None;
     let mut frame_interval_ms: Option<u64> = None;
     let mut xhci = false;
@@ -4788,6 +5079,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
             index += 1;
             continue;
         }
+        if name == "--display-test-pci" && !display_test_pci {
+            display_test_pci = true;
+            index += 1;
+            continue;
+        }
+        if name == "--display-pci" && !display_pci {
+            display_pci = true;
+            index += 1;
+            continue;
+        }
         if name == "--xhci" && !xhci {
             xhci = true;
             index += 1;
@@ -4841,6 +5142,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--com1-out" if com1_out.is_none() => com1_out = Some(value.clone()),
             "--acpi-out" if acpi_out.is_none() => acpi_out = Some(value.clone()),
             "--nvme-image" if nvme_image.is_none() => nvme_image = Some(value.clone()),
+            "--display-test-disk" if display_test_disk.is_none() => {
+                display_test_disk = Some(value.clone())
+            }
+            "--display-test-sha256" if display_test_sha256.is_none() => {
+                display_test_sha256 = Some(value.clone())
+            }
             "--disk" => disks.push(value),
             "--disk-write-cache" if disk_write_cache.len() < 4 => {
                 disk_write_cache.push(value.clone())
@@ -4875,6 +5182,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--frame-shm-fd" if frame_shm_fd.is_none() => {
                 frame_shm_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
                     || format!("invalid --frame-shm-fd '{value}'; expected a descriptor above 2"),
+                )?);
+            }
+            "--second-frame-shm-fd" if second_frame_shm_fd.is_none() => {
+                second_frame_shm_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
+                    || format!("invalid --second-frame-shm-fd '{value}'; expected a descriptor above 2"),
                 )?);
             }
             "--frame-interval-ms" if frame_interval_ms.is_none() => {
@@ -5296,6 +5608,78 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some((path, read_only)) => (Some(path), read_only),
         None => (None, false),
     };
+    let display_test_enabled = display_test_disk.is_some() || display_test_sha256.is_some();
+    if display_test_pci && !display_test_enabled {
+        return Err(
+            "--display-test-pci requires --display-test-disk and --display-test-sha256".to_owned(),
+        );
+    }
+    if display_pci && display_test_pci {
+        return Err("--display-pci and --display-test-pci are mutually exclusive".to_owned());
+    }
+    if display_test_enabled {
+        let path = display_test_disk.as_deref().ok_or_else(|| {
+            "--display-test-disk and --display-test-sha256 must be used together".to_owned()
+        })?;
+        let digest = display_test_sha256.as_deref().ok_or_else(|| {
+            "--display-test-disk and --display-test-sha256 must be used together".to_owned()
+        })?;
+        if !valid_sha256(digest) {
+            return Err("--display-test-sha256 must be 64 hexadecimal digits".to_owned());
+        }
+        if !cfg!(feature = "s8-20-nvme-fixture")
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !nvme_pci
+            || !matches!(vcpus, Some(2 | 4))
+            || disk.is_none()
+            || disk_read_only
+            || disks.len() != 1
+            || nvme_image.is_some()
+            || !extra_disks.is_empty()
+            || !data_disks.is_empty()
+            || reboot_cycles.is_some()
+            || nvram_reboot_out.is_some()
+            || (display_test_pci && (!no_turbo || parallel))
+        {
+            return Err("display test disk requires the installed S8-20 unified Windows profile with one writable system disk, --nvme-pci, 2 or 4 vCPUs, and no extra disk or reboot mode; --display-test-pci also requires --no-turbo and forbids --parallel".to_owned());
+        }
+        let system = Path::new(disk.as_deref().expect("checked above"));
+        if !system.is_absolute()
+            || system.file_name().and_then(|name| name.to_str()) != Some("system.raw")
+        {
+            return Err("display test disk requires one absolute system.raw boot disk".to_owned());
+        }
+        if !Path::new(path).is_absolute() || path.contains(',') {
+            return Err("--display-test-disk must be an absolute path without a comma".to_owned());
+        }
+    }
+    if display_pci {
+        if !cfg!(feature = "s8-20-nvme-fixture")
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !nvme_pci
+            || !matches!(vcpus, Some(2 | 4))
+            || disk.is_none()
+            || disk_read_only
+            || nvme_image.is_some()
+            || disks.len() != 1
+            || !parallel
+            || no_turbo
+            || !xhci
+            || data_disks.len() + (if display_test_enabled { 2 } else { 1 }) > 4
+            || reboot_cycles.is_some()
+            || nvram_reboot_out.is_some()
+        {
+            return Err("--display-pci requires the installed S8-20 unified Windows profile, one writable system.raw disk, --nvme-pci, 2 or 4 vCPUs, --parallel with Turbo, up to four PCI NVMe namespaces, and no reboot mode".to_owned());
+        }
+        let system = Path::new(disk.as_deref().expect("checked above"));
+        if !system.is_absolute()
+            || system.file_name().and_then(|name| name.to_str()) != Some("system.raw")
+        {
+            return Err("--display-pci requires one absolute system.raw boot disk".to_owned());
+        }
+    }
     if !data_disks.is_empty() {
         let system = disk
             .as_deref()
@@ -5502,6 +5886,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             || phase_log.is_some()
             || framebuffer.is_some()
             || frame_shm_fd.is_some()
+            || second_frame_shm_fd.is_some()
             || stop_on_sigterm
             || stop_on_parent_exit
             || input_fd.is_some()
@@ -5529,11 +5914,28 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .to_owned(),
         );
     }
-    if usb_storage_fd.is_some() && (usb_storage_fd == input_fd || usb_storage_fd == frame_shm_fd) {
+    if usb_storage_fd.is_some()
+        && (usb_storage_fd == input_fd
+            || usb_storage_fd == frame_shm_fd
+            || usb_storage_fd == second_frame_shm_fd)
+    {
         return Err("--usb-storage-fd conflicts with another channel".to_owned());
     }
     if input_fd.is_some() && input_fd == frame_shm_fd {
         return Err("--input-fd and --frame-shm-fd name the same descriptor".to_owned());
+    }
+    if second_frame_shm_fd.is_some()
+        && (second_frame_shm_fd == input_fd
+            || second_frame_shm_fd == frame_shm_fd
+            || second_frame_shm_fd == usb_storage_fd
+            || !display_test_pci
+            || frame_shm_fd.is_none()
+            || input_fd.is_none()
+            || parallel
+            || !no_turbo
+            || !matches!(vcpus, 2 | 4))
+    {
+        return Err("--second-frame-shm-fd requires display-test PCI, interleaved two/four-vCPU execution, --input-fd and --frame-shm-fd".to_owned());
     }
     if input_fd.is_some() {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -5600,7 +6002,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
         framebuffer_out,
         nvme_image,
         disk,
+        display_test_disk,
+        display_test_sha256,
+        display_test_pci,
+        display_pci,
         disk_read_only,
+        display_test_snapshot: None,
         extra_disks,
         data_disks,
         disk_write_cache,
@@ -5611,6 +6018,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         scheduled_xhci,
         input_fd,
         frame_shm_fd,
+        second_frame_shm_fd,
         usb_storage_fd,
         frame_interval: frame_interval_ms.map_or(
             crate::frame_channel::DEFAULT_INTERVAL,
@@ -6497,6 +6905,969 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn display_test_disk_snapshot_is_pinned_owned_bounded_and_no_follow() {
+        let dir = TempDir::new("od-display-test-disk-capture");
+        let system = dir.join("system.raw");
+        let source = dir.join("oddisplay.raw");
+        let original = vec![0x5a; 512];
+        fs::write(&system, vec![0; 1024]).unwrap();
+        fs::write(&source, &original).unwrap();
+        let digest = sha256_hex(&original);
+        let captured = capture_display_test_snapshot(
+            source.to_str().unwrap(),
+            &digest,
+            system.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(captured, original);
+
+        fs::write(&source, vec![0xa5; 512]).unwrap();
+        fs::rename(&source, dir.join("renamed.raw")).unwrap();
+        assert_eq!(captured, original);
+        assert!(
+            capture_display_test_snapshot(
+                dir.join("renamed.raw").to_str().unwrap(),
+                &digest,
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        let hardlink = dir.join("system-alias.raw");
+        fs::hard_link(&system, &hardlink).unwrap();
+        assert!(
+            capture_display_test_snapshot(
+                hardlink.to_str().unwrap(),
+                &sha256_hex(&vec![0; 1024]),
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+
+        let unaligned = dir.join("unaligned.raw");
+        fs::write(&unaligned, vec![0; 513]).unwrap();
+        assert!(
+            capture_display_test_snapshot(
+                unaligned.to_str().unwrap(),
+                &sha256_hex(&vec![0; 513]),
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        let oversized = dir.join("oversized.raw");
+        File::create(&oversized)
+            .unwrap()
+            .set_len(DISPLAY_TEST_DISK_MAX_BYTES + 512)
+            .unwrap();
+        assert!(
+            capture_display_test_snapshot(
+                oversized.to_str().unwrap(),
+                &"00".repeat(32),
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        let link = dir.join("display-link.raw");
+        let renamed = dir.join("renamed.raw");
+        std::os::unix::fs::symlink(&renamed, &link).unwrap();
+        assert!(
+            capture_display_test_snapshot(
+                link.to_str().unwrap(),
+                &sha256_hex(&vec![0xa5; 512]),
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            capture_display_test_snapshot(
+                system.to_str().unwrap(),
+                &sha256_hex(&vec![0; 1024]),
+                system.to_str().unwrap(),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(not(feature = "s8-20-nvme-fixture"))]
+    #[test]
+    fn display_pci_is_rejected_without_the_s8_20_fixture_feature() {
+        let args = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--xhci",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-pci",
+        ]);
+        assert!(parse(&args).is_err());
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_pci_accepts_single_screen_parallel_installed_profiles_and_data_disks() {
+        let base = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--xhci",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-pci",
+        ]);
+        let parsed = parse(&base).unwrap();
+        assert!(parsed.display_pci);
+        assert!(parsed.parallel && parsed.xhci);
+        assert_eq!(parsed.turbo_order, od_machine::MemoryOrder::Tso);
+
+        let mut four_namespaces = base.clone();
+        four_namespaces.extend(args(&[
+            "--data-disk",
+            "/tmp/data-1.raw",
+            "--data-disk",
+            "/tmp/data-2.raw",
+            "--data-disk",
+            "/tmp/data-3.raw",
+        ]));
+        assert_eq!(parse(&four_namespaces).unwrap().data_disks.len(), 3);
+
+        let mut five_namespaces = four_namespaces.clone();
+        five_namespaces.extend(args(&["--data-disk", "/tmp/data-4.raw"]));
+        assert!(parse(&five_namespaces).is_err());
+
+        let mut no_turbo = base.clone();
+        no_turbo.push("--no-turbo".into());
+        assert!(parse(&no_turbo).is_err());
+        let mut no_xhci = base.clone();
+        no_xhci.retain(|argument| argument != "--xhci");
+        assert!(parse(&no_xhci).is_err());
+        let mut no_parallel = base.clone();
+        no_parallel.retain(|argument| argument != "--parallel");
+        assert!(parse(&no_parallel).is_err());
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_test_pci_is_an_opt_in_for_the_installed_interpreter_profile() {
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let required = args(&["--image", "rom.bin", "--com1-out", "c", "--budget", "1"]);
+        let profile = [
+            required.clone(),
+            args(&[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--nvme-pci",
+                "--vcpus",
+                "2",
+                "--no-turbo",
+                "--disk",
+                "/tmp/system.raw",
+                "--display-test-disk",
+                "/tmp/oddisplay.raw",
+                "--display-test-sha256",
+                digest,
+            ]),
+        ]
+        .concat();
+        let valid = [
+            profile.clone(),
+            args(&[
+                "--display-test-pci",
+                "--framebuffer-out",
+                "frame.raw",
+                "--framebuffer-every",
+                "1",
+                "--framebuffer-dir",
+                "frames",
+            ]),
+        ]
+        .concat();
+        let parsed = parse(&valid).unwrap();
+        let preserved = parse(
+            &[
+                profile.clone(),
+                args(&[
+                    "--display-test-pci",
+                    "--stop-snapshot",
+                    "stop.json",
+                    "--com1-live",
+                    "live.log",
+                ]),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert!(parsed.display_test_pci);
+        assert!(parsed.no_turbo);
+        assert_eq!(preserved.stop_snapshot.as_deref(), Some("stop.json"));
+        assert_eq!(preserved.com1_live.as_deref(), Some("live.log"));
+        assert!(parsed.framebuffer_out.is_some());
+        assert!(parsed.framebuffer.is_some());
+
+        let no_turbo = profile
+            .iter()
+            .filter(|item| item.as_str() != "--no-turbo")
+            .cloned()
+            .collect::<Vec<_>>();
+        let denied = [
+            [required.clone(), args(&["--display-test-pci"])].concat(),
+            [no_turbo, args(&["--display-test-pci"])].concat(),
+            [
+                profile.clone(),
+                args(&["--display-test-pci", "--parallel", "--turbo-order", "tso"]),
+            ]
+            .concat(),
+        ];
+        for candidate in denied {
+            assert!(
+                parse(&candidate).is_err(),
+                "accepted incompatible args: {candidate:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn second_frame_channel_is_limited_to_the_interleaved_display_test_profile() {
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let profile = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--no-turbo",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-test-disk",
+            "/tmp/oddisplay.raw",
+            "--display-test-sha256",
+            digest,
+        ]);
+        let mut valid = profile;
+        valid.extend(args(&[
+            "--display-test-pci",
+            "--xhci",
+            "--input-fd",
+            "5",
+            "--frame-shm-fd",
+            "6",
+            "--second-frame-shm-fd",
+            "7",
+        ]));
+        assert_eq!(parse(&valid).unwrap().second_frame_shm_fd, Some(7));
+
+        let mut valid_four = valid.clone();
+        let vcpu = valid_four.iter().position(|arg| arg == "2").unwrap();
+        valid_four[vcpu] = "4".into();
+        assert_eq!(parse(&valid_four).unwrap().second_frame_shm_fd, Some(7));
+
+        let mut denied = Vec::new();
+        let mut candidate = valid.clone();
+        candidate.retain(|arg| arg != "--display-test-pci");
+        denied.push(candidate);
+        for flag in ["--input-fd", "--frame-shm-fd"] {
+            let mut candidate = valid.clone();
+            let index = candidate.iter().position(|arg| arg == flag).unwrap();
+            candidate.drain(index..=index + 1);
+            denied.push(candidate);
+        }
+        for value in ["5", "6", "2"] {
+            let mut candidate = valid.clone();
+            let index = candidate
+                .iter()
+                .position(|arg| arg == "--second-frame-shm-fd")
+                .unwrap()
+                + 1;
+            candidate[index] = value.into();
+            denied.push(candidate);
+        }
+        let mut candidate = valid.clone();
+        candidate.push("--second-frame-shm-fd".into());
+        candidate.push("8".into());
+        denied.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.retain(|arg| arg != "--no-turbo");
+        denied.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.extend(args(&["--parallel", "--turbo-order", "tso"]));
+        denied.push(candidate);
+        for candidate in denied {
+            assert!(
+                parse(&candidate).is_err(),
+                "accepted incompatible args: {candidate:?}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "s8-20-nvme-fixture"
+    ))]
+    #[test]
+    fn display_test_pci_boots_rom_and_reloads_the_two_disk_board_after_acpi_reset() {
+        fn pci_probe_reset_rom() -> Vec<u8> {
+            fn compare_pci(
+                code: &mut Vec<u8>,
+                failures: &mut Vec<usize>,
+                address: u32,
+                expected: u32,
+            ) {
+                // Long-mode PIO config read through CF8/CFC, then a near JNE to the shared fail path.
+                code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x0c, 0xb8]);
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xef, 0x66, 0xba, 0xfc, 0x0c, 0xed, 0x3d]);
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            let mut code = Vec::new();
+            let mut failures = Vec::new();
+            compare_pci(&mut code, &mut failures, 0x8000_1800, 0x0001_4f44);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, 0xfc00_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, 0xf800_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1818, 0xf400_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 0);
+
+            // Enable PCI memory decoding with an ECAM dword store to 00:03.0's command register.
+            let ecam_command =
+                u32::try_from(od_machine::PCI_ECAM_BASE + 0x18_004).expect("ECAM address fits u32");
+            code.push(0xbb); // mov ebx, PCI_ECAM_BASE + 0x18004
+            code.extend_from_slice(&ecam_command.to_le_bytes());
+            code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], 2 (MSE)
+            code.extend_from_slice(&2u32.to_le_bytes());
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 2);
+
+            // Read the ODFB ID directly from BAR0 as soon as the MSE readback succeeds.
+            code.push(0xbb); // mov ebx, 0xfc00_0000 (zero-extends into RBX)
+            code.extend_from_slice(&0xfc00_0000u32.to_le_bytes());
+            code.extend_from_slice(&[0x8b, 0x03, 0x3d]); // mov eax, [rbx]; cmp eax, ODFB_ID
+            code.extend_from_slice(&0x4246_444fu32.to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+            failures.push(code.len() - 4);
+
+            // Write both BAR-backed framebuffers before reading either one, so aliasing fails.
+            let pixels = [(0xf800_0000u32, 0x1122_3344u32), (0xf400_0000, 0xa1b2_c3d4)];
+            for (base, pixel) in pixels {
+                code.push(0xbf); // mov edi, base (zero-extends into RDI)
+                code.extend_from_slice(&base.to_le_bytes());
+                code.extend_from_slice(&[0xc7, 0x07]); // mov dword ptr [rdi], pixel
+                code.extend_from_slice(&pixel.to_le_bytes());
+            }
+            for (base, pixel) in pixels {
+                code.push(0xbf); // mov edi, base
+                code.extend_from_slice(&base.to_le_bytes());
+                code.extend_from_slice(&[0x8b, 0x07, 0x3d]); // mov eax, [rdi]; cmp eax, pixel
+                code.extend_from_slice(&pixel.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'P', 0xee]);
+            let reset_port = od_machine::ACPI_RESET_REG.to_le_bytes();
+            code.extend_from_slice(&[
+                0x66,
+                0xba,
+                reset_port[0],
+                reset_port[1],
+                0xb0,
+                od_machine::ACPI_RESET_VALUE,
+                0xee,
+                0xf4,
+            ]);
+            let failure = code.len();
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'F', 0xee, 0xf4]);
+            for displacement in failures {
+                let relative = i32::try_from(failure - (displacement + 4)).unwrap();
+                code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+            }
+            rom_with_code_and_minor(&code, u16::MAX)
+        }
+
+        let dir = TempDir::new("od-display-pci-boot-reset");
+        let system = dir.join("system.raw");
+        let payload = vec![0x22; 1024];
+        fs::write(&system, vec![0x11; 1 << 20]).unwrap();
+        let rom = pci_probe_reset_rom();
+        let com1 = dir.join("com1");
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 2;
+        config.nvme_pci = true;
+        config.display_enabled = true;
+        config.second_screen = true;
+        config.nvme = vec![Default::default(), display_test_nvme_identity(&payload)];
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.no_turbo = true;
+        diagnostics.display_test_pci = true;
+        diagnostics.display_test_snapshot = Some(payload);
+        let first = boot(
+            &rom,
+            &config,
+            128,
+            com1.to_str().unwrap(),
+            Some(NvmeSource::Disk {
+                path: system.to_str().unwrap(),
+                read_only: false,
+            }),
+            &[],
+            &mut diagnostics,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(report, _)| panic!("first PCI candidate boot failed: {report}"));
+        assert_eq!(first.board.com1_transcript(), b"P");
+        assert_eq!(first.report["retired"], 66);
+        let retained = first
+            .board
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("first board should transfer both backends after ACPI reset");
+        assert_eq!(
+            retained.iter().map(|(_, ro)| *ro).collect::<Vec<_>>(),
+            [false, true]
+        );
+
+        let mut after_reset = Diagnostics::default();
+        after_reset.no_turbo = true;
+        after_reset.display_test_pci = true;
+        after_reset.reset_mode = true;
+        after_reset.retained_backends = retained;
+        let second = boot(
+            &rom,
+            &config,
+            128,
+            com1.to_str().unwrap(),
+            Some(NvmeSource::Disk {
+                path: system.to_str().unwrap(),
+                read_only: false,
+            }),
+            &[],
+            &mut after_reset,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(report, _)| panic!("post-reset PCI candidate boot failed: {report}"));
+        assert_eq!(second.board.com1_transcript(), b"P");
+        assert_eq!(second.report["retired"], 66);
+        let retained = second
+            .board
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("second board should transfer both backends after ACPI reset");
+        assert_eq!(
+            retained.iter().map(|(_, ro)| *ro).collect::<Vec<_>>(),
+            [false, true]
+        );
+        for (index, (mut backend, _)) in retained.into_iter().enumerate() {
+            let mut sector = [0; 512];
+            backend.read_sectors(0, &mut sector).unwrap();
+            assert_eq!(sector[0], if index == 0 { 0x11 } else { 0x22 });
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "s8-20-nvme-fixture"
+    ))]
+    #[test]
+    fn display_pci_single_screen_guest_enables_and_relocates_bars_in_parallel_turbo() {
+        const CHILD: &str = "OD_DISPLAY_PCI_SINGLE_SCREEN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "firmware_boot::tests::display_pci_single_screen_guest_enables_and_relocates_bars_in_parallel_turbo",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated display PCI guest test failed: {status}"
+            );
+            return;
+        }
+
+        fn pci_probe_remap_rom() -> Vec<u8> {
+            fn compare_pci(
+                code: &mut Vec<u8>,
+                failures: &mut Vec<usize>,
+                address: u32,
+                expected: u32,
+            ) {
+                code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x0c, 0xb8]);
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xef, 0x66, 0xba, 0xfc, 0x0c, 0xed, 0x3d]);
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            fn write_ecam(code: &mut Vec<u8>, offset: u32, value: u32) {
+                let address = u32::try_from(od_machine::PCI_ECAM_BASE + u64::from(offset))
+                    .expect("ECAM address fits u32");
+                code.push(0xbb); // mov ebx, ECAM address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], value
+                code.extend_from_slice(&value.to_le_bytes());
+            }
+
+            fn compare_mmio(
+                code: &mut Vec<u8>,
+                failures: &mut Vec<usize>,
+                address: u32,
+                expected: u32,
+            ) {
+                code.push(0xbb); // mov ebx, address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0x8b, 0x03, 0x3d]); // mov eax, [rbx]; cmp eax, expected
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            fn write_mmio(code: &mut Vec<u8>, address: u32, value: u32) {
+                code.push(0xbb); // mov ebx, address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], value
+                code.extend_from_slice(&value.to_le_bytes());
+            }
+
+            let mut code = Vec::new();
+            let mut failures = Vec::new();
+            // The single-screen PCI function is present, but no BAR decodes before guest MSE.
+            compare_pci(&mut code, &mut failures, 0x8000_1800, 0x0001_4f44);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, 0xfc00_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, 0xf800_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1818, 0);
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 0);
+
+            write_ecam(&mut code, 0x18_004, 2); // guest enables memory space, not bus mastering
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 2);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0000, 0x4246_444f);
+            write_mmio(&mut code, 0xf800_0000, 0x1122_3344);
+            compare_mmio(&mut code, &mut failures, 0xf800_0000, 0x1122_3344);
+
+            // BAR1 moves into the free single-screen aperture. BAR0 then moves onto BAR1's old
+            // identity-mapped page, so guest reads can verify the remapped device registers and
+            // the FB_BASE update before both BARs are restored to their original mapped pages.
+            const MOVED_FRAMEBUFFER: u32 = 0xf400_0000;
+            const MOVED_REGISTERS: u32 = 0xf800_0000;
+            write_ecam(&mut code, 0x18_014, MOVED_FRAMEBUFFER);
+            write_ecam(&mut code, 0x18_010, MOVED_REGISTERS);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, MOVED_REGISTERS);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, MOVED_FRAMEBUFFER);
+            compare_pci(&mut code, &mut failures, 0x8000_1818, 0);
+            compare_mmio(&mut code, &mut failures, MOVED_REGISTERS, 0x4246_444f);
+            compare_mmio(
+                &mut code,
+                &mut failures,
+                MOVED_REGISTERS + 0x18,
+                MOVED_FRAMEBUFFER,
+            );
+
+            write_ecam(&mut code, 0x18_010, 0xfc00_0000);
+            write_ecam(&mut code, 0x18_014, 0xf800_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, 0xfc00_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, 0xf800_0000);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0000, 0x4246_444f);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0018, 0xf800_0000);
+            compare_mmio(&mut code, &mut failures, 0xf800_0000, 0x1122_3344);
+
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'P', 0xee, 0xf4]);
+            let failure = code.len();
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'F', 0xee, 0xf4]);
+            for displacement in failures {
+                let relative = i32::try_from(failure - (displacement + 4)).unwrap();
+                code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+            }
+            rom_with_code_and_minor(&code, u16::MAX)
+        }
+
+        let dir = TempDir::new("od-display-pci-single-screen-remap");
+        let system = dir.join("system.raw");
+        fs::write(&system, vec![0x11; 1 << 20]).unwrap();
+        let rom = pci_probe_remap_rom();
+        let com1 = dir.join("com1");
+        for vcpus in [2, 4] {
+            let mut config = board_config(None, false, None);
+            apply_unified(&mut config);
+            config.vcpu_count = vcpus;
+            config.nvme_pci = true;
+            config.display_enabled = true;
+            config.second_screen = false;
+            config.xhci = Some(Default::default());
+            config.nvme = vec![Default::default()];
+
+            let mut diagnostics = Diagnostics::default();
+            diagnostics.parallel = true;
+            diagnostics.turbo_order = od_machine::MemoryOrder::Tso;
+            diagnostics.display_test_pci = true;
+            let run = boot(
+                &rom,
+                &config,
+                1024,
+                com1.to_str().unwrap(),
+                Some(NvmeSource::Disk {
+                    path: system.to_str().unwrap(),
+                    read_only: false,
+                }),
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            )
+            .unwrap_or_else(|(report, _)| panic!("single-screen guest PCI remap failed: {report}"));
+            assert_eq!(run.board.com1_transcript(), b"P");
+            assert!(
+                run.board.turbo_smp_report().is_some(),
+                "parallel Turbo engines must be enabled"
+            );
+            drop(run);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "s8-20-nvme-fixture"
+    ))]
+    #[test]
+    fn display_test_pci_delivers_odei_mode_request_and_guest_commits_it() {
+        fn mode_request_rom() -> Vec<u8> {
+            let mut code = Vec::new();
+            let mut failures = Vec::new();
+            let ecam_command =
+                u32::try_from(od_machine::PCI_ECAM_BASE + 0x18_004).expect("ECAM address fits u32");
+            code.push(0xbb); // mov ebx, PCI_ECAM_BASE + 00:03.0 command register
+            code.extend_from_slice(&ecam_command.to_le_bytes());
+            code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], MSE
+            code.extend_from_slice(&2u32.to_le_bytes());
+            code.push(0xbb); // mov ebx, BAR0
+            code.extend_from_slice(&0xfc00_0000u32.to_le_bytes());
+            code.extend_from_slice(&[0xc7, 0x83]); // DRIVER_PROTOCOL <- 1
+            code.extend_from_slice(&0x104u32.to_le_bytes());
+            code.extend_from_slice(&1u32.to_le_bytes());
+
+            // Each RDTSC ends a guest quantum; enough safe points for the input channel's skip cadence.
+            code.extend_from_slice(&[0xb9, 48, 0, 0, 0]); // mov ecx, 48
+            let loop_start = code.len();
+            code.extend_from_slice(&[0x0f, 0x31, 0xff, 0xc9, 0x0f, 0x85]); // rdtsc; dec ecx; jnz
+            let loop_displacement = code.len();
+            code.extend_from_slice(&[0, 0, 0, 0]);
+            let relative = i32::try_from(loop_start as isize - (loop_displacement + 4) as isize)
+                .expect("loop displacement fits");
+            code[loop_displacement..loop_displacement + 4].copy_from_slice(&relative.to_le_bytes());
+
+            let mut check = |offset: u32, expected: u32, code: &mut Vec<u8>| {
+                code.extend_from_slice(&[0x8b, 0x83]); // mov eax, [rbx + offset]
+                code.extend_from_slice(&offset.to_le_bytes());
+                code.push(0x3d); // cmp eax, expected
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            };
+            check(0x140, 1, &mut code); // EVENT_PENDING
+            code.extend_from_slice(&[0xc7, 0x83]); // EVENT_POP <- 1
+            code.extend_from_slice(&0x148u32.to_le_bytes());
+            code.extend_from_slice(&1u32.to_le_bytes());
+            check(0x158, 1, &mut code); // EVENT_TYPE = MODE_REQUEST
+            check(0x160, 1280, &mut code); // EVENT_ARG0 = width
+            check(0x164, 720, &mut code); // EVENT_ARG1 = height
+
+            for (offset, value) in [(0x40u32, 1280u32), (0x44, 720), (0x48, 1)] {
+                code.extend_from_slice(&[0xc7, 0x83]);
+                code.extend_from_slice(&offset.to_le_bytes());
+                code.extend_from_slice(&value.to_le_bytes());
+            }
+            code.extend_from_slice(&[0xc7, 0x83]); // MODE_COMMIT <- 1
+            code.extend_from_slice(&0x4cu32.to_le_bytes());
+            code.extend_from_slice(&1u32.to_le_bytes());
+            for (event, response) in [(0x150u32, 0x180u32), (0x154, 0x184)] {
+                code.extend_from_slice(&[0x8b, 0x83]); // copy request sequence to response sequence
+                code.extend_from_slice(&event.to_le_bytes());
+                code.extend_from_slice(&[0x89, 0x83]);
+                code.extend_from_slice(&response.to_le_bytes());
+            }
+            code.extend_from_slice(&[0xc7, 0x83]); // REQUEST_RESPONSE <- ACCEPT
+            code.extend_from_slice(&0x188u32.to_le_bytes());
+            code.extend_from_slice(&1u32.to_le_bytes());
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'P', 0xee, 0xf4]);
+            let failure = code.len();
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'F', 0xee, 0xf4]);
+            for displacement in failures {
+                let relative = i32::try_from(failure - (displacement + 4)).unwrap();
+                code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+            }
+            rom_with_code_and_minor(&code, u16::MAX)
+        }
+
+        let dir = TempDir::new("od-display-pci-odei-request");
+        let system = dir.join("system.raw");
+        let payload = vec![0x22; 1024];
+        fs::write(&system, vec![0x11; 1 << 20]).unwrap();
+        let epoch = crate::published_epoch::shared();
+        let (channel, mut writer) =
+            crate::input_channel::InputChannel::test_odei_v2_pipe(epoch.clone());
+        let mut record = [0u8; crate::input_channel::RECORD_BYTES];
+        record[..4].copy_from_slice(b"ODMR");
+        record[4..6].copy_from_slice(&1u16.to_le_bytes());
+        record[8..12].copy_from_slice(&1280u32.to_le_bytes());
+        record[12..16].copy_from_slice(&720u32.to_le_bytes());
+        writer.write_all(&record).unwrap();
+
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 2;
+        config.nvme_pci = true;
+        config.display_enabled = true;
+        config.second_screen = true;
+        config.xhci = Some(Default::default());
+        config.nvme = vec![Default::default(), display_test_nvme_identity(&payload)];
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.no_turbo = true;
+        diagnostics.display_test_pci = true;
+        diagnostics.display_test_snapshot = Some(payload);
+        diagnostics.epoch = Some(epoch);
+        diagnostics.input = Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
+        let com1 = dir.join("com1");
+        let mut run = boot(
+            &mode_request_rom(),
+            &config,
+            256,
+            com1.to_str().unwrap(),
+            Some(NvmeSource::Disk {
+                path: system.to_str().unwrap(),
+                read_only: false,
+            }),
+            &[],
+            &mut diagnostics,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(report, _)| panic!("ODEI display request boot failed: {report}"));
+        assert_eq!(run.board.com1_transcript(), b"P");
+        assert!(
+            run.report["retired"]
+                .as_u64()
+                .is_some_and(|retired| retired < 256)
+        );
+        assert!(run.board.xhci().is_some());
+        let state = run
+            .board
+            .display()
+            .mode_request_state()
+            .expect("ODEI request reached BAR0");
+        assert_eq!((state.width, state.height, state.format), (1280, 720, 1));
+        assert_eq!(state.outcome, od_machine::ModeRequestOutcome::Accepted);
+        assert_eq!(run.board.display().current_mode().width, 1280);
+        assert_eq!(run.board.display().current_mode().height, 720);
+        let input = diagnostics.input.as_ref().unwrap().lock().unwrap();
+        let report = input.report();
+        assert_eq!(report["records_read"], 1);
+        assert_eq!(report["invalid"], 0);
+        drop(input);
+        run.board
+            .bus_mut()
+            .write_port(
+                od_machine::PortAddress::new(od_machine::ACPI_RESET_REG),
+                od_machine::AccessWidth::Byte,
+                u32::from(od_machine::ACPI_RESET_VALUE),
+            )
+            .unwrap();
+        let retained = run
+            .board
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("test reset should expose both disk backend modes");
+        assert_eq!(
+            retained
+                .iter()
+                .map(|(_, read_only)| *read_only)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        for (index, (mut backend, _)) in retained.into_iter().enumerate() {
+            let mut sector = [0; 512];
+            backend.read_sectors(0, &mut sector).unwrap();
+            assert_eq!(sector[0], if index == 0 { 0x11 } else { 0x22 });
+        }
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_test_disk_attaches_last_as_read_only_without_running_windows() {
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 2;
+        config.nvme_pci = true;
+        let display_snapshot = vec![0x22; 1024];
+        config.nvme = vec![
+            Default::default(),
+            display_test_nvme_identity(&display_snapshot),
+        ];
+        let mut board = od_machine::load_firmware_image_multi_candidate(&rom, &config).unwrap();
+        board
+            .nvme_at(0)
+            .unwrap()
+            .attach_backend(Box::new(
+                InMemoryBackend::from_bytes(vec![0x11; 512]).unwrap(),
+            ))
+            .unwrap();
+        attach_display_test_backend(&board, 1, display_snapshot).unwrap();
+        board
+            .bus_mut()
+            .write_port(
+                od_machine::PortAddress::new(od_machine::ACPI_RESET_REG),
+                od_machine::AccessWidth::Byte,
+                u32::from(od_machine::ACPI_RESET_VALUE),
+            )
+            .unwrap();
+        let retained = board
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("ACPI reset should transfer its NVMe backends");
+        assert_eq!(retained.len(), 2);
+        assert!(!retained[0].1);
+        assert!(retained[1].1);
+
+        let mut fresh = od_machine::load_firmware_image_multi_candidate(&rom, &config).unwrap();
+        for (ordinal, (backend, read_only)) in retained.into_iter().enumerate() {
+            let handle = fresh.nvme_at(ordinal).unwrap();
+            if read_only {
+                handle.attach_backend_read_only(backend).unwrap();
+            } else {
+                handle.attach_backend(backend).unwrap();
+            }
+        }
+        fresh
+            .bus_mut()
+            .write_port(
+                od_machine::PortAddress::new(od_machine::ACPI_RESET_REG),
+                od_machine::AccessWidth::Byte,
+                u32::from(od_machine::ACPI_RESET_VALUE),
+            )
+            .unwrap();
+        let retained = fresh
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("fresh board should preserve the two reattached controllers");
+        assert_eq!(retained.len(), 2);
+        assert!(!retained[0].1);
+        assert!(retained[1].1);
+        for (index, (mut backend, _)) in retained.into_iter().enumerate() {
+            let mut bytes = vec![0; 512];
+            backend.read_sectors(0, &mut bytes).unwrap();
+            assert_eq!(bytes[0], if index == 0 { 0x11 } else { 0x22 });
+            assert_eq!(backend.flush(), Ok(()));
+        }
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    #[ignore = "requires OD_NVME_PAYLOAD_IMAGE to point to the pinned lab fixture"]
+    fn display_test_disk_real_fixture_is_captured_and_attached_read_only() {
+        let path = std::env::var("OD_NVME_PAYLOAD_IMAGE").unwrap();
+        let digest = std::env::var("OD_NVME_PAYLOAD_SHA256").unwrap();
+        let dir = TempDir::new("od-display-test-disk-real");
+        let system = dir.join("system.raw");
+        fs::write(&system, vec![0; 512]).unwrap();
+        let snapshot =
+            capture_display_test_snapshot(&path, &digest, system.to_str().unwrap()).unwrap();
+        let snapshot_len = snapshot.len();
+        assert_eq!(sha256_hex(&snapshot), digest.to_ascii_lowercase());
+
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 4;
+        config.nvme_pci = true;
+        config.display_enabled = true;
+        config.second_screen = true;
+        config.nvme = vec![Default::default(), display_test_nvme_identity(&snapshot)];
+        let mut board =
+            od_machine::load_firmware_image_display_pci_candidate(&rom, &config).unwrap();
+        board
+            .nvme_at(0)
+            .unwrap()
+            .attach_backend(Box::new(
+                InMemoryBackend::from_bytes(vec![0x11; 512]).unwrap(),
+            ))
+            .unwrap();
+        attach_display_test_backend(&board, 1, snapshot).unwrap();
+        board
+            .bus_mut()
+            .write_port(
+                od_machine::PortAddress::new(od_machine::ACPI_RESET_REG),
+                od_machine::AccessWidth::Byte,
+                u32::from(od_machine::ACPI_RESET_VALUE),
+            )
+            .unwrap();
+        let mut retained = board
+            .into_reset_nvme_backends()
+            .ok()
+            .expect("reset board should transfer its NVMe backends");
+        assert_eq!(retained.len(), 2);
+        assert!(retained[1].1);
+        let mut after_reset = Vec::with_capacity(snapshot_len);
+        for lba in 0..retained[1].0.sector_count() {
+            let mut sector = [0u8; 512];
+            retained[1].0.read_sectors(lba, &mut sector).unwrap();
+            after_reset.extend_from_slice(&sector);
+        }
+        assert_eq!(sha256_hex(&after_reset), digest.to_ascii_lowercase());
+        assert_eq!(retained[1].0.flush(), Ok(()));
     }
 
     #[test]
@@ -8276,6 +9647,103 @@ mod tests {
         assert!(missing.contains("--fv-app fs requires --nvme-image"));
     }
 
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_test_disk_flags_require_the_supported_installed_profile_and_keep_the_system_cache() {
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let required = ["--image", "rom.bin", "--com1-out", "c", "--budget", "1"];
+        let valid = [
+            &required[..],
+            &[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--nvme-pci",
+                "--vcpus",
+                "4",
+                "--disk",
+                "/tmp/system.raw",
+                "--disk-write-cache",
+                "/tmp/system.raw",
+                "--display-test-disk",
+                "/tmp/oddisplay.raw",
+                "--display-test-sha256",
+                digest,
+            ][..],
+        ]
+        .concat();
+        let parsed = parse(&args(&valid)).unwrap();
+        assert_eq!(
+            parsed.display_test_disk.as_deref(),
+            Some("/tmp/oddisplay.raw")
+        );
+        assert_eq!(parsed.display_test_sha256.as_deref(), Some(digest));
+        assert_eq!(parsed.disk_write_cache, vec![0]);
+
+        let mut missing_digest = valid.clone();
+        missing_digest.truncate(missing_digest.len() - 2);
+        assert!(parse(&args(&missing_digest)).is_err());
+        let no_pci = [
+            &required[..],
+            &[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--vcpus",
+                "4",
+                "--disk",
+                "/tmp/system.raw",
+                "--display-test-disk",
+                "/tmp/oddisplay.raw",
+                "--display-test-sha256",
+                digest,
+            ][..],
+        ]
+        .concat();
+        assert!(parse(&args(&no_pci)).is_err());
+        let one_vcpu = [
+            &required[..],
+            &[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--nvme-pci",
+                "--disk",
+                "/tmp/system.raw",
+                "--display-test-disk",
+                "/tmp/oddisplay.raw",
+                "--display-test-sha256",
+                digest,
+            ][..],
+        ]
+        .concat();
+        assert!(parse(&args(&one_vcpu)).is_err());
+        let installed_defaults = [
+            valid.as_slice(),
+            &[
+                "--parallel",
+                "--turbo-order",
+                "tso",
+                "--reset-restarts",
+                "unlimited",
+                "--phase-log",
+                "phase.jsonl",
+                "--stop-snapshot",
+                "stop.json",
+                "--framebuffer-out",
+                "frame.raw",
+                "--xhci",
+                "--stop-on-sigterm",
+                "--stop-on-parent-exit",
+            ][..],
+        ]
+        .concat();
+        assert!(parse(&args(&installed_defaults)).is_ok());
+    }
+
     #[test]
     fn disk_write_cache_requires_exactly_one_writable_disk() {
         let required = ["--image", "rom.bin", "--com1-out", "c", "--budget", "1"];
@@ -8449,6 +9917,7 @@ mod tests {
         let mut diagnostics = Diagnostics {
             disk_write_cache: vec![0, 1, 2, 3],
             retained_backends: backends,
+            display_test_snapshot: None,
             extra_disks: vec![
                 ("a".into(), false),
                 ("b".into(), false),

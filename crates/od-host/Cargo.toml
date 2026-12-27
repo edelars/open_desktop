@@ -28,6 +28,7 @@ default = ["turbo-frame-pointer"]
 turbo-frame-pointer = ["od-machine/turbo-frame-pointer"]
 s8-20-nvme-fixture = ["od-machine/s8-20-nvme-fixture"]
 s11-27-stop-fixture = ["od-machine/test-support"]
+graphics-lab = ["od-machine/graphics-lab"]
 
 [dev-dependencies]
 od-machine = { path = "../od-machine", features = ["test-support"] }

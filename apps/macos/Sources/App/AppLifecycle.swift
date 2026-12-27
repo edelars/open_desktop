@@ -38,6 +38,15 @@ enum QuitRules {
     /// After `stopTimeout` the client needs SIGTERM, 500 ms and SIGKILL; this is the room for it before the application ends anyway.
     static let forceGrace: TimeInterval = 3
 
+    /// A warning is tied to a concrete USB attachment, not just its reusable VMHost channel.
+    static func writableAttachmentKey(machineID: String, attachmentID: String?) -> String? {
+        attachmentID.map { "\(machineID):\($0)" }
+    }
+
+    static func unacknowledgedWritableAttachments(_ attachments: [(key: String, name: String)], warned: Set<String>) -> [(key: String, name: String)] {
+        attachments.filter { !warned.contains($0.key) }
+    }
+
     static func decision(_ machines: [QuitCandidate]) -> QuitDecision {
         let alive = machines.filter { $0.hasSession }
         guard !alive.isEmpty else { return .terminateNow }
@@ -67,13 +76,21 @@ enum QuitRules {
                                defaultValue: title(names: names), language: language)
     }
 
-    static func localizedMessage(names: [String], language: AppLanguage = AppLocalization.currentLanguage) -> String {
+    static func localizedMessage(
+        names: [String], writableUSBNames: [String] = [], language: AppLanguage = AppLocalization.currentLanguage
+    ) -> String {
         let single = names.count == 1
-        return AppLocalization.format(single ? "quit.message.single" : "quit.message.multiple",
-                                      defaultValue: single
-                                        ? "The machine %@ is running. It will receive a stop request before the app quits. Guest state is not saved, so unsaved data will be lost."
-                                        : "These machines (%@) are running. They will receive stop requests before the app quits. Guest state is not saved, so unsaved data will be lost.",
-                                      language: language, arguments: [names.joined(separator: ", ")])
+        let base = AppLocalization.format(single ? "quit.message.single" : "quit.message.multiple",
+                                          defaultValue: single
+                                            ? "The machine %@ is running. It will receive a stop request before the app quits. Guest state is not saved, so unsaved data will be lost."
+                                            : "These machines (%@) are running. They will receive stop requests before the app quits. Guest state is not saved, so unsaved data will be lost.",
+                                          language: language, arguments: [names.joined(separator: ", ")])
+        guard !writableUSBNames.isEmpty else { return base }
+        let warning = AppLocalization.format(
+            "quit.usb.writable",
+            defaultValue: "USB storage connected with write access: %@. Pending writes may be lost when the machine stops.",
+            language: language, arguments: [writableUSBNames.joined(separator: ", ")])
+        return base + "\n\n" + warning
     }
 
     static func localizedStopButton(language: AppLanguage = AppLocalization.currentLanguage) -> String {
@@ -186,14 +203,32 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             return .terminateLater
         case .confirm(let names):
             quitInProgress = true
-            ask(names: names) { [self] confirmed in
-                if confirmed {
-                    stopAndQuit(machines)
-                } else {
-                    quitInProgress = false
-                    sender.reply(toApplicationShouldTerminate: false)
+            let targets = machines.filter {
+                $0.hasSession && ($0.runState == .running || $0.runState == .paused || $0.runState == .shuttingDown)
+            }
+            func writableAttachments() -> [(key: String, name: String)] {
+                targets.compactMap { machine in
+                    guard let channel = machine.usbStorage, channel.writable,
+                          let key = QuitRules.writableAttachmentKey(machineID: machine.id, attachmentID: channel.attachmentIdentity) else { return nil }
+                    return (key, channel.deviceName ?? AppLocalization.string("usb.menu", defaultValue: "USB storage"))
                 }
             }
+            func confirmAndStop() {
+                let displayedAttachments = writableAttachments()
+                let displayedKeys = Set(displayedAttachments.map(\.key))
+                let displayedNames = displayedAttachments.map(\.name)
+                ask(names: names, writableUSBNames: displayedNames) { [self] confirmed in
+                    guard confirmed else {
+                        quitInProgress = false
+                        sender.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                    let freshWritable = QuitRules.unacknowledgedWritableAttachments(writableAttachments(), warned: displayedKeys)
+                    guard !freshWritable.isEmpty else { stopAndQuit(machines); return }
+                    confirmAndStop()
+                }
+            }
+            confirmAndStop()
             return .terminateLater
         }
     }
@@ -212,10 +247,10 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
         teardown.run()
     }
 
-    private func ask(names: [String], answer: @escaping (Bool) -> Void) {
+    private func ask(names: [String], writableUSBNames: [String], answer: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = QuitRules.localizedTitle(names: names)
-        alert.informativeText = QuitRules.localizedMessage(names: names)
+        alert.informativeText = QuitRules.localizedMessage(names: names, writableUSBNames: writableUSBNames)
         alert.alertStyle = .warning
         alert.addButton(withTitle: QuitRules.localizedStopButton())
         alert.addButton(withTitle: QuitRules.localizedCancelButton())

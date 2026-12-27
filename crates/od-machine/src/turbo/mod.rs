@@ -5724,7 +5724,14 @@ unsafe extern "C" fn mem_helper(
                 }
             };
         let page = physical.get() >> 12;
-        if env.ram.ram_page_host_ptr(physical).is_none() {
+        // Region kind decides whether this is data memory or a device. Host-pointer eligibility
+        // is stricter: dynamic PCI framebuffer writes stay on the guarded slow path and must
+        // never enter a cached raw-pointer TLB. The tracked store below revalidates the active
+        // BAR mapping under the display decode read guard.
+        if !matches!(
+            env.ram.locate_region_kind(physical, size),
+            Ok(crate::MemoryRegionKind::Ram | crate::MemoryRegionKind::Framebuffer)
+        ) {
             if op & OP_MMIO != 0
                 && let Some(done) = mmio_access(engine, env, address, size, true, value, rip)
             {
@@ -6127,7 +6134,12 @@ fn mmio_cached(
     let width = width_of(size);
     let physical = GuestPhysicalAddress::new(((entry.frame & !SEEN) << 12) | (address & 0xfff));
     // The windows are the dispatch's own and may move (a reprogrammed BAR): asked every time.
-    if !crate::page_walk::mmio_window_serves(Some(mmio.windows()), physical, width.bytes()) {
+    if !crate::page_walk::mmio_window_serves_with_memory(
+        env.ram,
+        Some(mmio.windows()),
+        physical,
+        width.bytes(),
+    ) {
         return None;
     }
     let operation = if write {

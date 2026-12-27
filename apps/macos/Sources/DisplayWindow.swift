@@ -132,11 +132,29 @@ package enum CtrlAltDelete {
     package static let usages: [UInt16] = [0xE0, 0xE2, 0x4C]
 }
 
+/// Pixel Perfect remains available when the guest frame fits in the physical drawable. If it
+/// would crop the frame, use fit for that draw so the full guest display remains visible.
+package enum DisplayPresentation {
+    package static func safeMode(
+        requested: PresentMode, frameWidth: Int?, frameHeight: Int?, targetWidth: Int, targetHeight: Int
+    ) -> PresentMode {
+        guard requested == .pixelExact, let frameWidth, let frameHeight,
+              frameWidth > targetWidth || frameHeight > targetHeight else { return requested }
+        return .fit
+    }
+}
+
 package final class DisplayWindow: NSObject {
     package let window: NSWindow
     private let view: DisplayView
     private let label: NSTextField
     private let presenter: MetalPresenter
+    /// Home's non-interactive preview shares the accepted texture and presenter. The callback is installed
+    /// only while a preview view is attached; it must render only when that view is visible.
+    private var previewRefreshers: [UUID: () -> Void] = [:]
+    /// The application opts into avoiding drawables for hidden tab windows. The standalone viewer
+    /// keeps its existing presentation cadence.
+    package var avoidsHiddenRendering = false
     private let localize: (String, String) -> String
     private var transferPanel: NSStackView?
     private var transferLabel: NSTextField?
@@ -204,6 +222,7 @@ package final class DisplayWindow: NSObject {
 
     package init(
         presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil,
+        readableDrawable: Bool = false,
         localize: @escaping (String, String) -> String = { _, english in english }
     ) {
         self.presenter = presenter
@@ -214,7 +233,7 @@ package final class DisplayWindow: NSObject {
         let layer = view.layerForPresentation
         layer.device = presenter.device
         layer.pixelFormat = .bgra8Unorm
-        layer.framebufferOnly = true
+        layer.framebufferOnly = !readableDrawable
         layer.isOpaque = true
         layer.magnificationFilter = .nearest
         layer.minificationFilter = .nearest
@@ -235,19 +254,40 @@ package final class DisplayWindow: NSObject {
 
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: readableDrawable ? [.titled, .closable, .miniaturizable] : [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         super.init()
         window.title = title
         window.contentView = view
         window.isReleasedWhenClosed = false
         window.center()
+        NotificationCenter.default.addObserver(self, selector: #selector(windowVisibilityChanged),
+                                               name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowVisibilityChanged),
+                                               name: NSWindow.didBecomeKeyNotification, object: window)
         refresh(state: .connecting, detail: nil)
-        view.onGeometryChange = { [weak self] in self?.redraw() }
+        if !readableDrawable {
+            view.onGeometryChange = { [weak self] in self?.redraw() }
+        }
         setUpInput()
     }
 
     deinit { tearDownInput() }
+
+    @objc private func windowVisibilityChanged() {
+        guard avoidsHiddenRendering, window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) else { return }
+        redraw()
+    }
+
+    package func registerPreviewRefresh(_ callback: @escaping () -> Void) -> UUID {
+        let token = UUID()
+        previewRefreshers[token] = callback
+        return token
+    }
+
+    package func unregisterPreviewRefresh(_ token: UUID) {
+        previewRefreshers[token] = nil
+    }
 
     /// State of the input channel for reports (nil without `--input-channel`).
     package var inputStatusText: String? { input?.statusText }
@@ -311,6 +351,31 @@ package final class DisplayWindow: NSObject {
         window.makeFirstResponder(view)
     }
 
+#if OD_GRAPHICS_LAB
+    /// Makes the one-shot graphics frame visible without scheduling a second drawable render.
+    package func markGraphicsFrameReady() {
+        lastState = .showing
+        lastDetail = nil
+        label.isHidden = true
+    }
+
+    /// Presents one fixed 800×600 drawable and reads back its own texture.
+    package func presentGraphicsDrawable(
+        completion: @escaping (_ pixels: [UInt8]?, _ presentedTime: Double?) -> Void
+    ) -> Bool {
+        let layer = view.layerForPresentation
+        fputs("OD_GRAPHICS_DRAWABLE_DEBUG before_next_drawable visible=\(window.isVisible) occlusion_visible=\(window.occlusionState.contains(.visible)) miniaturized=\(window.isMiniaturized) active_space=\(window.isOnActiveSpace) app_active=\(NSApp.isActive) drawable=\(layer.drawableSize.width)x\(layer.drawableSize.height)\n", stderr)
+        guard layer.drawableSize.width == 800, layer.drawableSize.height == 600,
+              let drawable = layer.nextDrawable(), drawable.texture.width == 800,
+              drawable.texture.height == 600 else {
+            completion(nil, nil)
+            return false
+        }
+        presenter.renderDrawableReadback(to: drawable, completion: completion)
+        return true
+    }
+#endif
+
     /// Reader state together with the frame that is shown (nil when no frame is current). `shown` feeds the absolute
     /// position of mouse events (INPUT_TRANSPORT_V1.md 5.3 step 6).
     package func update(state: FrameReaderState, detail: String?, shown: ShownFrame?, benchmarkGeneration: UInt64? = nil) {
@@ -368,9 +433,35 @@ package final class DisplayWindow: NSObject {
         let size = ViewportLayout.drawableSize(
             logicalWidth: Double(view.bounds.width), logicalHeight: Double(view.bounds.height), scale: Double(scale))
         layer.drawableSize = CGSize(width: size.width, height: size.height)
-        guard let drawable = layer.nextDrawable() else { return }
-        presenter.render(to: drawable, background: background, mode: mode, drawFrame: drawFrame,
-                         benchmarkGeneration: benchmarkGeneration)
+        if !avoidsHiddenRendering || (window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)),
+           let drawable = layer.nextDrawable() {
+            let frame = presenter.shownSize
+            let safeMode = avoidsHiddenRendering ? DisplayPresentation.safeMode(
+                requested: mode, frameWidth: frame?.width, frameHeight: frame?.height,
+                targetWidth: Int(size.width), targetHeight: Int(size.height)) : mode
+            presenter.render(to: drawable, background: background, mode: safeMode, drawFrame: drawFrame,
+                             benchmarkGeneration: benchmarkGeneration)
+        }
+        previewRefreshers.values.forEach { $0() }
+    }
+
+    /// Draws the current accepted image to Home's independent, read-only layer. It deliberately ignores
+    /// window overlays and always aspect-fits the guest frame. The presenter retains the source texture;
+    /// this path does not read back or copy pixels.
+    package func renderPreview(
+        to layer: CAMetalLayer, logicalSize: NSSize, backingScale: CGFloat, allowsFrame: Bool = true
+    ) -> (width: Int, height: Int)? {
+        guard logicalSize.width > 0, logicalSize.height > 0, backingScale > 0 else { return nil }
+        if layer.device == nil { layer.device = presenter.device }
+        let width = max(1, Int((logicalSize.width * backingScale).rounded()))
+        let height = max(1, Int((logicalSize.height * backingScale).rounded()))
+        layer.contentsScale = backingScale
+        layer.drawableSize = CGSize(width: width, height: height)
+        guard let drawable = layer.nextDrawable() else { return presenter.shownSize }
+        let showing = allowsFrame && lastState == .showing
+        presenter.render(to: drawable, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1),
+                         mode: .fit, drawFrame: showing)
+        return showing ? presenter.shownSize : nil
     }
 }
 
@@ -428,9 +519,13 @@ extension DisplayWindow {
            size.width == info.width, size.height == info.height {
             shown = info
         }
+        let drawable = view.layerForPresentation.drawableSize
+        let inputMode = avoidsHiddenRendering ? DisplayPresentation.safeMode(
+            requested: mode, frameWidth: presenter.shownSize?.width, frameHeight: presenter.shownSize?.height,
+            targetWidth: Int(drawable.width), targetHeight: Int(drawable.height)) : mode
         return InputGeometry(
             boundsWidth: Double(view.bounds.width), boundsHeight: Double(view.bounds.height),
-            scale: Double(window.backingScaleFactor), mode: mode, shown: shown)
+            scale: Double(window.backingScaleFactor), mode: inputMode, shown: shown)
     }
 
     /// Version-2 absolute pointer geometry uses the current drawable size and the current shown frame, never a cached viewport.
@@ -444,9 +539,12 @@ extension DisplayWindow {
         guard drawable.width.isFinite, drawable.height.isFinite,
               drawable.width >= 1, drawable.height >= 1,
               drawable.width <= 32_768, drawable.height <= 32_768 else { return nil }
+        let inputMode = avoidsHiddenRendering ? DisplayPresentation.safeMode(
+            requested: mode, frameWidth: presenter.shownSize?.width, frameHeight: presenter.shownSize?.height,
+            targetWidth: Int(drawable.width), targetHeight: Int(drawable.height)) : mode
         return HostPointerMapperV2(
             boundsWidth: Double(view.bounds.width), boundsHeight: Double(view.bounds.height),
-            drawableWidth: Int(drawable.width), drawableHeight: Int(drawable.height), mode: mode, frame: frame)
+            drawableWidth: Int(drawable.width), drawableHeight: Int(drawable.height), mode: inputMode, frame: frame)
     }
 
     /// Menu "Отправить Ctrl+Alt+Del": the three usages go down in order and up in the reverse order (INPUT_TRANSPORT 6.3: the usual DOWN/UP

@@ -23,8 +23,8 @@ use od_install::limits::{
 };
 use od_install::markers::{Completion, Verdict, com1_verdict, completion, payload_image_verdict};
 use od_install::plan::{
-    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, plan_install, plan_installed,
-    plan_manual_install,
+    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, Topology, plan_install,
+    plan_installed, plan_manual_install,
 };
 use od_install::state::{Failure as StateFailure, FailureCode, InstallState, unix_now};
 use od_install::{CompletionSource, InstallMode, StartDecision, decide_start};
@@ -65,6 +65,10 @@ struct Request {
     vcpus: u32,
     nat_mac: Option<[u8; 6]>,
     data_disks: Vec<String>,
+    display_test_disk: Option<PathBuf>,
+    display_test_sha256: Option<String>,
+    display_test_pci: bool,
+    parallel: bool,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -72,6 +76,7 @@ struct Request {
     lock_fd: Option<i32>,
     input_fd: Option<i32>,
     frame_shm_fd: Option<i32>,
+    second_frame_shm_fd: Option<i32>,
     usb_storage_fd: Option<i32>,
     firmware: Option<PathBuf>,
     /// `--com1-live FILE` (a diagnostic, not passed by VMHost): the guest's COM1 streamed into a new file.
@@ -95,15 +100,19 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--lock-fd",
             "--input-fd",
             "--frame-shm-fd",
+            "--second-frame-shm-fd",
             "--usb-storage-fd",
             "--firmware",
             "--com1-live",
+            "--display-test-disk",
+            "--display-test-sha256",
         ],
         // `--parallel` is accepted and ignored: VMHost passes it for an unattended installation, but the
         // execution mode is the plan's decision (`od_install::plan::execution_mode`), not the caller's.
         &[
             "--stop-on-sigterm",
             "--stop-on-parent-exit",
+            "--display-test-pci",
             "--parallel",
             "--fast-storage",
         ],
@@ -120,6 +129,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         "--lock-fd",
         "--input-fd",
         "--frame-shm-fd",
+        "--second-frame-shm-fd",
         "--usb-storage-fd",
     ])?;
     let completion_source_com1 = match options.get("--completion-source") {
@@ -158,11 +168,53 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
                 .ok_or_else(|| Failure::usage("--firmware must be an absolute path"))
         })
         .transpose()?;
+    let display_test_disk = options
+        .get("--display-test-disk")
+        .map(|path| {
+            let path = PathBuf::from(path);
+            path.is_absolute()
+                .then_some(path)
+                .ok_or_else(|| Failure::usage("--display-test-disk must be an absolute path"))
+        })
+        .transpose()?;
+    let display_test_sha256 = options.get("--display-test-sha256").map(str::to_owned);
+    match (&display_test_disk, &display_test_sha256) {
+        (Some(_), Some(digest)) if valid_sha256(digest) => {}
+        (Some(_), Some(_)) => {
+            return Err(Failure::usage(
+                "--display-test-sha256 must be 64 hexadecimal digits",
+            ));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Failure::usage(
+                "--display-test-disk and --display-test-sha256 must be used together",
+            ));
+        }
+        (None, None) => {}
+    }
+    let display_test_pci = options.has("--display-test-pci");
+    if display_test_pci && display_test_disk.is_none() {
+        return Err(Failure::usage(
+            "--display-test-pci requires --display-test-disk and --display-test-sha256",
+        ));
+    }
+    let lock_fd = options.fd("--lock-fd")?;
+    let input_fd = options.fd("--input-fd")?;
+    let frame_shm_fd = options.fd("--frame-shm-fd")?;
+    let second_frame_shm_fd = options.fd("--second-frame-shm-fd")?;
+    let usb_storage_fd = options.fd("--usb-storage-fd")?;
+    if let Some(second_fd) = second_frame_shm_fd {
+        reject_fd_alias(second_fd, [lock_fd, input_fd, frame_shm_fd, usb_storage_fd])?;
+    }
     Ok(Request {
         layout,
         memory_mib,
         vcpus,
         data_disks,
+        display_test_disk,
+        display_test_sha256,
+        display_test_pci,
+        parallel: options.has("--parallel"),
         nat_mac: options
             .get("--nat-mac")
             .map(|value| {
@@ -174,10 +226,11 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         completion_source_given: options.has_value("--completion-source"),
         reset_restarts,
         budget,
-        lock_fd: options.fd("--lock-fd")?,
-        input_fd: options.fd("--input-fd")?,
-        frame_shm_fd: options.fd("--frame-shm-fd")?,
-        usb_storage_fd: options.fd("--usb-storage-fd")?,
+        lock_fd,
+        input_fd,
+        frame_shm_fd,
+        second_frame_shm_fd,
+        usb_storage_fd,
         firmware,
         com1_live: options
             .get("--com1-live")
@@ -192,6 +245,36 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         stop_on_parent_exit,
         fast_storage: options.has("--fast-storage"),
     })
+}
+
+/// Reject descriptors that identify the same non-anonymous file. Some macOS
+/// shm implementations report (st_dev, st_ino) as (0, 0), which carries no
+/// identity information and must not make unrelated shared memories collide.
+fn reject_fd_alias(second_fd: i32, other_fds: [Option<i32>; 4]) -> Result<(), Failure> {
+    let second = fd_identity(second_fd)?;
+    if second != (0, 0) {
+        for fd in other_fds.into_iter().flatten() {
+            if fd_identity(fd)? == second {
+                return Err(Failure::usage(format!(
+                    "--second-frame-shm-fd {second_fd} aliases descriptor {fd}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fd_identity(fd: i32) -> Result<(u64, u64), Failure> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes one stat structure for the open descriptor checked above.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(Failure::usage(format!(
+            "descriptor {fd} could not be inspected"
+        )));
+    }
+    // SAFETY: fstat returned success and initialized the structure.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 fn execute(args: &[String]) -> Result<ExitCode, Failure> {
@@ -320,6 +403,40 @@ fn route_from(state: Option<InstallState>, look: &TargetLook) -> Result<Route, F
 
 /// The options that the route does not allow (code 3), before anything is changed.
 fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
+    if request.display_test_pci && request.parallel {
+        return Err(Failure::usage(
+            "--display-test-pci requires interleaved execution; --parallel is not allowed",
+        ));
+    }
+    if request.second_frame_shm_fd.is_some()
+        && (!request.display_test_pci
+            || request.input_fd.is_none()
+            || request.frame_shm_fd.is_none())
+    {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd requires --display-test-pci, --input-fd and --frame-shm-fd",
+        ));
+    }
+    if request.second_frame_shm_fd.is_some() && request.parallel {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd requires interleaved execution; --parallel is not allowed",
+        ));
+    }
+    if request.display_test_disk.is_some() && !matches!(route, Route::Installed { .. }) {
+        return Err(Failure::usage(
+            "display test disk is only available for an installed system",
+        ));
+    }
+    if request.second_frame_shm_fd.is_some() && !matches!(route, Route::Installed { .. }) {
+        return Err(Failure::usage(
+            "--second-frame-shm-fd is only available for an installed system",
+        ));
+    }
+    if matches!(route, Route::Installed { .. })
+        && let Some(path) = request.display_test_disk.as_deref()
+    {
+        validate_display_test_disk_location(path, &request.layout)?;
+    }
     match route {
         Route::Install { state, .. } if state.mode == InstallMode::Manual => {
             if request.input_fd.is_none() {
@@ -359,10 +476,55 @@ fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
                     "--fast-storage is only for the installation modes",
                 ));
             }
+            if request.display_test_disk.is_some()
+                && (request.usb_storage_fd.is_some() || !request.data_disks.is_empty())
+            {
+                return Err(Failure::usage(
+                    "display test disk cannot be combined with USB or data disks",
+                ));
+            }
         }
     }
     if request.frame_shm_fd.is_some() && request.input_fd.is_none() {
         return Err(Failure::usage("--frame-shm-fd needs --input-fd"));
+    }
+    Ok(())
+}
+
+/// The installed route may remove `install/` and rotate `logs/` before the child opens its
+/// input. Require a real regular file outside both mutable bundle directories before either step.
+fn validate_display_test_disk_location(
+    path: &std::path::Path,
+    layout: &BundleLayout,
+) -> Result<(), Failure> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| Failure::io("the display test disk", &error))?;
+    if !metadata.file_type().is_file() {
+        return Err(Failure::usage(
+            "--display-test-disk must name a direct regular file",
+        ));
+    }
+    let source =
+        fs::canonicalize(path).map_err(|error| Failure::io("the display test disk", &error))?;
+    for (what, directory) in [
+        ("install/", layout.install_dir()),
+        ("logs/", layout.logs_dir()),
+    ] {
+        match fs::canonicalize(directory) {
+            Ok(directory) if source.starts_with(&directory) => {
+                return Err(Failure::usage(format!(
+                    "--display-test-disk must be outside the bundle's {what} directory",
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Failure::io(
+                    "the display test disk bundle directory",
+                    &error,
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -391,7 +553,20 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.nat_mac = request.nat_mac;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
+    options.second_frame_shm_fd = request.second_frame_shm_fd;
     options.usb_storage_fd = request.usb_storage_fd;
+    if request.display_test_pci {
+        let (disk, sha256) = request
+            .display_test_disk
+            .clone()
+            .zip(request.display_test_sha256.clone())
+            .ok_or_else(|| {
+                Failure::usage(
+                    "--display-test-pci requires --display-test-disk and --display-test-sha256",
+                )
+            })?;
+        options.display_test_pci = Some((disk, sha256));
+    }
     let fast_storage = request.fast_storage;
     if fast_storage {
         validate_private_install_media(layout)?;
@@ -467,6 +642,11 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
                 drop(checked);
             }
             let mut paths = layout.product_boot_paths();
+            if request.display_test_pci && paths.payload.is_some() {
+                return Err(Failure::usage(
+                    "--display-test-pci requires the installed system route without a legacy payload",
+                ));
+            }
             paths.data_disks = request
                 .data_disks
                 .iter()
@@ -476,6 +656,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         }
     }
     .map_err(plan_failure)?;
+    let installed_target_only = plan.topology == Topology::InstalledTargetOnly;
     let argv = &mut plan.argv;
     if matches!(route, Route::Installed { .. })
         && !argv.iter().any(|argument| argument == "--reset-restarts")
@@ -492,6 +673,11 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         "--stop-on-sigterm".to_owned(),
         "--stop-on-parent-exit".to_owned(),
     ]);
+    let installed = matches!(route, Route::Installed { .. });
+    append_display_test_args(argv, request, installed);
+    if installed_target_only && !request.display_test_pci {
+        argv.push("--display-pci".to_owned());
+    }
     if let Some(live) = &request.com1_live {
         argv.extend([
             "--com1-live".to_owned(),
@@ -499,6 +685,25 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         ]);
     }
     Ok(Launch { argv: plan.argv })
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn append_display_test_args(argv: &mut Vec<String>, request: &Request, installed: bool) {
+    if installed && !request.display_test_pci {
+        if let (Some(path), Some(sha256)) =
+            (&request.display_test_disk, &request.display_test_sha256)
+        {
+            argv.extend([
+                "--display-test-disk".to_owned(),
+                path.to_string_lossy().into_owned(),
+                "--display-test-sha256".to_owned(),
+                sha256.clone(),
+            ]);
+        }
+    }
 }
 
 /// The RW install medium is safe only while it is a direct file in a private, owned install dir.
@@ -1014,6 +1219,7 @@ fn completion_of(request: &Request, layout: &BundleLayout, state: &InstallState)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::process::ExitStatusExt;
 
@@ -1156,6 +1362,388 @@ mod tests {
     }
 
     #[test]
+    fn display_test_disk_location_is_checked_before_install_or_logs_cleanup() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let request_for = |path: &std::path::Path| {
+            parse(&[
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--display-test-disk".into(),
+                path.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+            ])
+            .unwrap()
+        };
+        let installed = Route::Installed {
+            clean_install: true,
+        };
+
+        let outside = scratch.0.join("display.raw");
+        fs::write(&outside, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&outside), &installed).is_ok());
+
+        let install_source = layout.install_dir().join("display.raw");
+        fs::write(&install_source, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&install_source), &installed).is_err());
+
+        let actual_logs = scratch.0.join("actual-logs");
+        fs::create_dir(&actual_logs).unwrap();
+        let aliased_logs = layout.logs_dir();
+        std::os::unix::fs::symlink(&actual_logs, &aliased_logs).unwrap();
+        let logs_source = aliased_logs.join("display.raw");
+        fs::write(&logs_source, vec![0; 512]).unwrap();
+        assert!(check_arguments(&request_for(&logs_source), &installed).is_err());
+
+        let symlink_source = scratch.0.join("display-link.raw");
+        std::os::unix::fs::symlink(&outside, &symlink_source).unwrap();
+        assert!(check_arguments(&request_for(&symlink_source), &installed).is_err());
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_test_pci_uses_the_real_installed_launch_for_two_and_four_vcpus() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let firmware = scratch.0.join("firmware.rom");
+        fs::write(&firmware, b"fixture firmware").unwrap();
+        fs::create_dir_all(layout.nvram().parent().unwrap()).unwrap();
+        fs::write(layout.nvram(), b"nvram fixture").unwrap();
+        fs::create_dir_all(layout.tpm_state().parent().unwrap()).unwrap();
+        fs::write(layout.tpm_state(), b"tpm fixture").unwrap();
+        fs::create_dir_all(layout.system_disk().parent().unwrap()).unwrap();
+        let target = fs::File::create(layout.system_disk()).unwrap();
+        target.set_len(64 * od_install::limits::GIB).unwrap();
+        let disk = scratch.0.join("oddisplay.raw");
+        fs::write(&disk, b"display fixture").unwrap();
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let input = fs::File::open("/dev/null").unwrap();
+        let frame = fs::File::open("/dev/null").unwrap();
+        let second_frame_path = scratch.0.join("second-frame.shm");
+        fs::write(&second_frame_path, b"independent frame memory").unwrap();
+        let second_frame = fs::File::open(&second_frame_path).unwrap();
+        for vcpus in [2, 4] {
+            let request = parse(&[
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--firmware".into(),
+                firmware.to_string_lossy().into_owned(),
+                "--vcpus".into(),
+                vcpus.to_string(),
+                "--input-fd".into(),
+                input.as_raw_fd().to_string(),
+                "--frame-shm-fd".into(),
+                frame.as_raw_fd().to_string(),
+                "--second-frame-shm-fd".into(),
+                second_frame.as_raw_fd().to_string(),
+                "--display-test-disk".into(),
+                disk.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+                "--display-test-pci".into(),
+            ])
+            .unwrap();
+            let route = Route::Installed {
+                clean_install: true,
+            };
+            check_arguments(&request, &route).unwrap();
+            let signed_launch = launch(&request, &route).unwrap();
+            let argv = &signed_launch.argv;
+            assert!(argv.iter().any(|arg| arg == "--display-test-pci"));
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--display-test-disk", disk.to_str().unwrap()])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--display-test-sha256", digest])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--vcpus" && pair[1] == vcpus.to_string())
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--reset-restarts", "unlimited"])
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--idle-pacing", "realtime"])
+            );
+            assert!(argv.iter().any(|arg| arg == "--xhci"));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--input-fd" && pair[1] == input.as_raw_fd().to_string()
+            }));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--frame-shm-fd" && pair[1] == frame.as_raw_fd().to_string()
+            }));
+            assert!(argv.windows(2).any(|pair| {
+                pair[0] == "--second-frame-shm-fd"
+                    && pair[1] == second_frame.as_raw_fd().to_string()
+            }));
+            assert!(argv.iter().any(|arg| arg == "--stop-on-sigterm"));
+            assert!(argv.iter().any(|arg| arg == "--stop-on-parent-exit"));
+            assert!(!argv.iter().any(|arg| arg == "--turbo-compat32"));
+            assert!(argv.iter().any(|arg| arg == "--no-turbo"));
+            assert!(!argv.iter().any(|arg| arg == "--parallel"));
+            assert!(crate::firmware_boot::display_test_disk_args_valid(
+                &argv[2..]
+            ));
+            assert_eq!(
+                argv.windows(2)
+                    .filter(|pair| pair[0] == "--disk-write-cache")
+                    .count(),
+                1
+            );
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair
+                        == ["--disk-write-cache", layout.system_disk().to_str().unwrap()])
+            );
+            assert!(!argv.iter().any(|arg| arg == "--data-disk"));
+        }
+
+        let request = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--firmware".into(),
+            firmware.to_string_lossy().into_owned(),
+            "--input-fd".into(),
+            input.as_raw_fd().to_string(),
+            "--frame-shm-fd".into(),
+            frame.as_raw_fd().to_string(),
+            "--display-test-disk".into(),
+            disk.to_string_lossy().into_owned(),
+            "--display-test-sha256".into(),
+            digest.into(),
+        ])
+        .unwrap();
+        let route = Route::Installed {
+            clean_install: true,
+        };
+        check_arguments(&request, &route).unwrap();
+        let signed_launch = launch(&request, &route).unwrap();
+        assert!(signed_launch.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(signed_launch.argv.iter().any(|arg| arg == "--display-pci"));
+        assert!(
+            !signed_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-test-pci")
+        );
+        assert!(
+            signed_launch
+                .argv
+                .windows(2)
+                .any(|pair| { pair == ["--display-test-disk", disk.to_str().unwrap()] })
+        );
+
+        let ordinary = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--firmware".into(),
+            firmware.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let ordinary_launch = launch(&ordinary, &route).unwrap();
+        assert!(
+            ordinary_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-pci")
+        );
+        assert!(ordinary_launch.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(ordinary_launch.argv.iter().any(|arg| arg == "--xhci"));
+        assert!(
+            !ordinary_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-test-pci")
+        );
+    }
+
+    #[test]
+    fn display_test_pci_rejects_invalid_combinations_before_mutation() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let disk = scratch.0.join("oddisplay.raw");
+        fs::write(&disk, b"display fixture").unwrap();
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let args = || {
+            vec![
+                "--bundle".into(),
+                layout.root().to_string_lossy().into_owned(),
+                "--display-test-disk".into(),
+                disk.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+                "--display-test-pci".into(),
+            ]
+        };
+        let installed = Route::Installed {
+            clean_install: true,
+        };
+        let request = parse(&args()).unwrap();
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false,
+                }
+            )
+            .is_err()
+        );
+
+        let usb = fs::File::open("/dev/null").unwrap();
+        for extra in [
+            vec!["--parallel".into()],
+            vec!["--fast-storage".into()],
+            vec!["--data-disk".into(), "data-test.raw".into()],
+            vec!["--usb-storage-fd".into(), usb.as_raw_fd().to_string()],
+        ] {
+            let request = parse(&[args(), extra].concat()).unwrap();
+            assert!(check_arguments(&request, &installed).is_err());
+        }
+
+        let missing_pair = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--display-test-pci".into(),
+        ]);
+        assert!(missing_pair.is_err());
+    }
+
+    #[test]
+    fn second_frame_fd_rejects_missing_channels_duplicate_bad_and_aliased_descriptors() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let base = vec![
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+        ];
+        let parse_second = |second: i32| {
+            parse(
+                &[
+                    base.clone(),
+                    vec!["--second-frame-shm-fd".into(), second.to_string()],
+                ]
+                .concat(),
+            )
+        };
+        assert!(parse_second(2).is_err());
+        assert!(parse_second(i32::MAX).is_err());
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--second-frame-shm-fd".into(),
+                        "3".into(),
+                        "--second-frame-shm-fd".into(),
+                        "4".into(),
+                    ],
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+
+        let frame_path = scratch.0.join("same-frame.shm");
+        fs::write(&frame_path, b"frame").unwrap();
+        let frame = fs::File::open(&frame_path).unwrap();
+        let alias = fs::File::open(&frame_path).unwrap();
+        let alias_request = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                    "--second-frame-shm-fd".into(),
+                    alias.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        assert!(alias_request.is_err());
+        let numeric_collision = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                    "--second-frame-shm-fd".into(),
+                    frame.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        assert!(numeric_collision.is_err());
+
+        let incomplete_frame_path = scratch.0.join("incomplete-second-frame.shm");
+        fs::write(&incomplete_frame_path, b"second frame").unwrap();
+        let incomplete_frame = fs::File::open(incomplete_frame_path).unwrap();
+        let incomplete = parse(
+            &[
+                base.clone(),
+                vec![
+                    "--display-test-pci".into(),
+                    "--display-test-disk".into(),
+                    scratch.0.join("display.raw").to_string_lossy().into_owned(),
+                    "--display-test-sha256".into(),
+                    "a".repeat(64),
+                    "--second-frame-shm-fd".into(),
+                    incomplete_frame.as_raw_fd().to_string(),
+                ],
+            ]
+            .concat(),
+        );
+        let incomplete = incomplete.unwrap();
+        assert!(
+            check_arguments(
+                &incomplete,
+                &Route::Installed {
+                    clean_install: true,
+                }
+            )
+            .is_err()
+        );
+
+        let input = fs::File::open("/dev/null").unwrap();
+        let frame = fs::File::open("/dev/null").unwrap();
+        let second_path = scratch.0.join("second-frame.shm");
+        fs::write(&second_path, b"second frame").unwrap();
+        let second = fs::File::open(second_path).unwrap();
+        let mut install_args = base;
+        install_args.extend([
+            "--display-test-pci".into(),
+            "--display-test-disk".into(),
+            scratch.0.join("display.raw").to_string_lossy().into_owned(),
+            "--display-test-sha256".into(),
+            "a".repeat(64),
+            "--input-fd".into(),
+            input.as_raw_fd().to_string(),
+            "--frame-shm-fd".into(),
+            frame.as_raw_fd().to_string(),
+            "--second-frame-shm-fd".into(),
+            second.as_raw_fd().to_string(),
+        ]);
+        let request = parse(&install_args).unwrap();
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false,
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn fast_storage_is_an_explicit_flag() {
         let scratch = Scratch::new();
         let _layout = private_bundle(&scratch);
@@ -1168,6 +1756,115 @@ mod tests {
         assert!(!request.fast_storage, "the default stays read-only");
         let request = parse(&["--bundle".into(), bundle, "--fast-storage".into()]).unwrap();
         assert!(request.fast_storage);
+    }
+
+    #[test]
+    fn display_test_disk_flags_are_paired_and_forwarded_only_for_installed_runs() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let bundle = layout.root().to_string_lossy().into_owned();
+        let image = scratch.0.join("display.raw");
+        let digest = "d550d3b77849d56aa0f15ce5ca4bdd6faa2aed3d1e25f3474f61f9642a3b0c7c";
+        let base = vec!["--bundle".into(), bundle.clone()];
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        image.to_string_lossy().into_owned()
+                    ]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec!["--display-test-sha256".into(), digest.into()]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        "relative.raw".into(),
+                        "--display-test-sha256".into(),
+                        digest.into()
+                    ]
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    base.clone(),
+                    vec![
+                        "--display-test-disk".into(),
+                        image.to_string_lossy().into_owned(),
+                        "--display-test-sha256".into(),
+                        "z".repeat(64),
+                    ],
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+
+        let args = [
+            base,
+            vec![
+                "--display-test-disk".into(),
+                image.to_string_lossy().into_owned(),
+                "--display-test-sha256".into(),
+                digest.into(),
+            ],
+        ]
+        .concat();
+        let request = parse(&args).unwrap();
+        let mut installed_argv = Vec::new();
+        append_display_test_args(&mut installed_argv, &request, true);
+        assert_eq!(
+            installed_argv,
+            [
+                "--display-test-disk",
+                image.to_string_lossy().as_ref(),
+                "--display-test-sha256",
+                digest,
+            ]
+        );
+        let mut install_argv = Vec::new();
+        append_display_test_args(&mut install_argv, &request, false);
+        assert!(install_argv.is_empty());
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: unattended_state(),
+                    resume: false
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            check_arguments(
+                &request,
+                &Route::Install {
+                    state: manual_state(),
+                    resume: false
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

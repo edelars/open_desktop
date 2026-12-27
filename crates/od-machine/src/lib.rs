@@ -22,11 +22,15 @@ mod fetch_cache_report;
 mod fetch_cache_sweep;
 mod fetch_translation_cache;
 mod firmware_board;
+#[cfg(any(test, feature = "graphics-lab"))]
+pub mod graphics_lab;
 
-#[cfg(feature = "s8-20-nvme-fixture")]
-pub use firmware_board::load_firmware_image_multi_candidate;
 #[cfg(feature = "test-support")]
 pub use firmware_board::set_stop_poll_observer_for_test;
+#[cfg(feature = "s8-20-nvme-fixture")]
+pub use firmware_board::{
+    load_firmware_image_display_pci_candidate, load_firmware_image_multi_candidate,
+};
 #[cfg(test)]
 mod host_order_litmus;
 mod host_parallel;

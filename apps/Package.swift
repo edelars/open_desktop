@@ -10,8 +10,16 @@ import Foundation
 // The directory of this manifest is `apps/`; the Cargo `target/` directory is in its parent.
 let repositoryRoot = Context.packageDirectory + "/.."
 let fixtureLibrary = ProcessInfo.processInfo.environment["OD_S11_27_FIXTURE_LIBRARY"]
-let hostLibrary = { (profile: String) in fixtureLibrary ?? (repositoryRoot + "/target/" + profile + "/libod_host.a") }
+let graphicsLabLibrary = ProcessInfo.processInfo.environment["OD_GRAPHICS_LAB_LIBRARY"]
+precondition(fixtureLibrary == nil || graphicsLabLibrary == nil, "select one VMHost fixture library")
+if let graphicsLabLibrary {
+    precondition(FileManager.default.fileExists(atPath: graphicsLabLibrary), "OD_GRAPHICS_LAB_LIBRARY must name an existing static library")
+}
+let selectedHostLibrary = graphicsLabLibrary ?? fixtureLibrary
+let hostLibrary = { (profile: String) in selectedHostLibrary ?? (repositoryRoot + "/target/" + profile + "/libod_host.a") }
 let fixtureSwiftSettings: [SwiftSetting] = fixtureLibrary == nil ? [] : [.define("S11_27_STOP_FIXTURE")]
+let graphicsLabSwiftSettings: [SwiftSetting] = graphicsLabLibrary == nil ? [] : [.define("OD_GRAPHICS_LAB")]
+let graphicsLabLinkerSettings: [LinkerSetting] = graphicsLabLibrary == nil ? [] : [.linkedFramework("Metal")]
 
 let package = Package(
     name: "OpenDesktop",
@@ -53,7 +61,7 @@ let package = Package(
                 "Sources/display_viewer_main.swift", "Sources/launcher.swift", "Resources/Info.plist", "Resources/OpenDesktop.icns",
             ],
             sources: ["Sources/Localization/AppLocalization.swift"],
-            resources: [.process("Resources/en.lproj"), .process("Resources/es.lproj"), .process("Resources/ru.lproj")]
+            resources: [.process("Resources/en.lproj"), .process("Resources/es.lproj"), .process("Resources/ru.lproj"), .copy("Resources/assets")]
         ),
         .target(name: "ODShared", dependencies: ["ODAtomics", "ODUtf8proc"], path: "macos/Sources/Shared"),
         // The only target that links the Rust engine.
@@ -63,9 +71,9 @@ let package = Package(
             path: "vmhost/Sources",
             exclude: ["ODHostABI", ".gitkeep"],
             sources: [
-                "ToolsCatalog.swift", "ToolsBundleVerifier.swift", "PreparedToolsMediaOwner.swift", "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LifecycleWindows.swift", "LinuxDirectRunner.swift", "InputEventEncoderV1.swift", "ExecutorChannels.swift", "HelperProcess.swift", "WindowsMachineRunner.swift", "ProfileRouter.swift", "AgentProtocol.swift", "AgentService.swift", "FileDropSource.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "ControlV3Stream.swift", "ControlV3Host.swift", "VMHostMain.swift",
+                "ToolsCatalog.swift", "ToolsBundleVerifier.swift", "PreparedToolsMediaOwner.swift", "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LifecycleWindows.swift", "LinuxDirectRunner.swift", "InputEventEncoderV1.swift", "ExecutorChannels.swift", "HelperProcess.swift", "WindowsMachineRunner.swift", "ProfileRouter.swift", "AgentProtocol.swift", "AgentService.swift", "FileDropSource.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "ControlV3Stream.swift", "ControlV3Host.swift", "VMHostMain.swift", "GraphicsLabCLI.swift",
             ],
-            swiftSettings: fixtureSwiftSettings,
+            swiftSettings: fixtureSwiftSettings + graphicsLabSwiftSettings,
             linkerSettings: [
                 .unsafeFlags([hostLibrary("debug")], .when(configuration: .debug)),
                 .unsafeFlags([hostLibrary("release")], .when(configuration: .release)),
@@ -74,7 +82,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"), .linkedFramework("CoreServices"), .linkedFramework("Foundation"),
                 // libod_host.a (audio_output, S11-41) uses AudioToolbox; a staticlib does not pass its frameworks on (ISSUE-651).
                 .linkedFramework("AudioToolbox"),
-            ]
+            ] + graphicsLabLinkerSettings
         ),
         // The command line tool (S11-13, ADR-0006 (в), (г)). Control v2 client, catalog and error catalog of `ODShared`; no AppKit, no engine,
         // no libod_host.a (it starts `od-vmhost` from its own directory or from `--vmhost`).
@@ -98,6 +106,7 @@ let package = Package(
             path: "macos/Sources",
             exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
             sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift"],
+            swiftSettings: graphicsLabSwiftSettings,
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
         // Smoke programs of stage 10 (windows with Metal; spawn of VMHost). They link no Rust code.
@@ -107,6 +116,7 @@ let package = Package(
             path: "macos/Sources",
             exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift", ".gitkeep"],
             sources: ["display_viewer_main.swift"],
+            swiftSettings: graphicsLabSwiftSettings,
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
         .executableTarget(
@@ -123,7 +133,8 @@ let package = Package(
         .testTarget(
             name: "OpenDesktopMacTests",
             dependencies: ["ODShared", "ODDisplay", "ODLocalization", "open-desktop-display-viewer", "OpenDesktop"],
-            path: "macos/Tests"
+            path: "macos/Tests",
+            swiftSettings: graphicsLabSwiftSettings
         ),
         .testTarget(
             name: "OpenDesktopVMHostTests",

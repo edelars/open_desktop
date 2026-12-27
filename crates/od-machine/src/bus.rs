@@ -12,7 +12,131 @@ use od_isa::{
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+
+/// Live PCI display BAR decode shared by the PCI function and guest memory.
+///
+/// Each published region is `(region_slot, guest_range)`: BAR0 registers and BAR1 framebuffer.
+/// A single lock protects the whole snapshot so readers never combine BARs from different PCI
+/// writes. This shared route is single-screen; the existing two-screen lab uses its static map.
+pub(crate) struct SharedDisplayDecode {
+    regions: RwLock<[Option<(usize, GuestPhysicalRange)>; 3]>,
+    slots: [Option<usize>; 3],
+    blocked: Vec<GuestPhysicalRange>,
+}
+
+impl SharedDisplayDecode {
+    fn new(slots: [Option<usize>; 3], blocked: Vec<GuestPhysicalRange>) -> Self {
+        Self {
+            regions: RwLock::new([None; 3]),
+            slots,
+            blocked,
+        }
+    }
+
+    pub(crate) fn regions(&self) -> [Option<(usize, GuestPhysicalRange)>; 3] {
+        *self
+            .regions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn read_regions(
+        &self,
+    ) -> RwLockReadGuard<'_, [Option<(usize, GuestPhysicalRange)>; 3]> {
+        self.regions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn publish(&self, regions: [Option<(usize, GuestPhysicalRange)>; 3]) {
+        *self
+            .regions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = regions;
+    }
+
+    /// Publish one complete PCI BAR transaction. The static map is checked at construction and
+    /// remains authoritative for every unrelated range; conflicts fail closed as disabled BARs.
+    /// BAR1 has a 64 MiB aperture with 36 MiB backing.
+    pub(crate) fn publish_bars(&self, bar0: u32, bar1: u32, memory_enabled: bool) -> bool {
+        const REGISTERS_BYTES: u64 = 0x1000;
+        const FRAMEBUFFER_APERTURE_BYTES: u64 = 0x0400_0000;
+        const FRAMEBUFFER_BACKING_BYTES: u64 = crate::display_device::DISPLAY_FRAMEBUFFER_BYTES;
+        let registers = GuestPhysicalRange::new(
+            GuestPhysicalAddress::new(u64::from(bar0 & 0xFFFF_F000)),
+            REGISTERS_BYTES,
+        );
+        let framebuffer = GuestPhysicalRange::new(
+            GuestPhysicalAddress::new(u64::from(bar1 & 0xFC00_0000)),
+            FRAMEBUFFER_BACKING_BYTES,
+        );
+        let framebuffer_aperture = GuestPhysicalRange::new(
+            GuestPhysicalAddress::new(u64::from(bar1 & 0xFC00_0000)),
+            FRAMEBUFFER_APERTURE_BYTES,
+        );
+        let (Ok(registers), Ok(framebuffer), Ok(framebuffer_aperture)) =
+            (registers, framebuffer, framebuffer_aperture)
+        else {
+            self.publish([None; 3]);
+            return false;
+        };
+        let conflict = self
+            .blocked
+            .iter()
+            .any(|other| overlaps(registers, *other) || overlaps(framebuffer_aperture, *other))
+            || overlaps(registers, framebuffer_aperture);
+        let enabled = memory_enabled && !conflict;
+        let regions = if enabled {
+            [
+                self.slots[0].map(|slot| (slot, registers)),
+                self.slots[1].map(|slot| (slot, framebuffer)),
+                None,
+            ]
+        } else {
+            [None; 3]
+        };
+        self.publish(regions);
+        enabled
+    }
+}
+
+/// Narrow, temporary view used only by the exclusive S10B graphics-lab MMIO write.
+/// Its constructor is private to this module; devices can request a validated owned input copy
+/// but cannot inspect or alias machine RAM.
+#[cfg(any(test, feature = "graphics-lab"))]
+pub struct InputRamSnapshot<'a> {
+    memory: &'a PhysicalMemory,
+}
+
+#[cfg(any(test, feature = "graphics-lab"))]
+impl InputRamSnapshot<'_> {
+    pub fn snapshot(
+        &self,
+        opcode: u32,
+        gpa: u64,
+        bytes: u32,
+    ) -> Result<Vec<u8>, crate::graphics_lab::GraphicsStatus> {
+        crate::graphics_lab::snapshot_input_from_memory(self.memory, opcode, gpa, bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_with_test_no_memory(
+        &self,
+        opcode: u32,
+        gpa: u64,
+        bytes: u32,
+        fail_next_allocation: &mut bool,
+    ) -> Result<Vec<u8>, crate::graphics_lab::GraphicsStatus> {
+        crate::graphics_lab::snapshot_input_from_memory_with_test_failure(
+            self.memory,
+            opcode,
+            gpa,
+            bytes,
+            fail_next_allocation,
+        )
+    }
+}
 
 fn overlaps(first: GuestPhysicalRange, second: GuestPhysicalRange) -> bool {
     u128::from(first.start().get()) < second.end_exclusive()
@@ -146,6 +270,18 @@ pub trait BusDevice: Send {
     /// effect is committed. Implementations validate the complete operation
     /// before applying its synchronous effect.
     fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError>;
+
+    /// Exclusive physical-write path for the graphics lab's synchronous guest-RAM snapshot.
+    /// Other devices keep the ordinary write behavior by default.
+    #[cfg(any(test, feature = "graphics-lab"))]
+    fn write_with_input_snapshot(
+        &mut self,
+        access: DeviceAccess,
+        value: u64,
+        _snapshot: &InputRamSnapshot<'_>,
+    ) -> Result<(), DeviceError> {
+        self.write(access, value)
+    }
 
     /// Sample the currently executing instruction's board time on demand.
     /// Devices with no time-dependent I/O use their ordinary access method.
@@ -343,6 +479,8 @@ pub struct MachineBus {
     /// Whether the current display BAR0 is guest-decodable (legacy maps start enabled).
     display_bar_decode_enabled: bool,
     display_mapping_epoch: u64,
+    /// Shared, live PCI display decode for the parallel Windows single-screen profile.
+    shared_display_decode: Option<Arc<SharedDisplayDecode>>,
     /// Selected once by the board to restrict set-step MMIO to its opt-in devices.
     set_step_windows: Vec<crate::page_walk::MmioWindow>,
     /// S7-31c: the windows the set loop serves when the board runs the firmware ROM in it:
@@ -941,6 +1079,9 @@ pub(crate) struct MachineBusSetStepIo<'a> {
     mmio: &'a [MmioBinding],
     mmio_lens: &'a [u64],
     windows: &'a [crate::page_walk::MmioWindow],
+    dynamic_display_decode: Option<&'a SharedDisplayDecode>,
+    dynamic_display_device: Option<usize>,
+    static_display_bar0: Option<GuestPhysicalAddress>,
     /// Index of the vCPU whose set loop this is (S6-16a): its MMIO accesses reach the
     /// per-processor devices (the Local APIC window) as that vCPU's. Every other device ignores it.
     vcpu: usize,
@@ -1369,12 +1510,24 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
             _ => return Err(Backend(format!("unsupported MMIO width {width}"))),
         };
         let len = u64::from(width.bytes());
-        let served = self.windows.iter().any(|&(base, size)| {
-            address.get() >= base
+        let dynamic_display = self
+            .dynamic_display_decode
+            .and_then(|decode| decode.regions()[0].map(|(slot, range)| (decode, slot, range)))
+            .filter(|(_, _, range)| {
+                address >= range.start()
+                    && u128::from(address.get()) + u128::from(len) <= range.end_exclusive()
+            });
+        let static_served = self.windows.iter().any(|&(base, size)| {
+            let is_static_display_alias = self.dynamic_display_decode.is_some()
+                && self
+                    .static_display_bar0
+                    .is_some_and(|display| display.get() == base);
+            !is_static_display_alias
+                && address.get() >= base
                 && u128::from(address.get()) + u128::from(len)
                     <= u128::from(base) + u128::from(size)
         });
-        if !served {
+        if dynamic_display.is_none() && !static_served {
             return Err(Backend(format!(
                 "MMIO address {address:?} is outside the windows the set loop serves"
             )));
@@ -1422,29 +1575,46 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                 _ => {}
             }
         }
-        let (binding, _) = self
-            .mmio
-            .iter()
-            .zip(self.mmio_lens)
-            .find(|(binding, region_len)| {
-                binding.region_start <= address
-                    && u128::from(address.get()) + u128::from(len)
-                        <= u128::from(binding.region_start.get()) + u128::from(**region_len)
-            })
-            .ok_or_else(|| {
-                Backend("MMIO range is not wholly inside one device region".to_owned())
-            })?;
+        let (device_index, binding_start) = if let Some((_, _, range)) = dynamic_display {
+            (
+                self.dynamic_display_device.ok_or_else(|| {
+                    Backend("dynamic display BAR has no device binding".to_owned())
+                })?,
+                range.start(),
+            )
+        } else {
+            let (binding, _) = self
+                .mmio
+                .iter()
+                .zip(self.mmio_lens)
+                .find(|(binding, region_len)| {
+                    binding.region_start <= address
+                        && u128::from(address.get()) + u128::from(len)
+                            <= u128::from(binding.region_start.get()) + u128::from(**region_len)
+                })
+                .ok_or_else(|| {
+                    Backend("MMIO range is not wholly inside one device region".to_owned())
+                })?;
+            (binding.device_index, binding.region_start)
+        };
         let access = DeviceAccess {
             space: IoSpace::Mmio,
-            offset: address.get() - binding.region_start.get(),
+            offset: address.get() - binding_start.get(),
             width,
         };
         let vcpu = self.vcpu;
-        let device_index = binding.device_index;
         match operation {
             RamAccessOperation::Read { .. } => self
                 .devices
                 .with(|devices| {
+                    if dynamic_display.is_some()
+                        && self.dynamic_display_decode.is_some_and(|decode| {
+                            decode.regions()[0]
+                                != dynamic_display.map(|(_, slot, range)| (slot, range))
+                        })
+                    {
+                        return Err(DeviceError::Busy);
+                    }
                     let device = &mut devices[device_index];
                     let quiet = device.quiet_accesses();
                     if !quiet {
@@ -1460,14 +1630,7 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                 .map_err(|_| Backend("the device table is already borrowed".to_owned()))?
                 .map(|value| value & width.mask())
                 .or_else(|error| {
-                    self.absorb_mmio(
-                        error,
-                        address,
-                        binding.region_start,
-                        device_index,
-                        width,
-                        None,
-                    )
+                    self.absorb_mmio(error, address, binding_start, device_index, width, None)
                 })
                 .map_err(|error| {
                     Backend(format!("MMIO device {device_index} read failed: {error:?}"))
@@ -1479,7 +1642,7 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
             {
                 self.suppress_write_after_absorbed_read(
                     address,
-                    binding.region_start,
+                    binding_start,
                     device_index,
                     width,
                     value & width.mask(),
@@ -1488,6 +1651,14 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
             RamAccessOperation::Write { value, .. } => self
                 .devices
                 .with(|devices| {
+                    if dynamic_display.is_some()
+                        && self.dynamic_display_decode.is_some_and(|decode| {
+                            decode.regions()[0]
+                                != dynamic_display.map(|(_, slot, range)| (slot, range))
+                        })
+                    {
+                        return Err(DeviceError::Busy);
+                    }
                     let device = &mut devices[device_index];
                     let quiet = device.quiet_accesses();
                     if !quiet {
@@ -1518,7 +1689,7 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                     self.absorb_mmio(
                         error,
                         address,
-                        binding.region_start,
+                        binding_start,
                         device_index,
                         width,
                         Some(value & width.mask()),
@@ -1667,6 +1838,13 @@ impl MachineBus {
         &mut self,
         vcpu: usize,
     ) -> (&PhysicalMemory, MachineBusSetStepIo<'_>) {
+        let dynamic_display_decode = self.shared_display_decode.as_deref();
+        let dynamic_display_device = self
+            .display_bar_slots
+            .map(|slots| self.mmio[slots.mmio_binding].device_index);
+        let static_display_bar0 = self
+            .display_bar_slots
+            .map(|slots| self.mmio[slots.mmio_binding].region_start);
         let Self {
             memory,
             devices,
@@ -1700,6 +1878,9 @@ impl MachineBus {
                 windows: firmware_set_windows
                     .as_deref()
                     .unwrap_or(set_step_windows.as_slice()),
+                dynamic_display_decode,
+                dynamic_display_device,
+                static_display_bar0,
                 vcpu,
                 device_accesses,
                 local_device_accesses: &device_accesses_by_cpu
@@ -1737,6 +1918,13 @@ impl MachineBus {
                     .firmware_set_windows
                     .as_deref()
                     .unwrap_or(&self.set_step_windows),
+                dynamic_display_decode: self.shared_display_decode.as_deref(),
+                dynamic_display_device: self
+                    .display_bar_slots
+                    .map(|slots| self.mmio[slots.mmio_binding].device_index),
+                static_display_bar0: self
+                    .display_bar_slots
+                    .map(|slots| self.mmio[slots.mmio_binding].region_start),
                 vcpu,
                 device_accesses: &self.device_accesses,
                 local_device_accesses: &self.device_accesses_by_cpu
@@ -1869,10 +2057,14 @@ impl MachineBus {
             memory,
             devices,
             mmio,
+            shared_display_decode,
+            display_bar_slots,
             ..
         } = self;
         let devices = exclusive_devices(devices);
         let regions = memory.region_specs().collect::<Vec<_>>();
+        let dynamic_display_device =
+            display_bar_slots.map(|slots| mmio[slots.mmio_binding].device_index);
         crate::page_walk::access_long64_4k_with_mmio(
             memory,
             paging,
@@ -1880,7 +2072,17 @@ impl MachineBus {
             committed_write,
             None,
             |address, width, operation| {
-                dispatch_tracked_mmio(&regions, mmio, devices, vcpu, address, width, operation)
+                dispatch_tracked_mmio(
+                    &regions,
+                    mmio,
+                    shared_display_decode.as_deref(),
+                    dynamic_display_device,
+                    devices,
+                    vcpu,
+                    address,
+                    width,
+                    operation,
+                )
             },
         )
     }
@@ -1899,17 +2101,31 @@ impl MachineBus {
             memory,
             devices,
             mmio,
+            shared_display_decode,
+            display_bar_slots,
             ..
         } = self;
         let devices = exclusive_devices(devices);
         let regions = memory.region_specs().collect::<Vec<_>>();
+        let dynamic_display_device =
+            display_bar_slots.map(|slots| mmio[slots.mmio_binding].device_index);
         crate::page_walk::pae::access_pae_with_mmio(
             memory,
             paging,
             request,
             committed_write,
             |address, width, operation| {
-                dispatch_tracked_mmio(&regions, mmio, devices, vcpu, address, width, operation)
+                dispatch_tracked_mmio(
+                    &regions,
+                    mmio,
+                    shared_display_decode.as_deref(),
+                    dynamic_display_device,
+                    devices,
+                    vcpu,
+                    address,
+                    width,
+                    operation,
+                )
             },
         )
     }
@@ -1928,17 +2144,31 @@ impl MachineBus {
             memory,
             devices,
             mmio,
+            shared_display_decode,
+            display_bar_slots,
             ..
         } = self;
         let devices = exclusive_devices(devices);
         let regions = memory.region_specs().collect::<Vec<_>>();
+        let dynamic_display_device =
+            display_bar_slots.map(|slots| mmio[slots.mmio_binding].device_index);
         crate::page_walk::pg32::access_pg32_with_mmio(
             memory,
             paging,
             request,
             committed_write,
             |address, width, operation| {
-                dispatch_tracked_mmio(&regions, mmio, devices, vcpu, address, width, operation)
+                dispatch_tracked_mmio(
+                    &regions,
+                    mmio,
+                    shared_display_decode.as_deref(),
+                    dynamic_display_device,
+                    devices,
+                    vcpu,
+                    address,
+                    width,
+                    operation,
+                )
             },
         )
     }
@@ -2152,25 +2382,32 @@ impl MachineBus {
         self.memory.load_bytes(address, output)
     }
 
-    /// Copies frame bytes out of the `Framebuffer` region at `base`. Used only
-    /// by the display handle between guest quanta.
-    pub(crate) fn read_framebuffer_bytes(
+    /// Copies frame bytes from the stable backing slot for one screen.
+    pub(crate) fn read_display_framebuffer_slot(
         &self,
-        base: GuestPhysicalAddress,
+        screen: u32,
         output: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
-        let slots = self
-            .display_bar_slots
-            .ok_or(MemoryAccessError::Unmapped(base))?;
-        if base.get() == crate::display_device::DISPLAY_SECOND_FRAMEBUFFER_BASE {
-            let slot = slots
-                .secondary_framebuffer_region
-                .ok_or(MemoryAccessError::Unmapped(base))?;
-            self.memory.read_framebuffer_slot(slot, output)
-        } else {
-            self.memory
-                .read_framebuffer_slot(slots.framebuffer_region, output)
-        }
+        let missing_base = match screen {
+            0 => crate::display_device::DISPLAY_FRAMEBUFFER_BASE,
+            1 => crate::display_device::DISPLAY_SECOND_FRAMEBUFFER_BASE,
+            _ => 0,
+        };
+        let slots = self.display_bar_slots.ok_or(MemoryAccessError::Unmapped(
+            GuestPhysicalAddress::new(missing_base),
+        ))?;
+        let slot = match screen {
+            0 => slots.framebuffer_region,
+            1 => slots.secondary_framebuffer_region.ok_or_else(|| {
+                MemoryAccessError::Unmapped(GuestPhysicalAddress::new(missing_base))
+            })?,
+            _ => {
+                return Err(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(
+                    missing_base,
+                )));
+            }
+        };
+        self.memory.read_framebuffer_slot(slot, output)
     }
 
     /// Consume the dirty mark for framebuffer `screen` (0 or 1). Guest framebuffer stores set it
@@ -2186,6 +2423,31 @@ impl MachineBus {
         self.memory.take_framebuffer_dirty_slot(slot)
     }
 
+    /// Create and attach the shared single-screen PCI decode, capturing static blockers once.
+    pub(crate) fn attach_display_decode(&mut self) -> Option<Arc<SharedDisplayDecode>> {
+        let slots = self.display_bar_slots?;
+        let mut blocked = Vec::new();
+        for (slot, region) in self.memory.region_specs_with_slots() {
+            if slot != slots.framebuffer_region
+                && slot != slots.registers_region
+                && Some(slot) != slots.secondary_framebuffer_region
+            {
+                blocked.push(region.range);
+            }
+        }
+        let decode = Arc::new(SharedDisplayDecode::new(
+            [
+                Some(slots.registers_region),
+                Some(slots.framebuffer_region),
+                None,
+            ],
+            blocked,
+        ));
+        self.memory.attach_display_decode(Arc::clone(&decode));
+        self.shared_display_decode = Some(Arc::clone(&decode));
+        Some(decode)
+    }
+
     /// Rebuilds the display's complete BAR decode at an exclusive instruction boundary. `bar1`
     /// has a 64 MiB aperture, though only its first 36 MiB has framebuffer backing. Invalid or
     /// conflicting addresses are committed as disabled decodes, removing every old GPA alias.
@@ -2193,11 +2455,16 @@ impl MachineBus {
         &mut self,
         bar0: u32,
         bar1: u32,
+        bar2: u32,
         memory_enabled: bool,
     ) -> Result<bool, DisplayBarMapError> {
+        if self.shared_display_decode.is_some() {
+            return Err(DisplayBarMapError::InvalidRange);
+        }
         const BAR0_BYTES: u64 = 0x1000;
         const BAR1_APERTURE_BYTES: u64 = 0x0400_0000;
         const BAR1_BACKING_BYTES: u64 = crate::display_device::DISPLAY_FRAMEBUFFER_BYTES;
+        const BAR2_APERTURE_BYTES: u64 = 0x0400_0000;
         let slots = self
             .display_bar_slots
             .ok_or(DisplayBarMapError::NoDisplay)?;
@@ -2214,14 +2481,37 @@ impl MachineBus {
         let framebuffer_aperture =
             GuestPhysicalRange::new(framebuffer_range.start(), BAR1_APERTURE_BYTES)
                 .map_err(|_| DisplayBarMapError::InvalidRange)?;
-        let slots_to_ignore = [slots.framebuffer_region, slots.registers_region];
+        let secondary_range = slots
+            .secondary_framebuffer_region
+            .map(|_| {
+                GuestPhysicalRange::new(
+                    GuestPhysicalAddress::new(u64::from(bar2 & 0xFC00_0000)),
+                    BAR1_BACKING_BYTES,
+                )
+                .map_err(|_| DisplayBarMapError::InvalidRange)
+            })
+            .transpose()?;
+        let secondary_aperture = secondary_range
+            .map(|range| {
+                GuestPhysicalRange::new(range.start(), BAR2_APERTURE_BYTES)
+                    .map_err(|_| DisplayBarMapError::InvalidRange)
+            })
+            .transpose()?;
         let conflict = !self.memory.range_fits_physical_width(registers_range)
             || !self.memory.range_fits_physical_width(framebuffer_aperture)
+            || secondary_aperture
+                .is_some_and(|range| !self.memory.range_fits_physical_width(range))
             || overlaps(registers_range, framebuffer_aperture)
+            || secondary_aperture.is_some_and(|range| {
+                overlaps(registers_range, range) || overlaps(framebuffer_aperture, range)
+            })
             || self.memory.region_specs_with_slots().any(|(slot, region)| {
-                !slots_to_ignore.contains(&slot)
+                slot != slots.framebuffer_region
+                    && slot != slots.registers_region
+                    && Some(slot) != slots.secondary_framebuffer_region
                     && (overlaps(registers_range, region.range)
-                        || overlaps(framebuffer_aperture, region.range))
+                        || overlaps(framebuffer_aperture, region.range)
+                        || secondary_aperture.is_some_and(|range| overlaps(range, region.range)))
             });
         let decode_enabled = memory_enabled && !conflict;
         // Prepare the firmware's next served-window list before publishing any decode state.
@@ -2253,10 +2543,20 @@ impl MachineBus {
         };
 
         // From here to publication all operations are in-place and non-allocating.
-        self.memory.replace_region_decodes(&[
+        let mut updates = [
             (slots.framebuffer_region, framebuffer_range, decode_enabled),
             (slots.registers_region, registers_range, decode_enabled),
-        ]);
+            (slots.framebuffer_region, framebuffer_range, decode_enabled),
+        ];
+        let update_len = if let (Some(slot), Some(range)) =
+            (slots.secondary_framebuffer_region, secondary_range)
+        {
+            updates[2] = (slot, range, decode_enabled);
+            3
+        } else {
+            2
+        };
+        self.memory.replace_region_decodes(&updates[..update_len]);
         if decode_enabled {
             self.mmio[slots.mmio_binding].region_start = registers_range.start();
         }
@@ -2387,6 +2687,7 @@ impl MachineBus {
             display_bar_slots,
             display_bar_decode_enabled: true,
             display_mapping_epoch: 0,
+            shared_display_decode: None,
             set_step_windows: SET_STEP_WINDOWS.to_vec(),
             firmware_set_windows: None,
             ports,
@@ -2402,6 +2703,23 @@ impl MachineBus {
         })
     }
 
+    fn shared_display_target(
+        &self,
+        address: GuestPhysicalAddress,
+        width: AccessWidth,
+    ) -> Option<(usize, usize, GuestPhysicalRange)> {
+        let decode = self.shared_display_decode.as_ref()?;
+        let (slot, range) = decode.regions()[0]?;
+        let len = u64::from(width.bytes());
+        if address < range.start()
+            || u128::from(address.get()) + u128::from(len) > range.end_exclusive()
+        {
+            return None;
+        }
+        let slots = self.display_bar_slots?;
+        Some((self.mmio[slots.mmio_binding].device_index, slot, range))
+    }
+
     /// The device and the device-relative access of an MMIO operand: the region that wholly holds
     /// `width` bytes at `address`, and the device bound to it.
     fn mmio_target(
@@ -2409,12 +2727,26 @@ impl MachineBus {
         address: GuestPhysicalAddress,
         width: AccessWidth,
     ) -> Result<(usize, DeviceAccess), BusAccessError> {
+        if let Some((device_index, _, range)) = self.shared_display_target(address, width) {
+            return Ok((
+                device_index,
+                DeviceAccess {
+                    space: IoSpace::Mmio,
+                    offset: address.get() - range.start().get(),
+                    width,
+                },
+            ));
+        }
         let len = u64::from(width.bytes());
         let region = self
             .memory
             .region_specs()
             .find(|region| {
                 region.kind == MemoryRegionKind::Mmio
+                    && !(self.shared_display_decode.is_some()
+                        && self.display_bar_slots.is_some_and(|slots| {
+                            region.range.start() == self.mmio[slots.mmio_binding].region_start
+                        }))
                     && region.range.start() <= address
                     && u128::from(address.get()) + u128::from(len) <= region.range.end_exclusive()
             })
@@ -2487,8 +2819,9 @@ impl MachineBus {
         address: GuestPhysicalAddress,
         width: AccessWidth,
     ) -> Result<u64, BusAccessError> {
+        let mut devices = self.lock_devices();
         let (device_index, access) = self.mmio_target(address, width)?;
-        self.lock_devices()[device_index]
+        devices[device_index]
             .read_from_cpu(vcpu, access)
             .map(|v| v & width.mask())
             .map_err(|source| BusAccessError::Device {
@@ -2507,8 +2840,9 @@ impl MachineBus {
         width: AccessWidth,
         value: u64,
     ) -> Result<(), BusAccessError> {
+        let mut devices = self.lock_devices();
         let (device_index, access) = self.mmio_target(address, width)?;
-        self.lock_devices()[device_index]
+        devices[device_index]
             .write_from_cpu(vcpu, access, value & width.mask())
             .map_err(|source| BusAccessError::Device {
                 device_index,
@@ -2571,6 +2905,19 @@ impl MachineBus {
             }
             MemoryRegionKind::Mmio => {
                 let (device_index, access) = self.mmio_target(address, width)?;
+                #[cfg(any(test, feature = "graphics-lab"))]
+                {
+                    let snapshot = InputRamSnapshot {
+                        memory: &self.memory,
+                    };
+                    return exclusive_devices(&mut self.devices)[device_index]
+                        .write_with_input_snapshot(access, value & width.mask(), &snapshot)
+                        .map_err(|source| BusAccessError::Device {
+                            device_index,
+                            source,
+                        });
+                }
+                #[cfg(not(any(test, feature = "graphics-lab")))]
                 exclusive_devices(&mut self.devices)[device_index]
                     .write(access, value & width.mask())
                     .map_err(|source| BusAccessError::Device {
@@ -2772,6 +3119,8 @@ impl PortIo for MachineBusPortIo<'_> {
 fn dispatch_tracked_mmio(
     regions: &[MemoryRegionSpec],
     mmio: &[MmioBinding],
+    dynamic_display_decode: Option<&SharedDisplayDecode>,
+    dynamic_display_device: Option<usize>,
     devices: &mut [Box<dyn BusDevice>],
     vcpu: usize,
     address: GuestPhysicalAddress,
@@ -2802,36 +3151,51 @@ fn dispatch_tracked_mmio(
                 "MMIO range is not wholly inside one device region".to_owned(),
             )
         })?;
-    let binding = mmio
-        .iter()
-        .find(|binding| binding.region_start == region.range.start())
-        .ok_or_else(|| {
-            crate::page_walk::MmioDispatchError::Backend(format!(
-                "unmapped MMIO address {address:?}"
-            ))
-        })?;
+    let dynamic_display = dynamic_display_decode
+        .and_then(|decode| decode.regions()[0])
+        .filter(|(_, range)| range == &region.range);
+    let (device_index, binding_start) = if let Some((_, range)) = dynamic_display {
+        (
+            dynamic_display_device.ok_or_else(|| {
+                crate::page_walk::MmioDispatchError::Backend(
+                    "dynamic display BAR has no device binding".to_owned(),
+                )
+            })?,
+            range.start(),
+        )
+    } else {
+        let binding = mmio
+            .iter()
+            .find(|binding| binding.region_start == region.range.start())
+            .ok_or_else(|| {
+                crate::page_walk::MmioDispatchError::Backend(format!(
+                    "unmapped MMIO address {address:?}"
+                ))
+            })?;
+        (binding.device_index, binding.region_start)
+    };
     let access = DeviceAccess {
         space: IoSpace::Mmio,
-        offset: address.get() - region.range.start().get(),
+        offset: address.get() - binding_start.get(),
         width,
     };
     match operation {
-        RamAccessOperation::Read { .. } => devices[binding.device_index]
+        RamAccessOperation::Read { .. } => devices[device_index]
             .read_from_cpu(vcpu, access)
             .map(|value| value & width.mask())
             .map_err(|error| {
                 crate::page_walk::MmioDispatchError::Backend(format!(
                     "MMIO device {} read failed: {error:?}",
-                    binding.device_index
+                    device_index
                 ))
             }),
-        RamAccessOperation::Write { value, .. } => devices[binding.device_index]
+        RamAccessOperation::Write { value, .. } => devices[device_index]
             .write_from_cpu(vcpu, access, value & width.mask())
             .map(|()| 0)
             .map_err(|error| {
                 crate::page_walk::MmioDispatchError::Backend(format!(
                     "MMIO device {} write failed: {error:?}",
-                    binding.device_index
+                    device_index
                 ))
             }),
         RamAccessOperation::Fetch => Err(crate::page_walk::MmioDispatchError::Backend(
@@ -3060,6 +3424,42 @@ mod tests {
 
     fn range(start: u64, len: u64) -> GuestPhysicalRange {
         GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+    }
+
+    #[test]
+    fn tracked_mmio_dispatch_follows_relocated_shared_display_bar0() {
+        let decode = SharedDisplayDecode::new([Some(0), Some(1), None], Vec::new());
+        assert!(decode.publish_bars(0xFC00_0000, 0xF800_0000, true));
+        let (_, relocated) = decode.regions()[0].unwrap();
+        let regions = [MemoryRegionSpec::new(relocated, MemoryRegionKind::Mmio)];
+        let old_binding = [MmioBinding {
+            region_start: GuestPhysicalAddress::new(0xFD00_0000),
+            device_index: 0,
+        }];
+        let state = Arc::new(Mutex::new(DeviceState {
+            calls: 0,
+            value: 0xAABB_CCDD,
+        }));
+        let mut devices: Vec<Box<dyn BusDevice>> =
+            vec![Box::new(CountingDevice(Arc::clone(&state)))];
+
+        assert_eq!(
+            dispatch_tracked_mmio(
+                &regions,
+                &old_binding,
+                Some(&decode),
+                Some(0),
+                &mut devices,
+                0,
+                relocated.start(),
+                4,
+                RamAccessOperation::Read {
+                    width: AccessWidth::Dword
+                },
+            ),
+            Ok(0xAABB_CCDD)
+        );
+        assert_eq!(state.lock().unwrap().calls, 1);
     }
 
     /// [`CountingDevice`] whose writes leave no work for the board (as NVRAM's).
@@ -3462,7 +3862,7 @@ mod tests {
         let (mut bus, display) = display_bus();
         bus.serve_firmware_set_windows(&[(DISPLAY_REGISTERS_BASE, 0x1000)]);
         assert_eq!(
-            bus.update_display_bar_decode(0xFC00_0000, 0xF800_0000, true),
+            bus.update_display_bar_decode(0xFC00_0000, 0xF800_0000, 0xF400_0000, true),
             Ok(true)
         );
         assert_eq!(
@@ -3494,7 +3894,7 @@ mod tests {
         assert_eq!(frame_before, frame_pixel);
 
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, 0xE000_0000, true),
+            bus.update_display_bar_decode(0xFD00_0000, 0xE000_0000, 0xF400_0000, true),
             Ok(true)
         );
         assert!(
@@ -3533,7 +3933,7 @@ mod tests {
         // A conflict anywhere in BAR1's 64 MiB aperture disables both decodes. The candidate
         // starts in RAM; a stale framebuffer alias at the old GPA would be visible here.
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, 0x0400_0000, true),
+            bus.update_display_bar_decode(0xFD00_0000, 0x0400_0000, 0xF400_0000, true),
             Ok(false)
         );
         assert!(
@@ -3572,7 +3972,7 @@ mod tests {
             (COLLIDING_MMIO_BASE, 0x1000),
         ]);
         assert_eq!(
-            bus.update_display_bar_decode(0xFD00_0000, FRAMEBUFFER_BAR, true),
+            bus.update_display_bar_decode(0xFD00_0000, FRAMEBUFFER_BAR, 0xF400_0000, true),
             Ok(false),
             "BAR collision fails closed"
         );
@@ -3599,7 +3999,12 @@ mod tests {
             (COLLIDING_MMIO_BASE, 0x1000),
         ]);
         assert_eq!(
-            bus.update_display_bar_decode(RECOVERED_DISPLAY_BASE as u32, FRAMEBUFFER_BAR, true),
+            bus.update_display_bar_decode(
+                RECOVERED_DISPLAY_BASE as u32,
+                FRAMEBUFFER_BAR,
+                0xF400_0000,
+                true
+            ),
             Ok(true)
         );
         bus.serve_firmware_set_windows(&[

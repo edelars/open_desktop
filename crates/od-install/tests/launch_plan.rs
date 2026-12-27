@@ -405,6 +405,217 @@ fn value_of<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn display_test_pci_is_a_target_only_interleaved_launch_for_two_or_four_vcpus() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let paths = layout.product_boot_paths();
+    for vcpus in [2, 4] {
+        let mut options = LaunchOptions::new(10);
+        options.vcpus = vcpus;
+        let sha256 = "aB".repeat(32);
+        options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), sha256.clone()));
+        options.input_fd = Some(5);
+        options.frame_shm_fd = Some(6);
+        options.second_frame_shm_fd = Some(7);
+        let plan = plan_installed(tools(), &paths, &files, &options).unwrap();
+        assert_eq!(plan.topology, Topology::InstalledTargetOnly);
+        assert_eq!(
+            plan.disks
+                .iter()
+                .map(|disk| (disk.role, disk.path.as_path(), disk.read_only))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    DiskRole::Target,
+                    Path::new("/V/Win.odvm/disks/system.raw"),
+                    false
+                ),
+                (
+                    DiskRole::Payload,
+                    Path::new("/V/verified/package.raw"),
+                    true
+                ),
+            ]
+        );
+        assert_eq!(
+            value_of(&plan.argv, "--vcpus"),
+            Some(if vcpus == 2 { "2" } else { "4" })
+        );
+        assert_eq!(plan.argv.iter().filter(|arg| *arg == "--disk").count(), 1);
+        assert_eq!(
+            value_of(&plan.argv, "--display-test-disk"),
+            Some("/V/verified/package.raw")
+        );
+        assert_eq!(
+            value_of(&plan.argv, "--display-test-sha256"),
+            Some(sha256.as_str())
+        );
+        assert!(plan.argv.iter().any(|arg| arg == "--display-test-pci"));
+        assert!(plan.argv.iter().any(|arg| arg == "--no-turbo"));
+        assert!(!plan.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(plan.argv.iter().any(|arg| arg == "--xhci"));
+        assert_eq!(value_of(&plan.argv, "--input-fd"), Some("5"));
+        assert_eq!(value_of(&plan.argv, "--frame-shm-fd"), Some("6"));
+        assert_eq!(value_of(&plan.argv, "--second-frame-shm-fd"), Some("7"));
+        assert_eq!(value_of(&plan.argv, "--idle-pacing"), Some("realtime"));
+        assert_eq!(
+            value_of(&plan.argv, "--nvram-in"),
+            Some("/V/Win.odvm/firmware/nvram.bin")
+        );
+        assert_eq!(
+            value_of(&plan.argv, "--nvram-out"),
+            Some("/V/Win.odvm/firmware/nvram.bin")
+        );
+        assert_eq!(
+            value_of(&plan.argv, "--tpm-state-in"),
+            Some("/V/Win.odvm/tpm/state.bin")
+        );
+        assert_eq!(
+            value_of(&plan.argv, "--tpm-state-out"),
+            Some("/V/Win.odvm/tpm/state.bin")
+        );
+        assert!(plan.argv.iter().any(|arg| arg == "--stop-snapshot"));
+        assert_eq!(
+            plan.argv
+                .windows(2)
+                .filter(|pair| pair[0] == "--disk-write-cache")
+                .map(|pair| pair[1].as_str())
+                .collect::<Vec<_>>(),
+            ["/V/Win.odvm/disks/system.raw"]
+        );
+    }
+}
+
+#[test]
+fn second_frame_channel_requires_display_profile_and_distinct_open_style_fd_number() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let paths = layout.product_boot_paths();
+    let mut options = LaunchOptions::new(10);
+    options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), "a".repeat(64)));
+    options.input_fd = Some(5);
+    options.frame_shm_fd = Some(6);
+    options.second_frame_shm_fd = Some(7);
+    assert!(plan_installed(tools(), &paths, &files, &options).is_ok());
+
+    for fd in [0, 1, 2, 5, 6] {
+        options.second_frame_shm_fd = Some(fd);
+        assert_eq!(
+            plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+            PlanError::BadChannelFd(fd)
+        );
+    }
+    options.second_frame_shm_fd = Some(7);
+    options.display_test_pci = None;
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::SecondFrameRequiresDisplayChannels
+    );
+    options.display_test_pci = Some((PathBuf::from("/V/verified/package.raw"), "a".repeat(64)));
+    options.frame_shm_fd = None;
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::SecondFrameRequiresDisplayChannels
+    );
+}
+
+#[test]
+fn display_test_pci_rejects_invalid_paths_hashes_and_launch_modes() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let paths = layout.product_boot_paths();
+    let test_plan = |disk: &str, hash: &str| {
+        let mut options = LaunchOptions::new(10);
+        options.display_test_pci = Some((PathBuf::from(disk), hash.to_owned()));
+        plan_installed(tools(), &paths, &files, &options)
+    };
+    assert_eq!(
+        test_plan("relative/package.raw", &"a".repeat(64)).err(),
+        Some(PlanError::RelativePath(PathBuf::from(
+            "relative/package.raw"
+        )))
+    );
+    assert!(matches!(
+        test_plan("/V/verified,package.raw", &"a".repeat(64)),
+        Err(PlanError::PathHasComma(_))
+    ));
+    assert_eq!(
+        test_plan("/V/Win.odvm/disks/system.raw", &"a".repeat(64)).err(),
+        Some(PlanError::DisplayTestDiskIsSystemDisk)
+    );
+    for hash in ["a".repeat(63), "g".repeat(64)] {
+        assert_eq!(
+            test_plan("/V/package.raw", &hash).err(),
+            Some(PlanError::InvalidDisplayTestSha256)
+        );
+    }
+
+    let mut legacy = LaunchOptions::new(10);
+    legacy.display_test_pci = Some((PathBuf::from("/V/package.raw"), "a".repeat(64)));
+    assert_eq!(
+        plan_installed(
+            tools(),
+            &layout.boot_paths(Some(PathBuf::from("/V/legacy.raw"))),
+            &files,
+            &legacy
+        )
+        .err(),
+        Some(PlanError::DisplayTestPciRequiresTargetOnly)
+    );
+    let mut with_data = paths.clone();
+    with_data
+        .data_disks
+        .push("/V/Win.odvm/disks/data-extra.raw".into());
+    assert_eq!(
+        plan_installed(tools(), &with_data, &files, &legacy).err(),
+        Some(PlanError::DisplayTestPciRequiresTargetOnly)
+    );
+    for count in [1, 3, 5] {
+        let mut invalid_vcpus = legacy.clone();
+        invalid_vcpus.vcpus = count;
+        assert_eq!(
+            plan_installed(tools(), &paths, &files, &invalid_vcpus).err(),
+            Some(PlanError::InvalidVcpuCount(count))
+        );
+    }
+    let mut turbo = legacy.clone();
+    turbo.turbo_compat32 = true;
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &turbo).err(),
+        Some(PlanError::DisplayTestPciIncompatibleOption(
+            "--turbo-compat32"
+        ))
+    );
+    let mut usb_storage = legacy.clone();
+    usb_storage.usb_storage_fd = Some(7);
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &usb_storage).err(),
+        Some(PlanError::DisplayTestPciIncompatibleOption(
+            "--usb-storage-fd"
+        ))
+    );
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &legacy).err(),
+        Some(PlanError::DisplayTestPciRequiresTargetOnly)
+    );
+    assert_eq!(
+        plan_manual_install(
+            tools(),
+            &ManualInstallPaths {
+                media: "/V/media.raw".into(),
+                target: "/V/system.raw".into(),
+                nvram_in: "/V/nvram.bin".into(),
+                tpm_state_in: None,
+            },
+            &files,
+            &legacy
+        )
+        .err(),
+        Some(PlanError::DisplayTestPciRequiresTargetOnly)
+    );
+}
+
+#[test]
 fn the_target_disk_id_is_the_targets_place_in_the_installation_topology() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let plan = plan_install(

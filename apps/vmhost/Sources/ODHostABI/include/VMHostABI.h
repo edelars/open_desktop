@@ -50,6 +50,22 @@ uint32_t od_display_session_stage11_agent_probe_snapshot_for_test(
     od_display_session *session,
     od_stage11_agent_probe_snapshot *out_snapshot);
 
+typedef struct od_graphics_lab_display od_graphics_lab_display;
+typedef struct od_graphics_lab_trace_v1 {
+    uint32_t scene;
+    uint32_t epoch;
+    uint32_t draw_fence;
+    uint32_t present_fence;
+    uint64_t event_value;
+} od_graphics_lab_trace_v1;
+int32_t od_graphics_lab_display_begin_v1(uint32_t scene, od_graphics_lab_display **owner,
+    od_display_mode *mode, od_graphics_lab_trace_v1 *trace);
+int32_t od_graphics_lab_display_begin_gated_v1(uint32_t scene, int32_t gate_fd,
+    od_graphics_lab_display **owner, od_display_mode *mode, od_graphics_lab_trace_v1 *trace);
+uint32_t od_graphics_lab_display_read_v1(od_graphics_lab_display *owner, uint8_t *pixels,
+    size_t len, od_display_frame_info *info);
+void od_graphics_lab_display_destroy_v1(od_graphics_lab_display *owner);
+
 static inline uint32_t vmhost_session_abi_version_v1(void) {
     return OD_SESSION_ABI_VERSION_V1;
 }
@@ -97,3 +113,24 @@ static inline uint64_t vmhost_input_required_capabilities_v1(void) {
 static inline int vmhost_shm_create_excl(const char *name) {
     return shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
 }
+
+/* Isolated S10B graphics laboratory ABI. Exposed only to the opt-in VMHost build. */
+typedef struct od_graphics_lab_report_v1 {
+    uint32_t width;
+    uint32_t height;
+    uint32_t epoch;
+    uint32_t target_fence;
+    uint32_t zero_present_fence;
+    uint32_t clear_fence;
+    uint32_t present_fence;
+    uint32_t repeat_present_fence;
+    uint32_t destroy_fence;
+    uint64_t event_value;
+    uint32_t event_completed;
+    uint32_t ack_count;
+    uint32_t image_hidden;
+    uint64_t output_bytes;
+    uint8_t device_name[128];
+} od_graphics_lab_report_v1;
+int32_t od_graphics_lab_run_v1(uint32_t width, uint32_t height, uint32_t rgba,
+    uint8_t *output, size_t output_len, od_graphics_lab_report_v1 *report);

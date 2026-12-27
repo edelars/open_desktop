@@ -144,6 +144,7 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
                 &mut state.observation.cpl3_retired,
                 None,
                 &mut state.observation.smp,
+                None,
             )
         })
     };
@@ -299,6 +300,7 @@ pub(crate) fn run_windows_vcpu_quantum(
     cpl3_retired: &mut u64,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     observations: &mut WindowsSmpObservations,
+    instruction_stop: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
     let mut context = WindowsVcpuContext::new();
     run_windows_vcpu_quantum_with_context(
@@ -308,6 +310,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         cpl3_retired,
         cr0_journal,
         observations,
+        instruction_stop,
     )
 }
 
@@ -319,6 +322,7 @@ pub(crate) fn run_windows_vcpu_quantum_with_context(
     cpl3_retired: &mut u64,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     observations: &mut WindowsSmpObservations,
+    instruction_stop: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
     let QuantumCall {
         env,
@@ -388,6 +392,7 @@ pub(crate) fn run_windows_vcpu_quantum_with_context(
         Some(gate),
         budget,
         &mut stop_at_tsc_write,
+        instruction_stop,
         &set,
         consecutive_faults,
         machine_stop,
@@ -522,70 +527,98 @@ pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
          cpu: usize,
          budget: u64,
          stop: &mut dyn FnMut() -> bool| {
-            let parts = board
-                .windows_interleaved_quantum_parts()
-                .map_err(|error| RunFailure::after(Executed::default(), error))?;
-            let com1 = Mutex::new(parts.com1);
-            let env = super::vcpu_quantum::ThreadQuantumEnv {
-                bus: parts.bus,
-                uart: parts.uart.clone(),
-                acpi_pm: parts.acpi_pm.clone(),
-                pit: parts.pit.clone(),
-                pit_ioapic_source: parts.pit_ioapic_source.clone(),
-                stop_on_pit_write: parts.pit_ioapic_source.is_some(),
-                nvme: parts.nvme.clone(),
-                xhci: parts.xhci.clone(),
-                nic: parts.nic.clone(),
-                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
-                nvme_scalar: false,
-                uart_irq_source: parts.uart_irq_source,
-                uart_ioapic_source: parts.uart_ioapic_source,
-                rdtsc_clock: parts.rdtsc_clock,
-                rdrand_source: parts.rdrand_source,
-                parallel_time: None,
-                com1: &com1,
-                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
-            };
-            let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
-                RunFailure::after(
-                    Executed::default(),
-                    FirmwareBoardError::Config("Windows quantum: no Local APIC"),
-                )
-            })?;
-            let engine = parts.turbo.get_mut(cpu).and_then(Option::as_deref_mut);
-            let mut machine_stop = None;
-            let mut guest_exit = false;
-            let nvme_pending = (!parts.nvme.is_empty()).then_some(&mut nvme_pending[cpu]);
-            let executed = run_windows_vcpu_quantum(
-                QuantumCall {
-                    env: &env,
-                    vcpu: &mut parts.vcpus[cpu],
-                    engine,
-                    cpu,
-                    lapic: &lapic,
-                    source: parts.irq_source,
-                    gate: &InterleavedGate,
-                    budget,
-                    deadline_cut: false,
-                    consecutive_faults: &mut consecutive_faults[cpu],
-                    stop,
-                    irq_epoch: None,
-                    native_stop: None,
-                    kick_peer: None,
-                    machine_stop: &mut machine_stop,
-                    guest_exit: &mut guest_exit,
-                    fetch_cache: None,
-                    nvme_pending,
-                },
-                &shared,
-                &mut cpl3_retired[cpu],
-                parts.cr0_journal,
-                &mut observations,
-            )?;
-            if machine_stop.is_some() {
-                quantum_stop_request.request();
+            let dynamic_display = board.has_interleaved_display_pci_candidate();
+            if dynamic_display {
+                board
+                    .apply_pending_display_pci_update()
+                    .map_err(|error| RunFailure::after(Executed::default(), error))?;
             }
-            Ok(executed)
+            let pending_flag = board.display_pci_pending_flag();
+            let execution = (|| {
+                let parts = board
+                    .windows_interleaved_quantum_parts()
+                    .map_err(|error| RunFailure::after(Executed::default(), error))?;
+                let com1 = Mutex::new(parts.com1);
+                let env = super::vcpu_quantum::ThreadQuantumEnv {
+                    bus: parts.bus,
+                    uart: parts.uart.clone(),
+                    acpi_pm: parts.acpi_pm.clone(),
+                    pit: parts.pit.clone(),
+                    pit_ioapic_source: parts.pit_ioapic_source.clone(),
+                    stop_on_pit_write: parts.pit_ioapic_source.is_some(),
+                    nvme: parts.nvme.clone(),
+                    xhci: parts.xhci.clone(),
+                    nic: parts.nic.clone(),
+                    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                    nvme_scalar: false,
+                    uart_irq_source: parts.uart_irq_source,
+                    uart_ioapic_source: parts.uart_ioapic_source,
+                    rdtsc_clock: parts.rdtsc_clock,
+                    rdrand_source: parts.rdrand_source,
+                    parallel_time: None,
+                    com1: &com1,
+                    uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+                };
+                let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
+                    RunFailure::after(
+                        Executed::default(),
+                        FirmwareBoardError::Config("Windows quantum: no Local APIC"),
+                    )
+                })?;
+                let engine = parts.turbo.get_mut(cpu).and_then(Option::as_deref_mut);
+                let mut machine_stop = None;
+                let mut guest_exit = false;
+                let nvme_pending = (!parts.nvme.is_empty()).then_some(&mut nvme_pending[cpu]);
+                let run_quantum = |instruction_stop: Option<&mut dyn FnMut() -> bool>| {
+                    run_windows_vcpu_quantum(
+                        QuantumCall {
+                            env: &env,
+                            vcpu: &mut parts.vcpus[cpu],
+                            engine,
+                            cpu,
+                            lapic: &lapic,
+                            source: parts.irq_source,
+                            gate: &InterleavedGate,
+                            budget,
+                            deadline_cut: false,
+                            consecutive_faults: &mut consecutive_faults[cpu],
+                            stop,
+                            irq_epoch: None,
+                            native_stop: None,
+                            kick_peer: None,
+                            machine_stop: &mut machine_stop,
+                            guest_exit: &mut guest_exit,
+                            fetch_cache: None,
+                            nvme_pending,
+                        },
+                        &shared,
+                        &mut cpl3_retired[cpu],
+                        parts.cr0_journal,
+                        &mut observations,
+                        instruction_stop,
+                    )
+                };
+                let executed = if let Some(flag) = pending_flag.as_ref() {
+                    let mut display_boundary = || flag.load(std::sync::atomic::Ordering::Acquire);
+                    run_quantum(Some(&mut display_boundary))?
+                } else {
+                    run_quantum(None)?
+                };
+                if machine_stop.is_some() {
+                    quantum_stop_request.request();
+                }
+                Ok(executed)
+            })();
+            let applied = if dynamic_display {
+                board.apply_pending_display_pci_update()
+            } else {
+                Ok(())
+            };
+            match (execution, applied) {
+                (Err(failure), _) => Err(failure),
+                (Ok(executed), Err(error)) => Err(RunFailure::after(executed, error)),
+                (Ok(executed), Ok(())) => Ok(executed),
+            }
         },
     )?;
     host.set_compatibility32(UnifiedGuest::Windows.compatibility32());
@@ -1306,6 +1339,7 @@ mod tests {
             &mut 0,
             None,
             &mut WindowsSmpObservations::default(),
+            None,
         )?;
         if expect_turbo && executed.retired > 0 {
             let stats = board.turbo_engine_for(1).unwrap().stats;
@@ -2245,7 +2279,7 @@ mod tests {
             }
             let mut local = observations[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let started = timed.then(Instant::now);
         let (report, ()) = run_threads_rooted(
@@ -2404,7 +2438,7 @@ mod tests {
             }
             let mut local = observations[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let (report, (samples, stops)) = run_threads_rooted(
             &mut board,
@@ -2582,7 +2616,7 @@ mod tests {
         let quantum = |call: QuantumCall<'_, '_>| {
             let mut local = observations[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let (report, (finished, halfway)) = run_threads_rooted(
             &mut board,
@@ -2748,7 +2782,7 @@ mod tests {
             }
             let mut local = observations[call.cpu].lock().unwrap();
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
-            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp, None)
         };
         let (report, (deadline, observed)) = run_threads_rooted(
             &mut board,
@@ -2915,6 +2949,7 @@ mod tests {
                 &mut 0,
                 None,
                 &mut WindowsSmpObservations::default(),
+                None,
             )
             .unwrap();
         }
