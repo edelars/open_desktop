@@ -209,8 +209,8 @@ nice -n 10 cargo test --offline --jobs 1 -p od-machine --lib \
 не подтверждает его происхождение. Для другой сборки нужны её собственные
 хеш и отпечаток подписанта.
 
-Пара пути и хеша в `windows-install run` подключает только носитель.
-Для [проверки без ОС](#s10-22-pci-bundle) добавить `--display-test-pci`.
+При запуске установленной `windows-x64` с `system.raw` без старого payload `windows-install run` включает одноэкранный PCI-дисплей независимо от пути и хеша носителя. Пара пути и хеша добавляет только диск.
+Для [лабораторного запуска с двумя экранами без ОС](#s10-22-pci-bundle) добавить `--display-test-pci`.
 Этот флаг предоставляет устройство из INF и два framebuffer в отдельном
 лабораторном режиме. Приёмка PnP остаётся [открытой](../KNOWN_ISSUES.md#issue-904).
 
@@ -473,6 +473,30 @@ nice -n 10 python3 -B tests/system/display_delivery_smoke.py \
 запроса со стороны [реального окна](#s10-23-host) проверяется отдельно.
 [Результаты](../reports/STAGE_10_REPORT.md#s10-23-dual-guest).
 
+<a id="s10-22-parallel-pci"></a>
+### S10-22. Один PCI-дисплей с параллельными vCPU и Turbo
+
+В локальной сборке `windows-install run` при запуске установленной машины с системным диском без старого payload добавляет `--display-pci` в аргументы `boot-firmware`. Для воспроизведения без Windows использовать только собственную прошивку и ESP с `ebs.efi`. В [сценарии ниже](#s10-22-pci-boot) выполнить команды от `work="$(mktemp -d)"` до создания `system.raw` включительно. Для этого сценария диск драйвера и переменные `OD_NVME_PAYLOAD_*` не нужны.
+
+```zsh
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 CARGO_PROFILE_TEST_CODEGEN_UNITS=1
+nice -n 10 cargo test --offline --jobs 1 -p od-machine --features s8-20-nvme-fixture --lib -- display_pci tracked_mmio_dispatch_follows_relocated_shared_display_bar0 --test-threads=1
+nice -n 10 cargo test --offline --jobs 1 -p od-runner --features s8-20-nvme-fixture --bin od-runner -- display_pci display_test_pci --test-threads=1
+for cpus in 2 4; do
+    dir="$work/pci-$cpus"
+    mkdir "$dir"
+    cp "$work/system.raw" "$dir/system.raw"
+    nice -n 10 "$CARGO_TARGET_DIR/release/od-runner" boot-firmware \
+        --image "$work/firmware.bin" --budget 100000000 --cpu-loop unified --guest windows \
+        --parallel --turbo-order tso --turbo-stats --xhci --vcpus "$cpus" --ram-mib 512 \
+        --nvme-pci --disk "$dir/system.raw" --disk-write-cache "$dir/system.raw" --display-pci \
+        --com1-out "$dir/com1.bin" --framebuffer-out "$dir/frame.bgrx" \
+        >"$dir/run.json" 2>"$dir/run.err"
+done
+```
+
+В обоих запусках ожидать в COM1 `OD-UEFI ebs checking GOP framebuffer` и завершающий `!`. Для проверки вывода цветных полос использовать `firmware-gop.bin` с `--fv-app gop` и [сравнение кадров](#s10-22-pci-boot). Не использовать образ системы пользователя.
+
 <a id="s10-22-pci-boot"></a>
 ### S10-18/22/23. Два выхода PCI и носитель с драйвером без ОС
 
@@ -595,9 +619,7 @@ nice -n 10 cargo test --offline --jobs 1 -p od-runner --features s8-20-nvme-fixt
 В минипорте источнику 1 требуется второй самостоятельный ресурс памяти
 с апертурой 64 МиБ. Отображаются первые 36 МиБ. Драйвер должен сверить
 адреса с регистрами устройства и отказаться от запуска при расхождении.
-У существующего [профиля PCI](../specs/DISPLAY_DEVICE.md#31-pci-profile-дисплея-s10-12-test-only)
-второй апертуры нет. До её реализации, проверки перемещения BAR и
-проверки ресурсов, выданных PnP, этот профиль проверяет один экран.
+В [одноэкранном PCI-профиле](../specs/DISPLAY_DEVICE.md#31-pci-profile-дисплея-s10-12-test-only) второй апертуры нет. Два выхода доступны в отдельной лабораторной конфигурации с BAR2.
 
 **Приложение сеанса.** Опция `--with-resize` добавляет к результатам
 сборки [odresize.exe](../../guest/windows/agent/src/display_resize_main.cpp).

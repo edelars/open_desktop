@@ -295,9 +295,26 @@ mod tests {
 
     #[test]
     fn pci_invalid_handoff_bars_and_command_are_rejected_before_write() {
-        let missing_second_framebuffer = MockConfig::display(0);
+        let single_screen = MockConfig::display(0);
+        single_screen.registers[((pci::BAR0_LOW + 8) / 4) as usize].set(0);
+        assert_eq!(enable_fixture_pci_display(&single_screen, false), Ok(true));
         assert_eq!(
-            enable_fixture_pci_display(&missing_second_framebuffer, false),
+            single_screen.read(3, 0, pci::COMMAND_REGISTER),
+            pci::COMMAND_MEMORY_SPACE
+        );
+        assert_eq!(single_screen.write_count.get(), 1);
+
+        let unexpected_second_framebuffer = MockConfig::display(0);
+        assert_eq!(
+            enable_fixture_pci_display(&unexpected_second_framebuffer, false),
+            Err(Status::DEVICE_ERROR)
+        );
+        assert_eq!(unexpected_second_framebuffer.write_count.get(), 0);
+
+        let missing_second_framebuffer = MockConfig::display(0);
+        missing_second_framebuffer.registers[((pci::BAR0_LOW + 8) / 4) as usize].set(0);
+        assert_eq!(
+            enable_fixture_pci_display(&missing_second_framebuffer, true),
             Err(Status::DEVICE_ERROR)
         );
 
@@ -344,20 +361,20 @@ fn enable_fixture_pci_display(
     {
         return Ok(false);
     }
-    if !second_framebuffer {
-        return Err(Status::DEVICE_ERROR);
-    }
-
     // The fixture contract uses 32-bit, non-prefetchable BARs. Checking the complete low dword
-    // also rejects I/O, 64-bit, and prefetchable BAR encodings before Command is touched.
+    // also rejects I/O, 64-bit, and prefetchable BAR encodings before Command is touched. BAR2 is
+    // absent on the single-screen board and has an exact fixed address on the dual-screen board.
     for (register, expected) in [
         (pci::BAR0_LOW, 0xfc00_0000),
         (pci::BAR0_LOW + 4, 0xf800_0000),
-        (pci::BAR0_LOW + 8, 0xf400_0000),
     ] {
         if config.read(PCI_DISPLAY_DEVICE, 0, register) != expected {
             return Err(Status::DEVICE_ERROR);
         }
+    }
+    let bar2 = config.read(PCI_DISPLAY_DEVICE, 0, pci::BAR0_LOW + 8);
+    if (second_framebuffer && bar2 != 0xf400_0000) || (!second_framebuffer && bar2 != 0) {
+        return Err(Status::DEVICE_ERROR);
     }
 
     let command = config.read(PCI_DISPLAY_DEVICE, 0, pci::COMMAND_REGISTER);

@@ -23,8 +23,8 @@ use od_install::limits::{
 };
 use od_install::markers::{Completion, Verdict, com1_verdict, completion, payload_image_verdict};
 use od_install::plan::{
-    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, plan_install, plan_installed,
-    plan_manual_install,
+    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, Topology, plan_install,
+    plan_installed, plan_manual_install,
 };
 use od_install::state::{Failure as StateFailure, FailureCode, InstallState, unix_now};
 use od_install::{CompletionSource, InstallMode, StartDecision, decide_start};
@@ -656,6 +656,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         }
     }
     .map_err(plan_failure)?;
+    let installed_target_only = plan.topology == Topology::InstalledTargetOnly;
     let argv = &mut plan.argv;
     if matches!(route, Route::Installed { .. })
         && !argv.iter().any(|argument| argument == "--reset-restarts")
@@ -672,7 +673,11 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         "--stop-on-sigterm".to_owned(),
         "--stop-on-parent-exit".to_owned(),
     ]);
-    append_display_test_args(argv, request, matches!(route, Route::Installed { .. }));
+    let installed = matches!(route, Route::Installed { .. });
+    append_display_test_args(argv, request, installed);
+    if installed_target_only && !request.display_test_pci {
+        argv.push("--display-pci".to_owned());
+    }
     if let Some(live) = &request.com1_live {
         argv.extend([
             "--com1-live".to_owned(),
@@ -1444,8 +1449,8 @@ mod tests {
                 clean_install: true,
             };
             check_arguments(&request, &route).unwrap();
-            let launch = launch(&request, &route).unwrap();
-            let argv = &launch.argv;
+            let signed_launch = launch(&request, &route).unwrap();
+            let argv = &signed_launch.argv;
             assert!(argv.iter().any(|arg| arg == "--display-test-pci"));
             assert!(
                 argv.windows(2)
@@ -1519,14 +1524,43 @@ mod tests {
             clean_install: true,
         };
         check_arguments(&request, &route).unwrap();
-        let launch = launch(&request, &route).unwrap();
-        assert!(launch.argv.iter().any(|arg| arg == "--parallel"));
-        assert!(!launch.argv.iter().any(|arg| arg == "--display-test-pci"));
+        let signed_launch = launch(&request, &route).unwrap();
+        assert!(signed_launch.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(signed_launch.argv.iter().any(|arg| arg == "--display-pci"));
         assert!(
-            launch
+            !signed_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-test-pci")
+        );
+        assert!(
+            signed_launch
                 .argv
                 .windows(2)
                 .any(|pair| { pair == ["--display-test-disk", disk.to_str().unwrap()] })
+        );
+
+        let ordinary = parse(&[
+            "--bundle".into(),
+            layout.root().to_string_lossy().into_owned(),
+            "--firmware".into(),
+            firmware.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let ordinary_launch = launch(&ordinary, &route).unwrap();
+        assert!(
+            ordinary_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-pci")
+        );
+        assert!(ordinary_launch.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(ordinary_launch.argv.iter().any(|arg| arg == "--xhci"));
+        assert!(
+            !ordinary_launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--display-test-pci")
         );
     }
 

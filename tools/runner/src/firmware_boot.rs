@@ -481,12 +481,13 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
                     [--framebuffer-max-files <n>] [--framebuffer-max-bytes <n>]] \
-                    [--display-test-disk <raw> --display-test-sha256 <hex> [--display-test-pci]]\n\
+                    [--display-test-disk <raw> --display-test-sha256 <hex> [--display-test-pci]] [--display-pci]\n\
 \x20\x20--display-test-disk with --display-test-sha256: laboratory-only, installed S8-20 unified \
 Windows with one writable system.raw and --nvme-pci; captures and verifies one bounded raw image \
 then attaches it as the final read-only NVMe namespace. --display-test-pci selects the two-screen \
 PCI candidate board for direct ROM/firmware experiments; the supplied disk still determines guest behavior. \
-It requires the unified interleaved profile and --no-turbo.\n\
+It requires the unified interleaved profile and --no-turbo. --display-pci is the one-screen installed \
+Windows PCI route and requires --parallel (Turbo/TSO), --xhci, and --nvme-pci.\n\
 \x20\x20--disk <path>,ro: the file is opened read-only under a shared lock and the namespace is \
 write protected: the guest sees NSATTR bit 0 and every Write is refused with Namespace is Write \
 Protected (docs/specs/NVME_DEVICE.md 14.6); the file is never modified.\n\
@@ -669,6 +670,8 @@ struct Options {
     display_test_sha256: Option<String>,
     /// Direct laboratory PCI display path, requiring the verified payload disk profile.
     display_test_pci: bool,
+    /// Internal installed Windows PCI display path with one screen.
+    display_pci: bool,
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
     /// One owned snapshot captured before the first guest fetch; consumed by the first boot.
@@ -1173,9 +1176,9 @@ pub fn run(args: &[String]) -> ExitCode {
     if options.unified {
         apply_unified(&mut config);
     }
-    if options.display_test_pci {
+    if options.display_test_pci || options.display_pci {
         config.display_enabled = true;
-        config.second_screen = true;
+        config.second_screen = options.display_test_pci;
     }
     if let Some(mib) = options.ram_mib {
         // The board validates the range and the 2 MiB multiple (`validate_config`); only the
@@ -1270,7 +1273,7 @@ pub fn run(args: &[String]) -> ExitCode {
             .map(|capture| capture.output_path.clone()),
         no_turbo: options.no_turbo,
         #[cfg(feature = "s8-20-nvme-fixture")]
-        display_test_pci: options.display_test_pci,
+        display_test_pci: options.display_test_pci || options.display_pci,
         turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
         msr_windows_unknown_gp: options.msr_windows_unknown_gp,
@@ -2632,7 +2635,7 @@ struct Diagnostics {
     rip_hit_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
-    /// Selects the direct two-screen PCI candidate loader for this boot and its ACPI-reset successors.
+    /// Selects the single- or dual-screen PCI candidate loader for this boot and its ACPI-reset successors.
     #[cfg(feature = "s8-20-nvme-fixture")]
     display_test_pci: bool,
     turbo_compat32: bool,
@@ -4930,6 +4933,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut display_test_disk = None;
     let mut display_test_sha256 = None;
     let mut display_test_pci = false;
+    let mut display_pci = false;
     let mut disks: Vec<&String> = Vec::new();
     let mut data_disks: Vec<String> = Vec::new();
     let mut disk_write_cache = Vec::new();
@@ -5014,6 +5018,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if name == "--display-test-pci" && !display_test_pci {
             display_test_pci = true;
+            index += 1;
+            continue;
+        }
+        if name == "--display-pci" && !display_pci {
+            display_pci = true;
             index += 1;
             continue;
         }
@@ -5542,6 +5551,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--display-test-pci requires --display-test-disk and --display-test-sha256".to_owned(),
         );
     }
+    if display_pci && display_test_pci {
+        return Err("--display-pci and --display-test-pci are mutually exclusive".to_owned());
+    }
     if display_test_enabled {
         let path = display_test_disk.as_deref().ok_or_else(|| {
             "--display-test-disk and --display-test-sha256 must be used together".to_owned()
@@ -5577,6 +5589,32 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if !Path::new(path).is_absolute() || path.contains(',') {
             return Err("--display-test-disk must be an absolute path without a comma".to_owned());
+        }
+    }
+    if display_pci {
+        if !cfg!(feature = "s8-20-nvme-fixture")
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !nvme_pci
+            || !matches!(vcpus, Some(2 | 4))
+            || disk.is_none()
+            || disk_read_only
+            || nvme_image.is_some()
+            || disks.len() != 1
+            || !parallel
+            || no_turbo
+            || !xhci
+            || data_disks.len() + (if display_test_enabled { 2 } else { 1 }) > 4
+            || reboot_cycles.is_some()
+            || nvram_reboot_out.is_some()
+        {
+            return Err("--display-pci requires the installed S8-20 unified Windows profile, one writable system.raw disk, --nvme-pci, 2 or 4 vCPUs, --parallel with Turbo, up to four PCI NVMe namespaces, and no reboot mode".to_owned());
+        }
+        let system = Path::new(disk.as_deref().expect("checked above"));
+        if !system.is_absolute()
+            || system.file_name().and_then(|name| name.to_str()) != Some("system.raw")
+        {
+            return Err("--display-pci requires one absolute system.raw boot disk".to_owned());
         }
     }
     if !data_disks.is_empty() {
@@ -5904,6 +5942,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         display_test_disk,
         display_test_sha256,
         display_test_pci,
+        display_pci,
         disk_read_only,
         display_test_snapshot: None,
         extra_disks,
@@ -6810,6 +6849,86 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "s8-20-nvme-fixture"))]
+    #[test]
+    fn display_pci_is_rejected_without_the_s8_20_fixture_feature() {
+        let args = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--xhci",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-pci",
+        ]);
+        assert!(parse(&args).is_err());
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn display_pci_accepts_single_screen_parallel_installed_profiles_and_data_disks() {
+        let base = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--xhci",
+            "--disk",
+            "/tmp/system.raw",
+            "--display-pci",
+        ]);
+        let parsed = parse(&base).unwrap();
+        assert!(parsed.display_pci);
+        assert!(parsed.parallel && parsed.xhci);
+        assert_eq!(parsed.turbo_order, od_machine::MemoryOrder::Tso);
+
+        let mut four_namespaces = base.clone();
+        four_namespaces.extend(args(&[
+            "--data-disk",
+            "/tmp/data-1.raw",
+            "--data-disk",
+            "/tmp/data-2.raw",
+            "--data-disk",
+            "/tmp/data-3.raw",
+        ]));
+        assert_eq!(parse(&four_namespaces).unwrap().data_disks.len(), 3);
+
+        let mut five_namespaces = four_namespaces.clone();
+        five_namespaces.extend(args(&["--data-disk", "/tmp/data-4.raw"]));
+        assert!(parse(&five_namespaces).is_err());
+
+        let mut no_turbo = base.clone();
+        no_turbo.push("--no-turbo".into());
+        assert!(parse(&no_turbo).is_err());
+        let mut no_xhci = base.clone();
+        no_xhci.retain(|argument| argument != "--xhci");
+        assert!(parse(&no_xhci).is_err());
+        let mut no_parallel = base.clone();
+        no_parallel.retain(|argument| argument != "--parallel");
+        assert!(parse(&no_parallel).is_err());
+    }
+
     #[cfg(feature = "s8-20-nvme-fixture")]
     #[test]
     fn display_test_pci_is_an_opt_in_for_the_installed_interpreter_profile() {
@@ -7145,6 +7264,172 @@ mod tests {
             let mut sector = [0; 512];
             backend.read_sectors(0, &mut sector).unwrap();
             assert_eq!(sector[0], if index == 0 { 0x11 } else { 0x22 });
+        }
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "s8-20-nvme-fixture"
+    ))]
+    #[test]
+    fn display_pci_single_screen_guest_enables_and_relocates_bars_in_parallel_turbo() {
+        const CHILD: &str = "OD_DISPLAY_PCI_SINGLE_SCREEN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "firmware_boot::tests::display_pci_single_screen_guest_enables_and_relocates_bars_in_parallel_turbo",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated display PCI guest test failed: {status}"
+            );
+            return;
+        }
+
+        fn pci_probe_remap_rom() -> Vec<u8> {
+            fn compare_pci(
+                code: &mut Vec<u8>,
+                failures: &mut Vec<usize>,
+                address: u32,
+                expected: u32,
+            ) {
+                code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x0c, 0xb8]);
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xef, 0x66, 0xba, 0xfc, 0x0c, 0xed, 0x3d]);
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            fn write_ecam(code: &mut Vec<u8>, offset: u32, value: u32) {
+                let address = u32::try_from(od_machine::PCI_ECAM_BASE + u64::from(offset))
+                    .expect("ECAM address fits u32");
+                code.push(0xbb); // mov ebx, ECAM address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], value
+                code.extend_from_slice(&value.to_le_bytes());
+            }
+
+            fn compare_mmio(
+                code: &mut Vec<u8>,
+                failures: &mut Vec<usize>,
+                address: u32,
+                expected: u32,
+            ) {
+                code.push(0xbb); // mov ebx, address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0x8b, 0x03, 0x3d]); // mov eax, [rbx]; cmp eax, expected
+                code.extend_from_slice(&expected.to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                failures.push(code.len() - 4);
+            }
+
+            fn write_mmio(code: &mut Vec<u8>, address: u32, value: u32) {
+                code.push(0xbb); // mov ebx, address
+                code.extend_from_slice(&address.to_le_bytes());
+                code.extend_from_slice(&[0xc7, 0x03]); // mov dword ptr [rbx], value
+                code.extend_from_slice(&value.to_le_bytes());
+            }
+
+            let mut code = Vec::new();
+            let mut failures = Vec::new();
+            // The single-screen PCI function is present, but no BAR decodes before guest MSE.
+            compare_pci(&mut code, &mut failures, 0x8000_1800, 0x0001_4f44);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, 0xfc00_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, 0xf800_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1818, 0);
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 0);
+
+            write_ecam(&mut code, 0x18_004, 2); // guest enables memory space, not bus mastering
+            compare_pci(&mut code, &mut failures, 0x8000_1804, 2);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0000, 0x4246_444f);
+            write_mmio(&mut code, 0xf800_0000, 0x1122_3344);
+            compare_mmio(&mut code, &mut failures, 0xf800_0000, 0x1122_3344);
+
+            // BAR1 moves into the free single-screen aperture. BAR0 then moves onto BAR1's old
+            // identity-mapped page, so guest reads can verify the remapped device registers and
+            // the FB_BASE update before both BARs are restored to their original mapped pages.
+            const MOVED_FRAMEBUFFER: u32 = 0xf400_0000;
+            const MOVED_REGISTERS: u32 = 0xf800_0000;
+            write_ecam(&mut code, 0x18_014, MOVED_FRAMEBUFFER);
+            write_ecam(&mut code, 0x18_010, MOVED_REGISTERS);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, MOVED_REGISTERS);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, MOVED_FRAMEBUFFER);
+            compare_pci(&mut code, &mut failures, 0x8000_1818, 0);
+            compare_mmio(&mut code, &mut failures, MOVED_REGISTERS, 0x4246_444f);
+            compare_mmio(
+                &mut code,
+                &mut failures,
+                MOVED_REGISTERS + 0x18,
+                MOVED_FRAMEBUFFER,
+            );
+
+            write_ecam(&mut code, 0x18_010, 0xfc00_0000);
+            write_ecam(&mut code, 0x18_014, 0xf800_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1810, 0xfc00_0000);
+            compare_pci(&mut code, &mut failures, 0x8000_1814, 0xf800_0000);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0000, 0x4246_444f);
+            compare_mmio(&mut code, &mut failures, 0xfc00_0018, 0xf800_0000);
+            compare_mmio(&mut code, &mut failures, 0xf800_0000, 0x1122_3344);
+
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'P', 0xee, 0xf4]);
+            let failure = code.len();
+            code.extend_from_slice(&[0x66, 0xba, 0xf8, 0x03, 0xb0, b'F', 0xee, 0xf4]);
+            for displacement in failures {
+                let relative = i32::try_from(failure - (displacement + 4)).unwrap();
+                code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+            }
+            rom_with_code_and_minor(&code, u16::MAX)
+        }
+
+        let dir = TempDir::new("od-display-pci-single-screen-remap");
+        let system = dir.join("system.raw");
+        fs::write(&system, vec![0x11; 1 << 20]).unwrap();
+        let rom = pci_probe_remap_rom();
+        let com1 = dir.join("com1");
+        for vcpus in [2, 4] {
+            let mut config = board_config(None, false, None);
+            apply_unified(&mut config);
+            config.vcpu_count = vcpus;
+            config.nvme_pci = true;
+            config.display_enabled = true;
+            config.second_screen = false;
+            config.xhci = Some(Default::default());
+            config.nvme = vec![Default::default()];
+
+            let mut diagnostics = Diagnostics::default();
+            diagnostics.parallel = true;
+            diagnostics.turbo_order = od_machine::MemoryOrder::Tso;
+            diagnostics.display_test_pci = true;
+            let run = boot(
+                &rom,
+                &config,
+                1024,
+                com1.to_str().unwrap(),
+                Some(NvmeSource::Disk {
+                    path: system.to_str().unwrap(),
+                    read_only: false,
+                }),
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            )
+            .unwrap_or_else(|(report, _)| panic!("single-screen guest PCI remap failed: {report}"));
+            assert_eq!(run.board.com1_transcript(), b"P");
+            assert!(
+                run.board.turbo_smp_report().is_some(),
+                "parallel Turbo engines must be enabled"
+            );
+            drop(run);
         }
     }
 

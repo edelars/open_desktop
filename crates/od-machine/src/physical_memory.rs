@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::AccessWidth;
@@ -489,6 +490,9 @@ pub struct PhysicalMemory {
     /// in `decode_order` of the enabled entry that covers the whole granule alone, 0 when the
     /// granule needs the search of `locate_index_search`. Rebuilt with `decode_order`.
     decode_hint: Box<[u8]>,
+    /// Live PCI display BAR ranges. Their slots and backing remain in `regions`; only the
+    /// guest-physical decode is published by the bus at a device boundary.
+    display_decode: Option<Arc<crate::bus::SharedDisplayDecode>>,
     physical_address_width: u8,
     /// S6-32: the machine's execution mode. It chooses the host memory order of ordinary scalar
     /// accesses and of bulk copies, and the host fence of the guest fences. Set once, before the memory is shared (`&mut self`), so
@@ -650,6 +654,7 @@ impl PhysicalMemory {
             regions,
             decode_order,
             decode_hint,
+            display_decode: None,
             physical_address_width: map.physical_address_width,
             mode: ExecutionMode::default(),
             code_watch_journals: std::array::from_fn(|_| CodeWatchJournal::new()),
@@ -698,6 +703,24 @@ impl PhysicalMemory {
     /// are identical in both modes.
     pub fn set_execution_mode(&mut self, mode: ExecutionMode) {
         self.mode = mode;
+    }
+
+    pub(crate) fn attach_display_decode(&mut self, decode: Arc<crate::bus::SharedDisplayDecode>) {
+        self.display_decode = Some(decode);
+    }
+
+    pub(crate) fn display_registers_serve(&self, address: GuestPhysicalAddress, len: u64) -> bool {
+        let Some(decode) = &self.display_decode else {
+            return false;
+        };
+        let end = u128::from(address.get()) + u128::from(len);
+        if end > (1u128 << 64) {
+            return false;
+        }
+        decode.regions()[0].is_some_and(|(_, range)| {
+            address >= range.start()
+                && end <= u128::from(range.start().get()) + u128::from(range.len())
+        })
     }
 
     /// S6-32: the host side of a guest fence instruction. Parallel: a host fence of the kind
@@ -797,7 +820,28 @@ impl PhysicalMemory {
         op: impl FnOnce(&RamStorage, usize) -> (R, bool),
         mut committed_write: impl FnMut(GuestPhysicalRange),
     ) -> Result<R, MemoryAccessError> {
-        let (region_index, offset) = self.locate_index(address, len)?;
+        let (region_index, offset) = match self.locate_index_static(address, len) {
+            Ok(found) => found,
+            Err(MemoryAccessError::Unmapped(_)) => {
+                let Some(decode) = &self.display_decode else {
+                    return Err(MemoryAccessError::Unmapped(address));
+                };
+                let active = decode.read_regions();
+                let Some((slot, offset)) = Self::dynamic_display_index(&active, address, len)?
+                else {
+                    return Err(MemoryAccessError::Unmapped(address));
+                };
+                let region = self
+                    .regions
+                    .get(slot)
+                    .ok_or(MemoryAccessError::Unmapped(address))?;
+                if region.spec.kind != MemoryRegionKind::Framebuffer {
+                    return Err(MemoryAccessError::ReadOnlyRegion(region.spec.kind));
+                }
+                return self.commit_framebuffer(region, offset, op);
+            }
+            Err(error) => return Err(error),
+        };
         let region = &self.regions[region_index];
         // ROM has read backing but the guest and ordinary loaders never write it.
         if region.backing.is_none() || region.spec.kind == MemoryRegionKind::Rom {
@@ -806,15 +850,7 @@ impl PhysicalMemory {
         if region.spec.kind == MemoryRegionKind::Framebuffer {
             // Device-owned pixel memory has no code-page generations or RAM callback. Record
             // committed writes separately so the host can notice direct GOP framebuffer updates.
-            let backing = region
-                .backing
-                .as_ref()
-                .ok_or(MemoryAccessError::ReadOnlyRegion(region.spec.kind))?;
-            let (result, wrote) = op(backing, offset);
-            if wrote {
-                region.framebuffer_dirty.store(true, Ordering::Release);
-            }
-            return Ok(result);
+            return self.commit_framebuffer(region, offset, op);
         }
         let first_page = address.get() >> 12;
         let last_page = ((u128::from(address.get()) + u128::from(len) - 1) >> 12) as u64;
@@ -871,6 +907,23 @@ impl PhysicalMemory {
             len,
         };
         committed_write(committed);
+        Ok(result)
+    }
+
+    fn commit_framebuffer<R>(
+        &self,
+        region: &Region,
+        offset: usize,
+        op: impl FnOnce(&RamStorage, usize) -> (R, bool),
+    ) -> Result<R, MemoryAccessError> {
+        let backing = region
+            .backing
+            .as_ref()
+            .ok_or(MemoryAccessError::ReadOnlyRegion(region.spec.kind))?;
+        let (result, wrote) = op(backing, offset);
+        if wrote {
+            region.framebuffer_dirty.store(true, Ordering::Release);
+        }
         Ok(result)
     }
 
@@ -1301,21 +1354,90 @@ impl PhysicalMemory {
         )
     }
 
-    /// S6-30a: the region storage a read of `len` bytes at `address` goes to, with the offset in
-    /// it. Checks: `EmptyRange`/`AddressOverflow` of the length, then the region search, then
-    /// the readable kind.
-    fn readable_storage(
+    /// Reads from stable static mappings without taking the BAR lock. A miss is re-resolved
+    /// under the display decode read guard, which stays held through the actual backing read.
+    fn with_readable_storage<R>(
         &self,
         address: GuestPhysicalAddress,
         len: usize,
-    ) -> Result<(&RamStorage, usize), MemoryAccessError> {
+        read: impl FnOnce(&RamStorage, usize) -> R,
+    ) -> Result<R, MemoryAccessError> {
         let len = checked_access_len(len)?;
-        let (region, offset) = self.locate(address, len)?;
-        let backing = region
-            .backing
-            .as_ref()
-            .ok_or(MemoryAccessError::UnreadableRegion(region.spec.kind))?;
-        Ok((backing, offset))
+        match self.locate_index_static(address, len) {
+            Ok((slot, offset)) => {
+                let region = &self.regions[slot];
+                let backing = region
+                    .backing
+                    .as_ref()
+                    .ok_or(MemoryAccessError::UnreadableRegion(region.spec.kind))?;
+                Ok(read(backing, offset))
+            }
+            Err(MemoryAccessError::Unmapped(_)) => {
+                let Some(decode) = &self.display_decode else {
+                    return Err(MemoryAccessError::Unmapped(address));
+                };
+                let active = decode.read_regions();
+                let Some((slot, offset)) = Self::dynamic_display_index(&active, address, len)?
+                else {
+                    return Err(MemoryAccessError::Unmapped(address));
+                };
+                let region = self
+                    .regions
+                    .get(slot)
+                    .ok_or(MemoryAccessError::Unmapped(address))?;
+                let backing = region
+                    .backing
+                    .as_ref()
+                    .ok_or(MemoryAccessError::UnreadableRegion(region.spec.kind))?;
+                Ok(read(backing, offset))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn locate_index_static(
+        &self,
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<(usize, usize), MemoryAccessError> {
+        if let Some(&hint) = self
+            .decode_hint
+            .get((address.0 >> DECODE_HINT_SHIFT) as usize)
+            && hint != 0
+        {
+            let entry = &self.decode_order[usize::from(hint) - 1];
+            let offset = address.0 - entry.start;
+            if len <= entry.len - offset {
+                return Ok((entry.slot, offset as usize));
+            }
+        }
+        self.locate_index_search_static(address, len)
+    }
+
+    fn dynamic_display_index(
+        regions: &[Option<(usize, GuestPhysicalRange)>; 3],
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<Option<(usize, usize)>, MemoryAccessError> {
+        for (slot, range) in regions.iter().flatten() {
+            if address < range.start() {
+                continue;
+            }
+            let offset = address.get() - range.start().get();
+            if offset >= range.len() {
+                continue;
+            }
+            if len > range.len() - offset {
+                return Err(MemoryAccessError::AccessCrossesRegion(GuestPhysicalRange {
+                    start: address,
+                    len,
+                }));
+            }
+            return usize::try_from(offset)
+                .map(|offset| Some((*slot, offset)))
+                .map_err(|_| MemoryAccessError::AddressOverflow);
+        }
+        Ok(None)
     }
 
     fn locate(
@@ -1351,6 +1473,9 @@ impl PhysicalMemory {
         let base = GuestPhysicalAddress(address.0 & !0xfff);
         let (index, offset) = self.locate_index(base, 0x1000).ok()?;
         let region = &self.regions[index];
+        if region.spec.kind == MemoryRegionKind::Framebuffer && self.display_decode.is_some() {
+            return None;
+        }
         if !matches!(
             region.spec.kind,
             MemoryRegionKind::Ram | MemoryRegionKind::Framebuffer
@@ -1792,19 +1917,36 @@ impl PhysicalMemory {
     }
 
     pub(crate) fn region_specs(&self) -> impl Iterator<Item = MemoryRegionSpec> + '_ {
-        self.decode_order
-            .iter()
-            .filter_map(|entry| entry.enabled.then_some(self.regions[entry.slot].spec))
+        self.region_specs_with_slots().map(|(_, spec)| spec)
     }
 
     pub(crate) fn region_specs_with_slots(
         &self,
     ) -> impl Iterator<Item = (usize, MemoryRegionSpec)> + '_ {
-        self.decode_order.iter().filter_map(|entry| {
-            entry
-                .enabled
-                .then_some((entry.slot, self.regions[entry.slot].spec))
-        })
+        let dynamic = self
+            .display_decode
+            .as_ref()
+            .map_or([None; 3], |decode| decode.regions());
+        self.decode_order
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .enabled
+                    .then_some((entry.slot, self.regions[entry.slot].spec))
+            })
+            .chain(
+                dynamic
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |(slot, range)| {
+                        let region = self.regions.get(slot)?;
+                        (!self
+                            .decode_order
+                            .iter()
+                            .any(|entry| entry.slot == slot && entry.enabled))
+                        .then_some((slot, MemoryRegionSpec::new(range, region.spec.kind)))
+                    }),
+            )
     }
 
     pub(crate) fn range_fits_physical_width(&self, range: GuestPhysicalRange) -> bool {
@@ -1853,25 +1995,43 @@ impl PhysicalMemory {
         address: GuestPhysicalAddress,
         len: u64,
     ) -> Result<(usize, usize), MemoryAccessError> {
-        if let Some(&hint) = self
-            .decode_hint
-            .get((address.0 >> DECODE_HINT_SHIFT) as usize)
-            && hint != 0
-        {
-            let entry = &self.decode_order[usize::from(hint) - 1];
-            let offset = address.0 - entry.start;
-            if len <= entry.len - offset {
-                debug_assert_eq!(
-                    self.locate_index_search(address, len).ok(),
-                    Some((entry.slot, offset as usize))
-                );
-                return Ok((entry.slot, offset as usize));
+        match self.locate_index_static(address, len) {
+            Ok(found) => {
+                debug_assert_eq!(self.locate_index_search(address, len).ok(), Some(found));
+                Ok(found)
             }
+            Err(MemoryAccessError::Unmapped(_)) => self.locate_dynamic_index(address, len),
+            Err(error) => Err(error),
         }
-        self.locate_index_search(address, len)
     }
 
     fn locate_index_search(
+        &self,
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<(usize, usize), MemoryAccessError> {
+        match self.locate_index_search_static(address, len) {
+            Ok(found) => return Ok(found),
+            Err(MemoryAccessError::Unmapped(_)) => {}
+            Err(error) => return Err(error),
+        }
+        self.locate_dynamic_index(address, len)
+    }
+
+    fn locate_dynamic_index(
+        &self,
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<(usize, usize), MemoryAccessError> {
+        if let Some(decode) = &self.display_decode {
+            if let Some(found) = Self::dynamic_display_index(&decode.regions(), address, len)? {
+                return Ok(found);
+            }
+        }
+        Err(MemoryAccessError::Unmapped(address))
+    }
+
+    fn locate_index_search_static(
         &self,
         address: GuestPhysicalAddress,
         len: u64,
@@ -1982,9 +2142,9 @@ impl PhysicalMemory {
         address: GuestPhysicalAddress,
         output: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
-        let (storage, offset) = self.readable_storage(address, output.len())?;
-        by_mode!(self.mode, order => storage.copy_out(offset, output, order));
-        Ok(())
+        self.with_readable_storage(address, output.len(), |storage, offset| {
+            by_mode!(self.mode, order => storage.copy_out(offset, output, order));
+        })
     }
 
     pub fn store_bytes(
@@ -2003,23 +2163,35 @@ impl PhysicalMemory {
     }
 
     pub fn load_u8(&self, address: GuestPhysicalAddress) -> Result<u8, MemoryAccessError> {
-        let (storage, offset) = self.readable_storage(address, 1)?;
-        Ok(by_mode!(self.mode, order => storage.load_u8(offset, order)))
+        self.with_readable_storage(
+            address,
+            1,
+            |storage, offset| by_mode!(self.mode, order => storage.load_u8(offset, order)),
+        )
     }
 
     pub fn load_u16(&self, address: GuestPhysicalAddress) -> Result<u16, MemoryAccessError> {
-        let (storage, offset) = self.readable_storage(address, 2)?;
-        Ok(by_mode!(self.mode, order => storage.load_u16(offset, order)))
+        self.with_readable_storage(
+            address,
+            2,
+            |storage, offset| by_mode!(self.mode, order => storage.load_u16(offset, order)),
+        )
     }
 
     pub fn load_u32(&self, address: GuestPhysicalAddress) -> Result<u32, MemoryAccessError> {
-        let (storage, offset) = self.readable_storage(address, 4)?;
-        Ok(by_mode!(self.mode, order => storage.load_u32(offset, order)))
+        self.with_readable_storage(
+            address,
+            4,
+            |storage, offset| by_mode!(self.mode, order => storage.load_u32(offset, order)),
+        )
     }
 
     pub fn load_u64(&self, address: GuestPhysicalAddress) -> Result<u64, MemoryAccessError> {
-        let (storage, offset) = self.readable_storage(address, 8)?;
-        Ok(by_mode!(self.mode, order => storage.load_u64(offset, order)))
+        self.with_readable_storage(
+            address,
+            8,
+            |storage, offset| by_mode!(self.mode, order => storage.load_u64(offset, order)),
+        )
     }
 
     pub fn store_u8(

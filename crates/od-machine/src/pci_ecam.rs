@@ -85,6 +85,10 @@ struct DisplayPciState {
     bar2: u32,
     second_screen: bool,
     command: u16,
+    shared: Option<(
+        std::sync::Arc<crate::bus::SharedDisplayDecode>,
+        crate::display_device::DisplayDevice,
+    )>,
 }
 
 /// Shared owner view of the runtime PCI config function. Guest config writes set `pending` while
@@ -104,6 +108,7 @@ impl DisplayPciHandle {
             bar2: if second_screen { 0xF400_0000 } else { 0 },
             second_screen,
             command: 0,
+            shared: None,
         }));
         let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = Self {
@@ -115,6 +120,26 @@ impl DisplayPciHandle {
 
     pub(crate) fn pending_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.pending)
+    }
+
+    pub(crate) fn attach_shared_decode(
+        &self,
+        decode: std::sync::Arc<crate::bus::SharedDisplayDecode>,
+        display: crate::display_device::DisplayDevice,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.shared = Some((decode, display));
+    }
+
+    pub(crate) fn has_shared_decode(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shared
+            .is_some()
     }
 
     pub(crate) fn take_snapshot(&self) -> Option<DisplayPciSnapshot> {
@@ -206,8 +231,22 @@ impl PciFunction for DisplayPciFunction {
             }
             _ => return,
         }
-        self.pending
-            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some((decode, display)) = &state.shared {
+            let enabled = decode.publish_bars(
+                state.bar0,
+                state.bar1,
+                state.command & DISPLAY_COMMAND_MEMORY_ENABLE != 0,
+            );
+            display.set_pci_bases(
+                u64::from(state.bar0 & 0xFFFF_F000),
+                u64::from(state.bar1 & 0xFC00_0000),
+                u64::from(state.bar2 & 0xFC00_0000),
+                enabled,
+            );
+        } else {
+            self.pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

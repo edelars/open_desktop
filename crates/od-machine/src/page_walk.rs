@@ -2005,6 +2005,21 @@ pub(crate) fn mmio_window_serves(
     })
 }
 
+/// Like [`mmio_window_serves`], with the active display BAR0 as a firmware-MMIO window. BAR0 is
+/// admitted only when the caller supplied an explicit MMIO window list; RAM-only accesses and
+/// callers without firmware MMIO keep the existing policy.
+pub(crate) fn mmio_window_serves_with_memory(
+    memory: &PhysicalMemory,
+    mmio_windows: Option<&[MmioWindow]>,
+    physical: GuestPhysicalAddress,
+    width: u8,
+) -> bool {
+    mmio_window_serves(mmio_windows, physical, width)
+        || mmio_windows.is_some_and(|windows| {
+            !windows.is_empty() && memory.display_registers_serve(physical, u64::from(width))
+        })
+}
+
 /// The tracked access. `mmio_windows`, when set, limits the MMIO the dispatch serves to the
 /// physical ranges `(base, size)` it lists: an operand in any other MMIO region takes the same typed
 /// error as without a dispatch, before the dirty bit or the device is touched (S4-38L9s; several
@@ -2136,10 +2151,9 @@ fn access_long64_4k_internal_windowed(
     };
     let _ = range;
 
-    let served = mmio_window_serves(mmio_windows, physical, width);
     if is_mmio
         && (mmio.is_none()
-            || !served
+            || !mmio_window_serves_with_memory(memory, mmio_windows, physical, width)
             || matches!(request.operation, RamAccessOperation::ReadForWrite { .. }))
     {
         let error = if access == AccessKind::Write {

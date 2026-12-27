@@ -2371,12 +2371,10 @@ impl LoadedFirmwareBoard {
 
     pub(crate) fn display_pci_pending_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         self.has_interleaved_display_pci_candidate()
-            .then(|| {
-                self.display_pci
-                    .as_ref()
-                    .map(crate::pci_ecam::DisplayPciHandle::pending_flag)
-            })
+            .then(|| self.display_pci.as_ref())
             .flatten()
+            .filter(|handle| !handle.has_shared_decode())
+            .map(crate::pci_ecam::DisplayPciHandle::pending_flag)
     }
 
     fn can_use_turbo_quantum(&self) -> bool {
@@ -2453,12 +2451,24 @@ impl LoadedFirmwareBoard {
                 "interleaved quantum parts: the board is not in interleaved execution mode",
             ));
         }
-        if self.display_pci.is_some() && !self.has_interleaved_display_pci_candidate() {
+        if self.display_pci.is_some()
+            && !self
+                .display_pci
+                .as_ref()
+                .is_some_and(crate::pci_ecam::DisplayPciHandle::has_shared_decode)
+            && !self.has_interleaved_display_pci_candidate()
+        {
             return Err(FirmwareBoardError::Config(
                 "interleaved quantum parts: dynamic PCI display requires the test candidate profile",
             ));
         }
-        if self.display_pci.is_some() && self.turbo.iter().any(Option::is_some) {
+        if self.display_pci.is_some()
+            && !self
+                .display_pci
+                .as_ref()
+                .is_some_and(crate::pci_ecam::DisplayPciHandle::has_shared_decode)
+            && self.turbo.iter().any(Option::is_some)
+        {
             return Err(FirmwareBoardError::Config(
                 "interleaved quantum parts: dynamic PCI display excludes turbo execution",
             ));
@@ -2497,7 +2507,17 @@ impl LoadedFirmwareBoard {
                 "quantum parts: the agent channel (COM2) is not pumped by shared quanta",
             ));
         }
+        let shared_display = self
+            .display_pci
+            .as_ref()
+            .is_some_and(crate::pci_ecam::DisplayPciHandle::has_shared_decode);
+        if self.display_pci.is_some() && shared_display && !serve_xhci {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: shared PCI display is supported only by the Windows parallel profile",
+            ));
+        }
         if self.display_pci.is_some()
+            && !shared_display
             && (!exclusive_instruction_boundaries || !self.has_interleaved_display_pci_candidate())
         {
             return Err(FirmwareBoardError::Config(
@@ -6751,8 +6771,9 @@ pub fn load_firmware_image(
     load_firmware_image_with_pci(image, config, PciEcam::new())
 }
 
-/// Experimental display PCI candidate for the unified Windows interleaved runner.
-/// This board is intentionally restricted to the two-NVMe, Linux-profile laboratory layout.
+/// Experimental display PCI candidate for the unified Windows runner.
+/// Single-screen boards accept one to four PCI NVMe controllers; the dual-screen laboratory board
+/// remains restricted to two controllers.
 #[cfg(feature = "s8-20-nvme-fixture")]
 pub fn load_firmware_image_display_pci_candidate(
     image: &[u8],
@@ -6760,7 +6781,7 @@ pub fn load_firmware_image_display_pci_candidate(
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
     if !is_display_pci_candidate_config(config) {
         return Err(FirmwareBoardError::Config(
-            "display PCI candidate needs two PCI NVMe, Linux profile, ECAM, display, second screen, and 2 or 4 vCPUs",
+            "display PCI candidate needs one to four PCI NVMe, Linux profile, ECAM, display, and 2 or 4 vCPUs; dual-screen lab needs exactly two NVMe",
         ));
     }
     load_firmware_image_inner_with_display_profile(
@@ -6776,12 +6797,14 @@ pub fn load_firmware_image_display_pci_candidate(
 
 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
 fn is_display_pci_candidate_config(config: &FirmwareBoardConfig) -> bool {
-    config.nvme.len() == 2
-        && config.nvme_pci
+    (if config.second_screen {
+        config.nvme.len() == 2
+    } else {
+        (1..=4).contains(&config.nvme.len())
+    }) && config.nvme_pci
         && config.linux_profile
         && config.pci_ecam
         && config.display_enabled
-        && config.second_screen
         && matches!(config.vcpu_count, 2 | 4)
 }
 
@@ -7479,6 +7502,24 @@ fn assemble_board_with_layout(
             display_device.set_pci_bases(0xFC00_0000, 0xF800_0000, 0xF400_0000, enabled);
         }
     }
+    let shared_display =
+        if display_pci_test_profile && !config.second_screen && multi_display_candidate {
+            bus.attach_display_decode()
+        } else {
+            None
+        };
+    if let Some(shared) = &shared_display {
+        display_pci
+            .as_ref()
+            .expect("display PCI candidate has its PCI function")
+            .attach_shared_decode(
+                Arc::clone(shared),
+                display_mmio
+                    .as_ref()
+                    .expect("display PCI candidate has its display device")
+                    .clone(),
+            );
+    }
     if config.nvme_pci {
         bus.enable_nvme_pci_mmio_window();
         if config.tools_nvme.is_some() || config.tools_nvme_empty.is_some() {
@@ -7875,6 +7916,9 @@ fn load_firmware_image_inner_with_display_profile(
     let _ = allow_multi_candidate;
     let devices = configured_board_devices(config);
     let mut required_minor = handoff_minor(config, &devices);
+    if display_pci_test_profile && !config.second_screen && config.vcpu_count > 1 {
+        required_minor = required_minor.max(HANDOFF_MINOR_MULTI_NVME);
+    }
     // Minor 17 has two historical meanings (main-branch SMP and stage11 COM2). The merged ROM
     // advertises the new unambiguous COM2 marker at 19, so only such ROMs may launch SMP boards.
     if config.vcpu_count > 1 {
@@ -18522,47 +18566,127 @@ mod tests {
     }
 
     fn display_pci_candidate_config(vcpu_count: usize) -> FirmwareBoardConfig {
-        let mut second_nvme = NvmeConfig::default();
-        second_nvme.serial[19] = b'2';
-        second_nvme.subsystem_uuid[15] ^= 1;
-        second_nvme.namespace_uuid[15] ^= 1;
+        display_pci_candidate_config_with_nvme_count(vcpu_count, 2, true)
+    }
+
+    fn display_pci_candidate_config_with_nvme_count(
+        vcpu_count: usize,
+        nvme_count: usize,
+        second_screen: bool,
+    ) -> FirmwareBoardConfig {
+        let mut nvme = Vec::new();
+        for index in 0..nvme_count {
+            let mut controller = NvmeConfig::default();
+            if index != 0 {
+                controller.serial[19] = b'0' + index as u8;
+                controller.subsystem_uuid[15] ^= index as u8;
+                controller.namespace_uuid[15] ^= index as u8;
+            }
+            nvme.push(controller);
+        }
         FirmwareBoardConfig {
-            nvme: vec![NvmeConfig::default(), second_nvme],
+            nvme,
             nvme_pci: true,
             linux_profile: true,
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
             display_enabled: true,
-            second_screen: true,
+            second_screen,
             vcpu_count,
             ..FirmwareBoardConfig::default()
         }
     }
 
     #[test]
-    fn display_pci_interleaved_candidate_accepts_only_two_or_four_vcpu_full_profile() {
-        for vcpu_count in [2, 4] {
-            let config = display_pci_candidate_config(vcpu_count);
-            assert!(is_display_pci_candidate_config(&config));
-            let image = test_image(&[0xF4], &[(0x2A, &HANDOFF_MINOR_MULTI_NVME.to_le_bytes())]);
-            let mut board = load_firmware_image_inner_with_display_profile(
-                &image,
-                &config,
+    fn display_pci_candidate_accepts_single_screen_one_to_four_nvme_and_dual_lab_two() {
+        for nvme_count in [1, 2, 3, 4] {
+            for vcpu_count in [2, 4] {
+                let config =
+                    display_pci_candidate_config_with_nvme_count(vcpu_count, nvme_count, false);
+                assert!(is_display_pci_candidate_config(&config));
+                let image = test_image(&[0xF4], &[(0x2A, &HANDOFF_MINOR_MULTI_NVME.to_le_bytes())]);
+                let mut board = load_firmware_image_inner_with_display_profile(
+                    &image,
+                    &config,
+                    PciEcam::new(),
+                    None,
+                    None,
+                    true,
+                    true,
+                )
+                .unwrap();
+                assert!(board.has_interleaved_display_pci_candidate());
+                assert_eq!(board.nvme_extra.len(), nvme_count - 1);
+                assert!(board.nvme.is_some(), "the system NVMe remains present");
+
+                let pci_cfg = crate::pci_ecam::PCI_ECAM_BASE;
+                let read_config = |board: &mut LoadedFirmwareBoard, slot: u64| {
+                    board
+                        .bus_mut()
+                        .read_physical(
+                            GuestPhysicalAddress::new(pci_cfg + (slot << 15)),
+                            AccessWidth::Dword,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(read_config(&mut board, 3), 0x0001_4F44, "display PCI ID");
+                assert_eq!(
+                    read_config(&mut board, u64::from(NVME_PCI_SLOT)),
+                    0x0008_D1A6
+                );
+                for extra in 0..3 {
+                    let expected = if extra + 1 < nvme_count {
+                        0x0008_D1A6
+                    } else {
+                        0xFFFF_FFFF
+                    };
+                    assert_eq!(
+                        read_config(&mut board, EXTRA_NVME_PCI_SLOTS[extra]),
+                        expected
+                    );
+                }
+                assert!(
+                    board.display_pci.is_some(),
+                    "primary GOP display is registered"
+                );
+                assert!(!board.can_use_turbo_quantum());
+                board.enable_clock_owner().unwrap();
+                board.set_execution_mode(crate::ExecutionMode::Interleaved);
+                assert!(board.windows_interleaved_quantum_parts().is_ok());
+                board.set_execution_mode(crate::ExecutionMode::Parallel);
+                assert!(board.windows_thread_parts().is_ok());
+                assert!(board.thread_parts().is_err());
+            }
+        }
+        let single_screen = display_pci_candidate_config_with_nvme_count(2, 1, false);
+        let old_image = test_image(&[0xF4], &[(0x2A, &HANDOFF_MINOR_COM2.to_le_bytes())]);
+        assert!(
+            load_firmware_image_inner_with_display_profile(
+                &old_image,
+                &single_screen,
                 PciEcam::new(),
                 None,
                 None,
                 true,
                 true,
             )
-            .unwrap();
-            assert!(board.has_interleaved_display_pci_candidate());
-            assert!(!board.can_use_turbo_quantum());
-            board.enable_clock_owner().unwrap();
-            board.set_execution_mode(crate::ExecutionMode::Interleaved);
-            assert!(board.windows_interleaved_quantum_parts().is_ok());
-            board.set_execution_mode(crate::ExecutionMode::Parallel);
-            assert!(board.thread_parts().is_err());
+            .is_err()
+        );
+        for nvme_count in [0, 5] {
+            assert!(!is_display_pci_candidate_config(
+                &display_pci_candidate_config_with_nvme_count(2, nvme_count, false)
+            ));
+        }
+        for vcpu_count in [2, 4] {
+            assert!(is_display_pci_candidate_config(
+                &display_pci_candidate_config(vcpu_count)
+            ));
+        }
+        for nvme_count in [1, 3, 4] {
+            assert!(!is_display_pci_candidate_config(
+                &display_pci_candidate_config_with_nvme_count(2, nvme_count, true)
+            ));
         }
         for invalid in [1, 3, 5] {
             assert!(!is_display_pci_candidate_config(
@@ -18570,14 +18694,11 @@ mod tests {
             ));
         }
         let mut config = display_pci_candidate_config(2);
-        config.nvme.pop();
-        assert!(!is_display_pci_candidate_config(&config));
-        let mut config = display_pci_candidate_config(2);
         config.pci_ecam = false;
         assert!(!is_display_pci_candidate_config(&config));
         let mut config = display_pci_candidate_config(2);
         config.second_screen = false;
-        assert!(!is_display_pci_candidate_config(&config));
+        assert!(is_display_pci_candidate_config(&config));
         let mut config = display_pci_candidate_config(2);
         config.linux_profile = false;
         assert!(!is_display_pci_candidate_config(&config));
@@ -18661,6 +18782,228 @@ mod tests {
             .unwrap();
         set_entry(board, pt + pt_index * 8, address | 0x3);
         set_entry(board, pde_at, pt | 0x3);
+    }
+
+    #[test]
+    fn single_screen_shared_display_pci_publishes_bar0_and_framebuffer_synchronously() {
+        const BAR0: u32 = 0xFD00_0000;
+        const REMAPPED_BAR0: u32 = 0xFE00_0000;
+        const BAR1: u32 = 0xE000_0000;
+        // The default RAM map begins at GPA 0 and includes this 64 MiB aligned BAR aperture.
+        const RAM_CONFLICT: u32 = 0x0400_0000;
+        let config = display_pci_candidate_config_with_nvme_count(2, 1, false);
+        let image = test_image(&[0xF4], &[(0x2A, &HANDOFF_MINOR_MULTI_NVME.to_le_bytes())]);
+        let mut board = load_firmware_image_inner_with_display_profile(
+            &image,
+            &config,
+            PciEcam::new(),
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            board
+                .display_pci
+                .as_ref()
+                .is_some_and(crate::pci_ecam::DisplayPciHandle::has_shared_decode)
+        );
+
+        let write_config = |bus: &MachineBus, register: u64, value: u32| {
+            bus.write_mmio_shared(
+                0,
+                GuestPhysicalAddress::new(crate::pci_ecam::PCI_ECAM_BASE + 0x1_8000 + register),
+                AccessWidth::Dword,
+                u64::from(value),
+            )
+            .unwrap();
+        };
+        write_config(&board.bus, 0x10, BAR0);
+        write_config(&board.bus, 0x14, BAR1);
+        write_config(&board.bus, 0x04, 0x0000_0002);
+        assert_eq!(
+            board
+                .bus
+                .read_mmio_shared(
+                    0,
+                    GuestPhysicalAddress::new(u64::from(BAR0)),
+                    AccessWidth::Dword,
+                )
+                .unwrap(),
+            0x4246_444F,
+            "MSE and BAR0 are live before the next bus access"
+        );
+        assert!(
+            board
+                .bus
+                .physical_memory()
+                .ram_page_host_ptr(GuestPhysicalAddress::new(u64::from(BAR1)))
+                .is_none(),
+            "a dynamic framebuffer page never exposes a Turbo operand pointer"
+        );
+        board
+            .bus_mut()
+            .write_physical(
+                GuestPhysicalAddress::new(u64::from(BAR1)),
+                AccessWidth::Dword,
+                0xFF30_2010,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(BAR1)),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            0xFF30_2010,
+            "BAR1 maps the primary framebuffer backing"
+        );
+        assert!(
+            board
+                .bus_mut()
+                .read_physical(GuestPhysicalAddress::new(0xFC00_0000), AccessWidth::Dword)
+                .is_err(),
+            "the former BAR0 has no alias"
+        );
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bus = &board.bus;
+        let peer_barrier = std::sync::Arc::clone(&barrier);
+        let peer = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                peer_barrier.wait();
+                let moved = bus.read_mmio_shared(
+                    1,
+                    GuestPhysicalAddress::new(u64::from(REMAPPED_BAR0)),
+                    AccessWidth::Dword,
+                );
+                let old = bus.read_mmio_shared(
+                    1,
+                    GuestPhysicalAddress::new(u64::from(BAR0)),
+                    AccessWidth::Dword,
+                );
+                (moved, old)
+            });
+            write_config(bus, 0x10, REMAPPED_BAR0);
+            barrier.wait();
+            peer.join().unwrap()
+        });
+        assert_eq!(
+            peer.0.unwrap(),
+            0x4246_444F,
+            "the other vCPU sees the new BAR immediately"
+        );
+        assert!(
+            peer.1.is_err(),
+            "the other vCPU cannot use the old BAR alias"
+        );
+        write_config(&board.bus, 0x10, BAR0);
+
+        // A BAR aperture overlapping guest RAM disables all display decodes and leaves RAM alone.
+        write_config(&board.bus, 0x14, RAM_CONFLICT);
+        assert!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(BAR0)),
+                    AccessWidth::Dword
+                )
+                .is_err()
+        );
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(RAM_CONFLICT)),
+                    AccessWidth::Dword,
+                )
+                .unwrap(),
+            0,
+            "the conflicting framebuffer BAR does not replace RAM"
+        );
+        write_config(&board.bus, 0x14, BAR1);
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(BAR0)),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            0x4246_444F,
+            "a valid BAR recovers after the conflict"
+        );
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(BAR1)),
+                    AccessWidth::Dword
+                )
+                .unwrap(),
+            0xFF30_2010,
+            "framebuffer contents survive a valid BAR move"
+        );
+        let padding_bar0 = BAR1 + 0x03F0_0000;
+        write_config(&board.bus, 0x10, padding_bar0);
+        assert!(
+            board
+                .bus
+                .read_mmio_shared(
+                    0,
+                    GuestPhysicalAddress::new(u64::from(padding_bar0)),
+                    AccessWidth::Dword,
+                )
+                .is_err(),
+            "BAR0 inside BAR1's unbacked 36..64 MiB padding disables display decode"
+        );
+        assert!(
+            board
+                .bus_mut()
+                .read_physical(
+                    GuestPhysicalAddress::new(u64::from(BAR1)),
+                    AccessWidth::Dword
+                )
+                .is_err(),
+            "the framebuffer window is disabled with the BAR conflict"
+        );
+        write_config(&board.bus, 0x10, BAR0);
+        let disable_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bus = &board.bus;
+        let peer_barrier = std::sync::Arc::clone(&disable_barrier);
+        let disabled = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                peer_barrier.wait();
+                bus.read_mmio_shared(
+                    1,
+                    GuestPhysicalAddress::new(u64::from(BAR0)),
+                    AccessWidth::Dword,
+                )
+            });
+            write_config(bus, 0x04, 0);
+            disable_barrier.wait();
+            peer.join().unwrap()
+        });
+        assert!(
+            disabled.is_err(),
+            "the peer vCPU sees MSE=0 before its next read"
+        );
+        for address in [BAR0, BAR1] {
+            assert!(
+                board
+                    .bus_mut()
+                    .read_physical(
+                        GuestPhysicalAddress::new(u64::from(address)),
+                        AccessWidth::Dword
+                    )
+                    .is_err(),
+                "MSE=0 removes display decode at {address:#x}"
+            );
+        }
     }
 
     #[test]

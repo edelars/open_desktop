@@ -804,10 +804,9 @@ pub(super) fn access_operand_with_walk(
         Err(source) => return fail(operand_error(source), trace, ad_updates, ad_update_count),
     };
     // The windows of a set-loop access limit what the dispatch serves (none: every MMIO region).
-    let served = mmio_window_serves(mmio_windows, physical, width);
     if is_mmio
         && (mmio.is_none()
-            || !served
+            || !mmio_window_serves_with_memory(memory, mmio_windows, physical, width)
             || matches!(
                 operation,
                 RamAccessOperation::ReadForWrite { .. } | RamAccessOperation::Fetch
